@@ -402,10 +402,20 @@ fn cluster_bucket(candidates: &[StackCandidate]) -> Vec<Vec<usize>> {
     clusters
 }
 
+/// Returns `true` when a non-RAW candidate carries in-camera EXIF: a `ModifyDate` within 60 s of
+/// `DateTimeOriginal`. Camera firmware writes both at capture time, while editors rewrite
+/// `ModifyDate` on export.
+fn has_in_camera_exif_dates(c: &StackCandidate) -> bool {
+    c.exif_modified_at_ms
+        .is_some_and(|m| m.abs_diff(c.taken_at_ms) <= 60_000)
+}
+
 /// Computes refined `(stack_role, stack_rank)` for every member of a cluster.
 ///
-/// Promotes a non-RAW member to `edited` (rank 260) even when EXIF `Software` was stripped if
-/// its dimensions differ from the RAW in the stack or it was modified significantly later.
+/// Promotes a non-RAW member to `edited` (rank 260) when EXIF `Software`/`ModifyDate` were
+/// stripped and its dimensions differ from the RAW in the stack or it was modified significantly
+/// later. JPEGs with in-camera EXIF dates are never promoted on size alone, because cameras save
+/// smaller JPEG sizes (e.g. Canon JPEG M/S1) next to full-resolution RAWs.
 fn compute_group_roles_and_ranks(
     candidates: &[StackCandidate],
     member_indices: &[usize],
@@ -423,7 +433,7 @@ fn compute_group_roles_and_ranks(
         .map(|idx| {
             let c = &candidates[idx];
             let (mut role, mut rank) = c.base_role_and_rank();
-            if role == "jpeg" && !c.is_raw_asset() {
+            if role == "jpeg" && !c.is_raw_asset() && !has_in_camera_exif_dates(c) {
                 let dims_differ = match (c.width.zip(c.height), raw_dims) {
                     (Some((w1, h1)), Some((w2, h2))) => {
                         !((w1 == w2 && h1 == h2) || (w1 == h2 && h1 == w2))
@@ -567,6 +577,17 @@ fn apply_reconciliation_for_bucket(
     Ok(stacked_assets)
 }
 
+/// Version of the automatic stack role rules. Bump it whenever `cluster_bucket` or
+/// `compute_group_roles_and_ranks` change so existing libraries re-reconcile once on startup.
+pub const STACK_RULES_VERSION: u32 = 2;
+const KEY_STACK_RULES_VERSION: &str = "stack_rules_version";
+
+/// Returns `true` when the library's automatic stacks were last reconciled with older rules.
+pub fn stack_rules_outdated(conn: &Connection) -> DbResult<bool> {
+    let stored = crate::repo::settings::get_setting::<u32>(conn, KEY_STACK_RULES_VERSION)?;
+    Ok(stored.unwrap_or(0) < STACK_RULES_VERSION)
+}
+
 /// Summary report returned by `reconcile_all_stacks`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StackReconcileReport {
@@ -660,6 +681,8 @@ pub fn reconcile_all_stacks(conn: &Connection) -> DbResult<StackReconcileReport>
                AND kind IN ('photo', 'raw_jpg_stack')",
             [],
         )?;
+
+        crate::repo::settings::set_setting(conn, KEY_STACK_RULES_VERSION, &STACK_RULES_VERSION)?;
 
         let stack_groups: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT stack_group_id)

@@ -848,7 +848,27 @@ pub async fn backfill_exif_and_stacks(
         .map_err(|e| e.to_string())?;
 
     if !force && candidates.is_empty() {
-        return Ok(repo::stacks::StackReconcileReport::default());
+        // EXIF is already complete; only re-run the (DB-only) reconciliation when stack role
+        // rules changed since this library was last reconciled.
+        let outdated = state
+            .db
+            .read(repo::stacks::stack_rules_outdated)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !outdated {
+            return Ok(repo::stacks::StackReconcileReport::default());
+        }
+        tracing::info!("stack rules changed; re-reconciling automatic stacks");
+        let report = state
+            .db
+            .write(|conn| repo::stacks::reconcile_all_stacks(conn))
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+            folder_id: "all".to_string(),
+            action: "stacks_reconciled".to_string(),
+        });
+        return Ok(report);
     }
 
     tracing::info!(

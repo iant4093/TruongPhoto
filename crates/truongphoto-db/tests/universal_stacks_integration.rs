@@ -782,3 +782,131 @@ async fn nested_subfolders_like_escaping_traversal_rejection_and_manual_stack_co
     assert_eq!(a3_item.stack_count, 1);
     assert_eq!(a3_item.kind, AssetKind::Photo);
 }
+
+/// Issue #10: Canon bodies save smaller in-camera JPEG sizes (e.g. EOS R7 JPEG M = 4800x3200) next
+/// to full-resolution RAWs. Those carry in-camera EXIF dates and must stay `jpeg`, while a resized
+/// export with stripped `Software` but a later `ModifyDate` is still `edited`.
+#[tokio::test]
+async fn in_camera_smaller_jpeg_size_is_not_marked_edited() {
+    let (_dir, db) = setup_db();
+    let ts = 1_781_000_000_120i64;
+    let ts2 = ts + 7_000;
+    let (jpeg_m, raw_a, stripped_export, raw_b) = db
+        .write(move |conn| {
+            add_folder(conn, "f-dump", "Photo Dump", "/photos/dump");
+            let raw_a = ingest_photo(
+                conn,
+                "f-dump",
+                "Zoo/RAW/4K1A4607.CR3",
+                "cr3",
+                ts,
+                true,
+                Some(-420),
+                Some("Canon EOS R7"),
+                Some(400.0),
+                Some(8.0),
+                Some(0.002),
+                Some(800),
+                None,
+                Some(ts),
+                6960,
+                4640,
+                ts,
+                Some(0x0f0f_0f0f_0f0f_0f0f),
+            );
+            let jpeg_m = ingest_photo(
+                conn,
+                "f-dump",
+                "Zoo/JPEG/4K1A4607.JPG",
+                "jpg",
+                ts,
+                true,
+                Some(-420),
+                Some("Canon EOS R7"),
+                Some(400.0),
+                Some(8.0),
+                Some(0.002),
+                Some(800),
+                None,
+                Some(ts),
+                4800,
+                3200,
+                ts,
+                Some(0x0f0f_0f0f_0f0f_0f0f),
+            );
+            let raw_b = ingest_photo(
+                conn,
+                "f-dump",
+                "Zoo/RAW/4K1A4608.CR3",
+                "cr3",
+                ts2,
+                true,
+                Some(-420),
+                Some("Canon EOS R7"),
+                Some(400.0),
+                Some(8.0),
+                Some(0.002),
+                Some(800),
+                None,
+                Some(ts2),
+                6960,
+                4640,
+                ts2,
+                Some(0x3333_3333_3333_3333),
+            );
+            // Export with Software stripped but ModifyDate rewritten one day later.
+            let stripped_export = ingest_photo(
+                conn,
+                "f-dump",
+                "Exports/4K1A4608-2.jpg",
+                "jpg",
+                ts2,
+                true,
+                Some(-420),
+                Some("Canon EOS R7"),
+                Some(400.0),
+                Some(8.0),
+                Some(0.002),
+                Some(800),
+                None,
+                None,
+                2048,
+                1365,
+                ts2 + 86_400_000,
+                Some(0x3333_3333_3333_3333),
+            );
+            reconcile_all_stacks(conn).expect("reconcile");
+            Ok((jpeg_m, raw_a, stripped_export, raw_b))
+        })
+        .await
+        .unwrap();
+
+    let role_of = |id: String| {
+        let db = db.clone();
+        async move {
+            db.read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT stack_role, stack_group_id FROM assets WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    let (jpeg_role, jpeg_group) = role_of(jpeg_m).await;
+    let (raw_role, raw_group) = role_of(raw_a).await;
+    assert_eq!(
+        jpeg_role, "jpeg",
+        "in-camera JPEG M must not be marked edited"
+    );
+    assert_eq!(raw_role, "raw");
+    assert!(jpeg_group.is_some() && jpeg_group == raw_group);
+
+    let (export_role, export_group) = role_of(stripped_export).await;
+    let (_, raw_b_group) = role_of(raw_b).await;
+    assert_eq!(export_role, "edited");
+    assert!(export_group.is_some() && export_group == raw_b_group);
+}
