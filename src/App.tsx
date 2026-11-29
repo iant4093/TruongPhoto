@@ -369,7 +369,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (inspectorOpen && !wasInspectorOpen.current) {
-      closeButtonRef.current?.focus();
+      closeButtonRef.current?.focus({ preventScroll: true });
     }
     wasInspectorOpen.current = inspectorOpen;
   }, [inspectorOpen]);
@@ -378,7 +378,7 @@ export const App: React.FC = () => {
     setInspectorOpen(false);
     selectAsset(null);
     const opener = openerRef.current;
-    if (opener?.isConnected) opener.focus();
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
   }, [selectAsset, setInspectorOpen]);
 
   const handleCloseUploadModal = useCallback(() => {
