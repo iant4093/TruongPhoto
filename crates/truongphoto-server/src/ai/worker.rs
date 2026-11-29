@@ -19,7 +19,7 @@ use truongphoto_core::{
     JobStatus, RbacScope, WsServerEvent,
 };
 use truongphoto_db::repo;
-use truongphoto_media::decode::decode_image_to_srgb;
+use truongphoto_media::decode::{decode_image_max_edge, decode_image_to_srgb};
 use truongphoto_media::video::video_capabilities;
 use uuid::Uuid;
 
@@ -218,12 +218,16 @@ fn decode_frames_for_asset(
         }]);
     }
 
-    // Prefer already-cached 2048px preview when available to skip decoding giant 20-50MB originals.
+    // Prefer an already-cached 2048px preview; otherwise decode at the 1600px working size
+    // (embedded RAW previews from the file head, fast area reduction for large JPEGs).
     let img = match preview_path.and_then(|p| decode_image_to_srgb(p).ok()) {
-        Some(cached) => cached,
-        None => decode_image_to_srgb(src_path).map_err(|e| e.to_string())?,
+        Some(cached) => downscale_max_side(cached, 1600),
+        None => {
+            decode_image_max_edge(src_path, 1600)
+                .map_err(|e| e.to_string())?
+                .0
+        }
     };
-    let img = downscale_max_side(img, 1600);
     Ok(vec![SampledKeyframe {
         timestamp_ms: 0,
         image: img,

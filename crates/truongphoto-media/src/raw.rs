@@ -381,6 +381,79 @@ fn is_dct_jpeg(stream: &[u8]) -> bool {
     dct_jpeg_dims(stream).is_some()
 }
 
+/// Embedded RAW preview picked for a target size, plus the dimensions of the largest preview in
+/// the file header (close to the sensor's output size, useful when EXIF lacks dimensions).
+#[derive(Debug, Clone)]
+pub struct SizedRawPreview {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub largest_dims: (u32, u32),
+}
+
+/// Picks the smallest complete DCT JPEG whose long edge is at least `min_long_edge` from `data`.
+fn pick_sized_preview(data: &[u8], min_long_edge: u32) -> Option<SizedRawPreview> {
+    let mut best: Option<(&[u8], (u32, u32))> = None;
+    let mut largest: Option<(u32, u32)> = None;
+    let mut pos = 0usize;
+    while pos + 4 < data.len() {
+        let Some(rel) = data[pos..].windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) else {
+            break;
+        };
+        let start = pos + rel;
+        pos = start + 3;
+        let Some(dims) = dct_jpeg_dims(&data[start..]) else {
+            continue;
+        };
+        if largest.is_none_or(|(w, h)| dims.0 * dims.1 > w * h) {
+            largest = Some(dims);
+        }
+        if dims.0.max(dims.1) < min_long_edge {
+            continue;
+        }
+        // Only complete streams: a head-only read may cut the full-size preview short.
+        let Some(end) = find_jpeg_end_offset(data, start) else {
+            continue;
+        };
+        if best.is_none_or(|(_, (bw, bh))| dims.0 * dims.1 < bw * bh) {
+            best = Some((&data[start..end], dims));
+        }
+        pos = end;
+    }
+    let (jpeg, (width, height)) = best?;
+    Some(SizedRawPreview {
+        jpeg: jpeg.to_vec(),
+        width,
+        height,
+        largest_dims: largest.unwrap_or((width, height)),
+    })
+}
+
+/// Reads only the head of a RAW file (where CR3 `PRVW`, CR2 IFD0 and most vendors' previews
+/// live) and returns the smallest embedded preview with a long edge of at least `min_long_edge`.
+///
+/// Avoids reading whole 20-60 MB RAWs from spinning disks just to build a 400 px thumbnail.
+/// Returns `None` when no suitable preview is found in the first few megabytes.
+pub fn extract_raw_preview_for_size(path: &Path, min_long_edge: u32) -> Option<SizedRawPreview> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut buf = Vec::new();
+    for head_len in [2u64 << 20, 8u64 << 20] {
+        let want = head_len.min(file_len);
+        let have = buf.len() as u64;
+        if want > have {
+            (&mut file).take(want - have).read_to_end(&mut buf).ok()?;
+        }
+        if let Some(found) = pick_sized_preview(&buf, min_long_edge) {
+            return Some(found);
+        }
+        if want >= file_len {
+            break;
+        }
+    }
+    None
+}
+
 /// Walks a JPEG bitstream starting at `start` (`FF D8 FF`) by skipping segment lengths
 /// (so embedded EXIF APP1 thumbnails' `FF D9` markers do not prematurely truncate the stream)
 /// and scanning entropy-coded data after `FF DA` (SOS) until the true `FF D9` (EOI).

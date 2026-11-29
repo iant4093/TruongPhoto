@@ -380,19 +380,70 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), MediaError> {
     truongphoto_core::process::atomic_write_bytes(dest, bytes).map_err(MediaError::Io)
 }
 
-/// Generates a persistent 400px lossy WebP (Q80) thumbnail atomically and computes the 256-bin RGB+Luma histogram.
+/// Long edge of the persisted timeline thumbnail.
+const THUMB_MAX_EDGE: u32 = 400;
+/// Long edge that thumbnail analysis (histogram, dHash, final resize) works from. Twice the
+/// thumbnail keeps Lanczos3 sharpness while avoiding filters over 20-50 MP originals.
+const THUMB_WORK_EDGE: u32 = THUMB_MAX_EDGE * 2;
+
+/// Shrinks `rgb` so its long edge is at most `max_edge` using fast area averaging.
+///
+/// A Lanczos3 resize straight from a 32 MP photo to 400 px evaluates ~100-tap filters for every
+/// source pixel; averaging down first is ~10x cheaper and visually identical at thumbnail size.
+pub fn reduce_to_max_edge(rgb: RgbImage, max_edge: u32) -> RgbImage {
+    let (w, h) = rgb.dimensions();
+    let long = w.max(h);
+    if max_edge == 0 || long <= max_edge {
+        return rgb;
+    }
+    let scale = f64::from(max_edge) / f64::from(long);
+    let nw = ((f64::from(w) * scale).round() as u32).max(1);
+    let nh = ((f64::from(h) * scale).round() as u32).max(1);
+    image::imageops::thumbnail(&rgb, nw, nh)
+}
+
+/// Decodes `src` at a working resolution of at most `max_edge` on the long side, returning the
+/// oriented sRGB image and the dimensions of the full-size source.
+///
+/// RAW files use the smallest embedded preview that is at least `max_edge` wide, read from the
+/// head of the file only (e.g. Canon CR3 `PRVW` 1620 px). Everything else decodes normally and is
+/// then reduced with fast area averaging. Use this instead of [`decode_image_to_srgb`] whenever
+/// the full resolution is not needed (thumbnails, AI analysis).
+pub fn decode_image_max_edge(
+    src: &Path,
+    max_edge: u32,
+) -> Result<(RgbImage, (u32, u32)), MediaError> {
+    if classify::classify_path(src) == Some(MediaCategory::Raw) {
+        if let Some(preview) = raw::extract_raw_preview_for_size(src, max_edge) {
+            let outer_orient = exif_orientation_from_file(src);
+            if let Ok(rgb) = decode_jpeg_bytes_with_exif_and_icc(&preview.jpeg, outer_orient) {
+                // Report the largest preview's size, rotated like the decoded image.
+                let (lw, lh) = preview.largest_dims;
+                let rotated = (rgb.width() > rgb.height()) != (preview.width > preview.height);
+                let dims = if rotated { (lh, lw) } else { (lw, lh) };
+                return Ok((reduce_to_max_edge(rgb, max_edge), dims));
+            }
+        }
+    }
+    let rgb = decode_image_to_srgb(src)?;
+    let dims = rgb.dimensions();
+    Ok((reduce_to_max_edge(rgb, max_edge), dims))
+}
+
+/// Generates a persistent 400px lossy WebP (Q80) thumbnail atomically and computes the 256-bin
+/// RGB+Luma histogram and dHash. `width`/`height` report the full-size source dimensions.
 pub fn generate_thumb_and_histogram(
     src: &Path,
     thumb_out: &Path,
 ) -> Result<GeneratedThumb, MediaError> {
-    let rgb = decode_image_to_srgb(src)?;
-    let histogram = compute_histogram(&rgb);
-    let dhash64 = compute_dhash64(&rgb);
-    let webp_bytes = encode_webp_resized(&rgb, 400, 80.0)?;
+    let (work, (width, height)) = decode_image_max_edge(src, THUMB_WORK_EDGE)?;
+    let histogram = compute_histogram(&work);
+    let dhash64 = compute_dhash64(&work);
+    let webp_bytes = encode_webp_resized(&work, THUMB_MAX_EDGE, 80.0)?;
     atomic_write_bytes(thumb_out, &webp_bytes)?;
     Ok(GeneratedThumb {
-        width: rgb.width(),
-        height: rgb.height(),
+        width,
+        height,
         thumb_bytes_len: webp_bytes.len() as u64,
         histogram,
         dhash64,
