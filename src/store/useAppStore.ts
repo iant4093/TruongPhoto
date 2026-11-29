@@ -224,6 +224,34 @@ let searchSeq = 0;
 let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
 
+/** Minimum spacing between live count refreshes driven by scan / AI progress events. */
+const LIVE_REFRESH_INTERVAL_MS = 4000;
+
+/**
+ * Leading + trailing throttle: runs `task` at most once per `intervalMs`, and always once more
+ * after the last call so the final counts land even when progress events stop.
+ */
+function createThrottledTask(task: () => void, intervalMs: number) {
+  let lastRunAt = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const run = () => {
+    timer = null;
+    lastRunAt = Date.now();
+    task();
+  };
+  return {
+    schedule() {
+      if (timer !== null) return;
+      const wait = Math.max(0, lastRunAt + intervalMs - Date.now());
+      timer = setTimeout(run, wait);
+    },
+    cancel() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
 function abortActiveChatRequest(): void {
   if (chatAbortController) {
     chatAbortController.abort();
@@ -283,6 +311,18 @@ export function errorMessage(err: unknown): string {
 }
 
 export const useAppStore = create<AppState>((set, get) => {
+  // Keep the sidebar photo count, watched-folder counts and the AI queue live while a scan or AI
+  // analysis is running, without re-fetching on every progress tick.
+  const liveLibraryCounts = createThrottledTask(() => {
+    if (!get().authenticated) return;
+    void get().refreshSystemInfo().catch(() => {});
+    void get().refreshFolders().catch(() => {});
+  }, LIVE_REFRESH_INTERVAL_MS);
+  const liveAiQueue = createThrottledTask(() => {
+    if (!get().authenticated || get().user?.role !== 'admin') return;
+    void get().refreshAiDashboard().catch(() => {});
+  }, LIVE_REFRESH_INTERVAL_MS);
+
   const loadAuthenticatedSession = async (): Promise<void> => {
     const [me, sysInfo, folders] = await Promise.all([
       getMe(),
@@ -960,6 +1000,7 @@ export const useAppStore = create<AppState>((set, get) => {
           }));
           break;
         case 'ai_state_changed':
+          liveAiQueue.schedule();
           set((state) => ({
             aiDashboard: state.aiDashboard
               ? {
@@ -1002,6 +1043,16 @@ export const useAppStore = create<AppState>((set, get) => {
             }
             return { activeJobs: nextJobs };
           });
+          if (event.kind === 'folder_scan') {
+            liveLibraryCounts.schedule();
+          }
+          if (
+            event.kind === 'folder_scan' ||
+            event.kind === 'stage2_ai' ||
+            event.kind.startsWith('stage2_tier_upgrade')
+          ) {
+            liveAiQueue.schedule();
+          }
           break;
         case 'pong':
           break;
@@ -1009,6 +1060,8 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     handleUnauthorized: () => {
+      liveLibraryCounts.cancel();
+      liveAiQueue.cancel();
       abortActiveChatRequest();
       get().disconnectWs();
       useFeedback.getState().clearAll();
@@ -1018,6 +1071,8 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     resetForTest: () => {
+      liveLibraryCounts.cancel();
+      liveAiQueue.cancel();
       abortActiveChatRequest();
       setUnauthorizedHandler(null);
       searchSeq += 1;

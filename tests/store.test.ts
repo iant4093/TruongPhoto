@@ -599,3 +599,56 @@ describe('useAppStore.ts', () => {
     expect(afterExpire.wsConnected).toBe(false);
   });
 });
+
+describe('live library counters', () => {
+  it('refreshes photo count, folders and AI queue while a scan streams progress (throttled)', async () => {
+    vi.useFakeTimers();
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        urls.push(url);
+        if (url === '/api/system/info') {
+          return jsonResponse({ ...sampleSystemInfo, stats: { ...sampleSystemInfo.stats, asset_count: 9_019 } });
+        }
+        if (url === '/api/folders') return jsonResponse({ items: [] });
+        return jsonResponse({}, 404);
+      }),
+    );
+    useAppStore.setState({ authenticated: true, user: sampleAdmin, systemInfo: sampleSystemInfo });
+
+    for (let processed = 25; processed <= 100; processed += 25) {
+      useAppStore.getState().applyWsEvent({
+        type: 'job_progress',
+        job_id: 1,
+        kind: 'folder_scan',
+        status: 'running',
+        processed,
+        total: 76_825,
+        message: null,
+      });
+    }
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(1);
+    expect(urls.filter((u) => u === '/api/folders')).toHaveLength(1);
+    expect(urls.filter((u) => u === '/api/admin/ai/models')).toHaveLength(1);
+    expect(useAppStore.getState().systemInfo?.stats.asset_count).toBe(9_019);
+
+    // More progress inside the throttle window coalesces into a single trailing refresh.
+    useAppStore.getState().applyWsEvent({
+      type: 'job_progress',
+      job_id: 1,
+      kind: 'folder_scan',
+      status: 'running',
+      processed: 125,
+      total: 76_825,
+      message: null,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(2);
+  });
+});
