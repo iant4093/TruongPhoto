@@ -26,6 +26,23 @@ static POPOVER_SHOWN: AtomicU64 = AtomicU64::new(0);
 static LAST_BLUR_HIDE: parking_lot::Mutex<Option<std::time::Instant>> =
     parking_lot::Mutex::new(None);
 
+/// When the popover was last shown from a tray click.
+static LAST_SHOWN_AT: parking_lot::Mutex<Option<std::time::Instant>> =
+    parking_lot::Mutex::new(None);
+
+/// On Windows a just-shown popover can lose focus spuriously: WebView2 is still initializing
+/// (always the case on the first click, and again after the idle close destroyed the window) and
+/// the taskbar finishes handling the icon click. Blur events inside this window re-assert focus
+/// instead of hiding the popover, so one click is enough to open it.
+const SHOW_BLUR_GRACE: std::time::Duration = std::time::Duration::from_millis(700);
+
+fn within_show_blur_grace() -> bool {
+    cfg!(target_os = "windows")
+        && LAST_SHOWN_AT
+            .lock()
+            .is_some_and(|at| at.elapsed() < SHOW_BLUR_GRACE)
+}
+
 /// Returns `true` when `url` is allowed to load inside the desktop main or tray WebViews.
 pub fn is_allowed_navigation_url(url: &tauri::Url, bound_port: u16) -> bool {
     if url.scheme() != "http" {
@@ -241,6 +258,16 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
     let handle = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
+            if within_show_blur_grace() {
+                let popover = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    if popover.is_visible().unwrap_or(false) {
+                        let _ = popover.set_focus();
+                    }
+                });
+                return;
+            }
             if handle.is_visible().unwrap_or(false) {
                 *LAST_BLUR_HIDE.lock() = Some(std::time::Instant::now());
             }
@@ -386,6 +413,7 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
         target_x, target_y,
     )));
     POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
+    *LAST_SHOWN_AT.lock() = Some(std::time::Instant::now());
     let _ = popover.show();
     let _ = popover.set_focus();
 }
