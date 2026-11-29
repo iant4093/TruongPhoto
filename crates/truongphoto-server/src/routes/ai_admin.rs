@@ -428,16 +428,26 @@ pub async fn set_ai_tier(
     let target_tier = req.tier;
 
     let current_state = state.db.read(repo::ai::get_ai_index_state).await?;
-    let next_staging = if target_tier == current_state.active_vision_tier {
-        None
-    } else {
-        Some(target_tier)
-    };
+    let active_tier = current_state.active_vision_tier;
+    let switch_directly = target_tier != active_tier
+        && crate::ai::worker::can_switch_vision_tier_directly(&state, active_tier, target_tier)
+            .await
+            .map_err(|e| AppError::internal(format!("Failed to inspect vision index: {e}")))?;
 
-    let ai_state = state
-        .db
-        .write(move |conn| repo::ai::set_staging_vision_tier(conn, next_staging, now_ms))
-        .await?;
+    let ai_state = if switch_directly {
+        // Nothing indexed with the current tier: use the new model right away instead of
+        // migrating every photo in the background before faces/OCR can start.
+        state
+            .db
+            .write(move |conn| repo::ai::commit_vision_tier_cutover(conn, target_tier, now_ms))
+            .await?
+    } else {
+        let next_staging = (target_tier != active_tier).then_some(target_tier);
+        state
+            .db
+            .write(move |conn| repo::ai::set_staging_vision_tier(conn, next_staging, now_ms))
+            .await?
+    };
 
     state.ai.notify_work();
     let _ = state.ws_tx.send(WsServerEvent::AiStateChanged {

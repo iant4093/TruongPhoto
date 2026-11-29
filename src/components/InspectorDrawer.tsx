@@ -117,6 +117,10 @@ export const InspectorDrawer: React.FC<{
   const totalAssets = queue ? queue.indexed_assets + queue.pending_assets : systemInfo?.stats.asset_count ?? 0;
   const indexedAssets = queue?.indexed_assets ?? 0;
   const aiPct = totalAssets > 0 ? Math.min(100, Math.round((indexedAssets / totalAssets) * 100)) : 100;
+  const stagingTier = aiState?.staging_vision_tier ?? null;
+  const stagingDone = queue && stagingTier ? Math.max(0, totalAssets - queue.staging_remaining) : 0;
+  const stagingPct =
+    stagingTier && totalAssets > 0 ? Math.min(100, Math.round((stagingDone / totalAssets) * 100)) : 0;
 
   const handleRefreshAll = async () => {
     setRefreshing(true);
@@ -323,6 +327,26 @@ export const InspectorDrawer: React.FC<{
                 <div className="status-meter-track" role="progressbar" aria-valuenow={aiPct} aria-valuemin={0} aria-valuemax={100}>
                   <div className="status-meter-fill" style={{ width: `${aiPct}%` }} />
                 </div>
+                {stagingTier && (
+                  <>
+                    <div className="property-row" style={{ fontSize: 11.5 }}>
+                      <span>Upgrading to {formatTierShort(stagingTier)}</span>
+                      <span className="property-value">
+                        {stagingDone.toLocaleString()} / {totalAssets.toLocaleString()} ({stagingPct}%)
+                      </span>
+                    </div>
+                    <div
+                      className="status-meter-track"
+                      role="progressbar"
+                      aria-label={`Vision model upgrade to ${formatTierShort(stagingTier)}`}
+                      aria-valuenow={stagingPct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div className="status-meter-fill is-accent" style={{ width: `${stagingPct}%` }} />
+                    </div>
+                  </>
+                )}
                 <div className="property-row" style={{ fontSize: 11.5 }}>
                   <span>Models</span>
                   <span className="property-value">

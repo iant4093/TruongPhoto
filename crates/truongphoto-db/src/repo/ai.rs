@@ -125,6 +125,16 @@ pub fn set_staging_vision_tier(
     get_ai_index_state(conn)
 }
 
+/// Returns `true` when at least one vision embedding exists for `tier` (index-only lookup).
+pub fn tier_has_vision_embeddings(conn: &Connection, tier: AiTier) -> DbResult<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vision_embeddings WHERE model_tier = ?1)",
+        params![tier.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 /// Atomically promotes `new_active` to `active_vision_tier` and clears `staging_vision_tier`.
 pub fn commit_vision_tier_cutover(
     conn: &Connection,

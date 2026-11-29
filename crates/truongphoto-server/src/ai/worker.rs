@@ -309,10 +309,19 @@ pub async fn process_stage2_batch(
 
     let cache_dir = PathBuf::from(&settings.cache_dir);
 
-    if let Some(staging_tier) = ai_state.staging_vision_tier {
+    let mut active_tier = ai_state.active_vision_tier;
+    let mut staging_vision_tier = ai_state.staging_vision_tier;
+    if let Some(staging_tier) = staging_vision_tier {
+        if promote_staging_tier_if_active_unused(state, active_tier, staging_tier).await? {
+            active_tier = staging_tier;
+            staging_vision_tier = None;
+        }
+    }
+
+    if let Some(staging_tier) = staging_vision_tier {
         return process_staging_tier_batch(
             state,
-            ai_state.active_vision_tier,
+            active_tier,
             staging_tier,
             settings.video_max_frames,
             &cache_dir,
@@ -323,12 +332,62 @@ pub async fn process_stage2_batch(
 
     process_active_stage2_batch(
         state,
-        ai_state.active_vision_tier,
+        active_tier,
         settings.video_max_frames,
         &cache_dir,
         max_assets,
     )
     .await
+}
+
+/// Returns `true` when switching from `active` to `target` should apply immediately instead of
+/// running a background migration: the target model is installed and the active tier has nothing
+/// worth keeping (its model is missing or it has no embeddings yet).
+pub(crate) async fn can_switch_vision_tier_directly(
+    state: &AppState,
+    active: AiTier,
+    target: AiTier,
+) -> Result<bool, anyhow::Error> {
+    let vision = &state.ai.pipeline().vision;
+    if !vision.is_tier_available(target) {
+        return Ok(false);
+    }
+    if !vision.is_tier_available(active) {
+        return Ok(true);
+    }
+    let active_has_vectors = state
+        .db
+        .read(move |conn| repo::ai::tier_has_vision_embeddings(conn, active))
+        .await?;
+    Ok(!active_has_vectors)
+}
+
+/// Cuts over straight to `staging_tier` when the active tier is unused, so a fresh library does
+/// not run a vision-only migration (no faces/OCR, 0% "analyzed") across the whole library first.
+async fn promote_staging_tier_if_active_unused(
+    state: &Arc<AppState>,
+    active_tier: AiTier,
+    staging_tier: AiTier,
+) -> Result<bool, anyhow::Error> {
+    if !can_switch_vision_tier_directly(state, active_tier, staging_tier).await? {
+        return Ok(false);
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let updated = state
+        .db
+        .write(move |conn| repo::ai::commit_vision_tier_cutover(conn, staging_tier, now_ms))
+        .await?;
+    tracing::info!(
+        from = active_tier.as_str(),
+        to = staging_tier.as_str(),
+        "active vision tier unused; switched directly to staging tier"
+    );
+    let _ = state.ws_tx.send(WsServerEvent::AiStateChanged {
+        active_vision_tier: updated.active_vision_tier,
+        staging_vision_tier: updated.staging_vision_tier,
+        paused: updated.paused,
+    });
+    Ok(true)
 }
 
 async fn process_staging_tier_batch(

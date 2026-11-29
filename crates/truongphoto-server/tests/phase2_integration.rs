@@ -621,6 +621,66 @@ async fn hybrid_search_video_timestamp_and_strict_rbac() {
     assert_eq!(filter_res["items"].as_array().unwrap().len(), 1);
 }
 
+/// Issue #7: on a library with nothing indexed yet, choosing another vision tier must switch
+/// straight to it instead of running a vision-only background migration (which kept "Photos
+/// analyzed" at 0% and delayed faces/OCR until every photo had been re-embedded). Libraries
+/// already stuck mid-migration recover on the next worker batch.
+#[tokio::test]
+async fn vision_tier_switch_is_immediate_when_nothing_is_indexed() {
+    let app = TestHarness::new_deterministic();
+    let (_admin_id, admin_cookie) = app.initialize_admin().await;
+
+    let folder_dir = app._tmp.path().join("fresh_tier");
+    let folder_id = app
+        .create_folder(&admin_cookie, "Fresh Tier", &folder_dir)
+        .await;
+    write_solid_png(&folder_dir.join("a.png"), 96, 96, [240, 85, 35]);
+    write_solid_png(&folder_dir.join("b.png"), 96, 96, [35, 85, 240]);
+    app.scan_folder_and_wait(&admin_cookie, &folder_id).await;
+
+    let (status, _, tier_body) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/admin/ai/tier",
+            &[&admin_cookie],
+            Some(json!({ "tier": "tier3" })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "tier switch: {tier_body}");
+    assert_eq!(tier_body["active_vision_tier"], "tier3");
+    assert_eq!(tier_body["staging_vision_tier"], Value::Null);
+
+    // Simulate a library left mid-migration by an older build: active tier1 never indexed.
+    app.state
+        .db
+        .write(|conn| {
+            conn.execute(
+                "UPDATE ai_index_state SET active_vision_tier = 'tier1', staging_vision_tier = 'tier3'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let processed = process_stage2_batch(&app.state, 10)
+        .await
+        .expect("stage2 batch");
+    assert_eq!(processed, 2, "faces/OCR/vision run on the new tier right away");
+
+    let (status, _, dash) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/admin/ai/models",
+            &[&admin_cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dash["state"]["active_vision_tier"], "tier3");
+    assert_eq!(dash["state"]["staging_vision_tier"], Value::Null);
+    assert_eq!(dash["queue"]["indexed_assets"], 2);
+}
+
 #[tokio::test]
 async fn zero_downtime_vision_tier_swap() {
     let app = TestHarness::new_deterministic();
