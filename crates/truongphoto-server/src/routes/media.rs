@@ -30,7 +30,7 @@ use truongphoto_media::{
     decode::{generate_preview_webp, generate_thumb_and_histogram},
     metadata::{extract_livp_entry_bytes, inspect_livp},
     raw::demosaic_raw_to_jpeg,
-    video::{transcode_live_clip_to_mp4, transcode_to_hls},
+    video::{transcode_live_clip_to_mp4, transcode_to_hls, video_capabilities},
 };
 
 #[derive(Debug, Deserialize, Default)]
@@ -411,6 +411,18 @@ pub async fn get_thumb(
             }
         }
 
+        if state.cache_mgr.thumb_failed_recently(&asset_id) {
+            return Err(AppError::not_found(
+                "Thumbnail is not available for this item.",
+            ));
+        }
+        if summary.kind == AssetKind::Video && video_capabilities().ffmpeg_path.is_none() {
+            state.cache_mgr.record_thumb_failure(&asset_id);
+            return Err(AppError::not_found(
+                "Video thumbnails need ffmpeg, which was not found on this computer.",
+            ));
+        }
+
         let src_file = select_preview_source_file(&summary, &files)
             .ok_or_else(|| AppError::not_found("No physical media file available."))?;
         let src_path = resolve_asset_file_path(&folder, src_file)?;
@@ -428,8 +440,16 @@ pub async fn get_thumb(
             generate_thumb_and_histogram(&src_path, &dest_clone)
         })
         .await
-        .map_err(|e| AppError::internal(format!("Thumbnail worker panicked: {e}")))?
-        .map_err(|e| AppError::internal(format!("Failed to generate thumbnail: {e}")))?;
+        .map_err(|e| AppError::internal(format!("Thumbnail worker panicked: {e}")))?;
+        let generated = match generated {
+            Ok(g) => g,
+            Err(e) => {
+                state.cache_mgr.record_thumb_failure(&asset_id);
+                return Err(AppError::internal(format!(
+                    "Failed to generate thumbnail: {e}"
+                )));
+            }
+        };
 
         let aid_upd = asset_id.clone();
         let rel_upd = rel_path.clone();

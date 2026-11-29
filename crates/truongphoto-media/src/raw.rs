@@ -313,6 +313,7 @@ fn collect_tiff_ifd_jpegs<'a>(
             if len >= 128 && off.saturating_add(len) <= data.len() {
                 let candidate = &data[off..off + len];
                 if candidate.starts_with(&[0xFF, 0xD8, 0xFF])
+                    && is_dct_jpeg(candidate)
                     && best.is_none_or(|cur| candidate.len() > cur.len())
                 {
                     *best = Some(candidate);
@@ -328,6 +329,56 @@ fn collect_tiff_ifd_jpegs<'a>(
             collect_tiff_ifd_jpegs(data, next_off as usize, little, depth + 1, best);
         }
     }
+}
+
+/// Returns `(width, height)` from the frame header when a JPEG stream uses a DCT frame (baseline
+/// `SOF0`, extended `SOF1`, or progressive `SOF2`) that standard decoders support.
+///
+/// Only the header is inspected, so this also works for streams truncated by a partial read.
+/// Canon CR2 (and other TIFF-based RAWs) store the sensor data itself as a lossless JPEG
+/// (`SOF3`) strip, which is usually the largest `FF D8 FF` stream in the file; picking it as the
+/// "preview" makes decoding fail and skips the real full-size preview in IFD0.
+fn dct_jpeg_dims(stream: &[u8]) -> Option<(u32, u32)> {
+    if stream.len() < 4 || stream[0] != 0xFF || stream[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 3 < stream.len() {
+        if stream[i] != 0xFF {
+            return None;
+        }
+        let marker = stream[i + 1];
+        match marker {
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0xC0..=0xC2 => {
+                let h = u16::from_be_bytes([*stream.get(i + 5)?, *stream.get(i + 6)?]);
+                let w = u16::from_be_bytes([*stream.get(i + 7)?, *stream.get(i + 8)?]);
+                return (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)));
+            }
+            // SOF3 (lossless), SOF5..SOF15 (hierarchical / arithmetic): not supported.
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
+            0xD8 | 0x01 | 0xD0..=0xD7 => {
+                i += 2;
+                continue;
+            }
+            0xDA | 0xD9 => return None,
+            _ => {
+                let seg_len = u16::from_be_bytes([stream[i + 2], stream[i + 3]]) as usize;
+                if seg_len < 2 {
+                    return None;
+                }
+                i += 2 + seg_len;
+            }
+        }
+    }
+    None
+}
+
+fn is_dct_jpeg(stream: &[u8]) -> bool {
+    dct_jpeg_dims(stream).is_some()
 }
 
 /// Walks a JPEG bitstream starting at `start` (`FF D8 FF`) by skipping segment lengths
@@ -409,14 +460,14 @@ fn scan_largest_jpeg_stream(data: &[u8]) -> Option<&[u8]> {
         let start = pos + rel_start;
         if let Some(end) = find_jpeg_end_offset(data, start) {
             let candidate = &data[start..end];
-            if best.is_none_or(|cur| candidate.len() > cur.len()) {
+            if is_dct_jpeg(candidate) && best.is_none_or(|cur| candidate.len() > cur.len()) {
                 best = Some(candidate);
             }
             pos = end;
         } else if let Some(end_rel) = data[start + 3..].windows(2).position(|w| w == [0xFF, 0xD9]) {
             let end = start + 3 + end_rel + 2;
             let candidate = &data[start..end];
-            if best.is_none_or(|cur| candidate.len() > cur.len()) {
+            if is_dct_jpeg(candidate) && best.is_none_or(|cur| candidate.len() > cur.len()) {
                 best = Some(candidate);
             }
             pos = end;
@@ -583,11 +634,61 @@ pub fn demosaic_raw_to_jpeg(path: &Path) -> Result<(Vec<u8>, &'static str), Medi
 mod tests {
     use super::*;
 
+    /// Fake JPEG stream with a JFIF APP0 segment, a start-of-frame marker `sof`, filler data and EOI.
+    fn fake_jpeg_with_sof(sof: u8, filler_len: usize) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpeg.extend_from_slice(&[b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
+        jpeg.extend_from_slice(&[0xFF, sof, 0x00, 0x11]);
+        jpeg.extend_from_slice(&[0x08, 0x00, 0x10, 0x00, 0x10, 0x03]);
+        jpeg.extend_from_slice(&[0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00]);
+        jpeg.extend_from_slice(&vec![0xAB; filler_len]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    /// Little-endian TIFF entry (`LONG`, count 1).
+    fn tiff_long_entry(out: &mut Vec<u8>, tag: u16, value: u32) {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn cr2_style_lossless_raw_strip_is_skipped_for_ifd0_preview() {
+        // CR2 layout: IFD0 strip = full-size baseline JPEG preview; IFD3 strip = lossless (SOF3)
+        // sensor data that is much larger and must never be chosen as the preview.
+        let preview = fake_jpeg_with_sof(0xC0, 4096);
+        let lossless = fake_jpeg_with_sof(0xC3, 64 * 1024);
+
+        // Header (8) + IFD0 (2 + 2*12 + 4 = 30) + IFD1 (30) = 68 bytes before payloads.
+        let preview_off = 68u32;
+        let lossless_off = preview_off + preview.len() as u32;
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff_long_entry(&mut tiff, 0x0111, preview_off);
+        tiff_long_entry(&mut tiff, 0x0117, preview.len() as u32);
+        tiff.extend_from_slice(&38u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff_long_entry(&mut tiff, 0x0111, lossless_off);
+        tiff_long_entry(&mut tiff, 0x0117, lossless.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), preview_off as usize);
+        tiff.extend_from_slice(&preview);
+        tiff.extend_from_slice(&lossless);
+
+        let extracted = extract_embedded_raw_jpeg_bytes(&tiff).expect("should extract preview");
+        assert_eq!(extracted, preview);
+        assert!(!is_dct_jpeg(&lossless));
+        assert!(is_dct_jpeg(&fake_jpeg_with_sof(0xC2, 16)));
+    }
+
     #[test]
     fn extracts_embedded_tiff_ifd_jpeg_from_synthetic_raw() {
-        let mut fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
-        fake_jpeg.extend_from_slice(&vec![0xAB; 2048]);
-        fake_jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let fake_jpeg = fake_jpeg_with_sof(0xC0, 2048);
 
         // Minimal little-endian TIFF with IFD0 containing JpgFromRaw offset (0x0201) + length (0x0202)
         // Header: 8 bytes ("II*\0" + IFD0 offset 8)

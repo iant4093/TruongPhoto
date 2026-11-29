@@ -3,10 +3,16 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use truongphoto_core::LruCacheEntry;
 use truongphoto_db::{repo, DbHandle};
 
 const TOUCH_THROTTLE_MS: i64 = 60_000;
+/// How long a failed on-demand thumbnail is not retried. Failing decodes (unsupported RAW, video
+/// without ffmpeg) can take seconds and would otherwise re-run every time the tile scrolls into
+/// view, tying up decode permits and the browser's few connections to the server.
+const THUMB_FAILURE_TTL: Duration = Duration::from_secs(10 * 60);
+const THUMB_FAILURE_MAX_ENTRIES: usize = 50_000;
 
 /// Manages singleflight generation locks, bounded transcode/decode concurrency, and LRU disk cache eviction for `cache_dir`.
 pub struct CacheManager {
@@ -16,6 +22,7 @@ pub struct CacheManager {
     image_decode_sem: Arc<tokio::sync::Semaphore>,
     raw_demosaic_sem: Arc<tokio::sync::Semaphore>,
     hls_transcode_sem: Arc<tokio::sync::Semaphore>,
+    thumb_failures: Mutex<HashMap<String, Instant>>,
 }
 
 impl CacheManager {
@@ -27,7 +34,33 @@ impl CacheManager {
             image_decode_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             raw_demosaic_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             hls_transcode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            thumb_failures: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns `true` if generating a thumbnail for `asset_id` failed within `THUMB_FAILURE_TTL`.
+    pub fn thumb_failed_recently(&self, asset_id: &str) -> bool {
+        let mut map = self.thumb_failures.lock();
+        match map.get(asset_id) {
+            Some(at) if at.elapsed() < THUMB_FAILURE_TTL => true,
+            Some(_) => {
+                map.remove(asset_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Records a failed on-demand thumbnail generation for `asset_id`.
+    pub fn record_thumb_failure(&self, asset_id: &str) {
+        let mut map = self.thumb_failures.lock();
+        if map.len() >= THUMB_FAILURE_MAX_ENTRIES {
+            map.retain(|_, at| at.elapsed() < THUMB_FAILURE_TTL);
+            if map.len() >= THUMB_FAILURE_MAX_ENTRIES {
+                map.clear();
+            }
+        }
+        map.insert(asset_id.to_string(), Instant::now());
     }
 
     pub async fn acquire_image_decode_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {

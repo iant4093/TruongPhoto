@@ -20,6 +20,19 @@ import { openContextMenu } from './ContextMenu';
 const HEADER_ROW_HEIGHT = 42;
 const ROW_GAP = 4;
 
+/**
+ * Stable ref callback that drops a thumbnail's `src` when its tile unmounts (scrolled out of the
+ * virtual window or view changed). Browsers keep detached image requests running otherwise, and
+ * with only ~6 HTTP/1.1 connections per host those stale requests delay visible thumbnails and
+ * every other API call (status, settings, QR code).
+ */
+function releaseThumbOnUnmount(img: HTMLImageElement | null): (() => void) | undefined {
+  if (!img) return undefined;
+  return () => {
+    if (!img.complete) img.removeAttribute('src');
+  };
+}
+
 function formatVideoDuration(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms < 0) return 'VIDEO';
   const totalSec = Math.max(0, Math.round(ms / 1000));
@@ -568,6 +581,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
               }}
             >
               <img
+                ref={releaseThumbOnUnmount}
                 src={mediaThumbUrl(asset.id)}
                 alt={asset.title ?? `${asset.kind} thumbnail`}
                 loading="lazy"
