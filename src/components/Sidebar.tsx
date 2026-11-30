@@ -57,6 +57,7 @@ export const Sidebar: React.FC<{ showStatusBanner?: boolean }> = ({ showStatusBa
   const wsConnected = useAppStore((s) => s.wsConnected);
   const throttleStatus = useAppStore((s) => s.throttleStatus);
   const activeJobCount = useAppStore((s) => Object.keys(s.activeJobs).length);
+  const aiBusy = useAppStore((s) => s.aiBusy);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
   const toggleInspector = useAppStore((s) => s.toggleInspector);
   const selectAsset = useAppStore((s) => s.selectAsset);
@@ -117,7 +118,15 @@ export const Sidebar: React.FC<{ showStatusBanner?: boolean }> = ({ showStatusBa
                 className={`ws-dot ${wsConnected ? 'is-connected' : ''}`}
                 aria-hidden="true"
               />
-              <span>{activeJobCount > 0 ? 'Indexing…' : wsConnected ? 'Ready' : 'Offline'}</span>
+              <span>
+                {activeJobCount > 0
+                  ? 'Indexing…'
+                  : !wsConnected
+                    ? 'Offline'
+                    : aiBusy
+                      ? 'Analyzing…'
+                      : 'Ready'}
+              </span>
             </span>
           </div>
           {throttleStatus?.active && (

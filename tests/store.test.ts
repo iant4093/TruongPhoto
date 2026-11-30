@@ -652,3 +652,39 @@ describe('live library counters', () => {
     expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(2);
   });
 });
+
+describe('background AI activity', () => {
+  it('tracks AI batches as a steady busy flag instead of a flashing job row', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({}, 404)),
+    );
+    useAppStore.setState({ authenticated: true, user: sampleAdmin });
+
+    useAppStore.getState().applyWsEvent({
+      type: 'job_progress',
+      job_id: 0,
+      kind: 'stage2_ai',
+      status: 'running',
+      processed: 1,
+      total: 76_373,
+      message: null,
+    });
+    expect(useAppStore.getState().activeJobs).toEqual({});
+    expect(useAppStore.getState().aiBusy).toBe(true);
+
+    // Heartbeats with no queued jobs no longer make it flash off.
+    useAppStore.getState().applyWsEvent({
+      type: 'heartbeat',
+      uptime_secs: 10,
+      process_ram_bytes: 1,
+      db_size_bytes: 1,
+      active_jobs: 0,
+    });
+    expect(useAppStore.getState().aiBusy).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(useAppStore.getState().aiBusy).toBe(false);
+  });
+});

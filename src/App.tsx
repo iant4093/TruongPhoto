@@ -127,6 +127,7 @@ export const App: React.FC = () => {
   const lightboxAssetId = useAppStore((s) => s.lightboxAssetId);
   const wsConnected = useAppStore((s) => s.wsConnected);
   const activeJobCount = useAppStore((s) => Object.keys(s.activeJobs).length);
+  const aiBusy = useAppStore((s) => s.aiBusy);
 
   const bootstrap = useAppStore((s) => s.bootstrap);
   const logout = useAppStore((s) => s.logout);
@@ -596,11 +597,11 @@ export const App: React.FC = () => {
                 }}
               >
                 <span
-                  className={`status-live-dot${wsConnected ? ' is-online' : ' is-offline'}${activeJobCount > 0 ? ' is-busy' : ''}`}
+                  className={`status-live-dot${wsConnected ? ' is-online' : ' is-offline'}${activeJobCount > 0 || aiBusy ? ' is-busy' : ''}`}
                   aria-hidden="true"
                 />
                 <span className="header-btn-label">
-                  {activeJobCount > 0 ? 'Indexing…' : 'Status'}
+                  {activeJobCount > 0 ? 'Indexing…' : aiBusy ? 'Analyzing…' : 'Status'}
                 </span>
               </button>
             </div>

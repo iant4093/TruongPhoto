@@ -91,6 +91,8 @@ export interface AppState {
   lightboxInitialTimestampSec: number | null;
   uploadModalOpen: boolean;
   activeJobs: Record<number, ActiveJobInfo>;
+  /** True while background AI analysis is processing photos (cleared 30 s after the last batch). */
+  aiBusy: boolean;
   libraryRevision: number;
 
   // Phase 2 Search & AI state
@@ -199,6 +201,7 @@ const initialDataState = {
   lightboxInitialTimestampSec: null as number | null,
   uploadModalOpen: false,
   activeJobs: {} as Record<number, ActiveJobInfo>,
+  aiBusy: false,
   libraryRevision: 0,
   searchActive: false,
   searchRequest: defaultSearchRequest(),
@@ -223,6 +226,9 @@ let wsClient: WsClient | null = null;
 let searchSeq = 0;
 let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
+
+/** AI analysis counts as idle once no batch progress arrived for this long. */
+const AI_BUSY_IDLE_MS = 30_000;
 
 /** Minimum spacing between live count refreshes driven by scan / AI progress events. */
 const LIVE_REFRESH_INTERVAL_MS = 4000;
@@ -284,6 +290,7 @@ const signedOutState = () => ({
   lightboxInitialTimestampSec: null as number | null,
   uploadModalOpen: false,
   activeJobs: {} as Record<number, ActiveJobInfo>,
+  aiBusy: false,
   libraryRevision: 0,
   searchActive: false,
   searchRequest: defaultSearchRequest(),
@@ -318,6 +325,19 @@ export const useAppStore = create<AppState>((set, get) => {
     void get().refreshSystemInfo().catch(() => {});
     void get().refreshFolders().catch(() => {});
   }, LIVE_REFRESH_INTERVAL_MS);
+  let aiBusyTimer: ReturnType<typeof setTimeout> | null = null;
+  const markAiBusy = () => {
+    if (!get().aiBusy) set({ aiBusy: true });
+    if (aiBusyTimer !== null) clearTimeout(aiBusyTimer);
+    aiBusyTimer = setTimeout(() => {
+      aiBusyTimer = null;
+      set({ aiBusy: false });
+    }, AI_BUSY_IDLE_MS);
+  };
+  const clearAiBusy = () => {
+    if (aiBusyTimer !== null) clearTimeout(aiBusyTimer);
+    aiBusyTimer = null;
+  };
   const liveAiQueue = createThrottledTask(() => {
     if (!get().authenticated || get().user?.role !== 'admin') return;
     void get().refreshAiDashboard().catch(() => {});
@@ -1022,6 +1042,14 @@ export const useAppStore = create<AppState>((set, get) => {
           void get().refreshSystemInfo().catch(() => {});
           break;
         case 'job_progress':
+          // Background AI analysis reports per-batch progress under job_id 0. It is not a queued
+          // job (the heartbeat would clear it every 5 s and the next batch re-add it), so track it
+          // as a steady "analyzing" flag; the AI queue counters show the real progress.
+          if (event.job_id === 0) {
+            if (event.status === 'running') markAiBusy();
+            liveAiQueue.schedule();
+            break;
+          }
           set((state) => {
             const nextJobs = { ...state.activeJobs };
             if (
@@ -1046,11 +1074,7 @@ export const useAppStore = create<AppState>((set, get) => {
           if (event.kind === 'folder_scan') {
             liveLibraryCounts.schedule();
           }
-          if (
-            event.kind === 'folder_scan' ||
-            event.kind === 'stage2_ai' ||
-            event.kind.startsWith('stage2_tier_upgrade')
-          ) {
+          if (event.kind === 'folder_scan') {
             liveAiQueue.schedule();
           }
           break;
@@ -1060,6 +1084,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     handleUnauthorized: () => {
+      clearAiBusy();
       liveLibraryCounts.cancel();
       liveAiQueue.cancel();
       abortActiveChatRequest();
@@ -1071,6 +1096,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     resetForTest: () => {
+      clearAiBusy();
       liveLibraryCounts.cancel();
       liveAiQueue.cancel();
       abortActiveChatRequest();
