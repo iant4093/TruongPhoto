@@ -1839,6 +1839,19 @@ input[type='number'].text-input { width: 90px; }
   background: #282828;
 }
 
+.preset-choice-summary {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  white-space: normal;
+}
+
+.ai-model-technical-name {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
 .setup-ai-box {
   padding: 12px 14px;
   border-radius: 8px;
@@ -4100,4 +4113,10 @@ input[type="search"]::-webkit-search-decoration {
     padding: 4px 8px;
     font-size: 11px;
   }
+}
+
+.status-ai-explainer {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
 }

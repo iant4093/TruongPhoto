@@ -453,7 +453,7 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
       </>,
     );
 
-    expect(screen.getByText('Tier 3 + VLM')).toBeTruthy();
+    expect(screen.getByText('Ask AI · Best')).toBeTruthy();
 
     // Send first prompt
     const input = screen.getByLabelText('Ask AI prompt');
@@ -706,13 +706,13 @@ describe('AiModelsPanel Phase 3 Chat Tier & SettingsView Map Basemap RBAC', () =
       </>,
     );
 
-    await screen.findByText('Conversational Chat Tier');
+    await screen.findByText(/Ask for photos in your own words/i);
 
-    // All 4 chat tier options are rendered in the Advanced control
-    expect(screen.getByRole('button', { name: 'Classic' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Fast · E2B' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Balanced · E4B' })).toBeTruthy();
-    const tier3Btn = screen.getByRole('button', { name: 'Pro + VLM · 26B' });
+    // All 4 Ask AI choices are rendered with their download size
+    expect(screen.getByRole('button', { name: /No download/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /1\.6 GB download/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /2\.8 GB download/ })).toBeTruthy();
+    const tier3Btn = screen.getByRole('button', { name: /15 GB download/ });
     expect(tier3Btn).toBeTruthy();
 
     // GGUF & PMTiles model cards render
@@ -727,7 +727,7 @@ describe('AiModelsPanel Phase 3 Chat Tier & SettingsView Map Basemap RBAC', () =
     }
 
     // VLM toggle is disabled while on Tier 2
-    const vlmToggle = screen.getByLabelText(/VLM Thumbnail Reranking/i) as HTMLInputElement;
+    const vlmToggle = screen.getByLabelText(/Double-check Ask AI results/i) as HTMLInputElement;
     expect(vlmToggle.disabled).toBe(true);
 
     // Switch to Tier 3 -> automatically enables VLM reranking and unlocks the toggle
@@ -745,14 +745,14 @@ describe('AiModelsPanel Phase 3 Chat Tier & SettingsView Map Basemap RBAC', () =
     ).toBe(true);
 
     await waitFor(() => {
-      const toggle = screen.getByLabelText(/VLM Thumbnail Reranking/i) as HTMLInputElement;
+      const toggle = screen.getByLabelText(/Double-check Ask AI results/i) as HTMLInputElement;
       expect(toggle.disabled).toBe(false);
       expect(toggle.checked).toBe(true);
     });
 
     // Toggling VLM reranking off sends vlm_rerank_enabled: false
     await act(async () => {
-      fireEvent.click(screen.getByLabelText(/VLM Thumbnail Reranking/i));
+      fireEvent.click(screen.getByLabelText(/Double-check Ask AI results/i));
     });
     expect(
       calls.some(

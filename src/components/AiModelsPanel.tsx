@@ -26,79 +26,30 @@ import {
   triggerAiReindex,
   updateAiSettings,
 } from '../lib/api';
+import {
+  AI_FEATURE_LABELS,
+  ASK_AI_CHOICES,
+  SEARCH_QUALITY_CHOICES,
+  aiModelInfo,
+  askAiLabel,
+  searchQualityLabel,
+  type AiFeature,
+} from '../lib/aiCatalog';
 import { formatBytes } from '../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import type { AiModelStatus, AiModelView, AiTier, ChatTier } from '../types/api';
 import { Dropdown } from './Dropdown';
-import { Badge, SegmentedControl, ToggleRow } from './ui';
-
-const TIER_OPTIONS: ReadonlyArray<readonly [AiTier, string]> = [
-  ['tier1', 'Tier 1 · Base'],
-  ['tier2', 'Tier 2 · Large'],
-  ['tier3', 'Tier 3 · SO400M'],
-];
-
-const SIMPLE_VISION_PRESETS: ReadonlyArray<{
-  tier: AiTier;
-  modelId: string;
-  label: string;
-  desc: string;
-}> = [
-  { tier: 'tier1', modelId: 'siglip2-base', label: 'Fast', desc: '~380 MB · Low memory' },
-  { tier: 'tier2', modelId: 'siglip2-large', label: 'Balanced', desc: '~1.2 GB · Recommended' },
-  { tier: 'tier3', modelId: 'siglip2-so400m', label: 'Max Accuracy', desc: '~1.7 GB · Best search' },
-];
-
-const SIMPLE_CHAT_PRESETS: ReadonlyArray<{
-  tier: ChatTier;
-  modelId: string | null;
-  label: string;
-  desc: string;
-}> = [
-  { tier: 'tier0', modelId: null, label: 'Classic', desc: 'Instant rules · No download' },
-  { tier: 'tier1', modelId: 'gemma4-e2b', label: 'Fast', desc: '~1.6 GB · Gemma 4 E2B' },
-  { tier: 'tier2', modelId: 'gemma4-e4b', label: 'Balanced', desc: '~2.8 GB · Gemma 4 E4B' },
-  { tier: 'tier3', modelId: 'gemma4-26b-a4b', label: 'Pro + VLM', desc: '~15 GB · Visual rerank' },
-];
-
-const CHAT_TIER_OPTIONS: ReadonlyArray<readonly [ChatTier, string]> = [
-  ['tier0', 'Classic'],
-  ['tier1', 'Fast · E2B'],
-  ['tier2', 'Balanced · E4B'],
-  ['tier3', 'Pro + VLM · 26B'],
-];
-
-function formatChatTierLabel(tier: ChatTier): string {
-  switch (tier) {
-    case 'tier0':
-      return 'Classic';
-    case 'tier1':
-      return 'Fast (Gemma 4 E2B)';
-    case 'tier2':
-      return 'Balanced (Gemma 4 E4B)';
-    case 'tier3':
-      return 'Pro + VLM (Gemma 4 26B)';
-  }
-}
+import { Badge, ToggleRow } from './ui';
 
 const IDLE_TIMEOUT_OPTIONS: ReadonlyArray<readonly [number, string]> = [
-  [60, '1m'],
-  [300, '5m'],
-  [900, '15m'],
+  [60, 'After 1 minute'],
+  [300, 'After 5 minutes'],
+  [900, 'After 15 minutes'],
   [0, 'Never'],
 ];
 
-function formatTierLabel(tier: AiTier): string {
-  switch (tier) {
-    case 'tier1':
-      return 'Tier 1';
-    case 'tier2':
-      return 'Tier 2';
-    case 'tier3':
-      return 'Tier 3';
-  }
-}
+const FEATURE_ORDER: ReadonlyArray<AiFeature> = ['search', 'people', 'text', 'askAi', 'map'];
 
 function visionModelIdForTier(tier: AiTier): string {
   switch (tier) {
@@ -307,7 +258,7 @@ export const AiModelsPanel: React.FC = () => {
     try {
       await setAiVisionTier(tier);
       await refreshAiDashboard();
-      notifySuccess(`Switched Smart Photo Search quality to ${formatTierLabel(tier)}`);
+      notifySuccess(`Smart Search set to ${searchQualityLabel(tier)}`);
     } catch (err) {
       notifyError(err, 'Could not change search quality tier');
     } finally {
@@ -324,7 +275,7 @@ export const AiModelsPanel: React.FC = () => {
     try {
       await setAiChatTier({ tier, vlm_rerank_enabled: nextVlm });
       await refreshAiDashboard();
-      notifySuccess(`Switched Ask AI mode to ${formatChatTierLabel(tier)}`);
+      notifySuccess(`Ask AI set to ${askAiLabel(tier)}`);
     } catch (err) {
       notifyError(err, 'Could not update Ask AI mode');
     } finally {
@@ -371,7 +322,7 @@ export const AiModelsPanel: React.FC = () => {
     try {
       await updateAiSettings({ idle_unload_secs: idleUnloadSecs });
       await refreshAiDashboard();
-      notifySuccess('Updated AI memory unload timeout');
+      notifySuccess('Updated when AI frees memory');
     } catch (err) {
       notifyError(err, 'Could not update AI settings');
     } finally {
@@ -426,7 +377,22 @@ export const AiModelsPanel: React.FC = () => {
   const essentialStatus = aggregateBundleStatus(essentialModels);
 
   const selectedChatPreset =
-    SIMPLE_CHAT_PRESETS.find((p) => p.tier === activeChatTier) ?? SIMPLE_CHAT_PRESETS[0];
+    ASK_AI_CHOICES.find((p) => p.tier === activeChatTier) ?? ASK_AI_CHOICES[0];
+  const inUseModelIds = new Set<string>([
+    visionModelIdForTier(state.active_vision_tier),
+    ...(state.staging_vision_tier ? [visionModelIdForTier(state.staging_vision_tier)] : []),
+    'yunet',
+    'auraface-v1',
+    'pp-ocrv6-det',
+    'pp-ocrv6-rec',
+    ...(selectedChatPreset.modelId ? [selectedChatPreset.modelId] : []),
+  ]);
+  const modelsByFeature = FEATURE_ORDER.map((feature) => ({
+    feature,
+    items: models
+      .map((m) => ({ model: m, info: aiModelInfo(m.id, m.name) }))
+      .filter((entry) => entry.info.feature === feature),
+  })).filter((group) => group.items.length > 0);
   const activeChatModel = selectedChatPreset.modelId
     ? models.find((m) => m.id === selectedChatPreset.modelId) ?? null
     : null;
@@ -530,35 +496,38 @@ export const AiModelsPanel: React.FC = () => {
           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
             <div className="row" style={{ gap: 8 }}>
               <Search size={15} />
-              <strong style={{ fontSize: 13 }}>Smart Photo Search &amp; Auto-Tags</strong>
+              <strong style={{ fontSize: 13 }}>Smart Search &amp; Auto-Tags</strong>
             </div>
             <Badge tone={statusBadgeTone(visionStatus.status)}>
               {statusBadgeLabel(visionStatus.status)}
             </Badge>
           </div>
           <p className="view-subtitle" style={{ margin: 0 }}>
-            Search by describing scenes or objects (like &ldquo;sunset&rdquo; or &ldquo;dog&rdquo;)
-            and generate automatic tags.
+            Search by describing what&rsquo;s in a photo (like &ldquo;sunset over water&rdquo; or
+            &ldquo;dog in snow&rdquo;) and get automatic tags. Pick a quality:
           </p>
 
           <div className="preset-pill-grid">
-            {SIMPLE_VISION_PRESETS.map((preset) => {
+            {SEARCH_QUALITY_CHOICES.map((preset) => {
               const active = activeVisionTier === preset.tier;
-              const isRec = hardware.recommended_vision_tier === preset.tier;
               return (
                 <button
                   key={preset.tier}
                   type="button"
                   className={`preset-choice-card ${active ? 'is-selected' : ''}`}
+                  aria-pressed={active}
                   disabled={busyControl !== null}
                   onClick={() => void handleSetTier(preset.tier)}
                 >
                   <div className="row" style={{ justifyContent: 'space-between', width: '100%' }}>
                     <strong>{preset.label}</strong>
-                    {isRec && <Badge tone="info">Suggested</Badge>}
+                    {hardware.recommended_vision_tier === preset.tier && (
+                      <Badge tone="info">Suggested for this PC</Badge>
+                    )}
                   </div>
+                  <span className="preset-choice-summary">{preset.summary}</span>
                   <span className="view-subtitle" style={{ marginTop: 2 }}>
-                    {preset.desc}
+                    {preset.requirements}
                   </span>
                 </button>
               );
@@ -581,7 +550,7 @@ export const AiModelsPanel: React.FC = () => {
                 className="button button-primary"
                 disabled={Boolean(busyModelIds[activeVisionModelId])}
                 onClick={() =>
-                  void handleDownloadModel(activeVisionModelId, 'Smart Photo Search')
+                  void handleDownloadModel(activeVisionModelId, 'Smart Search')
                 }
               >
                 <Download size={13} />
@@ -709,18 +678,19 @@ export const AiModelsPanel: React.FC = () => {
             </Badge>
           </div>
           <p className="view-subtitle" style={{ margin: 0 }}>
-            Powers conversational photo search in Ask AI. Instant Rules work out-of-the-box with
-            zero download.
+            Ask for photos in your own words, like &ldquo;hikes with Mom last summer&rdquo;. Bigger
+            assistants understand more but need a bigger download and more memory.
           </p>
 
           <div className="preset-pill-grid">
-            {SIMPLE_CHAT_PRESETS.map((preset) => {
+            {ASK_AI_CHOICES.map((preset) => {
               const active = activeChatTier === preset.tier;
               return (
                 <button
                   key={preset.tier}
                   type="button"
                   className={`preset-choice-card ${active ? 'is-selected' : ''}`}
+                  aria-pressed={active}
                   disabled={busyControl !== null}
                   onClick={() => {
                     if (preset.tier !== activeChatTier) {
@@ -731,11 +701,12 @@ export const AiModelsPanel: React.FC = () => {
                   <div className="row" style={{ justifyContent: 'space-between', width: '100%' }}>
                     <strong>{preset.label}</strong>
                     {hardware.recommended_chat_tier === preset.tier && (
-                      <Badge tone="info">Suggested</Badge>
+                      <Badge tone="info">Suggested for this PC</Badge>
                     )}
                   </div>
+                  <span className="preset-choice-summary">{preset.summary}</span>
                   <span className="view-subtitle" style={{ marginTop: 2 }}>
-                    {preset.desc}
+                    {preset.requirements}
                   </span>
                 </button>
               );
@@ -783,7 +754,7 @@ export const AiModelsPanel: React.FC = () => {
                     }
                   >
                     <Download size={13} />
-                    <span>Install Chat Model</span>
+                    <span>Install Ask AI</span>
                   </button>
                 </div>
               </div>
@@ -791,7 +762,7 @@ export const AiModelsPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* 3. Collapsible Advanced Technical Details (Hidden by default so non-technical users aren't overwhelmed) */}
+      {/* 3. Every AI download, grouped by feature, plus maintenance options */}
       <div className="advanced-accordion">
         <button
           type="button"
@@ -799,11 +770,7 @@ export const AiModelsPanel: React.FC = () => {
           aria-expanded={showAdvanced}
           onClick={() => setShowAdvanced((v) => !v)}
         >
-          <span>
-            {showAdvanced
-              ? 'Hide Advanced Model & Engine Details'
-              : 'Show Advanced Model & Engine Details'}
-          </span>
+          <span>{showAdvanced ? 'Hide all AI downloads' : 'Show all AI downloads & options'}</span>
           {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
         </button>
 
@@ -813,62 +780,167 @@ export const AiModelsPanel: React.FC = () => {
               <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
                 <Cpu size={15} />
                 <span>
-                  Detected {formatBytes(hardware.total_ram_bytes)} RAM ({hardware.cpu_cores} cores)
-                  → <strong>{formatTierLabel(hardware.recommended_vision_tier)} recommended</strong>
+                  This computer has {formatBytes(hardware.total_ram_bytes)} of memory (
+                  {hardware.cpu_cores} cores). Suggested: Smart Search{' '}
+                  <strong>{searchQualityLabel(hardware.recommended_vision_tier)}</strong>, Ask AI{' '}
+                  <strong>{askAiLabel(hardware.recommended_chat_tier)}</strong>.
                 </span>
               </div>
               <span
                 className={`ai-ep-badge ${ort_available ? 'is-available' : 'is-unavailable'}`}
                 data-testid="ai-ep-badge"
+                title="AI engine and hardware acceleration in use"
               >
-                {ort_available ? ort_ep : 'Not Loaded'}
+                {ort_available ? ort_ep : 'AI engine not loaded'}
               </span>
             </div>
 
-            <div className="ai-tier-bar">
-              <div
-                className="row"
-                style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>Vision Embedding Tier</div>
-                  <div className="view-subtitle" style={{ marginTop: 2 }}>
-                    Active: {formatTierLabel(state.active_vision_tier)} · {queue.indexed_assets}{' '}
-                    indexed · {queue.pending_assets} pending
-                  </div>
+            {state.staging_vision_tier && (
+              <div className="stack" style={{ gap: 6 }}>
+                <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                  <span>
+                    Upgrading Smart Search to {searchQualityLabel(state.staging_vision_tier)}. Search
+                    keeps using {searchQualityLabel(state.active_vision_tier)} until it finishes.
+                  </span>
+                  <span className="property-value">
+                    {queue.staging_remaining.toLocaleString()} left ({stagingPct}%)
+                  </span>
                 </div>
-
-                <SegmentedControl
-                  value={state.staging_vision_tier ?? state.active_vision_tier}
-                  options={TIER_OPTIONS}
-                  disabled={busyControl !== null}
-                  onChange={(tier) => void handleSetTier(tier)}
-                />
+                <div
+                  className="ai-model-progress"
+                  role="progressbar"
+                  aria-label="Smart Search upgrade progress"
+                  aria-valuenow={stagingPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div style={{ width: `${stagingPct}%` }} />
+                </div>
               </div>
+            )}
 
-              {state.staging_vision_tier && (
-                <div className="stack" style={{ gap: 6 }}>
-                  <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
-                    <span>
-                      Staging migration to {formatTierLabel(state.staging_vision_tier)} (live search
-                      stays on {formatTierLabel(state.active_vision_tier)})
-                    </span>
-                    <span className="property-value">
-                      {queue.staging_remaining} remaining ({stagingPct}%)
-                    </span>
-                  </div>
-                  <div
-                    className="ai-model-progress"
-                    role="progressbar"
-                    aria-label="Vision tier staging progress"
-                    aria-valuenow={stagingPct}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                  >
-                    <div style={{ width: `${stagingPct}%` }} />
-                  </div>
-                </div>
-              )}
+            {modelsByFeature.map(({ feature, items }) => (
+              <div key={feature} className="stack" style={{ gap: 6 }}>
+                <div className="workspace-label">{AI_FEATURE_LABELS[feature]}</div>
+                {items.map(({ model, info }) => {
+                  const isBusy = Boolean(busyModelIds[model.id]);
+                  const totalBytes = model.bytes_total > 0 ? model.bytes_total : model.approx_bytes;
+                  const pct =
+                    totalBytes > 0
+                      ? Math.min(100, Math.round((model.bytes_downloaded / totalBytes) * 100))
+                      : 0;
+                  const inUse = inUseModelIds.has(model.id);
+
+                  return (
+                    <div key={model.id} className="ai-model-card" data-model-id={model.id}>
+                      <div
+                        className="row"
+                        style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+                      >
+                        <div className="stack" style={{ gap: 2, minWidth: 0, flex: 1 }}>
+                          <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                            <strong style={{ fontSize: 13 }}>{info.title}</strong>
+                            <Badge tone={statusBadgeTone(model.status)}>
+                              {statusBadgeLabel(model.status)}
+                            </Badge>
+                            {inUse && (
+                              <Badge tone={model.status === 'installed' ? 'info' : 'warn'}>
+                                {model.status === 'installed' ? 'In use' : 'Needed'}
+                              </Badge>
+                            )}
+                          </div>
+                          {info.purpose && (
+                            <span className="view-subtitle" style={{ marginTop: 0 }}>
+                              {info.purpose}
+                            </span>
+                          )}
+                          <span className="ai-model-technical-name">{model.name}</span>
+                        </div>
+
+                        <div className="row" style={{ gap: 8 }}>
+                          <span className="property-value">{formatBytes(model.approx_bytes)}</span>
+
+                          {(model.status === 'not_installed' || model.status === 'error') && (
+                            <button
+                              type="button"
+                              className="button button-primary"
+                              disabled={isBusy}
+                              onClick={() => void handleDownloadModel(model.id, info.title)}
+                            >
+                              <Download size={13} />
+                              <span>Download</span>
+                            </button>
+                          )}
+
+                          {model.status === 'downloading' && (
+                            <button
+                              type="button"
+                              className="button"
+                              disabled={isBusy}
+                              onClick={() => void handleCancelModel(model.id, info.title)}
+                            >
+                              <X size={13} />
+                              <span>Cancel</span>
+                            </button>
+                          )}
+
+                          {model.status === 'installed' && (
+                            <button
+                              type="button"
+                              className="button button-danger-quiet"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteModel(model.id, info.title)}
+                            >
+                              <Trash2 size={13} />
+                              <span>Delete</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {model.status === 'downloading' && (
+                        <div className="stack" style={{ gap: 4 }}>
+                          <div
+                            className="row"
+                            style={{ justifyContent: 'space-between', fontSize: 11 }}
+                          >
+                            <span>
+                              {formatBytes(model.bytes_downloaded)} / {formatBytes(totalBytes)}
+                            </span>
+                            <span className="property-value">{pct}%</span>
+                          </div>
+                          <div
+                            className="ai-model-progress"
+                            role="progressbar"
+                            aria-label={`${info.title} download progress`}
+                            aria-valuenow={pct}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                          >
+                            <div style={{ width: `${pct}%` }} />
+                          </div>
+                        </div>
+                      )}
+
+                      {model.status === 'error' && model.error_message && (
+                        <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
+                          {model.error_message}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+
+            <div className="ai-tier-bar">
+              <ToggleRow
+                label="Double-check Ask AI results by looking at photos"
+                description="Ask AI · Best only. Looks at the top matching photos before answering. More accurate, a little slower."
+                checked={vlmRerankEnabled}
+                disabled={activeChatTier !== 'tier3' || busyControl === 'chat-tier'}
+                onChange={(next) => void handleSetChatTier(activeChatTier, next)}
+              />
 
               <div
                 className="row"
@@ -884,27 +956,29 @@ export const AiModelsPanel: React.FC = () => {
                   <button
                     type="button"
                     className="button"
+                    title="Analyze photos that were skipped or added since the last run"
                     disabled={busyControl === 'reindex-missing'}
                     onClick={() => void handleReindex('missing')}
                   >
                     <RefreshCw size={13} />
-                    <span>Reindex</span>
+                    <span>Analyze missed photos</span>
                   </button>
 
                   <button
                     type="button"
                     className="button button-quiet"
+                    title="Start over and analyze every photo again"
                     disabled={busyControl === 'reindex-all'}
                     onClick={() => void handleReindex('all')}
                   >
-                    <span>Reindex All</span>
+                    <span>Re-analyze everything</span>
                   </button>
                 </div>
 
                 <div className="row" style={{ gap: 8, fontSize: 12 }}>
-                  <span className="workspace-label">Idle Memory Unload</span>
+                  <span className="workspace-label">Free AI memory when idle</span>
                   <Dropdown
-                    label="Idle Memory Unload"
+                    label="Free AI memory when idle"
                     value={state.idle_unload_secs}
                     disabled={busyControl === 'idle'}
                     options={IDLE_TIMEOUT_OPTIONS}
@@ -912,139 +986,6 @@ export const AiModelsPanel: React.FC = () => {
                   />
                 </div>
               </div>
-            </div>
-
-            <div className="chat-tier-section">
-              <div
-                className="row"
-                style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>Conversational Chat Tier</div>
-                  <div className="view-subtitle" style={{ marginTop: 2 }}>
-                    Active: {formatChatTierLabel(activeChatTier)} · Recommended:{' '}
-                    {formatTierLabel(hardware.recommended_chat_tier)}
-                  </div>
-                </div>
-
-                <SegmentedControl
-                  value={activeChatTier}
-                  options={CHAT_TIER_OPTIONS}
-                  disabled={busyControl !== null}
-                  onChange={(tier) => {
-                    if (tier !== activeChatTier) {
-                      void handleSetChatTier(tier);
-                    }
-                  }}
-                />
-              </div>
-
-              <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
-                <ToggleRow
-                  label="VLM Thumbnail Reranking"
-                  description="Use Tier 3 multimodal Gemma-4-26B to visually rerank top candidate thumbnails (enabled on Tier 3)."
-                  checked={vlmRerankEnabled}
-                  disabled={activeChatTier !== 'tier3' || busyControl === 'chat-tier'}
-                  onChange={(next) => void handleSetChatTier(activeChatTier, next)}
-                />
-              </div>
-            </div>
-
-            <div className="stack">
-              {models.map((model) => {
-                const isBusy = Boolean(busyModelIds[model.id]);
-                const totalBytes = model.bytes_total > 0 ? model.bytes_total : model.approx_bytes;
-                const pct =
-                  totalBytes > 0
-                    ? Math.min(100, Math.round((model.bytes_downloaded / totalBytes) * 100))
-                    : 0;
-
-                return (
-                  <div key={model.id} className="ai-model-card" data-model-id={model.id}>
-                    <div
-                      className="row"
-                      style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
-                    >
-                      <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-                        <strong style={{ fontSize: 13 }}>{model.name}</strong>
-                        <Badge tone={statusBadgeTone(model.status)}>
-                          {statusBadgeLabel(model.status)}
-                        </Badge>
-                      </div>
-
-                      <div className="row" style={{ gap: 8 }}>
-                        <span className="property-value">{formatBytes(model.approx_bytes)}</span>
-
-                        {(model.status === 'not_installed' || model.status === 'error') && (
-                          <button
-                            type="button"
-                            className="button button-primary"
-                            disabled={isBusy}
-                            onClick={() => void handleDownloadModel(model.id, model.name)}
-                          >
-                            <Download size={13} />
-                            <span>Download</span>
-                          </button>
-                        )}
-
-                        {model.status === 'downloading' && (
-                          <button
-                            type="button"
-                            className="button"
-                            disabled={isBusy}
-                            onClick={() => void handleCancelModel(model.id, model.name)}
-                          >
-                            <X size={13} />
-                            <span>Cancel</span>
-                          </button>
-                        )}
-
-                        {model.status === 'installed' && (
-                          <button
-                            type="button"
-                            className="button button-danger-quiet"
-                            disabled={isBusy}
-                            onClick={() => void handleDeleteModel(model.id, model.name)}
-                          >
-                            <Trash2 size={13} />
-                            <span>Delete</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {model.status === 'downloading' && (
-                      <div className="stack" style={{ gap: 4 }}>
-                        <div
-                          className="row"
-                          style={{ justifyContent: 'space-between', fontSize: 11 }}
-                        >
-                          <span>
-                            {formatBytes(model.bytes_downloaded)} / {formatBytes(totalBytes)}
-                          </span>
-                          <span className="property-value">{pct}%</span>
-                        </div>
-                        <div
-                          className="ai-model-progress"
-                          role="progressbar"
-                          aria-label={`${model.name} download progress`}
-                          aria-valuenow={pct}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                        >
-                          <div style={{ width: `${pct}%` }} />
-                        </div>
-                      </div>
-                    )}
-
-                    {model.status === 'error' && model.error_message && (
-                      <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
-                        {model.error_message}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
             </div>
           </div>
         </div>

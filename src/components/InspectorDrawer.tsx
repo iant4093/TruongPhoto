@@ -21,27 +21,13 @@ import {
   scanAllFolders,
 } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { askAiLabel, searchQualityLabel } from '../lib/aiCatalog';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
 import { copyToClipboard, openExternalUrl } from '../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import { AssetInspector } from './AssetInspector';
 import { Badge } from './ui';
-
-function formatTierShort(tier: string | undefined): string {
-  switch (tier) {
-    case 'tier1':
-      return 'Fast';
-    case 'tier2':
-      return 'Balanced';
-    case 'tier3':
-      return 'Max';
-    case 'tier0':
-      return 'Classic';
-    default:
-      return tier ?? '—';
-  }
-}
 
 export const InspectorDrawer: React.FC<{
   open: boolean;
@@ -57,6 +43,7 @@ export const InspectorDrawer: React.FC<{
   const wsConnected = useAppStore((s) => s.wsConnected);
   const activeJobs = useAppStore((s) => s.activeJobs);
   const aiDashboard = useAppStore((s) => s.aiDashboard);
+  const aiBusy = useAppStore((s) => s.aiBusy);
   const selectedAssetId = useAppStore((s) => s.selectedAssetId);
 
   // Preserve the last liveMetrics snapshot while the drawer slides closed so numbers don't flash to "—".
@@ -310,7 +297,7 @@ export const InspectorDrawer: React.FC<{
                   {aiState.paused
                     ? 'Paused'
                     : queue && queue.pending_assets > 0
-                      ? `${queue.pending_assets} left`
+                      ? `${aiBusy ? 'Analyzing · ' : ''}${queue.pending_assets.toLocaleString()} left`
                       : 'Up to Date'}
                 </Badge>
               )}
@@ -318,6 +305,10 @@ export const InspectorDrawer: React.FC<{
 
             {queue && (
               <div className="property-field" style={{ gap: 8 }}>
+                <div className="status-ai-explainer">
+                  Finds faces, text and scenes in your photos so you can search them. Runs in the
+                  background{aiState?.paused ? ' (paused)' : ''}.
+                </div>
                 <div className="property-row">
                   <span>Photos analyzed</span>
                   <span className="property-value">
@@ -330,7 +321,7 @@ export const InspectorDrawer: React.FC<{
                 {stagingTier && (
                   <>
                     <div className="property-row" style={{ fontSize: 11.5 }}>
-                      <span>Upgrading to {formatTierShort(stagingTier)}</span>
+                      <span>Upgrading Smart Search to {searchQualityLabel(stagingTier)}</span>
                       <span className="property-value">
                         {stagingDone.toLocaleString()} / {totalAssets.toLocaleString()} ({stagingPct}%)
                       </span>
@@ -338,7 +329,7 @@ export const InspectorDrawer: React.FC<{
                     <div
                       className="status-meter-track"
                       role="progressbar"
-                      aria-label={`Vision model upgrade to ${formatTierShort(stagingTier)}`}
+                      aria-label={`Smart Search upgrade to ${searchQualityLabel(stagingTier)}`}
                       aria-valuenow={stagingPct}
                       aria-valuemin={0}
                       aria-valuemax={100}
@@ -348,10 +339,10 @@ export const InspectorDrawer: React.FC<{
                   </>
                 )}
                 <div className="property-row" style={{ fontSize: 11.5 }}>
-                  <span>Models</span>
+                  <span>AI settings</span>
                   <span className="property-value">
-                    Vision {formatTierShort(aiState?.active_vision_tier)} · Chat{' '}
-                    {formatTierShort(aiState?.active_chat_tier)}
+                    Search {searchQualityLabel(aiState?.active_vision_tier)} · Ask AI{' '}
+                    {askAiLabel(aiState?.active_chat_tier)}
                   </span>
                 </div>
               </div>

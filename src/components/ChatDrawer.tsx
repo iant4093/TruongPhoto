@@ -13,14 +13,8 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escape
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AssetKind, ChatTier, RouterPlan } from '../types/api';
+import { askAiLabel } from '../lib/aiCatalog';
 import { Dropdown } from './Dropdown';
-
-const CHAT_TIER_BADGES: Record<ChatTier, string> = {
-  tier0: 'Classic Tier 0',
-  tier1: 'Gemma-4 Tier 1',
-  tier2: 'Gemma-4 Tier 2',
-  tier3: 'Tier 3 + VLM',
-};
 
 const KIND_LABELS: Record<AssetKind, string> = {
   photo: 'Photo',
@@ -180,7 +174,7 @@ export const ChatDrawer: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const activeTier: ChatTier = aiDashboard?.state.active_chat_tier ?? 'tier0';
-  const tierBadgeLabel = CHAT_TIER_BADGES[activeTier];
+  const tierBadgeLabel = `Ask AI · ${askAiLabel(activeTier)}`;
 
   useEffect(() => {
     if (!chatDrawerOpen) return;

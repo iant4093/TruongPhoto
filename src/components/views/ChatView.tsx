@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ASK_AI_CHOICES, askAiLabel } from '../../lib/aiCatalog';
 import {
   ArrowUp,
   Download,
@@ -41,19 +42,7 @@ const SORT_LABELS: Record<string, string> = {
   duration_desc: 'Longest video first',
 };
 
-const CHAT_TIER_LABELS: Record<ChatTier, string> = {
-  tier0: 'Classic',
-  tier1: 'Gemma 4 · Fast',
-  tier2: 'Gemma 4 · Balanced',
-  tier3: 'Gemma 4 · Pro + VLM',
-};
-
-const CHAT_TIER_TOOLTIPS: Record<ChatTier, string> = {
-  tier0: 'Instant deterministic rules — parses dates, people, EXIF, locations & negations offline with zero download',
-  tier1: 'Gemma 4 E2B — fast local LLM for natural-language photo search',
-  tier2: 'Gemma 4 E4B — balanced local LLM for nuanced multi-turn library queries',
-  tier3: 'Gemma 4 26B + VLM — deep reasoning plus visual thumbnail reranking',
-};
+const chatTierChoice = (tier: ChatTier) => ASK_AI_CHOICES.find((c) => c.tier === tier);
 
 const KIND_LABELS: Record<AssetKind, string> = {
   photo: 'Photo',
@@ -438,8 +427,8 @@ export const ChatView: React.FC = () => {
 
   const resolvedTier: ChatTier | null = aiDashboard?.state.active_chat_tier ?? warmupTier ?? null;
   const activeTier: ChatTier = resolvedTier ?? 'tier0';
-  const tierLabel = resolvedTier ? CHAT_TIER_LABELS[resolvedTier] : null;
-  const tierTooltip = resolvedTier ? CHAT_TIER_TOOLTIPS[resolvedTier] : undefined;
+  const tierLabel = resolvedTier ? `Ask AI · ${askAiLabel(resolvedTier)}` : null;
+  const tierTooltip = resolvedTier ? chatTierChoice(resolvedTier)?.summary : undefined;
   const activeSession = chatSessions.find((s) => s.id === activeChatSessionId) ?? null;
   const activeFilterBarChips = buildFilterChips(chatActiveFilters, true);
 

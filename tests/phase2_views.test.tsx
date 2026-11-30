@@ -672,8 +672,8 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
       </>,
     );
 
-    await screen.findByText(/36\.00 GB RAM/i);
-    expect(screen.getByText(/Tier 3 recommended/i)).toBeTruthy();
+    await screen.findByText(/36\.00 GB of memory/i);
+    expect(screen.getByText(/Suggested: Smart Search/i)).toBeTruthy();
     expect(screen.getByTestId('ai-ep-badge').textContent).toBe('CoreML ANE');
 
     // Verify model cards render
@@ -691,7 +691,7 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
 
     // Tier switcher
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Tier 3 · SO400M' }));
+      fireEvent.click(screen.getByRole('button', { name: /1\.7 GB download/ }));
     });
     expect(
       calls.some(
@@ -745,10 +745,10 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
 
     // Idle unload timeout selector
     await act(async () => {
-      fireEvent.click(screen.getByRole('combobox', { name: 'Idle Memory Unload' }));
+      fireEvent.click(screen.getByRole('combobox', { name: 'Free AI memory when idle' }));
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole('option', { name: '15m' }));
+      fireEvent.click(screen.getByRole('option', { name: 'After 15 minutes' }));
     });
     expect(
       calls.some(
