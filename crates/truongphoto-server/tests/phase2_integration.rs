@@ -665,7 +665,10 @@ async fn vision_tier_switch_is_immediate_when_nothing_is_indexed() {
     let processed = process_stage2_batch(&app.state, 10)
         .await
         .expect("stage2 batch");
-    assert_eq!(processed, 2, "faces/OCR/vision run on the new tier right away");
+    assert_eq!(
+        processed, 2,
+        "faces/OCR/vision run on the new tier right away"
+    );
 
     let (status, _, dash) = app
         .send(TestHarness::req_json(
