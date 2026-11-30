@@ -7,6 +7,7 @@ import { useAppStore } from '../src/store/useAppStore';
 import type { AssetDetail, AssetSummary } from '../src/types/api';
 
 const mockListAssets = vi.fn();
+const mockGetTimelineLayout = vi.fn();
 const mockListFolderSubfolders = vi.fn();
 const mockGetAssetDetail = vi.fn();
 const mockSetStackCover = vi.fn();
@@ -17,6 +18,7 @@ vi.mock('../src/lib/api', async (importOriginal) => {
   return {
     ...actual,
     listAssets: (...args: unknown[]) => mockListAssets(...args),
+    getTimelineLayout: (...args: unknown[]) => mockGetTimelineLayout(...args),
     listFolderSubfolders: (...args: unknown[]) => mockListFolderSubfolders(...args),
     getAssetDetail: (...args: unknown[]) => mockGetAssetDetail(...args),
     setStackCover: (...args: unknown[]) => mockSetStackCover(...args),
@@ -199,10 +201,17 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
   });
 
   it('filters timeline by watched folder, nested subfolder, breadcrumbs, and stack toggle', async () => {
-    mockListAssets.mockResolvedValue({
-      items: [makeAsset({ id: 'a-edited' })],
-      next_cursor: null,
+    mockGetTimelineLayout.mockResolvedValue({
       total_count: 1,
+      ids: ['a-edited'],
+      capture_at_ms: [1_793_577_596_090],
+      aspect_ratios: [1.5],
+      kinds: [0],
+      kind_names: ['photo'],
+      flags: [2],
+      stack_counts: [3],
+      durations_ms: {},
+      titles: {},
     });
     mockListFolderSubfolders.mockResolvedValue({
       items: [
@@ -214,7 +223,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
 
     render(<TimelineView />);
     await waitFor(() => {
-      expect(mockListAssets).toHaveBeenCalledWith(
+      expect(mockGetTimelineLayout).toHaveBeenCalledWith(
         expect.objectContaining({ collapse_stacks: true, folder_id: undefined }),
       );
     });
@@ -223,7 +232,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     fireEvent.click(screen.getByRole('button', { name: /Folder filter: All Folders/i }));
     fireEvent.click(screen.getByRole('button', { name: /^Edited Photos/i }));
     await waitFor(() => {
-      expect(mockListAssets).toHaveBeenLastCalledWith(
+      expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ folder_id: 'f-edited', path_prefix: undefined }),
       );
     });
@@ -238,7 +247,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     fireEvent.click(screen.getByRole('button', { name: /^RAW/i }));
 
     await waitFor(() => {
-      expect(mockListAssets).toHaveBeenLastCalledWith(
+      expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ folder_id: 'f-dump', path_prefix: '2026/hikes/RAW' }),
       );
     });
@@ -247,7 +256,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     fireEvent.click(screen.getByRole('button', { name: /Folder filter: Photo Dump \/ RAW/i }));
     fireEvent.click(screen.getByRole('checkbox'));
     await waitFor(() => {
-      expect(mockListAssets).toHaveBeenLastCalledWith(
+      expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ collapse_stacks: false }),
       );
     });
@@ -255,7 +264,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     // Breadcrumb allows clearing back to All Folders
     fireEvent.click(screen.getByRole('button', { name: /Clear folder filter/i }));
     await waitFor(() => {
-      expect(mockListAssets).toHaveBeenLastCalledWith(
+      expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ folder_id: undefined, path_prefix: undefined }),
       );
     });
