@@ -425,7 +425,7 @@ fn write_two_scene_video_mp4(path: &Path) {
             "-map",
             "[v]",
             "-c:v",
-            "libx264",
+            video_capabilities().software_h264_encoder.as_str(),
             "-pix_fmt",
             "yuv420p",
         ])

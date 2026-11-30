@@ -45,6 +45,14 @@ const fetchLlama = spawnSync(process.execPath, [join(root, 'scripts', 'fetch-lla
 });
 if (fetchLlama.status !== 0) process.exit(fetchLlama.status ?? 1);
 
+// 1c. Fetch the bundled LGPL ffmpeg/ffprobe runtime (Windows only) for video thumbnails & playback
+const fetchFfmpeg = spawnSync(process.execPath, [join(root, 'scripts', 'fetch-ffmpeg-runtime.mjs')], {
+  cwd: root,
+  env,
+  stdio: 'inherit',
+});
+if (fetchFfmpeg.status !== 0) process.exit(fetchFfmpeg.status ?? 1);
+
 // Run the local Tauri CLI through Node: `npx` is `npx.cmd` on Windows, which spawnSync cannot
 // start without a shell.
 const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');

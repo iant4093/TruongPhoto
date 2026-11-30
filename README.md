@@ -120,6 +120,8 @@ Download the latest installers from [GitHub Releases](https://github.com/iant409
 1. Download [TruongPhoto-Windows-Setup.exe](https://github.com/iant4093/TruongPhoto/releases/latest/download/TruongPhoto-Windows-Setup.exe) and run it.
 2. If SmartScreen appears, choose **More info › Run anyway**. The installer is not code-signed.
 
+The Windows installer includes ffmpeg, so video thumbnails and playback work out of the box.
+
 Core ingestion, timeline browsing, EXIF/XMP parsing, offline reverse geocoding, FTS5 search, Tier 0 conversational search, and the Natural Earth offline map work immediately with zero external downloads. AI vision/face/OCR/GGUF models can be downloaded individually inside **Settings › AI Models**. The download buttons always point to the most recent successfully published release.
 
 Installed copies can check for updates from **Settings › System**, show what changed, and install the new release after verifying its signature.
@@ -229,4 +231,4 @@ The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository 
 └── README.md
 ```
 
-TruongPhoto is licensed under the MIT License. Optional AI models downloaded on demand (`SigLIP2`, `YuNet`, `AuraFace-v1`, `PP-OCRv6`, `Gemma 4`, `Qwen 3.5`) are licensed under Apache-2.0 or MIT by their respective authors, offline reverse geocoding uses GeoNames `cities1000` data (CC-BY-4.0), and optional `ffmpeg`/`ffprobe` and dynamically loaded `LibRaw` binaries are used as unmodified external/dynamic components under GNU LGPL-2.1.
+TruongPhoto is licensed under the MIT License. Optional AI models downloaded on demand (`SigLIP2`, `YuNet`, `AuraFace-v1`, `PP-OCRv6`, `Gemma 4`, `Qwen 3.5`) are licensed under Apache-2.0 or MIT by their respective authors, offline reverse geocoding uses GeoNames `cities1000` data (CC-BY-4.0), `ffmpeg`/`ffprobe` and dynamically loaded `LibRaw` binaries are used as unmodified external/dynamic components under the GNU LGPL. The Windows installer bundles an unmodified LGPL-3.0 shared build of `ffmpeg`/`ffprobe` from [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) (license in `ffmpeg/LICENSE-ffmpeg.txt` inside the install folder); on macOS, ffmpeg is used from Homebrew or `PATH` when present.

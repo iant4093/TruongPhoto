@@ -13,6 +13,10 @@ pub struct VideoCapabilities {
     pub ffmpeg_path: Option<PathBuf>,
     pub ffprobe_path: Option<PathBuf>,
     pub h264_encoder: String,
+    /// CPU encoder used when `h264_encoder` fails at runtime: `libx264` when the ffmpeg build has
+    /// it (GPL builds, e.g. Homebrew), otherwise `libopenh264` (LGPL builds such as the one
+    /// bundled with the Windows installer).
+    pub software_h264_encoder: String,
     pub has_zscale_tonemap: bool,
 }
 
@@ -49,6 +53,11 @@ fn resolve_tool_binary(env_key: &str, name: &str) -> Option<PathBuf> {
             });
             if sidecar.is_file() {
                 return Some(sidecar);
+            }
+            // Installer-bundled runtime (Windows installs `resources/ffmpeg/*` to `<app>\ffmpeg\`).
+            let bundled = dir.join("ffmpeg").join(sidecar.file_name()?);
+            if bundled.is_file() {
+                return Some(bundled);
             }
         }
     }
@@ -158,7 +167,8 @@ fn smoke_test_encoder(ffmpeg: &Path, encoder: &str) -> bool {
     .is_ok_and(|out| out.status.success())
 }
 
-fn probe_h264_encoder(ffmpeg: &Path) -> String {
+/// Returns `(preferred_encoder, software_fallback_encoder)` for H.264.
+fn probe_h264_encoder(ffmpeg: &Path) -> (String, String) {
     let preferred: &[&str] = if cfg!(target_os = "macos") {
         &["h264_videotoolbox", "libx264", "libopenh264"]
     } else if cfg!(target_os = "windows") {
@@ -180,19 +190,24 @@ fn probe_h264_encoder(ffmpeg: &Path) -> String {
         &mut cmd,
         std::time::Duration::from_secs(15),
     ) else {
-        return "libx264".to_string();
+        return ("libx264".to_string(), "libx264".to_string());
     };
 
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let software = ["libx264", "libopenh264"]
+        .into_iter()
+        .find(|enc| stdout.contains(enc))
+        .unwrap_or("libx264")
+        .to_string();
     for enc in preferred {
         if stdout.contains(enc) {
             if is_hardware_encoder(enc) && !smoke_test_encoder(ffmpeg, enc) {
                 continue;
             }
-            return (*enc).to_string();
+            return ((*enc).to_string(), software);
         }
     }
-    "libx264".to_string()
+    (software.clone(), software)
 }
 
 fn probe_zscale_tonemap(ffmpeg: &Path) -> bool {
@@ -214,14 +229,16 @@ pub fn video_capabilities() -> &'static VideoCapabilities {
     VIDEO_CAPS.get_or_init(|| {
         let ffmpeg_path = resolve_tool_binary("TP_FFMPEG_PATH", "ffmpeg");
         let ffprobe_path = resolve_tool_binary("TP_FFPROBE_PATH", "ffprobe");
-        let (h264_encoder, has_zscale_tonemap) = match ffmpeg_path.as_deref() {
-            Some(ffmpeg) => (probe_h264_encoder(ffmpeg), probe_zscale_tonemap(ffmpeg)),
-            None => ("libx264".to_string(), false),
-        };
+        let ((h264_encoder, software_h264_encoder), has_zscale_tonemap) =
+            match ffmpeg_path.as_deref() {
+                Some(ffmpeg) => (probe_h264_encoder(ffmpeg), probe_zscale_tonemap(ffmpeg)),
+                None => (("libx264".to_string(), "libx264".to_string()), false),
+            };
         VideoCapabilities {
             ffmpeg_path,
             ffprobe_path,
             h264_encoder,
+            software_h264_encoder,
             has_zscale_tonemap,
         }
     })
@@ -419,16 +436,18 @@ pub fn transcode_to_hls(src: &Path, output_dir: &Path, is_hdr: bool) -> Result<u
         }
     };
 
-    // Automatic software fallback if a hardware or non-libx264 encoder fails at runtime.
-    if (!output.status.success() || !playlist_path.is_file()) && caps.h264_encoder != "libx264" {
-        if let Ok(fallback) = run_hls("libx264", initial_vf) {
+    // Automatic software fallback if a hardware encoder fails at runtime.
+    if (!output.status.success() || !playlist_path.is_file())
+        && caps.h264_encoder != caps.software_h264_encoder
+    {
+        if let Ok(fallback) = run_hls(&caps.software_h264_encoder, initial_vf) {
             output = fallback;
         }
     }
 
     // If HDR zscale tonemapping failed (e.g. missing/unusual colorspace tags), fall back to SDR filter chain.
     if (!output.status.success() || !playlist_path.is_file()) && use_hdr_vf {
-        if let Ok(sdr_fallback) = run_hls("libx264", VF_SDR) {
+        if let Ok(sdr_fallback) = run_hls(&caps.software_h264_encoder, VF_SDR) {
             output = sdr_fallback;
         }
     }
@@ -577,8 +596,10 @@ pub fn transcode_live_clip_to_mp4(src: &Path, output_path: &Path) -> Result<u64,
         }
     };
 
-    if (!output.status.success() || !tmp_path.is_file()) && caps.h264_encoder != "libx264" {
-        if let Ok(fallback) = run_encode("libx264") {
+    if (!output.status.success() || !tmp_path.is_file())
+        && caps.h264_encoder != caps.software_h264_encoder
+    {
+        if let Ok(fallback) = run_encode(&caps.software_h264_encoder) {
             output = fallback;
         }
     }
