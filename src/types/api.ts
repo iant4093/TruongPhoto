@@ -379,6 +379,25 @@ export interface ListAssetsParams {
   collapse_stacks?: boolean;
 }
 
+/** Compact, column-oriented index of every timeline tile (`GET /api/assets/layout`). */
+export interface TimelineLayoutResponse {
+  total_count: number;
+  ids: string[];
+  capture_at_ms: number[];
+  /** Width / height, or 0 when unknown. */
+  aspect_ratios: number[];
+  /** Index into `kind_names`. */
+  kinds: number[];
+  kind_names: AssetKind[];
+  /** Bit flags: 1 favorite, 2 stack has edited, 4 stack has RAW. */
+  flags: number[];
+  stack_counts: number[];
+  /** Sparse tile index -> video duration in ms. */
+  durations_ms: Record<string, number>;
+  /** Sparse tile index -> user-set title. */
+  titles: Record<string, string>;
+}
+
 export interface AssetListResponse {
   items: AssetSummary[];
   next_cursor: string | null;

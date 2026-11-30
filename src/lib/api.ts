@@ -12,6 +12,8 @@ import type {
   AssetBucketsResponse,
   AssetDetail,
   AssetListResponse,
+  AssetSummary,
+  TimelineLayoutResponse,
   AuthLoginResponse,
   AuthStatusResponse,
   BackupListResponse,
@@ -330,6 +332,56 @@ export const listAssets = (params: ListAssetsParams = {}): Promise<AssetListResp
   const qs = query.toString();
   return request<AssetListResponse>(qs ? `/api/assets?${qs}` : '/api/assets', { method: 'GET' });
 };
+
+/** Fetches the compact layout index for the whole timeline (same filters as `listAssets`). */
+export const getTimelineLayout = (
+  params: Omit<ListAssetsParams, 'cursor' | 'limit'> = {},
+): Promise<TimelineLayoutResponse> => {
+  const query = new URLSearchParams();
+  if (params.folder_id) query.set('folder_id', params.folder_id);
+  if (params.path_prefix) query.set('path_prefix', params.path_prefix);
+  if (params.favorite !== undefined) query.set('favorite', String(params.favorite));
+  if (params.before_ms !== undefined) query.set('before_ms', String(params.before_ms));
+  if (params.collapse_stacks !== undefined) {
+    query.set('collapse_stacks', String(params.collapse_stacks));
+  }
+  const qs = query.toString();
+  return request<TimelineLayoutResponse>(
+    qs ? `/api/assets/layout?${qs}` : '/api/assets/layout',
+    { method: 'GET' },
+  );
+};
+
+/** Expands a layout index into `AssetSummary` tiles (fields the timeline does not show are empty). */
+export const timelineLayoutToAssets = (layout: TimelineLayoutResponse): AssetSummary[] =>
+  layout.ids.map((id, i) => {
+    const flags = layout.flags[i] ?? 0;
+    const aspect = layout.aspect_ratios[i] ?? 0;
+    return {
+      id,
+      folder_id: '',
+      kind: layout.kind_names[layout.kinds[i] ?? 0] ?? 'photo',
+      capture_at_ms: layout.capture_at_ms[i] ?? 0,
+      width: null,
+      height: null,
+      duration_ms: layout.durations_ms[String(i)] ?? null,
+      aspect_ratio: aspect > 0 ? aspect : null,
+      is_favorite: (flags & 1) !== 0,
+      deleted_at_ms: null,
+      thumb_rel_path: null,
+      thumb_ready: true,
+      title: layout.titles[String(i)] ?? null,
+      rating: null,
+      gps_lat: null,
+      gps_lon: null,
+      geo_city: null,
+      geo_country: null,
+      camera_model: null,
+      stack_count: layout.stack_counts[i] ?? 1,
+      stack_has_edited: (flags & 2) !== 0,
+      stack_has_raw: (flags & 4) !== 0,
+    };
+  });
 
 export const listAssetBuckets = (
   params: { folder_id?: string; path_prefix?: string; collapse_stacks?: boolean } = {},

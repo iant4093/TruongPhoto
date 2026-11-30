@@ -11,7 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { listAssets, listFolderSubfolders } from '../../lib/api';
+import { getTimelineLayout, listFolderSubfolders, timelineLayoutToAssets } from '../../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
@@ -42,10 +42,7 @@ export const TimelineView: React.FC = () => {
 
   const [items, setItems] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [loadMoreError, setLoadMoreError] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
@@ -131,26 +128,24 @@ export const TimelineView: React.FC = () => {
     setFolderPickerOpen(false);
   };
 
+  // Load the whole timeline's layout index at once so the scrollbar spans the full library and
+  // can be dragged from top to bottom; thumbnails still load only for tiles on screen.
   const loadInitial = useCallback(async () => {
     const seq = ++seqRef.current;
     if (!hasLoadedOnceRef.current) {
       setLoading(true);
     }
-    setLoadingMore(false);
     setError(null);
-    setLoadMoreError(false);
     try {
-      const assetsRes = await listAssets({
-        limit: 120,
+      const layout = await getTimelineLayout({
         folder_id: selectedFolderId ?? undefined,
         path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
         collapse_stacks: collapseStacks,
       });
       if (seq !== seqRef.current) return;
       hasLoadedOnceRef.current = true;
-      setItems(assetsRes.items);
-      setNextCursor(assetsRes.next_cursor);
-      setTotalCount(assetsRes.total_count);
+      setItems(timelineLayoutToAssets(layout));
+      setTotalCount(layout.total_count);
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));
@@ -164,38 +159,6 @@ export const TimelineView: React.FC = () => {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial, libraryRevision]);
-
-  const handleLoadMore = useCallback(async () => {
-    if (!nextCursor || loadingMore) return;
-    const seq = seqRef.current;
-    setLoadingMore(true);
-    setLoadMoreError(false);
-    try {
-      const res = await listAssets({
-        limit: 120,
-        cursor: nextCursor,
-        folder_id: selectedFolderId ?? undefined,
-        path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
-        collapse_stacks: collapseStacks,
-      });
-      if (seq !== seqRef.current) return;
-      setItems((prev) => {
-        const seen = new Set(prev.map((a) => a.id));
-        const appended = res.items.filter((a) => !seen.has(a.id));
-        return [...prev, ...appended];
-      });
-      setNextCursor(res.next_cursor);
-      setTotalCount(res.total_count);
-    } catch (err) {
-      if (seq !== seqRef.current) return;
-      setLoadMoreError(true);
-      setError(errorMessage(err));
-    } finally {
-      if (seq === seqRef.current) {
-        setLoadingMore(false);
-      }
-    }
-  }, [collapseStacks, loadingMore, nextCursor, selectedFolderId, selectedPathPrefix]);
 
   const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
     setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
@@ -472,10 +435,7 @@ export const TimelineView: React.FC = () => {
       ) : items.length > 0 ? (
         <JustifiedTimeline
           assets={items}
-          hasMore={nextCursor !== null && !loadMoreError}
-          loadingMore={loadingMore}
-          loadMoreError={loadMoreError}
-          onLoadMore={handleLoadMore}
+          showScrollDate
           onAssetUpdated={handleAssetUpdated}
           onAssetsTrashed={handleAssetsTrashed}
         />

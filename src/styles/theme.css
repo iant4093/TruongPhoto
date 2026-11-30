@@ -4120,3 +4120,21 @@ input[type="search"]::-webkit-search-decoration {
   line-height: 1.4;
   color: var(--text-muted);
 }
+
+/* Floating "Month Year" shown while scrolling the full-library timeline */
+.timeline-scroll-date {
+  position: fixed;
+  z-index: 30;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(28, 28, 30, 0.86);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  animation: tp-fade-in 120ms ease-out both;
+}

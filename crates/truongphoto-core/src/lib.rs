@@ -36,8 +36,8 @@ pub use models::{
     RouterPlan, SearchHit, SearchMode, SearchRequest, SearchResponse, SendChatMessageRequest,
     SendChatMessageResponse, SessionRecord, SetAiTierRequest, SetChatTierRequest,
     SetStackCoverRequest, ShareableUser, StackMemberView, TagSource, TagState, TailscaleStatus,
-    ThrottleStatus, TimelineBucket, UpdateAiSettingsRequest, UpdateFeedStatus,
-    UpdateOverridesRequest, UpdatePersonRequest, UploadItemError, UploadResponse,
+    ThrottleStatus, TimelineBucket, TimelineLayoutResponse, UpdateAiSettingsRequest,
+    UpdateFeedStatus, UpdateOverridesRequest, UpdatePersonRequest, UploadItemError, UploadResponse,
     UserOverridesView, UserPublic, UserRecord, VideoMetaView,
 };
 pub use rbac::{RbacScope, Role};

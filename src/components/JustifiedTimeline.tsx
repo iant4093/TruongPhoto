@@ -33,6 +33,10 @@ function releaseThumbOnUnmount(img: HTMLImageElement | null): (() => void) | und
   };
 }
 
+const SCROLL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
+/** How long the floating scroll date stays visible after scrolling stops. */
+const SCROLL_DATE_LINGER_MS = 900;
+
 function formatVideoDuration(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms < 0) return 'VIDEO';
   const totalSec = Math.max(0, Math.round(ms / 1000));
@@ -82,6 +86,8 @@ export interface JustifiedTimelineProps {
   onAssetUpdated?: (assetId: string, patch: Partial<AssetSummary>) => void;
   onAssetsTrashed?: (assetIds: string[]) => void;
   extraBulkActions?: (selectedIds: string[], clearSelection: () => void) => React.ReactNode;
+  /** Shows a floating "Month Year" label while the user scrolls (full-library timelines). */
+  showScrollDate?: boolean;
 }
 
 export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
@@ -93,6 +99,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   onAssetUpdated,
   onAssetsTrashed,
   extraBulkActions,
+  showScrollDate = false,
 }) => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
@@ -193,6 +200,52 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   }, [rowVirtualizer, rows, containerWidth, targetRowHeight]);
 
   const virtualItems = rowVirtualizer.getVirtualItems();
+
+  // "Month Year" of the media at each row, so the floating scroll date can be looked up by index.
+  const rowMonthLabels = useMemo(() => {
+    if (!showScrollDate) return [];
+    const labels: string[] = new Array(rows.length);
+    let next = '';
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      if (row?.type === 'row') {
+        const ms = row.items[0]?.asset.capture_at_ms ?? 0;
+        next = ms > 0 ? SCROLL_DATE_FORMATTER.format(new Date(ms)) : 'Unknown Date';
+      }
+      labels[i] = next;
+    }
+    return labels;
+  }, [rows, showScrollDate]);
+
+  const [scrollDate, setScrollDate] = useState<{ label: string; top: number; right: number } | null>(
+    null,
+  );
+  const firstVisibleIndex = virtualItems.find(
+    (item) => item.end > (rowVirtualizer.scrollOffset ?? 0) + 8,
+  )?.index;
+  useEffect(() => {
+    if (!showScrollDate) return;
+    const scroller = getScrollElement();
+    if (!scroller) return;
+    let hideTimer: number | null = null;
+    const onScroll = () => {
+      const rect = scroller.getBoundingClientRect();
+      setScrollDate((prev) => ({
+        label: prev?.label ?? '',
+        top: rect.top + 12,
+        right: Math.max(12, window.innerWidth - rect.right + 18),
+      }));
+      if (hideTimer !== null) window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => setScrollDate(null), SCROLL_DATE_LINGER_MS);
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', onScroll);
+      if (hideTimer !== null) window.clearTimeout(hideTimer);
+    };
+  }, [getScrollElement, showScrollDate]);
+  const scrollDateLabel =
+    firstVisibleIndex !== undefined ? (rowMonthLabels[firstVisibleIndex] ?? '') : '';
 
   // Trigger cursor pagination when approaching the bottom 25% of loaded rows.
   useEffect(() => {
@@ -642,6 +695,15 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       ref={containerRef}
       className={`justified-timeline${selectedIds.size > 0 ? ' has-selection' : ''}`}
     >
+      {showScrollDate && scrollDate && scrollDateLabel && (
+        <div
+          className="timeline-scroll-date"
+          style={{ top: scrollDate.top, right: scrollDate.right }}
+          aria-hidden="true"
+        >
+          {scrollDateLabel}
+        </div>
+      )}
       {useFallbackRows ? (
         <div className="stack" style={{ gap: ROW_GAP }}>
           {rows.slice(0, 40).map((row) => (

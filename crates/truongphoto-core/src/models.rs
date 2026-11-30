@@ -343,6 +343,31 @@ pub struct SetStackCoverRequest {
     pub asset_id: String,
 }
 
+/// Compact, column-oriented index of every timeline tile for the current filter.
+///
+/// Lets clients lay out the whole timeline at once (full-height scrollbar, drag from top to
+/// bottom) instead of paging 100 `AssetSummary` rows at a time. All vectors share one index.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TimelineLayoutResponse {
+    pub total_count: u64,
+    pub ids: Vec<String>,
+    /// Effective capture time (user override, then EXIF, then file time) in epoch ms.
+    pub capture_at_ms: Vec<i64>,
+    /// Width / height rounded to 3 decimals, or `0` when unknown.
+    pub aspect_ratios: Vec<f32>,
+    /// Index into `kind_names` for each tile.
+    pub kinds: Vec<u8>,
+    pub kind_names: Vec<AssetKind>,
+    /// Bit flags per tile: `1` favorite, `2` stack has an edited version, `4` stack has a RAW.
+    pub flags: Vec<u8>,
+    /// Number of RBAC-visible versions in each tile's stack (`1` when not stacked).
+    pub stack_counts: Vec<u32>,
+    /// Sparse tile index -> video duration in ms.
+    pub durations_ms: std::collections::BTreeMap<usize, i64>,
+    /// Sparse tile index -> user-set title.
+    pub titles: std::collections::BTreeMap<usize, String>,
+}
+
 /// Year/month asset count bucket for the timeline scrubber.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineBucket {

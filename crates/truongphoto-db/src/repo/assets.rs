@@ -5,8 +5,8 @@ use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExten
 use std::collections::{HashMap, HashSet};
 use truongphoto_core::models::{
     AssetDetail, AssetFileView, AssetKind, AssetSummary, FileRole, FolderRecord, Histogram256,
-    PhotoMetaView, PlaybackInfo, PlaybackMode, TimelineBucket, UpdateOverridesRequest,
-    UserOverridesView, VideoMetaView, HISTOGRAM_BINS,
+    PhotoMetaView, PlaybackInfo, PlaybackMode, TimelineBucket, TimelineLayoutResponse,
+    UpdateOverridesRequest, UserOverridesView, VideoMetaView, HISTOGRAM_BINS,
 };
 use truongphoto_core::rbac::RbacScope;
 
@@ -567,20 +567,15 @@ fn year_month_from_unix_ms(ms: i64) -> (i32, u32) {
 /// Lists non-deleted, non-hidden assets with effective metadata overrides scoped by `scope`.
 ///
 /// Returns `(items, next_cursor, total_count)`.
-pub fn list_assets(
-    conn: &Connection,
+/// Builds the shared `WHERE` clause (RBAC, folder, subfolder, favorite, `before_ms`, stack
+/// collapse) for timeline listings. Returns `None` when the requested folder is not visible.
+fn build_asset_list_filter(
     scope: &RbacScope,
     query: &AssetListQuery,
-) -> DbResult<(Vec<AssetSummary>, Option<String>, i64)> {
-    let limit = if query.limit == 0 {
-        DEFAULT_LIMIT
-    } else {
-        query.limit.min(MAX_LIMIT)
-    };
-
+) -> DbResult<Option<(Vec<Value>, String)>> {
     if let Some(folder_id) = &query.folder_id {
         if !scope.allows_folder(folder_id) {
-            return Ok((Vec::new(), None, 0));
+            return Ok(None);
         }
     }
 
@@ -619,7 +614,23 @@ pub fn list_assets(
         );
     }
 
-    let base_where = where_clauses.join(" AND ");
+    Ok(Some((base_params, where_clauses.join(" AND "))))
+}
+
+pub fn list_assets(
+    conn: &Connection,
+    scope: &RbacScope,
+    query: &AssetListQuery,
+) -> DbResult<(Vec<AssetSummary>, Option<String>, i64)> {
+    let limit = if query.limit == 0 {
+        DEFAULT_LIMIT
+    } else {
+        query.limit.min(MAX_LIMIT)
+    };
+
+    let Some((base_params, base_where)) = build_asset_list_filter(scope, query)? else {
+        return Ok((Vec::new(), None, 0));
+    };
     let count_sql = format!(
         "SELECT COUNT(*)
          FROM assets a
@@ -681,6 +692,125 @@ pub fn list_assets(
     crate::repo::stacks::hydrate_stack_summaries(conn, scope, &mut items)?;
 
     Ok((items, next_cursor, total_count))
+}
+
+/// Returns a compact index of every timeline tile matching `query` (cursor and limit ignored),
+/// ordered newest-first exactly like [`list_assets`].
+pub fn list_timeline_layout(
+    conn: &Connection,
+    scope: &RbacScope,
+    query: &AssetListQuery,
+) -> DbResult<TimelineLayoutResponse> {
+    let Some((params, where_sql)) = build_asset_list_filter(scope, query)? else {
+        return Ok(TimelineLayoutResponse::default());
+    };
+
+    // Stack badges for every visible group in one pass (an IN list could exceed SQLite's
+    // variable limit on large libraries).
+    let mut stack_params: Vec<Value> = Vec::new();
+    let rbac_clause = rbac_sql::folder_clause("a", scope, &mut stack_params);
+    let stack_sql = format!(
+        "SELECT
+            a.stack_group_id,
+            COUNT(*),
+            MAX(CASE WHEN a.stack_role = 'edited' THEN 1 ELSE 0 END),
+            MAX(CASE WHEN a.stack_role = 'raw' OR a.kind = 'raw_jpg_stack' THEN 1 ELSE 0 END)
+         FROM assets a
+         WHERE a.stack_group_id IS NOT NULL
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND {rbac_clause}
+         GROUP BY a.stack_group_id"
+    );
+    let mut stack_stats: HashMap<String, (u32, bool, bool)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(&stack_sql)?;
+        let rows = stmt.query_map(params_from_iter(stack_params), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        for row in rows {
+            let (gid, cnt, has_edited, has_raw) = row?;
+            stack_stats.insert(
+                gid,
+                (u32::try_from(cnt).unwrap_or(1).max(1), has_edited, has_raw),
+            );
+        }
+    }
+
+    let sql = format!(
+        "SELECT
+            a.id,
+            COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms),
+            a.width,
+            a.height,
+            a.aspect_ratio,
+            a.kind,
+            a.is_favorite,
+            COALESCE(v.duration_ms, a.duration_ms),
+            o.title,
+            a.stack_group_id
+         FROM assets a
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
+         LEFT JOIN user_overrides o ON o.asset_id = a.id
+         LEFT JOIN asset_files af ON af.id = a.primary_file_id
+         WHERE {where_sql}
+         ORDER BY a.capture_at_ms DESC, a.id DESC"
+    );
+
+    let mut out = TimelineLayoutResponse::default();
+    let mut kind_index: HashMap<AssetKind, u8> = HashMap::new();
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(params))?;
+    while let Some(row) = rows.next()? {
+        let idx = out.ids.len();
+        let width: Option<i64> = row.get(2)?;
+        let height: Option<i64> = row.get(3)?;
+        let stored_aspect: Option<f64> = row.get(4)?;
+        let aspect = stored_aspect
+            .filter(|a| a.is_finite() && *a > 0.0)
+            .or_else(|| match (width, height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some(w as f64 / h as f64),
+                _ => None,
+            })
+            .map_or(0.0, |a| ((a * 1000.0).round() / 1000.0) as f32);
+        let kind_str: String = row.get(5)?;
+        let kind = kind_str.parse::<AssetKind>().unwrap_or(AssetKind::Photo);
+        let next_code = u8::try_from(kind_index.len()).unwrap_or(u8::MAX);
+        let code = *kind_index.entry(kind).or_insert_with(|| {
+            out.kind_names.push(kind);
+            next_code
+        });
+        let favorite = row.get::<_, i64>(6)? != 0;
+        let duration: Option<i64> = row.get(7)?;
+        let title: Option<String> = row.get(8)?;
+        let group_id: Option<String> = row.get(9)?;
+        let (stack_count, has_edited, has_raw) = group_id
+            .as_deref()
+            .and_then(|gid| stack_stats.get(gid).copied())
+            .unwrap_or((1, false, false));
+
+        out.ids.push(row.get(0)?);
+        out.capture_at_ms.push(row.get(1)?);
+        out.aspect_ratios.push(aspect);
+        out.kinds.push(code);
+        out.flags
+            .push(u8::from(favorite) | (u8::from(has_edited) << 1) | (u8::from(has_raw) << 2));
+        out.stack_counts.push(stack_count);
+        if let Some(ms) = duration.filter(|_| kind == AssetKind::Video) {
+            out.durations_ms.insert(idx, ms);
+        }
+        if let Some(t) = title.filter(|t| !t.trim().is_empty()) {
+            out.titles.insert(idx, t);
+        }
+    }
+    out.total_count = out.ids.len() as u64;
+    Ok(out)
 }
 
 /// Returns year/month asset count buckets ordered newest-first, scoped by `scope`.

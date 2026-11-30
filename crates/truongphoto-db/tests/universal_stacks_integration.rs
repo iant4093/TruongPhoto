@@ -1,6 +1,8 @@
 use truongphoto_core::models::{AssetKind, PhotoMetaView};
 use truongphoto_core::rbac::{RbacScope, Role};
-use truongphoto_db::repo::assets::{list_assets, list_timeline_buckets_filtered, AssetListQuery};
+use truongphoto_db::repo::assets::{
+    list_assets, list_timeline_buckets_filtered, list_timeline_layout, AssetListQuery,
+};
 use truongphoto_db::repo::folders::{create_folder, CreateFolder};
 use truongphoto_db::repo::ingest::{reconcile_ingested_file, IngestedFileData};
 use truongphoto_db::repo::stacks::{
@@ -909,4 +911,89 @@ async fn in_camera_smaller_jpeg_size_is_not_marked_edited() {
     let (_, raw_b_group) = role_of(raw_b).await;
     assert_eq!(export_role, "edited");
     assert!(export_group.is_some() && export_group == raw_b_group);
+}
+
+/// Issue #9: the compact timeline layout index lists the same tiles, in the same order and with
+/// the same stack badges, as the paged `list_assets` endpoint.
+#[tokio::test]
+async fn timeline_layout_index_matches_paged_listing() {
+    let (_dir, db) = setup_db();
+    let ts = 1_781_000_000_120i64;
+    db.write(move |conn| {
+        add_folder(conn, "f-dump", "Photo Dump", "/photos/dump");
+        for (i, offset) in [0i64, 9_000, 30_000].into_iter().enumerate() {
+            let t = ts + offset;
+            ingest_photo(
+                conn,
+                "f-dump",
+                &format!("Day/RAW/IMG_{i}.CR3"),
+                "cr3",
+                t,
+                true,
+                None,
+                Some("Canon EOS R7"),
+                Some(24.0),
+                Some(4.0),
+                Some(0.01),
+                Some(100),
+                None,
+                Some(t),
+                6960,
+                4640,
+                t,
+                Some(0x0f0f_0f0f_0f0f_0f0f + i as i64),
+            );
+            ingest_photo(
+                conn,
+                "f-dump",
+                &format!("Day/JPEG/IMG_{i}.JPG"),
+                "jpg",
+                t,
+                true,
+                None,
+                Some("Canon EOS R7"),
+                Some(24.0),
+                Some(4.0),
+                Some(0.01),
+                Some(100),
+                None,
+                Some(t),
+                4800,
+                3200,
+                t,
+                Some(0x0f0f_0f0f_0f0f_0f0f + i as i64),
+            );
+        }
+        reconcile_all_stacks(conn).expect("reconcile");
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    for collapse_stacks in [true, false] {
+        let query = AssetListQuery {
+            collapse_stacks,
+            limit: 500,
+            ..Default::default()
+        };
+        let (paged, layout) = db
+            .read(move |conn| {
+                let (items, _, _) = list_assets(conn, &RbacScope::AdminAll, &query)?;
+                let layout = list_timeline_layout(conn, &RbacScope::AdminAll, &query)?;
+                Ok((items, layout))
+            })
+            .await
+            .unwrap();
+        let paged_ids: Vec<&str> = paged.iter().map(|a| a.id.as_str()).collect();
+        let layout_ids: Vec<&str> = layout.ids.iter().map(String::as_str).collect();
+        assert_eq!(layout_ids, paged_ids, "collapse_stacks={collapse_stacks}");
+        assert_eq!(layout.total_count as usize, paged.len());
+        assert_eq!(layout.capture_at_ms.len(), paged.len());
+        for (i, item) in paged.iter().enumerate() {
+            assert_eq!(layout.stack_counts[i], item.stack_count);
+            assert_eq!(layout.flags[i] & 4 != 0, item.stack_has_raw);
+            assert_eq!(layout.capture_at_ms[i], item.capture_at_ms);
+            assert!((f64::from(layout.aspect_ratios[i]) - 1.5).abs() < 0.01);
+        }
+    }
 }

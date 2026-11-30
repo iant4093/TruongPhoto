@@ -112,6 +112,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/map/tiles/{name}", get(map::get_pmtiles_tile))
         .route("/assets", get(library::list_assets))
         .route("/assets/buckets", get(library::list_asset_buckets))
+        .route("/assets/layout", get(library::list_asset_layout))
         .route("/assets/trash", post(library::trash_assets))
         .route("/assets/{id}", get(library::get_asset_detail))
         .route("/assets/{id}/favorite", patch(library::set_favorite))

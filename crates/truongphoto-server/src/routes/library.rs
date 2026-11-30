@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use truongphoto_core::{
     AssetDetail, AssetSummary, CreateStackRequest, MediaTagView, PurgeReport, SetStackCoverRequest,
-    ShareableUser, TimelineBucket, UpdateOverridesRequest, WsServerEvent,
+    ShareableUser, TimelineBucket, TimelineLayoutResponse, UpdateOverridesRequest, WsServerEvent,
 };
 use truongphoto_db::{repo, DbError};
 
@@ -160,6 +160,30 @@ pub async fn list_assets(
         next_cursor,
         total_count,
     }))
+}
+
+/// `GET /api/assets/layout` (Authenticated + RbacContext): compact index of every timeline
+/// tile for the same filters as `GET /api/assets` (cursor and limit are ignored).
+pub async fn list_asset_layout(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<AssetsQueryParams>,
+) -> Result<Json<TimelineLayoutResponse>, AppError> {
+    let scope = rbac.scope;
+    let query = repo::assets::AssetListQuery {
+        folder_id: params.folder_id,
+        path_prefix: params.path_prefix,
+        favorite: params.favorite,
+        before_ms: params.before_ms,
+        cursor: None,
+        limit: 0,
+        collapse_stacks: params.collapse_stacks.unwrap_or(true),
+    };
+    let layout = state
+        .db
+        .read(move |conn| repo::assets::list_timeline_layout(conn, &scope, &query))
+        .await?;
+    Ok(Json(layout))
 }
 
 /// `GET /api/assets/buckets` (Authenticated + RbacContext).
