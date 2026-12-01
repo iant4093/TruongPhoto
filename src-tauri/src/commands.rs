@@ -189,6 +189,7 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
 fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
     #[cfg(target_os = "macos")]
     {
+        use tauri::Manager;
         if let Ok(exe) = tauri::process::current_binary(&app.env()) {
             if let Some(bundle_root) = macos_app_bundle_root(&exe) {
                 use std::os::unix::process::CommandExt;
