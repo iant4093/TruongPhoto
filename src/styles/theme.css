@@ -1717,9 +1717,12 @@ input[type='number'].text-input { width: 90px; }
 .lightbox-info-scroll {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overflow-wrap: anywhere;
 }
 
 .lightbox-mobile-bar {
@@ -3369,7 +3372,6 @@ input[type='number'].text-input { width: 90px; }
   width: 100%;
   height: 100%;
   transform-origin: center center;
-  will-change: transform;
 }
 
 .lightbox-media-underlay,

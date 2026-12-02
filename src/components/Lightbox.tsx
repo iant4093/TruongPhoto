@@ -1027,6 +1027,16 @@ export const Lightbox: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [clampPan, infoOpen, isMobileViewport, lightboxAssetId]);
 
+  // Promote the zoom surface to its own GPU layer only while it is moving. A layer that keeps
+  // `will-change: transform` is rasterized once at 1x and then stretched, so zooming in would
+  // show the stretched screen-sized bitmap instead of the full-resolution original (#12).
+  const [zoomMoving, setZoomMoving] = useState(false);
+  useEffect(() => {
+    setZoomMoving(true);
+    const t = window.setTimeout(() => setZoomMoving(false), 250);
+    return () => window.clearTimeout(t);
+  }, [zoom, pan]);
+
   if (!lightboxAssetId || !displayedAssetId) return null;
 
   const titleDetail = activeDetail ?? toolbarDetail;
@@ -1619,6 +1629,22 @@ export const Lightbox: React.FC = () => {
             </button>
           )}
 
+          {isMobileViewport && !isVideo && effectiveZoom > 1.02 && (
+            <span
+              className={`lightbox-pill-btn${hiResLoading ? ' is-loading-hd' : ''}`}
+              role="status"
+              aria-label={
+                hiResLoading
+                  ? 'Loading full original resolution'
+                  : usingHiRes
+                    ? 'Viewing full original resolution'
+                    : `Zoom ${effectiveZoom.toFixed(1)}×`
+              }
+            >
+              {hiResLoading ? 'HD…' : usingHiRes ? 'HD' : `${effectiveZoom.toFixed(1)}×`}
+            </span>
+          )}
+
           {!isMobileViewport && (
             <>
               {!isVideo && (
@@ -1765,6 +1791,7 @@ export const Lightbox: React.FC = () => {
                   transition: animateZoom
                     ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
                     : 'none',
+                  willChange: zoomMoving || animateZoom ? 'transform' : 'auto',
                 }}
               >
                 {/* Instant cached grid thumbnail underlay stays mounted until preview fade finishes */}
