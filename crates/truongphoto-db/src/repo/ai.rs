@@ -719,7 +719,6 @@ pub fn insert_face_with_embedding(
     })
 }
 
-/// Lists unassigned faces (`person_id IS NULL`) on active, non-deleted assets with their `vector_id`.
 /// Stores the clustering quality score for `face_id` (see `DetectedFace::quality`).
 pub fn set_face_quality(conn: &Connection, face_id: &str, quality: f32) -> DbResult<()> {
     conn.execute(
@@ -755,6 +754,7 @@ pub fn list_unassigned_faces_with_quality(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Lists unassigned faces (`person_id IS NULL`) on active, non-deleted assets with their `vector_id`.
 pub fn list_unassigned_faces_with_vectors(conn: &Connection) -> DbResult<Vec<(String, u32)>> {
     let mut stmt = conn.prepare(
         "SELECT f.id, COALESCE(fe.vector_id, f.vector_id) AS vid

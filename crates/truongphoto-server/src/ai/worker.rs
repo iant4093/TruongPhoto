@@ -978,9 +978,14 @@ async fn process_active_stage2_batch(
                                 )
                                 .is_ok();
                             if person_still_exists {
-                                if let Some((_, count, vec)) =
+                                // Side profiles and blurry faces join the person but do not
+                                // move their average face, which would cause later misses.
+                                let centroid = if quality >= MIN_SEED_FACE_QUALITY {
                                     local_centroids.iter_mut().find(|(id, _, _)| id == &pid)
-                                {
+                                } else {
+                                    None
+                                };
+                                if let Some((_, count, vec)) = centroid {
                                     let updated =
                                         update_running_centroid(vec, *count, &face.embedding);
                                     *count += 1;
