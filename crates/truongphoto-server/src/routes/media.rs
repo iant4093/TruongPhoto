@@ -397,6 +397,7 @@ pub(crate) async fn generate_missing_thumb(
 
     let aid_upd = asset_id.to_string();
     let hist = generated.histogram;
+    let avg_rgb = generated.avg_rgb;
     let now_ms = Utc::now().timestamp_millis();
     state
         .db
@@ -408,6 +409,7 @@ pub(crate) async fn generate_missing_thumb(
                 truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd],
             )?;
             repo::assets::upsert_asset_histogram(conn, &aid_upd, &hist)?;
+            repo::assets::set_asset_avg_rgb(conn, &aid_upd, avg_rgb)?;
             Ok(())
         })
         .await?;

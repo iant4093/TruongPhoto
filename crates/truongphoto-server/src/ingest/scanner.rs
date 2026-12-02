@@ -714,6 +714,7 @@ async fn process_candidate_file(
         }
     };
 
+    let avg_rgb = thumb_res.as_ref().ok().map(|t| t.avg_rgb);
     let (thumb_rel_path, thumb_ready, histogram, thumb_w, thumb_h, dhash64) = match thumb_res {
         Ok(gen_thumb) => (
             Some(thumb_rel),
@@ -792,6 +793,15 @@ async fn process_candidate_file(
     }
 
     let final_id = out_id.lock().clone();
+    if let (Some(id), Some(rgb)) = (final_id.clone(), avg_rgb) {
+        state
+            .db
+            .write_batched(move |tx| {
+                repo::assets::set_asset_avg_rgb(tx, &id, rgb)?;
+                Ok(())
+            })
+            .await?;
+    }
     Ok(final_id)
 }
 

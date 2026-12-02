@@ -16,6 +16,8 @@ const STARTUP_DELAY: Duration = Duration::from_secs(20);
 /// How often to look for newly missing thumbnails once the backlog is done.
 const IDLE_INTERVAL: Duration = Duration::from_secs(120);
 const BATCH: usize = 16;
+/// Average colours are read from existing 400 px thumbnails on the app drive: cheap, so larger.
+const COLOUR_BATCH: usize = 1024;
 
 /// Spawns the low-priority thumbnail backfill loop. Generates one thumbnail at a time, so
 /// on-demand requests for tiles on screen always get a decode slot first.
@@ -27,7 +29,28 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
         }
         // Assets that failed in this process are not retried until the next app start.
         let mut failed: HashSet<String> = HashSet::new();
+        let mut colour_failed: HashSet<String> = HashSet::new();
+        // A small dedicated pool (a quarter of the cores, at most 4) so the one-time colour
+        // backfill never noticeably slows timeline loading or AI analysis.
+        let colour_threads =
+            (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).clamp(1, 4);
+        let colour_pool = match rayon::ThreadPoolBuilder::new()
+            .num_threads(colour_threads)
+            .thread_name(|i| format!("tp-colour-{i}"))
+            .build()
+        {
+            Ok(pool) => Arc::new(pool),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not start placeholder colour pool");
+                return;
+            }
+        };
         loop {
+            match colour_pass(&state, &colour_pool, &mut colour_failed).await {
+                Ok(n) if n > 0 => tracing::info!(n, "placeholder colour backfill pass finished"),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "placeholder colour backfill failed"),
+            }
             match backfill_pass(&state, &mut failed).await {
                 Ok(generated) if generated > 0 => {
                     tracing::info!(generated, "background thumbnail backfill pass finished");
@@ -41,6 +64,77 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
             }
         }
     })
+}
+
+/// Computes average placeholder colours from existing thumbnails that do not have one yet.
+async fn colour_pass(
+    state: &Arc<AppState>,
+    pool: &Arc<rayon::ThreadPool>,
+    failed: &mut HashSet<String>,
+) -> anyhow::Result<usize> {
+    let mut updated = 0usize;
+    loop {
+        if state.shutdown_token.is_cancelled() || should_pause(state) {
+            return Ok(updated);
+        }
+        let fetch = COLOUR_BATCH + failed.len();
+        let default_paths = state.default_paths.clone();
+        let (rows, settings) = state
+            .db
+            .read(move |conn| {
+                let rows = repo::assets::list_assets_missing_avg_rgb(conn, fetch)?;
+                let settings = repo::settings::load_app_settings(conn, &default_paths)?;
+                Ok((rows, settings))
+            })
+            .await?;
+        let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
+        let batch: Vec<(String, String)> = rows
+            .into_iter()
+            .filter(|(id, _)| !failed.contains(id))
+            .take(COLOUR_BATCH)
+            .collect();
+        if batch.is_empty() {
+            return Ok(updated);
+        }
+        let pool = Arc::clone(pool);
+        let computed: Vec<(String, Option<u32>)> = tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
+            pool.install(|| {
+                batch
+                    .into_par_iter()
+                    .map(|(id, rel)| {
+                        let rgb = crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel)
+                            .and_then(|p| truongphoto_media::average_rgb_from_file(&p));
+                        (id, rgb)
+                    })
+                    .collect()
+            })
+        })
+        .await?;
+        let mut writes = Vec::with_capacity(computed.len());
+        for (id, rgb) in computed {
+            match rgb {
+                Some(rgb) => writes.push((id, rgb)),
+                None => {
+                    failed.insert(id);
+                }
+            }
+        }
+        updated += writes.len();
+        if !writes.is_empty() {
+            state
+                .db
+                .write(move |conn| {
+                    let tx = conn.transaction()?;
+                    for (id, rgb) in &writes {
+                        repo::assets::set_asset_avg_rgb(&tx, id, *rgb)?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
+        }
+    }
 }
 
 fn should_pause(state: &AppState) -> bool {

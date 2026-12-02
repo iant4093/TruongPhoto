@@ -45,6 +45,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0007_face_quality",
         sql: include_str!("../migrations/0007_face_quality.sql"),
     },
+    Migration {
+        version: 8,
+        name: "0008_asset_avg_rgb",
+        sql: include_str!("../migrations/0008_asset_avg_rgb.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.

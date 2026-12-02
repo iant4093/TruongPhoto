@@ -370,6 +370,10 @@ pub struct TimelineLayoutResponse {
     /// be cached by the browser forever; any change to the asset produces a new URL.
     #[serde(default)]
     pub thumb_versions: Vec<i64>,
+    /// Per-tile average thumbnail colour (`0xRRGGBB`), shown as the placeholder while the
+    /// thumbnail loads; `null` until computed.
+    #[serde(default)]
+    pub placeholder_colors: Vec<Option<u32>>,
 }
 
 /// Year/month asset count bucket for the timeline scrubber.

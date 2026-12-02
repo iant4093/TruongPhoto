@@ -16,10 +16,11 @@ pub use classify::{
     classify_extension, classify_path, is_heic_extension, is_ignored_entry, is_raw_extension,
     mime_for_extension, normalized_extension, MediaCategory,
 };
-pub use color::{bake_icc_to_srgb, composite_to_rgb, compute_histogram};
+pub use color::{average_rgb, bake_icc_to_srgb, composite_to_rgb, compute_histogram};
 pub use decode::{
-    compute_dhash64, compute_dhash64_from_file, decode_image_to_srgb, dhash_hamming_distance,
-    encode_webp_resized, generate_preview_webp, generate_thumb_and_histogram, GeneratedThumb,
+    average_rgb_from_file, compute_dhash64, compute_dhash64_from_file, decode_image_to_srgb,
+    dhash_hamming_distance, encode_webp_resized, generate_preview_webp,
+    generate_thumb_and_histogram, GeneratedThumb,
 };
 pub use geocode::{reverse_geocode, GeoLocation};
 pub use metadata::{

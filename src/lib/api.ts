@@ -381,6 +381,7 @@ export const timelineLayoutToAssets = (layout: TimelineLayoutResponse): AssetSum
       stack_has_edited: (flags & 2) !== 0,
       stack_has_raw: (flags & 4) !== 0,
       thumb_v: layout.thumb_versions?.[i],
+      placeholder_rgb: layout.placeholder_colors?.[i] ?? null,
     };
   });
 

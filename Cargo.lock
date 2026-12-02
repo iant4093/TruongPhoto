@@ -7757,6 +7757,7 @@ dependencies = [
  "notify-debouncer-mini",
  "parking_lot",
  "qrcode",
+ "rayon",
  "reqwest",
  "roaring",
  "rusqlite",

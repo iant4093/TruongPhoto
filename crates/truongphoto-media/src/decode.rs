@@ -1,5 +1,5 @@
 use crate::classify::{self, MediaCategory};
-use crate::color::{bake_icc_to_srgb, composite_to_rgb, compute_histogram};
+use crate::color::{average_rgb, bake_icc_to_srgb, composite_to_rgb, compute_histogram};
 use crate::metadata;
 use crate::raw;
 use crate::video;
@@ -21,6 +21,8 @@ pub struct GeneratedThumb {
     pub thumb_bytes_len: u64,
     pub histogram: Histogram256,
     pub dhash64: i64,
+    /// Average colour (`0xRRGGBB`) for timeline placeholders.
+    pub avg_rgb: u32,
 }
 
 /// Computes a 64-bit horizontal perceptual difference hash (`dHash`) from an RGB image.
@@ -59,6 +61,16 @@ pub fn compute_dhash64_from_file(path: &Path) -> Option<i64> {
         .ok()?;
     let img = reader.decode().ok()?;
     Some(compute_dhash64(&img.to_rgb8()))
+}
+
+/// Average colour (`0xRRGGBB`) of an existing thumbnail/image file on disk.
+pub fn average_rgb_from_file(path: &Path) -> Option<u32> {
+    let file = File::open(path).ok()?;
+    let reader = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .ok()?;
+    let img = reader.decode().ok()?;
+    Some(average_rgb(&img.to_rgb8()))
 }
 
 fn decode_standard_image_reader(
@@ -439,6 +451,7 @@ pub fn generate_thumb_and_histogram(
     let (work, (width, height)) = decode_image_max_edge(src, THUMB_WORK_EDGE)?;
     let histogram = compute_histogram(&work);
     let dhash64 = compute_dhash64(&work);
+    let avg_rgb = average_rgb(&work);
     let webp_bytes = encode_webp_resized(&work, THUMB_MAX_EDGE, 80.0)?;
     atomic_write_bytes(thumb_out, &webp_bytes)?;
     Ok(GeneratedThumb {
@@ -447,6 +460,7 @@ pub fn generate_thumb_and_histogram(
         thumb_bytes_len: webp_bytes.len() as u64,
         histogram,
         dhash64,
+        avg_rgb,
     })
 }
 

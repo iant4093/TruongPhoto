@@ -205,6 +205,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (5, "0005_r5_perf_indexes".to_string()),
             (6, "0006_universal_stacks".to_string()),
             (7, "0007_face_quality".to_string()),
+            (8, "0008_asset_avg_rgb".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");

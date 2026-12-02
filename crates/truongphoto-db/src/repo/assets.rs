@@ -754,7 +754,8 @@ pub fn list_timeline_layout(
             COALESCE(v.duration_ms, a.duration_ms),
             o.title,
             a.stack_group_id,
-            a.updated_at_ms
+            a.updated_at_ms,
+            a.avg_rgb
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
@@ -792,6 +793,7 @@ pub fn list_timeline_layout(
         let title: Option<String> = row.get(8)?;
         let group_id: Option<String> = row.get(9)?;
         let updated_at_ms: i64 = row.get(10)?;
+        let avg_rgb: Option<i64> = row.get(11)?;
         let (stack_count, has_edited, has_raw) = group_id
             .as_deref()
             .and_then(|gid| stack_stats.get(gid).copied())
@@ -805,6 +807,8 @@ pub fn list_timeline_layout(
             .push(u8::from(favorite) | (u8::from(has_edited) << 1) | (u8::from(has_raw) << 2));
         out.stack_counts.push(stack_count);
         out.thumb_versions.push(updated_at_ms.div_euclid(1000));
+        out.placeholder_colors
+            .push(avg_rgb.and_then(|c| u32::try_from(c).ok()));
         if let Some(ms) = duration.filter(|_| kind == AssetKind::Video) {
             out.durations_ms.insert(idx, ms);
         }
@@ -814,6 +818,37 @@ pub fn list_timeline_layout(
     }
     out.total_count = out.ids.len() as u64;
     Ok(out)
+}
+
+/// Stores the average thumbnail colour (`0xRRGGBB`) for `asset_id`.
+pub fn set_asset_avg_rgb(conn: &Connection, asset_id: &str, avg_rgb: u32) -> DbResult<()> {
+    conn.execute(
+        "UPDATE assets SET avg_rgb = ?1 WHERE id = ?2",
+        params![i64::from(avg_rgb), asset_id],
+    )?;
+    Ok(())
+}
+
+/// Lists up to `limit` `(asset_id, thumb_rel_path)` pairs for visible assets that have a
+/// thumbnail but no average colour yet (newest first).
+pub fn list_assets_missing_avg_rgb(
+    conn: &Connection,
+    limit: usize,
+) -> DbResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.thumb_rel_path
+         FROM assets a
+         WHERE a.avg_rgb IS NULL
+           AND a.thumb_ready = 1
+           AND a.thumb_rel_path IS NOT NULL
+           AND a.deleted_at_ms IS NULL
+         ORDER BY a.capture_at_ms DESC, a.id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Lists up to `limit` visible assets (newest first) whose thumbnail has not been generated,

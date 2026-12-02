@@ -46,6 +46,12 @@ const ROW_OVERSCAN = 12;
 /** Thumbnails start loading this long after a fast scroll settles. */
 const FLING_SETTLE_MS = 150;
 
+/** CSS colour for a tile placeholder from its average thumbnail colour (`0xRRGGBB`). */
+function placeholderColor(rgb: number | null | undefined): string | undefined {
+  if (rgb === null || rgb === undefined || rgb < 0 || rgb > 0xffffff) return undefined;
+  return `#${rgb.toString(16).padStart(6, '0')}`;
+}
+
 function formatVideoDuration(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms < 0) return 'VIDEO';
   const totalSec = Math.max(0, Math.round(ms / 1000));
@@ -532,7 +538,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
               role="button"
               tabIndex={0}
               className={`timeline-tile${isSelected ? ' is-selected' : ''}`}
-              style={{ width, height }}
+              style={{ width, height, backgroundColor: placeholderColor(asset.placeholder_rgb) }}
               aria-label={asset.title || `${asset.kind} item`}
               onTouchStart={(e) => {
                 if (!(canMutate || Boolean(extraBulkActions)) || e.touches.length !== 1) return;

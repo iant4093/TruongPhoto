@@ -103,6 +103,22 @@ fn normalize_channel(counts: &[u64; HISTOGRAM_BINS]) -> Vec<u16> {
         .collect()
 }
 
+/// Average sRGB colour of `rgb` packed as `0xRRGGBB`, used for timeline placeholders shown
+/// while a thumbnail loads. Returns mid-grey for empty images.
+pub fn average_rgb(rgb: &RgbImage) -> u32 {
+    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for px in rgb.as_raw().chunks_exact(3) {
+        r += u64::from(px[0]);
+        g += u64::from(px[1]);
+        b += u64::from(px[2]);
+        n += 1;
+    }
+    if n == 0 {
+        return 0x80_80_80;
+    }
+    (((r / n) as u32) << 16) | (((g / n) as u32) << 8) | ((b / n) as u32)
+}
+
 /// Computes a 256-bin R, G, B, and Rec.709 Luma histogram normalized to `0..=65535`.
 pub fn compute_histogram(rgb: &RgbImage) -> Histogram256 {
     let mut r_counts = [0u64; HISTOGRAM_BINS];
@@ -133,6 +149,14 @@ pub fn compute_histogram(rgb: &RgbImage) -> Histogram256 {
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn average_rgb_packs_mean_colour() {
+        let mut img = RgbImage::from_pixel(2, 1, image::Rgb([200, 100, 0]));
+        img.put_pixel(1, 0, image::Rgb([100, 50, 20]));
+        assert_eq!(average_rgb(&img), 0x96_4b_0a);
+        assert_eq!(average_rgb(&RgbImage::new(0, 0)), 0x80_80_80);
+    }
 
     #[test]
     fn composites_alpha_onto_dark_neutral_canvas() {

@@ -142,6 +142,8 @@ export interface AssetSummary {
   stack_has_raw?: boolean;
   /** Thumbnail cache version from the timeline layout index (enables long-lived caching). */
   thumb_v?: number;
+  /** Average thumbnail colour (0xRRGGBB) shown while the thumbnail loads. */
+  placeholder_rgb?: number | null;
 }
 
 export interface StackMemberView {
@@ -400,6 +402,8 @@ export interface TimelineLayoutResponse {
   titles: Record<string, string>;
   /** Per-tile thumbnail cache version. */
   thumb_versions?: number[];
+  /** Per-tile average thumbnail colour (0xRRGGBB), null until computed. */
+  placeholder_colors?: (number | null)[];
 }
 
 export interface AssetListResponse {
