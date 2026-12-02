@@ -28,6 +28,33 @@ pub struct DetectedFace {
     pub embedding: Vec<f32>,
 }
 
+/// Faces scoring below this never start a new person on their own (they can still join an
+/// existing person). Side profiles, tiny and blurry faces produce embeddings that cluster by pose
+/// and lighting rather than identity, which split one person into many small "people".
+pub const MIN_SEED_FACE_QUALITY: f32 = 0.3;
+
+impl DetectedFace {
+    /// Clustering quality in `0..=1` from head turn, face size and detection confidence.
+    ///
+    /// `img_w`/`img_h` are the pixel dimensions of the image the face was detected in.
+    /// Landmarks follow YuNet order: right eye, left eye, nose tip, right/left mouth corners.
+    pub fn quality(&self, img_w: u32, img_h: u32) -> f32 {
+        let ramp = |v: f32, lo: f32, hi: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let [right_eye, left_eye, nose, _, _] = self.landmarks;
+        let eye_dx = left_eye.0 - right_eye.0;
+        let eye_dy = left_eye.1 - right_eye.1;
+        let eye_dist = (eye_dx * eye_dx + eye_dy * eye_dy).sqrt().max(1e-3);
+        let eye_mid_x = (right_eye.0 + left_eye.0) / 2.0;
+        // ~0 when facing the camera, ~0.5 at a three-quarter turn, larger for profiles.
+        let yaw = (nose.0 - eye_mid_x).abs() / eye_dist;
+        let pose = 1.0 - ramp(yaw, 0.2, 0.6);
+        let face_px = (self.bbox_w * f64::from(img_w)).max(self.bbox_h * f64::from(img_h)) as f32;
+        let size = ramp(face_px, 32.0, 80.0);
+        let confidence = ramp(self.det_score as f32, 0.6, 0.85);
+        pose * size * confidence
+    }
+}
+
 /// Trait abstracting face detection, landmark alignment, and embedding extraction.
 pub trait FaceBackend: Send + Sync {
     fn detect_and_embed(&self, img: &RgbImage) -> Result<Vec<DetectedFace>, AiError>;
@@ -427,4 +454,59 @@ pub fn crop_face_thumbnail_webp(
         .write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
         .map_err(|e| AiError::Image(format!("encode face thumbnail WebP: {e}")))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    fn face_with(landmarks: [(f32, f32); 5], size_frac: f64, det: f64) -> DetectedFace {
+        DetectedFace {
+            bbox_x: 0.4,
+            bbox_y: 0.4,
+            bbox_w: size_frac,
+            bbox_h: size_frac,
+            det_score: det,
+            landmarks,
+            embedding: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn face_quality_rejects_side_profiles_and_tiny_faces() {
+        // 1600 px frame; 0.08 of the width = 128 px face.
+        let frontal = [
+            (100.0, 100.0),
+            (140.0, 100.0),
+            (120.0, 120.0),
+            (105.0, 140.0),
+            (135.0, 140.0),
+        ];
+        let profile = [
+            (100.0, 100.0),
+            (112.0, 100.0),
+            (130.0, 120.0),
+            (105.0, 140.0),
+            (115.0, 140.0),
+        ];
+        let three_quarter = [
+            (100.0, 100.0),
+            (140.0, 100.0),
+            (134.0, 120.0),
+            (105.0, 140.0),
+            (135.0, 140.0),
+        ];
+
+        let q_frontal = face_with(frontal, 0.08, 0.9).quality(1600, 1067);
+        assert!(q_frontal > 0.9, "frontal {q_frontal}");
+        assert!(face_with(profile, 0.08, 0.9).quality(1600, 1067) < MIN_SEED_FACE_QUALITY);
+        let q_tq = face_with(three_quarter, 0.08, 0.9).quality(1600, 1067);
+        assert!(
+            q_tq >= MIN_SEED_FACE_QUALITY && q_tq < q_frontal,
+            "three-quarter {q_tq}"
+        );
+        // 0.02 of 1600 px = 32 px: too small to identify reliably.
+        assert!(face_with(frontal, 0.02, 0.9).quality(1600, 1067) < MIN_SEED_FACE_QUALITY);
+        assert!(face_with(frontal, 0.08, 0.55).quality(1600, 1067) < MIN_SEED_FACE_QUALITY);
+    }
 }

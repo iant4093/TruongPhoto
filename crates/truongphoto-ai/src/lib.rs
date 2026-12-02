@@ -27,7 +27,7 @@ pub use clustering::{
 };
 pub use faces::{
     crop_face_thumbnail_webp, DetectedFace, DeterministicTestFaceBackend, FaceBackend,
-    OrtFaceBackend,
+    OrtFaceBackend, MIN_SEED_FACE_QUALITY,
 };
 pub use hardware::{detect_hardware_info, recommend_tiers_for_ram};
 pub use keyframes::{sample_video_keyframes, SampledKeyframe};

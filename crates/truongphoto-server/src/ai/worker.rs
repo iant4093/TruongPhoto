@@ -12,7 +12,7 @@ use truongphoto_ai::{
     chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, l2_normalize,
     match_face_to_centroids, sample_video_keyframes, update_running_centroid, AiError,
     DetectedFace, OcrResult, SampledKeyframe, DEFAULT_CW_SIM_THRESHOLD,
-    DEFAULT_FACE_MATCH_THRESHOLD, MAX_AUTO_TAGS,
+    DEFAULT_FACE_MATCH_THRESHOLD, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY,
 };
 use truongphoto_core::{
     AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole, FolderRecord,
@@ -24,6 +24,9 @@ use truongphoto_media::video::video_capabilities;
 use uuid::Uuid;
 
 const CW_SEED: u64 = 0x5452_554f_4e47_3230;
+/// A new person is only created from at least this many similar good-quality faces; pairs of
+/// look-alike shots were the main source of duplicate two-face "people".
+const MIN_NEW_PERSON_FACES: usize = 3;
 const STAGE2_FALLBACK_POLL: Duration = Duration::from_secs(15);
 const ORT_EVICT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -259,6 +262,8 @@ struct InferredAssetData {
     ocr_engine_ok: bool,
     tags: Vec<(String, f64)>,
     faces: Vec<DetectedFace>,
+    /// Clustering quality per detected face (same order as `faces`).
+    face_qualities: Vec<f32>,
     ocr: Option<OcrResult>,
 }
 
@@ -844,6 +849,8 @@ async fn process_active_stage2_batch(
                 })?;
 
             let (vision_vecs, raw_tags, vision_ok, vision_reused) = vision_res;
+            let (img_w, img_h) = frames[0].image.dimensions();
+            let face_qualities = faces.iter().map(|f| f.quality(img_w, img_h)).collect();
 
             Ok(Some(InferredAssetData {
                 vision_vecs,
@@ -853,6 +860,7 @@ async fn process_active_stage2_batch(
                 ocr_engine_ok,
                 tags: merge_zero_shot_tags(raw_tags),
                 faces,
+                face_qualities,
                 ocr,
             }))
         })
@@ -935,7 +943,7 @@ async fn process_active_stage2_batch(
                 if !data.faces.is_empty() {
                     let mut next_fvid =
                         repo::ai::allocate_next_face_vector_id(tx)?.max(min_face_vid);
-                    for face in data.faces {
+                    for (face, quality) in data.faces.into_iter().zip(data.face_qualities) {
                         let pairs: Vec<(String, Vec<f32>)> = local_centroids
                             .iter()
                             .map(|(pid, _, vec)| (pid.clone(), vec.clone()))
@@ -990,6 +998,7 @@ async fn process_active_stage2_batch(
                             assigned_by,
                             now_ms,
                         )?;
+                        repo::ai::set_face_quality(tx, &face_id, quality)?;
                         assigned_faces.push((fvid, face.embedding));
                     }
                 }
@@ -1096,7 +1105,7 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
     let (unassigned, existing_centroids_raw) = state
         .db
         .read(|conn| {
-            let unassigned = repo::ai::list_unassigned_faces_with_vectors(conn)?;
+            let unassigned = repo::ai::list_unassigned_faces_with_quality(conn)?;
             let centroids = repo::ai::list_person_centroids(conn)?;
             Ok((unassigned, centroids))
         })
@@ -1126,12 +1135,17 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             let mut vid_to_face_id = HashMap::with_capacity(unassigned.len());
             let mut vid_to_vec = HashMap::with_capacity(unassigned.len());
 
-            for (face_id, vid) in unassigned {
+            for (face_id, vid, quality) in unassigned {
                 if let Some(vec) = faces_idx.flat().get_f32(vid) {
                     if let Some((pid, _sim)) =
                         match_face_to_centroids(&vec, &existing_centroids, DEFAULT_CW_SIM_THRESHOLD)
                     {
                         matched_existing.push((face_id, pid));
+                        continue;
+                    }
+                    // Side profiles, tiny or blurry faces may join an existing person above but
+                    // never start a new one (faces from before quality scoring are allowed).
+                    if quality.is_some_and(|q| q < MIN_SEED_FACE_QUALITY) {
                         continue;
                     }
                     nodes.push((vid, vec.clone()));
@@ -1141,7 +1155,12 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             }
 
             let clusters = if nodes.len() >= 2 {
-                chinese_whispers_cluster(&nodes, DEFAULT_CW_SIM_THRESHOLD, 2, CW_SEED)
+                chinese_whispers_cluster(
+                    &nodes,
+                    DEFAULT_CW_SIM_THRESHOLD,
+                    MIN_NEW_PERSON_FACES,
+                    CW_SEED,
+                )
             } else {
                 Vec::new()
             };

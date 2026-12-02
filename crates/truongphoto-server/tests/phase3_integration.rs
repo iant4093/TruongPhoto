@@ -497,10 +497,11 @@ async fn multi_turn_chat_rbac_and_session_isolation() {
     write_solid_png(&folder_a_dir.join("sunset_a.png"), 96, 96, [240, 90, 40]);
     write_two_scene_video_mp4(&folder_a_dir.join("sunset_video_a.mp4"));
 
-    // Folder B: sunset photo + two blue-signature faces for an Admin-only person "SecretBob"
+    // Folder B: sunset photo + three blue-signature faces for an Admin-only person "SecretBob"
     write_solid_png(&folder_b_dir.join("sunset_b.png"), 96, 96, [242, 92, 42]);
     write_solid_png(&folder_b_dir.join("bob_b1.png"), 96, 96, [30, 80, 230]);
     write_solid_png(&folder_b_dir.join("bob_b2.png"), 96, 96, [32, 82, 232]);
+    write_solid_png(&folder_b_dir.join("bob_b3.png"), 96, 96, [34, 84, 234]);
 
     app.scan_folder_and_wait(&admin_cookie, &folder_a_id).await;
     app.scan_folder_and_wait(&admin_cookie, &folder_b_id).await;
@@ -608,7 +609,7 @@ async fn multi_turn_chat_rbac_and_session_isolation() {
         .await;
     assert_eq!(status, StatusCode::OK);
     let bob_hits = admin_bob_turn["hits"].as_array().unwrap();
-    assert_eq!(bob_hits.len(), 2);
+    assert_eq!(bob_hits.len(), 3);
     assert!(bob_hits
         .iter()
         .all(|h| h["asset"]["folder_id"] == folder_b_id));

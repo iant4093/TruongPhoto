@@ -689,6 +689,41 @@ pub fn insert_face_with_embedding(
 }
 
 /// Lists unassigned faces (`person_id IS NULL`) on active, non-deleted assets with their `vector_id`.
+/// Stores the clustering quality score for `face_id` (see `DetectedFace::quality`).
+pub fn set_face_quality(conn: &Connection, face_id: &str, quality: f32) -> DbResult<()> {
+    conn.execute(
+        "UPDATE faces SET quality = ?1 WHERE id = ?2",
+        params![f64::from(quality), face_id],
+    )?;
+    Ok(())
+}
+
+/// Lists unassigned faces as `(face_id, vector_id, quality)`; `quality` is `None` for faces
+/// detected before quality scoring existed.
+pub fn list_unassigned_faces_with_quality(
+    conn: &Connection,
+) -> DbResult<Vec<(String, u32, Option<f32>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, COALESCE(fe.vector_id, f.vector_id) AS vid, f.quality
+         FROM faces f
+         JOIN assets a ON a.id = f.asset_id
+         LEFT JOIN face_embeddings fe ON fe.face_id = f.id
+         WHERE f.person_id IS NULL
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
+         ORDER BY f.created_at_ms ASC, f.id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let face_id: String = row.get(0)?;
+        let vid: i64 = row.get(1)?;
+        let vid_u32 = u32::try_from(vid).map_err(|e| to_sql_err(e, 1))?;
+        let quality: Option<f64> = row.get(2)?;
+        Ok((face_id, vid_u32, quality.map(|q| q as f32)))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 pub fn list_unassigned_faces_with_vectors(conn: &Connection) -> DbResult<Vec<(String, u32)>> {
     let mut stmt = conn.prepare(
         "SELECT f.id, COALESCE(fe.vector_id, f.vector_id) AS vid

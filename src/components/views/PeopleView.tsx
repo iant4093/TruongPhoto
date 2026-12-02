@@ -280,6 +280,9 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   );
 };
 
+/** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
+const MIN_PERSON_FACES = 3;
+
 export const PeopleView: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const searchQuery = useAppStore((s) => s.searchQuery);
@@ -290,6 +293,7 @@ export const PeopleView: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
+  const [showSmallGroups, setShowSmallGroups] = useState(false);
 
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
   const [selectedPersonSnapshot, setSelectedPersonSnapshot] = useState<PersonSummary | null>(null);
@@ -489,9 +493,15 @@ export const PeopleView: React.FC = () => {
   };
 
   const query = searchQuery.trim().toLowerCase();
+  // Unnamed groups with only a couple of faces are mostly the same people seen from another
+  // angle or in poor light; keep them out of the way unless asked for (or searched by name).
+  const isSmallGroup = (p: (typeof items)[number]) => !p.name && p.face_count < MIN_PERSON_FACES;
+  const smallGroupCount = items.filter(isSmallGroup).length;
   const visible = query
     ? items.filter((p) => (p.name ?? 'Unnamed').toLowerCase().includes(query))
-    : items;
+    : showSmallGroups || mergeMode
+      ? items
+      : items.filter((p) => !isSmallGroup(p));
 
   return (
     <div>
@@ -500,11 +510,26 @@ export const PeopleView: React.FC = () => {
         subtitle={
           loading && items.length === 0
             ? '\u00A0'
-            : `${plural(items.length, 'person', 'people')} visible in your allowed folders`
+            : `${plural(items.length - (showSmallGroups ? 0 : smallGroupCount), 'person', 'people')} visible in your allowed folders`
         }
         actions={
           isAdmin ? (
             <>
+              {smallGroupCount > 0 && (
+                <label
+                  className="row"
+                  style={{ fontSize: 12, cursor: 'pointer', gap: 6 }}
+                  title="Unnamed groups with fewer than 3 faces, often the same person from another angle"
+                >
+                  <input
+                    type="checkbox"
+                    aria-label="Show small groups"
+                    checked={showSmallGroups}
+                    onChange={(e) => setShowSmallGroups(e.target.checked)}
+                  />
+                  <span>Show {smallGroupCount.toLocaleString()} small groups</span>
+                </label>
+              )}
               <label className="row" style={{ fontSize: 12, cursor: 'pointer', gap: 6 }}>
                 <input
                   type="checkbox"

@@ -833,9 +833,11 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
     // Two warm faces in Folder A (same quantized center signature -> same person cluster)
     write_solid_png(&folder_a_dir.join("a1.png"), 96, 96, [230, 80, 40]);
     write_solid_png(&folder_a_dir.join("a2.png"), 96, 96, [232, 82, 42]);
+    write_solid_png(&folder_a_dir.join("a3.png"), 96, 96, [234, 84, 44]);
     // Two blue faces in Folder B (different quantized center signature -> second person cluster)
     write_solid_png(&folder_b_dir.join("b1.png"), 96, 96, [30, 80, 230]);
     write_solid_png(&folder_b_dir.join("b2.png"), 96, 96, [32, 82, 232]);
+    write_solid_png(&folder_b_dir.join("b3.png"), 96, 96, [34, 84, 234]);
 
     app.scan_folder_and_wait(&admin_cookie, &folder_a_id).await;
     app.scan_folder_and_wait(&admin_cookie, &folder_b_id).await;
@@ -854,7 +856,7 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
-    // Admin clusters unassigned faces -> 2 clusters, 4 faces assigned
+    // Admin clusters unassigned faces -> 2 clusters (a new person needs >= 3 faces), 6 assigned
     let (status, _, cluster_res) = app
         .send(TestHarness::req_json(
             Method::POST,
@@ -865,7 +867,7 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "cluster: {cluster_res}");
     assert_eq!(cluster_res["clusters_created"], 2);
-    assert_eq!(cluster_res["faces_assigned"], 4);
+    assert_eq!(cluster_res["faces_assigned"], 6);
 
     // Admin sees both people; Viewer sees ONLY Folder A person
     let (status, _, admin_people) = app
@@ -891,7 +893,7 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
     assert_eq!(status, StatusCode::OK);
     let viewer_items = viewer_people["items"].as_array().unwrap();
     assert_eq!(viewer_items.len(), 1);
-    assert_eq!(viewer_items[0]["face_count"], 2);
+    assert_eq!(viewer_items[0]["face_count"], 3);
 
     let person_a_id = viewer_items[0]["id"].as_str().unwrap().to_string();
     let face_a_id = viewer_items[0]["cover_face_id"]
@@ -916,7 +918,7 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
         ))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(p_detail["face_count"], 2);
+    assert_eq!(p_detail["face_count"], 3);
 
     let (status, _, p_assets) = app
         .send(TestHarness::req_json(
@@ -927,7 +929,7 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
         ))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(p_assets["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p_assets["items"].as_array().unwrap().len(), 3);
 
     let (status, _, _) = app
         .send(TestHarness::req_json(
@@ -1092,7 +1094,7 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
         .await;
     assert_eq!(status, StatusCode::OK, "merge: {merge_res}");
     assert_eq!(merge_res["merged_faces"], 1);
-    assert_eq!(merge_res["person"]["face_count"], 2);
+    assert_eq!(merge_res["person"]["face_count"], 3);
 }
 
 #[tokio::test]

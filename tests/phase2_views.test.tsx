@@ -537,6 +537,33 @@ describe('PeopleView RBAC & Interactions', () => {
     }
   });
 
+  it('tucks unnamed two-face groups behind "Show small groups" for admin', async () => {
+    const smallGroup: PersonSummary = {
+      ...samplePeople[1],
+      id: 'p-small',
+      face_count: 2,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('/api/people')) {
+          return jsonResponse({ items: [...samplePeople, smallGroup] });
+        }
+        return jsonResponse({});
+      }),
+    );
+    useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
+    const view = render(<PeopleView />);
+    await screen.findByText('Alice');
+    expect(screen.getByText('3 faces')).toBeTruthy();
+    expect(screen.queryByText('2 faces')).toBeNull();
+
+    fireEvent.click(screen.getByLabelText('Show small groups'));
+    expect(screen.getByText('2 faces')).toBeTruthy();
+    view.unmount();
+  });
+
   it('renders Admin controls, opens Person Detail timeline, and runs rename/merge/cluster for admin', async () => {
     const calls: Array<{ url: string; method: string; body?: unknown }> = [];
     vi.stubGlobal(
