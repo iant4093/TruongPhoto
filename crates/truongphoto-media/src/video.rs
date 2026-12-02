@@ -54,11 +54,19 @@ fn resolve_tool_binary(env_key: &str, name: &str) -> Option<PathBuf> {
             if sidecar.is_file() {
                 return Some(sidecar);
             }
-            // Installer-bundled runtime (Windows installs `resources/ffmpeg/*` to `<app>\ffmpeg\`).
-            let bundled = dir.join("ffmpeg").join(sidecar.file_name()?);
-            if bundled.is_file() {
-                return Some(bundled);
-            }
+        }
+    }
+
+    // Installer-bundled runtime: `<app>\ffmpeg\` on Windows, `Contents/Resources/ffmpeg/` on macOS.
+    let bin_file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    for dir in truongphoto_core::process::bundled_resource_dirs("ffmpeg") {
+        let bundled = dir.join(&bin_file);
+        if bundled.is_file() {
+            return Some(bundled);
         }
     }
 

@@ -45,7 +45,7 @@ const fetchLlama = spawnSync(process.execPath, [join(root, 'scripts', 'fetch-lla
 });
 if (fetchLlama.status !== 0) process.exit(fetchLlama.status ?? 1);
 
-// 1c. Fetch the bundled LGPL ffmpeg/ffprobe runtime (Windows only) for video thumbnails & playback
+// 1c. Fetch the bundled LGPL ffmpeg/ffprobe runtime (Windows download, macOS source build)
 const fetchFfmpeg = spawnSync(process.execPath, [join(root, 'scripts', 'fetch-ffmpeg-runtime.mjs')], {
   cwd: root,
   env,

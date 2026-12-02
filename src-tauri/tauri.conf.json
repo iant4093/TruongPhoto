@@ -32,6 +32,7 @@
     "createUpdaterArtifacts": true,
     "resources": {
       "resources/llama/*": "llama/",
+      "resources/ffmpeg/*": "ffmpeg/",
       "resources/maps/*": "maps/"
     },
     "macOS": {
