@@ -366,6 +366,10 @@ pub struct TimelineLayoutResponse {
     pub durations_ms: std::collections::BTreeMap<usize, i64>,
     /// Sparse tile index -> user-set title.
     pub titles: std::collections::BTreeMap<usize, String>,
+    /// Per-tile cache version (asset `updated_at_ms` in seconds). Thumbnail URLs carrying it can
+    /// be cached by the browser forever; any change to the asset produces a new URL.
+    #[serde(default)]
+    pub thumb_versions: Vec<i64>,
 }
 
 /// Year/month asset count bucket for the timeline scrubber.

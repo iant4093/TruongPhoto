@@ -380,6 +380,7 @@ export const timelineLayoutToAssets = (layout: TimelineLayoutResponse): AssetSum
       stack_count: layout.stack_counts[i] ?? 1,
       stack_has_edited: (flags & 2) !== 0,
       stack_has_raw: (flags & 4) !== 0,
+      thumb_v: layout.thumb_versions?.[i],
     };
   });
 
@@ -455,8 +456,10 @@ export const listTrash = (
 };
 
 // Phase 1 Media URL Helpers
-export const mediaThumbUrl = (id: string): string =>
-  `/api/media/${encodeURIComponent(id)}/thumb`;
+export const mediaThumbUrl = (id: string, version?: number): string =>
+  version !== undefined
+    ? `/api/media/${encodeURIComponent(id)}/thumb?v=${version}`
+    : `/api/media/${encodeURIComponent(id)}/thumb`;
 
 export const mediaPreviewUrl = (id: string): string =>
   `/api/media/${encodeURIComponent(id)}/preview`;

@@ -753,7 +753,8 @@ pub fn list_timeline_layout(
             a.is_favorite,
             COALESCE(v.duration_ms, a.duration_ms),
             o.title,
-            a.stack_group_id
+            a.stack_group_id,
+            a.updated_at_ms
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
@@ -790,6 +791,7 @@ pub fn list_timeline_layout(
         let duration: Option<i64> = row.get(7)?;
         let title: Option<String> = row.get(8)?;
         let group_id: Option<String> = row.get(9)?;
+        let updated_at_ms: i64 = row.get(10)?;
         let (stack_count, has_edited, has_raw) = group_id
             .as_deref()
             .and_then(|gid| stack_stats.get(gid).copied())
@@ -802,6 +804,7 @@ pub fn list_timeline_layout(
         out.flags
             .push(u8::from(favorite) | (u8::from(has_edited) << 1) | (u8::from(has_raw) << 2));
         out.stack_counts.push(stack_count);
+        out.thumb_versions.push(updated_at_ms.div_euclid(1000));
         if let Some(ms) = duration.filter(|_| kind == AssetKind::Video) {
             out.durations_ms.insert(idx, ms);
         }
@@ -811,6 +814,30 @@ pub fn list_timeline_layout(
     }
     out.total_count = out.ids.len() as u64;
     Ok(out)
+}
+
+/// Lists up to `limit` visible assets (newest first) whose thumbnail has not been generated,
+/// on online folders with at least one present file.
+pub fn list_assets_missing_thumbnails(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id
+         FROM assets a
+         JOIN folders f ON f.id = a.folder_id
+         WHERE (a.thumb_ready = 0 OR a.thumb_rel_path IS NULL)
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND f.is_offline = 0
+           AND EXISTS (
+               SELECT 1 FROM asset_files af
+               WHERE af.asset_id = a.id AND af.is_missing = 0
+           )
+         ORDER BY a.capture_at_ms DESC, a.id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+        row.get::<_, String>(0)
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Returns year/month asset count buckets ordered newest-first, scoped by `scope`.

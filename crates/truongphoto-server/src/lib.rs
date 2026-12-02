@@ -258,6 +258,9 @@ pub async fn start_server(
 
     let mut bg_tasks = ws::spawn_background_broadcasters(state.clone());
     bg_tasks.push(ingest::trash_gc::spawn_trash_gc_task(state.clone()));
+    bg_tasks.push(ingest::thumb_backfill::spawn_thumbnail_backfill(
+        state.clone(),
+    ));
     bg_tasks.extend(ai::worker::spawn_ai_background_tasks(state.clone()));
     bg_tasks.push(backup_scheduler::spawn_backup_scheduler(
         state.clone(),

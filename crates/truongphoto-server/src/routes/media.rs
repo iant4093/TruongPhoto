@@ -336,13 +336,100 @@ pub(crate) async fn serve_file_slice_with_range(
         .map_err(|e| AppError::internal(format!("Failed to build media response: {e}")))
 }
 
+/// Query string for `GET /api/media/{id}/thumb`.
+#[derive(Debug, Deserialize, Default)]
+pub struct ThumbQuery {
+    /// Asset version from the timeline layout index; enables long-lived browser caching.
+    #[serde(default)]
+    pub v: Option<String>,
+}
+
+/// Generates and records the 400 px thumbnail for an asset whose thumbnail file is missing.
+///
+/// Shared by on-demand `GET /api/media/{id}/thumb` requests and the background thumbnail backfill.
+/// Failures are remembered for a while so unreadable files are not re-decoded on every request.
+pub(crate) async fn generate_missing_thumb(
+    state: &AppState,
+    asset_id: &str,
+    summary: &AssetSummary,
+    files: &[AssetFileView],
+    folder: &FolderRecord,
+    thumbs_dir: &Path,
+) -> Result<PathBuf, AppError> {
+    if state.cache_mgr.thumb_failed_recently(asset_id) {
+        return Err(AppError::not_found(
+            "Thumbnail is not available for this item.",
+        ));
+    }
+    if summary.kind == AssetKind::Video && video_capabilities().ffmpeg_path.is_none() {
+        state.cache_mgr.record_thumb_failure(asset_id);
+        return Err(AppError::not_found(
+            "Video thumbnails need ffmpeg, which was not found on this computer.",
+        ));
+    }
+
+    let src_file = select_preview_source_file(summary, files)
+        .ok_or_else(|| AppError::not_found("No physical media file available."))?;
+    let src_path = resolve_asset_file_path(folder, src_file)?;
+
+    let (p0, p1) = asset_prefix_two(asset_id);
+    let rel_path = format!("{p0}/{p1}/{asset_id}.webp");
+    let dest_path = thumbs_dir
+        .join(p0)
+        .join(p1)
+        .join(format!("{asset_id}.webp"));
+    let dest_clone = dest_path.clone();
+
+    let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
+    let generated =
+        tokio::task::spawn_blocking(move || generate_thumb_and_histogram(&src_path, &dest_clone))
+            .await
+            .map_err(|e| AppError::internal(format!("Thumbnail worker panicked: {e}")))?;
+    let generated = match generated {
+        Ok(g) => g,
+        Err(e) => {
+            state.cache_mgr.record_thumb_failure(asset_id);
+            return Err(AppError::internal(format!(
+                "Failed to generate thumbnail: {e}"
+            )));
+        }
+    };
+
+    let aid_upd = asset_id.to_string();
+    let hist = generated.histogram;
+    let now_ms = Utc::now().timestamp_millis();
+    state
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE assets
+                 SET thumb_rel_path = ?1, thumb_ready = 1, updated_at_ms = ?2
+                 WHERE id = ?3",
+                truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd],
+            )?;
+            repo::assets::upsert_asset_histogram(conn, &aid_upd, &hist)?;
+            Ok(())
+        })
+        .await?;
+
+    Ok(dest_path)
+}
+
 /// `GET /api/media/{id}/thumb` (Authenticated + RbacContext).
 pub async fn get_thumb(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     AxumPath(asset_id): AxumPath<String>,
+    Query(thumb_query): Query<ThumbQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    // Versioned URLs (`?v=<asset version>`) never change content, so the browser may keep them;
+    // unversioned URLs still revalidate so regenerated thumbnails show up.
+    let thumb_cache_control = if thumb_query.v.is_some() {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, no-cache"
+    };
     let include_trashed = rbac.auth.user.role.can_contribute();
     let scope = rbac.scope.clone();
     let aid_lookup = asset_id.clone();
@@ -411,65 +498,7 @@ pub async fn get_thumb(
             }
         }
 
-        if state.cache_mgr.thumb_failed_recently(&asset_id) {
-            return Err(AppError::not_found(
-                "Thumbnail is not available for this item.",
-            ));
-        }
-        if summary.kind == AssetKind::Video && video_capabilities().ffmpeg_path.is_none() {
-            state.cache_mgr.record_thumb_failure(&asset_id);
-            return Err(AppError::not_found(
-                "Video thumbnails need ffmpeg, which was not found on this computer.",
-            ));
-        }
-
-        let src_file = select_preview_source_file(&summary, &files)
-            .ok_or_else(|| AppError::not_found("No physical media file available."))?;
-        let src_path = resolve_asset_file_path(&folder, src_file)?;
-
-        let (p0, p1) = asset_prefix_two(&asset_id);
-        let rel_path = format!("{p0}/{p1}/{asset_id}.webp");
-        let dest_path = thumbs_dir
-            .join(p0)
-            .join(p1)
-            .join(format!("{asset_id}.webp"));
-        let dest_clone = dest_path.clone();
-
-        let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
-        let generated = tokio::task::spawn_blocking(move || {
-            generate_thumb_and_histogram(&src_path, &dest_clone)
-        })
-        .await
-        .map_err(|e| AppError::internal(format!("Thumbnail worker panicked: {e}")))?;
-        let generated = match generated {
-            Ok(g) => g,
-            Err(e) => {
-                state.cache_mgr.record_thumb_failure(&asset_id);
-                return Err(AppError::internal(format!(
-                    "Failed to generate thumbnail: {e}"
-                )));
-            }
-        };
-
-        let aid_upd = asset_id.clone();
-        let rel_upd = rel_path.clone();
-        let hist = generated.histogram;
-        let now_ms = Utc::now().timestamp_millis();
-        state
-            .db
-            .write(move |conn| {
-                conn.execute(
-                    "UPDATE assets
-                     SET thumb_rel_path = ?1, thumb_ready = 1, updated_at_ms = ?2
-                     WHERE id = ?3",
-                    truongphoto_db::rusqlite::params![rel_upd, now_ms, aid_upd],
-                )?;
-                repo::assets::upsert_asset_histogram(conn, &aid_upd, &hist)?;
-                Ok(())
-            })
-            .await?;
-
-        dest_path
+        generate_missing_thumb(&state, &asset_id, &summary, &files, &folder, &thumbs_dir).await?
     };
 
     let meta = tokio::fs::metadata(&thumb_path)
@@ -489,7 +518,7 @@ pub async fn get_thumb(
             slice_len: meta.len(),
             content_type: "image/webp",
             etag: &etag,
-            cache_control: Some("private, no-cache"),
+            cache_control: Some(thumb_cache_control),
             download_filename: None,
             extra_header: None,
         },

@@ -317,9 +317,20 @@ pub fn extract_video_poster_frame(src: &Path) -> Result<RgbImage, MediaError> {
         if let Some(ts) = seek {
             cmd.args(["-ss", ts]);
         }
-        cmd.arg("-i")
-            .arg(src)
-            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
+        // Downscale inside ffmpeg and hand over uncompressed 8-bit BMP: posters only feed
+        // thumbnails (400 px), AI (1600 px) and previews (2048 px), and encoding a full 4K 10-bit
+        // frame as a 16-bit PNG made each poster ~5x slower (4K HEVC from mirrorless cameras).
+        cmd.arg("-i").arg(src).args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(2048,iw)':'min(2048,ih)':force_original_aspect_ratio=decrease:flags=bilinear,format=rgb24",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "bmp",
+            "-",
+        ]);
         let output = truongphoto_core::process::run_command_with_timeout(
             &mut cmd,
             std::time::Duration::from_secs(30),
@@ -327,7 +338,7 @@ pub fn extract_video_poster_frame(src: &Path) -> Result<RgbImage, MediaError> {
 
         if output.status.success() && !output.stdout.is_empty() {
             let dyn_img = image::load_from_memory(&output.stdout).map_err(|e| {
-                MediaError::Decode(format!("failed to decode video poster PNG: {e}"))
+                MediaError::Decode(format!("failed to decode video poster frame: {e}"))
             })?;
             return Ok(composite_to_rgb(dyn_img));
         }

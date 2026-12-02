@@ -140,6 +140,8 @@ export interface AssetSummary {
   stack_count?: number;
   stack_has_edited?: boolean;
   stack_has_raw?: boolean;
+  /** Thumbnail cache version from the timeline layout index (enables long-lived caching). */
+  thumb_v?: number;
 }
 
 export interface StackMemberView {
@@ -396,6 +398,8 @@ export interface TimelineLayoutResponse {
   durations_ms: Record<string, number>;
   /** Sparse tile index -> user-set title. */
   titles: Record<string, string>;
+  /** Per-tile thumbnail cache version. */
+  thumb_versions?: number[];
 }
 
 export interface AssetListResponse {

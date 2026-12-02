@@ -36,6 +36,10 @@ function releaseThumbOnUnmount(img: HTMLImageElement | null): (() => void) | und
 const SCROLL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
 /** How long the floating scroll date stays visible after scrolling stops. */
 const SCROLL_DATE_LINGER_MS = 900;
+/** Scroll speed (px per ms) above which tiles flying past do not request thumbnails. */
+const FLING_SPEED_PX_PER_MS = 3;
+/** Thumbnails start loading this long after a fast scroll settles. */
+const FLING_SETTLE_MS = 150;
 
 function formatVideoDuration(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms < 0) return 'VIDEO';
@@ -246,6 +250,37 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   }, [getScrollElement, showScrollDate]);
   const scrollDateLabel =
     firstVisibleIndex !== undefined ? (rowMonthLabels[firstVisibleIndex] ?? '') : '';
+
+  // While flinging or dragging the scrollbar, tiles that only fly past would each start (and then
+  // abort) a thumbnail request. Defer requests until scrolling slows so the tiles you land on
+  // load first; tiles that already started loading keep their image.
+  const [flinging, setFlinging] = useState(false);
+  const requestedThumbIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const scroller = getScrollElement();
+    if (!scroller) return;
+    let lastTop = scroller.scrollTop;
+    let lastTime = performance.now();
+    let settleTimer: number | null = null;
+    const onScroll = () => {
+      const now = performance.now();
+      const speed = Math.abs(scroller.scrollTop - lastTop) / Math.max(1, now - lastTime);
+      lastTop = scroller.scrollTop;
+      lastTime = now;
+      if (speed < FLING_SPEED_PX_PER_MS && settleTimer === null) return;
+      if (speed >= FLING_SPEED_PX_PER_MS) setFlinging(true);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        setFlinging(false);
+      }, FLING_SETTLE_MS);
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', onScroll);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+    };
+  }, [getScrollElement]);
 
   // Trigger cursor pagination when approaching the bottom 25% of loaded rows.
   useEffect(() => {
@@ -635,7 +670,12 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
             >
               <img
                 ref={releaseThumbOnUnmount}
-                src={mediaThumbUrl(asset.id)}
+                src={
+                  !flinging || requestedThumbIdsRef.current.has(asset.id)
+                    ? (requestedThumbIdsRef.current.add(asset.id),
+                      mediaThumbUrl(asset.id, asset.thumb_v))
+                    : undefined
+                }
                 alt={asset.title ?? `${asset.kind} thumbnail`}
                 loading="lazy"
                 decoding="async"
