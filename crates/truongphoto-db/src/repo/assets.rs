@@ -829,6 +829,20 @@ pub fn set_asset_avg_rgb(conn: &Connection, asset_id: &str, avg_rgb: u32) -> DbR
     Ok(())
 }
 
+/// Stores the average colour of `thumb_rel_path` only if it is still `asset_id`'s thumbnail.
+pub fn set_asset_avg_rgb_for_thumb(
+    conn: &Connection,
+    asset_id: &str,
+    avg_rgb: u32,
+    thumb_rel_path: &str,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE assets SET avg_rgb = ?1 WHERE id = ?2 AND thumb_rel_path = ?3",
+        params![i64::from(avg_rgb), asset_id, thumb_rel_path],
+    )?;
+    Ok(())
+}
+
 /// Lists up to `limit` `(asset_id, thumb_rel_path)` pairs for visible assets that have a
 /// thumbnail but no average colour yet (newest first).
 pub fn list_assets_missing_avg_rgb(

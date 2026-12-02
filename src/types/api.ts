@@ -821,6 +821,8 @@ export interface AiModelView {
   bytes_downloaded: number;
   error_message: string | null;
   updated_at_ms: number;
+  /** Installed only via the copy shipped with the app (nothing to delete). */
+  bundled?: boolean;
 }
 
 export interface AiIndexStateView {

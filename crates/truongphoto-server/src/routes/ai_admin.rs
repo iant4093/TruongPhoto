@@ -50,11 +50,13 @@ pub async fn list_ai_models(
     let models: Vec<AiModelView> = MODEL_MANIFEST
         .iter()
         .map(|spec| {
-            let disk_installed = is_model_installed(models_dir, spec)
-                || (spec.id == crate::routes::map::WORLD_BASEMAP_MODEL_ID
-                    && truongphoto_core::process::bundled_resource_dirs("maps")
-                        .iter()
-                        .any(|d| d.join("world-z0-z6.pmtiles").is_file()));
+            let downloaded = is_model_installed(models_dir, spec);
+            let bundled = !downloaded
+                && spec.id == crate::routes::map::WORLD_BASEMAP_MODEL_ID
+                && truongphoto_core::process::bundled_resource_dirs("maps")
+                    .iter()
+                    .any(|d| d.join("world-z0-z6.pmtiles").is_file());
+            let disk_installed = downloaded || bundled;
             let active_dl = state.ai.is_downloading(spec.id);
 
             let (status, bytes_total, bytes_downloaded, error_message, updated_at_ms) =
@@ -116,6 +118,7 @@ pub async fn list_ai_models(
                 bytes_downloaded,
                 error_message,
                 updated_at_ms,
+                bundled,
             }
         })
         .collect();

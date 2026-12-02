@@ -926,7 +926,13 @@ export const AiModelsPanel: React.FC = () => {
                             </button>
                           )}
 
-                          {model.status === 'installed' && (
+                          {model.status === 'installed' && model.bundled && (
+                            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                              Included with the app
+                            </span>
+                          )}
+
+                          {model.status === 'installed' && !model.bundled && (
                             <button
                               type="button"
                               className="button button-danger-quiet"

@@ -1368,6 +1368,9 @@ pub struct AiModelView {
     pub bytes_downloaded: u64,
     pub error_message: Option<String>,
     pub updated_at_ms: i64,
+    /// Installed only via the copy shipped with the app (nothing to delete).
+    #[serde(default)]
+    pub bundled: bool,
 }
 
 /// Zero-downtime vision tier cutover, chat tier, and pause state (`ai_index_state` table).
@@ -2137,6 +2140,7 @@ mod tests {
                 bytes_downloaded: 1_200_000_000,
                 error_message: None,
                 updated_at_ms: 1_700_000_000_000,
+                bundled: false,
             }],
             queue: AiQueueStats {
                 pending_assets: 10,

@@ -510,7 +510,7 @@ export const PeopleView: React.FC = () => {
         subtitle={
           loading && items.length === 0
             ? '\u00A0'
-            : `${plural(items.length - (showSmallGroups ? 0 : smallGroupCount), 'person', 'people')} visible in your allowed folders`
+            : `${plural(items.length - (query || showSmallGroups || mergeMode ? 0 : smallGroupCount), 'person', 'people')} visible in your allowed folders`
         }
         actions={
           isAdmin ? (

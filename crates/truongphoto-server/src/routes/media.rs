@@ -477,30 +477,20 @@ pub async fn get_thumb(
             .await?
             .ok_or_else(|| AppError::not_found("Asset not found."))?;
 
-        if let Some(rel) = refreshed.0.thumb_rel_path.as_deref() {
-            if let Some(p) = safe_join_relative(&thumbs_dir, rel).filter(|p| p.is_file()) {
-                let meta = tokio::fs::metadata(&p)
-                    .await
-                    .map_err(|e| AppError::internal(format!("Failed to stat thumb: {e}")))?;
-                let etag = format!("\"{asset_id}-thumb-{}\"", meta.len());
-                return serve_file_slice_with_range(
-                    ServeSliceOptions {
-                        path: &p,
-                        slice_offset: 0,
-                        slice_len: meta.len(),
-                        content_type: "image/webp",
-                        etag: &etag,
-                        cache_control: Some("private, max-age=86400"),
-                        download_filename: None,
-                        extra_header: None,
-                    },
-                    &req_headers,
-                )
-                .await;
+        // Another request may have generated it while we waited for the lock.
+        let generated_meanwhile = refreshed
+            .0
+            .thumb_rel_path
+            .as_deref()
+            .and_then(|rel| safe_join_relative(&thumbs_dir, rel))
+            .filter(|p| p.is_file());
+        match generated_meanwhile {
+            Some(p) => p,
+            None => {
+                generate_missing_thumb(&state, &asset_id, &summary, &files, &folder, &thumbs_dir)
+                    .await?
             }
         }
-
-        generate_missing_thumb(&state, &asset_id, &summary, &files, &folder, &thumbs_dir).await?
     };
 
     let meta = tokio::fs::metadata(&thumb_path)
