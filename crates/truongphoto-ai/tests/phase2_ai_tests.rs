@@ -423,7 +423,7 @@ async fn spawn_mock_http_server(payload: Vec<u8>) -> (String, tokio::task::JoinH
 
 #[tokio::test]
 async fn model_downloader_sha256_success_and_mismatch_cleanup() {
-    assert_eq!(MODEL_MANIFEST.len(), 12);
+    assert_eq!(MODEL_MANIFEST.len(), 15);
     for id in [
         "siglip2-base",
         "siglip2-large",
@@ -432,8 +432,29 @@ async fn model_downloader_sha256_success_and_mismatch_cleanup() {
         "auraface-v1",
         "pp-ocrv6-det",
         "pp-ocrv6-rec",
+        "pp-ocrv6-medium-det",
+        "pp-ocrv6-medium-rec",
     ] {
         assert!(find_model_spec(id).is_some(), "missing manifest spec {id}");
+    }
+    for quality in [
+        truongphoto_core::OcrQuality::Standard,
+        truongphoto_core::OcrQuality::Better,
+    ] {
+        for id in [quality.det_model_id(), quality.rec_model_id()] {
+            let spec = find_model_spec(id).expect("OCR quality model missing from manifest");
+            assert_eq!(spec.license, "Apache-2.0");
+            let names: Vec<&str> = spec.files.iter().map(|f| f.filename).collect();
+            assert_eq!(names, ["inference.onnx", "inference.yml"]);
+        }
+    }
+    for id in ["pp-ocrv6-medium-det", "pp-ocrv6-medium-rec"] {
+        let spec = find_model_spec(id).unwrap();
+        assert!(spec.files.iter().all(|f| f.expected_sha256.is_some()));
+        assert_eq!(
+            spec.approx_bytes,
+            spec.files.iter().map(|f| f.approx_bytes).sum::<u64>()
+        );
     }
 
     let payload = b"synthetic-onnx-weights-payload-phase2-verified".repeat(64);

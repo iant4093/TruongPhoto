@@ -136,6 +136,39 @@ const PP_OCRV6_REC_FILES: &[ModelFileSpec] = &[
     },
 ];
 
+// PP-OCRv6 medium: same input shapes, DB thresholds and character dict as the small models
+// (their `inference.yml` files differ only in `model_name`). URLs are pinned to a commit so the
+// SHA-256 checks stay valid if the repos change.
+const PP_OCRV6_MEDIUM_DET_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        filename: "inference.onnx",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.onnx",
+        expected_sha256: Some("eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1"),
+        approx_bytes: 62_032_837,
+    },
+    ModelFileSpec {
+        filename: "inference.yml",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.yml",
+        expected_sha256: Some("7298d5ead546584af2504d03355f881ac7a7bc0eb1e282d3e159277c1d0af871"),
+        approx_bytes: 886,
+    },
+];
+
+const PP_OCRV6_MEDIUM_REC_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        filename: "inference.onnx",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/50c7eacafc52fa7bcf4194e8cd08e46f8558504b/inference.onnx",
+        expected_sha256: Some("9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba"),
+        approx_bytes: 76_554_979,
+    },
+    ModelFileSpec {
+        filename: "inference.yml",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/50c7eacafc52fa7bcf4194e8cd08e46f8558504b/inference.yml",
+        expected_sha256: Some("991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129"),
+        approx_bytes: 150_580,
+    },
+];
+
 const GEMMA4_E2B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "gemma-4-E2B-it-Q4_0.gguf",
     url:
@@ -158,6 +191,23 @@ const QWEN35_4B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     expected_sha256: None,
     approx_bytes: 2_700_000_000,
 }];
+
+// Google's official quantization-aware-trained Q4_0 build. The chat sidecar treats the first file
+// as the model and the second as the vision projector (mmproj) used for visual double-checks.
+const GEMMA4_12B_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        filename: "gemma-4-12b-it-qat-q4_0.gguf",
+        url: "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/29d097773436b69ff9feafd636ab4cf873786537/gemma-4-12b-it-qat-q4_0.gguf",
+        expected_sha256: Some("93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b"),
+        approx_bytes: 6_975_879_296,
+    },
+    ModelFileSpec {
+        filename: "mmproj-gemma-4-12b-it-qat-q4_0.gguf",
+        url: "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/29d097773436b69ff9feafd636ab4cf873786537/mmproj-gemma-4-12b-it-qat-q4_0.gguf",
+        expected_sha256: Some("cb018338a7538a9814d994bfe54644c71eb7ed54e31eae2f721e45fd3c260da7"),
+        approx_bytes: 175_115_616,
+    },
+];
 
 const GEMMA4_26B_A4B_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
@@ -257,6 +307,26 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         files: PP_OCRV6_REC_FILES,
     },
     ModelSpec {
+        id: "pp-ocrv6-medium-det",
+        name: "PP-OCRv6 Medium Detector",
+        role: "ocr_det",
+        license: "Apache-2.0",
+        hf_repo: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+        tier: None,
+        approx_bytes: 62_033_723,
+        files: PP_OCRV6_MEDIUM_DET_FILES,
+    },
+    ModelSpec {
+        id: "pp-ocrv6-medium-rec",
+        name: "PP-OCRv6 Medium Recognizer",
+        role: "ocr_rec",
+        license: "Apache-2.0",
+        hf_repo: "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+        tier: None,
+        approx_bytes: 76_705_559,
+        files: PP_OCRV6_MEDIUM_REC_FILES,
+    },
+    ModelSpec {
         id: "gemma4-e2b",
         name: "Gemma 4 E2B Chat (Tier 1)",
         role: "chat_tier1",
@@ -285,6 +355,16 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         tier: Some(AiTier::Tier2),
         approx_bytes: 2_700_000_000,
         files: QWEN35_4B_FILES,
+    },
+    ModelSpec {
+        id: "gemma4-12b",
+        name: "Gemma 4 12B Chat + VLM (Tier 2+)",
+        role: "chat_tier2_plus",
+        license: "Apache-2.0",
+        hf_repo: "google/gemma-4-12B-it-qat-q4_0-gguf",
+        tier: None,
+        approx_bytes: 7_150_994_912,
+        files: GEMMA4_12B_FILES,
     },
     ModelSpec {
         id: "gemma4-26b-a4b",

@@ -729,6 +729,22 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
       ),
     ).toBe(true);
 
+    // Text in Photos quality switcher (Standard is selected by default)
+    expect(
+      screen.getByRole('button', { name: /31 MB download/ }).getAttribute('aria-pressed'),
+    ).toBe('true');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /140 MB download/ }));
+    });
+    expect(
+      calls.some(
+        (c) =>
+          c.url === '/api/admin/ai/settings' &&
+          c.method === 'PATCH' &&
+          (c.body as { ocr_quality?: string })?.ocr_quality === 'better',
+      ),
+    ).toBe(true);
+
     // Pause -> Resume toggle
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /Pause Indexing/i }));

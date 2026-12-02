@@ -10,7 +10,7 @@ use truongphoto_core::{ChatTier, RouterPlan};
 ///
 /// Uses [`ClassicChatRouter`] for reproducible multi-turn filter routing, tracks simulated
 /// model residency via `loaded_at` for real `evict_idle` testing, and provides deterministic
-/// keyword/score-based thumbnail reranking on `ChatTier::Tier3`.
+/// keyword/score-based thumbnail reranking on vision-capable tiers (`Tier2Plus`, `Tier3`).
 #[derive(Debug, Default)]
 pub struct DeterministicTestChatRouter {
     classic: ClassicChatRouter,
@@ -40,7 +40,7 @@ impl ChatRouterBackend for DeterministicTestChatRouter {
         user_message: &str,
         candidates: &[RerankCandidate],
     ) -> Result<Option<RerankResult>, AiError> {
-        if tier != ChatTier::Tier3 || candidates.is_empty() {
+        if !tier.supports_visual_rerank() || candidates.is_empty() {
             return Ok(None);
         }
 

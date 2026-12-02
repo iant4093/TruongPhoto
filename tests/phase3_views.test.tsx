@@ -708,10 +708,11 @@ describe('AiModelsPanel Phase 3 Chat Tier & SettingsView Map Basemap RBAC', () =
 
     await screen.findByText(/Ask for photos in your own words/i);
 
-    // All 4 Ask AI choices are rendered with their download size
+    // All 5 Ask AI choices are rendered with their download size
     expect(screen.getByRole('button', { name: /No download/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: /1\.6 GB download/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: /2\.8 GB download/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Smarter.*7\.2 GB download/ })).toBeTruthy();
     const tier3Btn = screen.getByRole('button', { name: /15 GB download/ });
     expect(tier3Btn).toBeTruthy();
 

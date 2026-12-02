@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use truongphoto_core::OcrQuality;
 
 const OCR_DET_SIZE: u32 = 960;
 const OCR_DET_THRESHOLD: f32 = 0.30;
@@ -26,6 +27,12 @@ pub trait OcrBackend: Send + Sync {
     fn recognize(&self, img: &RgbImage) -> Result<OcrResult, AiError>;
     /// Clears in-memory OCR dictionary cache (e.g. after model delete/install).
     fn clear_caches(&self) {}
+    /// Selects which detector/recognizer pair `recognize` uses.
+    fn set_quality(&self, _quality: OcrQuality) {}
+    /// Model pair currently used by `recognize`.
+    fn quality(&self) -> OcrQuality {
+        OcrQuality::Standard
+    }
 }
 
 /// Selects the smallest fixed PP-OCRv6 recognition width bucket (`320`, `640`, or `960`)
@@ -311,13 +318,15 @@ fn extract_db_boxes(prob_map: &[f32], side: usize, max_w: u32, max_h: u32) -> Ve
 pub struct OrtOcrBackend {
     models_dir: PathBuf,
     ort: Arc<OrtRuntimeManager>,
-    dict_cache: RwLock<Option<Vec<String>>>,
+    quality: RwLock<OcrQuality>,
+    dict_cache: RwLock<Option<(OcrQuality, Vec<String>)>>,
 }
 
 impl std::fmt::Debug for OrtOcrBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrtOcrBackend")
             .field("models_dir", &self.models_dir)
+            .field("quality", &*self.quality.read())
             .finish()
     }
 }
@@ -327,15 +336,25 @@ impl OrtOcrBackend {
         Self {
             models_dir: models_dir.into(),
             ort,
+            quality: RwLock::new(OcrQuality::Standard),
             dict_cache: RwLock::new(None),
         }
     }
 
-    fn get_or_load_dict(&self) -> Result<Vec<String>, AiError> {
-        if let Some(d) = self.dict_cache.read().as_ref() {
-            return Ok(d.clone());
+    fn evict_sessions_for(&self, quality: OcrQuality) {
+        self.ort.evict_session(SessionKey::OcrDet(quality));
+        for bucket in [0, 320, 640, 960] {
+            self.ort.evict_session(SessionKey::OcrRec(quality, bucket));
         }
-        let yml_path = model_dir(&self.models_dir, "pp-ocrv6-rec").join("inference.yml");
+    }
+
+    fn get_or_load_dict(&self, quality: OcrQuality) -> Result<Vec<String>, AiError> {
+        if let Some((cached_quality, d)) = self.dict_cache.read().as_ref() {
+            if *cached_quality == quality {
+                return Ok(d.clone());
+            }
+        }
+        let yml_path = model_dir(&self.models_dir, quality.rec_model_id()).join("inference.yml");
         if !yml_path.is_file() {
             return Err(AiError::ModelNotInstalled(format!(
                 "PP-OCRv6 dict YAML missing: {}",
@@ -350,11 +369,15 @@ impl OrtOcrBackend {
                 yml_path.display()
             )));
         }
-        *self.dict_cache.write() = Some(dict.clone());
+        *self.dict_cache.write() = Some((quality, dict.clone()));
         Ok(dict)
     }
 
-    fn detect_text_boxes(&self, img: &RgbImage) -> Result<(Vec<TextBox>, f32), AiError> {
+    fn detect_text_boxes(
+        &self,
+        img: &RgbImage,
+        quality: OcrQuality,
+    ) -> Result<(Vec<TextBox>, f32), AiError> {
         let orig_w = img.width();
         let orig_h = img.height();
         if orig_w == 0 || orig_h == 0 {
@@ -382,12 +405,12 @@ impl OrtOcrBackend {
             }
         }
 
-        let det_path = model_dir(&self.models_dir, "pp-ocrv6-det").join("inference.onnx");
+        let det_path = model_dir(&self.models_dir, quality.det_model_id()).join("inference.onnx");
         let shape = [1usize, 3, side, side];
 
         let boxes = self
             .ort
-            .with_session(SessionKey::OcrDet, &det_path, |session| {
+            .with_session(SessionKey::OcrDet(quality), &det_path, |session| {
                 let tensor = TensorRef::from_array_view((&shape[..], chw.as_slice()))
                     .map_err(|e| AiError::Ort(e.to_string()))?;
                 let outputs = session
@@ -405,7 +428,12 @@ impl OrtOcrBackend {
         Ok((boxes, scale))
     }
 
-    fn recognize_crop(&self, crop: &RgbImage, dict: &[String]) -> Result<(String, f32), AiError> {
+    fn recognize_crop(
+        &self,
+        crop: &RgbImage,
+        dict: &[String],
+        quality: OcrQuality,
+    ) -> Result<(String, f32), AiError> {
         let cw = crop.width();
         let ch = crop.height();
         if cw == 0 || ch == 0 {
@@ -432,11 +460,13 @@ impl OrtOcrBackend {
             }
         }
 
-        let rec_path = model_dir(&self.models_dir, "pp-ocrv6-rec").join("inference.onnx");
+        let rec_path = model_dir(&self.models_dir, quality.rec_model_id()).join("inference.onnx");
         let shape = [1usize, 3, h, w];
 
-        self.ort
-            .with_session(SessionKey::OcrRec(bucket_w), &rec_path, |session| {
+        self.ort.with_session(
+            SessionKey::OcrRec(quality, bucket_w),
+            &rec_path,
+            |session| {
                 let tensor = TensorRef::from_array_view((&shape[..], chw.as_slice()))
                     .map_err(|e| AiError::Ort(e.to_string()))?;
                 let outputs = session
@@ -460,14 +490,17 @@ impl OrtOcrBackend {
                     num_classes,
                     dict,
                 ))
-            })
+            },
+        )
     }
 }
 
 impl OcrBackend for OrtOcrBackend {
     fn recognize(&self, img: &RgbImage) -> Result<OcrResult, AiError> {
-        let dict = self.get_or_load_dict()?;
-        let (boxes, scale) = self.detect_text_boxes(img)?;
+        // Read the choice once so one photo never mixes detector/recognizer/dict generations.
+        let quality = *self.quality.read();
+        let dict = self.get_or_load_dict(quality)?;
+        let (boxes, scale) = self.detect_text_boxes(img, quality)?;
         let iw = img.width();
         let ih = img.height();
 
@@ -488,13 +521,13 @@ impl OcrBackend for OrtOcrBackend {
             // when the first orientation is not high-confidence so upside-down vertical text still decodes.
             let (text, mean_conf) = if (ch as f32) > (cw as f32) * 1.5 {
                 let rot90 = image::imageops::rotate90(&raw_crop);
-                let (t90, c90) = self.recognize_crop(&rot90, &dict)?;
+                let (t90, c90) = self.recognize_crop(&rot90, &dict, quality)?;
                 let ok90 = is_meaningful_ocr_line(&t90, c90);
                 if ok90 && c90 >= 0.80 {
                     (t90, c90)
                 } else {
                     let rot270 = image::imageops::rotate270(&raw_crop);
-                    let (t270, c270) = self.recognize_crop(&rot270, &dict)?;
+                    let (t270, c270) = self.recognize_crop(&rot270, &dict, quality)?;
                     let ok270 = is_meaningful_ocr_line(&t270, c270);
                     match (ok90, ok270) {
                         (false, true) => (t270, c270),
@@ -503,7 +536,7 @@ impl OcrBackend for OrtOcrBackend {
                     }
                 }
             } else {
-                self.recognize_crop(&raw_crop, &dict)?
+                self.recognize_crop(&raw_crop, &dict, quality)?
             };
             if is_meaningful_ocr_line(&text, mean_conf) {
                 lines.push(text);
@@ -520,12 +553,25 @@ impl OcrBackend for OrtOcrBackend {
         Ok(OcrResult {
             full_text,
             lang_hint: None,
-            model_id: "pp-ocrv6".to_string(),
+            model_id: quality.document_model_id().to_string(),
         })
     }
 
     fn clear_caches(&self) {
         *self.dict_cache.write() = None;
+    }
+
+    fn set_quality(&self, quality: OcrQuality) {
+        let previous = std::mem::replace(&mut *self.quality.write(), quality);
+        if previous != quality {
+            // Free the old pair's ONNX sessions right away instead of waiting for idle eviction.
+            self.evict_sessions_for(previous);
+            *self.dict_cache.write() = None;
+        }
+    }
+
+    fn quality(&self) -> OcrQuality {
+        *self.quality.read()
     }
 }
 
@@ -533,27 +579,40 @@ impl OcrBackend for OrtOcrBackend {
 #[derive(Debug, Default, Clone)]
 pub struct DeterministicTestOcrBackend {
     fixed_text: Option<String>,
+    /// Shared so clones follow `set_quality`, like the real backend held behind an `Arc`.
+    quality: Arc<RwLock<OcrQuality>>,
 }
 
 impl DeterministicTestOcrBackend {
     pub fn new() -> Self {
-        Self { fixed_text: None }
+        Self::default()
     }
 
     pub fn with_fixed_text(text: impl Into<String>) -> Self {
         Self {
             fixed_text: Some(text.into()),
+            ..Self::default()
         }
     }
 }
 
 impl OcrBackend for DeterministicTestOcrBackend {
+    fn set_quality(&self, quality: OcrQuality) {
+        *self.quality.write() = quality;
+    }
+
+    fn quality(&self) -> OcrQuality {
+        *self.quality.read()
+    }
+
     fn recognize(&self, img: &RgbImage) -> Result<OcrResult, AiError> {
+        // Same `ocr_documents.model_id` as the real backend so re-reads on quality changes match.
+        let model_id = self.quality().document_model_id().to_string();
         if let Some(text) = &self.fixed_text {
             return Ok(OcrResult {
                 full_text: text.clone(),
                 lang_hint: Some("en".to_string()),
-                model_id: "pp-ocrv6-test".to_string(),
+                model_id: model_id.clone(),
             });
         }
 
@@ -563,7 +622,7 @@ impl OcrBackend for DeterministicTestOcrBackend {
             return Ok(OcrResult {
                 full_text: String::new(),
                 lang_hint: None,
-                model_id: "pp-ocrv6-test".to_string(),
+                model_id: model_id.clone(),
             });
         }
 
@@ -592,7 +651,7 @@ impl OcrBackend for DeterministicTestOcrBackend {
         Ok(OcrResult {
             full_text,
             lang_hint: Some("en".to_string()),
-            model_id: "pp-ocrv6-test".to_string(),
+            model_id: model_id.clone(),
         })
     }
 }

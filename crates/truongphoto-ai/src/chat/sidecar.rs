@@ -91,11 +91,12 @@ impl SidecarLlamaRouter {
     fn resolve_model_paths(&self, tier: ChatTier) -> Option<(PathBuf, Option<PathBuf>)> {
         let primary_id = tier.chat_model_id()?;
         // For Tier 2, gracefully fall back to `qwen3.5-4b` if the user downloaded that alternative
-        // instead of `gemma4-e4b`.
-        let candidate_ids: &[&str] = if tier == ChatTier::Tier2 {
-            &[primary_id, "qwen3.5-4b"]
-        } else {
-            &[primary_id]
+        // instead of `gemma4-e4b`. Tier 2+ (Gemma 4 12B) keeps answering with the smaller Tier 2
+        // model while its ~7 GB download is still in progress.
+        let candidate_ids: &[&str] = match tier {
+            ChatTier::Tier2 => &[primary_id, "qwen3.5-4b"],
+            ChatTier::Tier2Plus => &[primary_id, "gemma4-e4b", "qwen3.5-4b"],
+            _ => &[primary_id],
         };
         for &model_id in candidate_ids {
             let Some(spec) = find_model_spec(model_id) else {
@@ -131,7 +132,7 @@ impl SidecarLlamaRouter {
         let port = pick_ephemeral_port().map_err(|e| (e, String::new()))?;
         // 8192 context for text tiers prevents HTTP 400 overflow on large libraries with rich
         // overviews + multi-turn history, while staying lightweight (~150-250 MB KV cache).
-        let ctx_size = if tier == ChatTier::Tier3 && mmproj_path.is_some() {
+        let ctx_size = if tier.supports_visual_rerank() && mmproj_path.is_some() {
             "16384"
         } else {
             "8192"
@@ -206,7 +207,7 @@ impl SidecarLlamaRouter {
                 });
         }
 
-        let health_timeout = if tier == ChatTier::Tier3 {
+        let health_timeout = if tier.is_large_model() {
             Duration::from_secs(120)
         } else {
             Duration::from_secs(45)
@@ -249,10 +250,10 @@ impl SidecarLlamaRouter {
             return Ok(None);
         };
         let want_mmproj = mmproj_path.is_some();
-        if tier == ChatTier::Tier3 && !want_mmproj {
+        if tier.supports_visual_rerank() && !want_mmproj {
             tracing::debug!(
                 tier = %tier,
-                "Tier 3 mmproj missing; sidecar running text-only unless mmproj is present"
+                "vision mmproj missing; sidecar running text-only unless mmproj is present"
             );
         }
 
@@ -524,7 +525,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         user_message: &str,
         candidates: &[RerankCandidate],
     ) -> Result<Option<RerankResult>, AiError> {
-        if tier != ChatTier::Tier3 || candidates.is_empty() {
+        if !tier.supports_visual_rerank() || candidates.is_empty() {
             return Ok(None);
         }
         let Some((_, mmproj)) = self.resolve_model_paths(tier) else {

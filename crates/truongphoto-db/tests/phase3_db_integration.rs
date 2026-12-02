@@ -1,8 +1,8 @@
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 use truongphoto_core::models::{
-    AiTier, AssetKind, ChatHitRef, ChatRole, ChatTier, PhotoMetaView, PlannerMode, RouterPlan,
-    UpdateOverridesRequest,
+    AiTier, AssetKind, ChatHitRef, ChatRole, ChatTier, OcrQuality, PhotoMetaView, PlannerMode,
+    RouterPlan, UpdateOverridesRequest,
 };
 use truongphoto_core::rbac::{RbacScope, Role};
 use truongphoto_db::repo::folders::CreateFolder;
@@ -249,6 +249,7 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
             (6, "0006_universal_stacks".to_string()),
             (7, "0007_face_quality".to_string()),
             (8, "0008_asset_avg_rgb".to_string()),
+            (9, "0009_ai_model_choices".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);
@@ -275,11 +276,62 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
         let s2 = repo::ai::set_chat_tier(conn, ChatTier::Tier2, None, 13_000)?;
         assert_eq!(s2.active_chat_tier, ChatTier::Tier2);
         assert!(s2.vlm_rerank_enabled);
+
+        // Migration 0009 accepts the Gemma 4 12B tier and the Text in Photos quality choice.
+        let s3 = repo::ai::set_chat_tier(conn, ChatTier::Tier2Plus, None, 14_000)?;
+        assert_eq!(s3.active_chat_tier, ChatTier::Tier2Plus);
+        assert_eq!(s3.ocr_quality, OcrQuality::Standard);
+        let s4 = repo::ai::set_ocr_quality(conn, OcrQuality::Better, 15_000)?;
+        assert_eq!(s4.ocr_quality, OcrQuality::Better);
+        assert_eq!(s4.active_chat_tier, ChatTier::Tier2Plus);
+        assert_eq!(s4.updated_at_ms, 15_000);
         Ok(())
     })
     .await
     .expect("update chat tier");
     db2.shutdown().await.expect("shutdown db2");
+}
+
+#[test]
+fn migration_0009_rebuild_preserves_ai_state_and_enforces_checks() {
+    let conn = Connection::open_in_memory().expect("open in-memory db");
+    // `ai_index_state` exactly as migrations 0003 + 0004 left it.
+    conn.execute_batch(
+        "CREATE TABLE ai_index_state (
+            id                  INTEGER PRIMARY KEY CHECK (id = 1),
+            active_vision_tier  TEXT NOT NULL DEFAULT 'tier2' CHECK (active_vision_tier IN ('tier1', 'tier2', 'tier3')),
+            staging_vision_tier TEXT CHECK (staging_vision_tier IS NULL OR staging_vision_tier IN ('tier1', 'tier2', 'tier3')),
+            paused              INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+            idle_unload_secs    INTEGER NOT NULL DEFAULT 300,
+            updated_at_ms       INTEGER NOT NULL
+        );
+        ALTER TABLE ai_index_state ADD COLUMN active_chat_tier TEXT NOT NULL DEFAULT 'tier0'
+            CHECK (active_chat_tier IN ('tier0', 'tier1', 'tier2', 'tier3'));
+        ALTER TABLE ai_index_state ADD COLUMN vlm_rerank_enabled INTEGER NOT NULL DEFAULT 0
+            CHECK (vlm_rerank_enabled IN (0, 1));
+        INSERT INTO ai_index_state VALUES (1, 'tier3', 'tier1', 1, 900, 42, 'tier3', 1);",
+    )
+    .expect("create pre-0009 ai_index_state");
+
+    conn.execute_batch(include_str!("../migrations/0009_ai_model_choices.sql"))
+        .expect("apply 0009");
+
+    let state = repo::ai::get_ai_index_state(&conn).expect("read migrated state");
+    assert_eq!(state.active_vision_tier, AiTier::Tier3);
+    assert_eq!(state.staging_vision_tier, Some(AiTier::Tier1));
+    assert!(state.paused);
+    assert_eq!(state.idle_unload_secs, 900);
+    assert_eq!(state.updated_at_ms, 42);
+    assert_eq!(state.active_chat_tier, ChatTier::Tier3);
+    assert!(state.vlm_rerank_enabled);
+    assert_eq!(state.ocr_quality, OcrQuality::Standard);
+
+    assert!(conn
+        .execute("UPDATE ai_index_state SET active_chat_tier = 'tier9'", [])
+        .is_err());
+    assert!(conn
+        .execute("UPDATE ai_index_state SET ocr_quality = 'best'", [])
+        .is_err());
 }
 
 #[tokio::test]

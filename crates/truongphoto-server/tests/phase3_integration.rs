@@ -957,6 +957,30 @@ async fn chat_tier_hot_swap_rbac_and_tier3_vlm_rerank() {
         .unwrap()
         .contains("VLM reranked"));
 
+    // Gemma 4 12B (tier2_plus) ships a vision projector, so it can double-check results too
+    let (status, _, plus_resp) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/admin/ai/chat-tier",
+            &[&admin_cookie],
+            Some(json!({ "tier": "tier2_plus", "vlm_rerank_enabled": true })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "tier2_plus swap: {plus_resp}");
+    assert_eq!(plus_resp["active_chat_tier"], "tier2_plus");
+    assert_eq!(plus_resp["vlm_rerank_enabled"], true);
+
+    let (status, _, plus_chat) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            &format!("/api/chat/sessions/{sid}/messages"),
+            &[&admin_cookie],
+            Some(json!({ "content": "sunset pier harbor again" })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "tier2_plus chat: {plus_chat}");
+    assert_eq!(plus_chat["reranked"], true);
+
     // Hot-swap back to tier0 -> next turn sets reranked: false
     let (status, _, tier0_resp) = app
         .send(TestHarness::req_json(

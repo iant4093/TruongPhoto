@@ -16,7 +16,7 @@ use truongphoto_ai::{
 };
 use truongphoto_core::{
     AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole, FolderRecord,
-    JobStatus, RbacScope, WsServerEvent,
+    JobStatus, OcrQuality, RbacScope, WsServerEvent,
 };
 use truongphoto_db::repo;
 use truongphoto_media::decode::{decode_image_max_edge, decode_image_to_srgb};
@@ -260,6 +260,8 @@ struct InferredAssetData {
     vision_reused: bool,
     faces_engine_ok: bool,
     ocr_engine_ok: bool,
+    /// OCR ran to completion with the current model (even if it found no text).
+    ocr_completed: bool,
     tags: Vec<(String, f64)>,
     faces: Vec<DetectedFace>,
     /// Clustering quality per detected face (same order as `faces`).
@@ -317,6 +319,8 @@ pub async fn process_stage2_batch(
     }
 
     let cache_dir = PathBuf::from(&settings.cache_dir);
+    // Keep the OCR backend on the Text in Photos choice (also covers app start-up).
+    state.ai.pipeline().ocr.set_quality(ai_state.ocr_quality);
 
     let mut active_tier = ai_state.active_vision_tier;
     let mut staging_vision_tier = ai_state.staging_vision_tier;
@@ -342,6 +346,7 @@ pub async fn process_stage2_batch(
     process_active_stage2_batch(
         state,
         active_tier,
+        ai_state.ocr_quality,
         settings.video_max_frames,
         &cache_dir,
         max_assets,
@@ -665,6 +670,7 @@ async fn process_staging_tier_batch(
 async fn process_active_stage2_batch(
     state: &Arc<AppState>,
     active_tier: AiTier,
+    ocr_quality: OcrQuality,
     video_max_frames: u32,
     cache_dir: &Path,
     max_assets: usize,
@@ -739,9 +745,14 @@ async fn process_active_stage2_batch(
                     truongphoto_db::rusqlite::params![&aid_lookup],
                     |row| row.get(0),
                 )?;
+                // Text read by the other Text in Photos model does not count, so switching
+                // quality re-reads it (the old text stays searchable until replaced).
                 let ocr_count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM ocr_documents WHERE asset_id = ?1",
-                    truongphoto_db::rusqlite::params![&aid_lookup],
+                    "SELECT COUNT(*) FROM ocr_documents WHERE asset_id = ?1 AND model_id = ?2",
+                    truongphoto_db::rusqlite::params![
+                        &aid_lookup,
+                        ocr_quality.document_model_id()
+                    ],
                     |row| row.get(0),
                 )?;
                 Ok((asset, vision_count > 0, face_count > 0, ocr_count > 0))
@@ -782,7 +793,7 @@ async fn process_active_stage2_batch(
             // Overlap CPU vision inference with hardware-accelerated (CoreML/DirectML) face + OCR inference.
             // Skip redundant SigLIP2 vision inference when embeddings for `active_tier` already exist
             // (e.g. after installing Face or OCR models on an already vision-indexed library).
-            let (vision_res, ((faces, faces_engine_ok), (ocr, ocr_engine_ok))) =
+            let (vision_res, ((faces, faces_engine_ok), (ocr, ocr_engine_ok, ocr_completed))) =
                 std::thread::scope(|s| {
                     let vision_handle = s.spawn(|| {
                         if has_existing_vision {
@@ -826,18 +837,18 @@ async fn process_active_stage2_batch(
                         }
                     };
 
-                    let (ocr, ocr_engine_ok) = if has_existing_ocr {
-                        (None, true)
+                    let (ocr, ocr_engine_ok, ocr_completed) = if has_existing_ocr {
+                        (None, true, false)
                     } else {
                         match pipe.ocr.recognize(primary_img) {
                             Ok(res) if res.full_text.trim().chars().count() >= 2 => {
-                                (Some(res), true)
+                                (Some(res), true, true)
                             }
-                            Ok(_) => (None, true),
-                            Err(e) if is_unavailable_engine_err(&e) => (None, false),
+                            Ok(_) => (None, true, true),
+                            Err(e) if is_unavailable_engine_err(&e) => (None, false, false),
                             Err(e) => {
                                 tracing::debug!(error = %e, "OCR skipped for asset");
-                                (None, true)
+                                (None, true, false)
                             }
                         }
                     };
@@ -845,7 +856,10 @@ async fn process_active_stage2_batch(
                     let vision_out = vision_handle.join().map_err(|_| {
                         AiError::Ort("vision inference worker thread panicked".into())
                     })?;
-                    Ok::<_, AiError>((vision_out?, ((faces, faces_engine_ok), (ocr, ocr_engine_ok))))
+                    Ok::<_, AiError>((
+                        vision_out?,
+                        ((faces, faces_engine_ok), (ocr, ocr_engine_ok, ocr_completed)),
+                    ))
                 })?;
 
             let (vision_vecs, raw_tags, vision_ok, vision_reused) = vision_res;
@@ -858,6 +872,7 @@ async fn process_active_stage2_batch(
                 vision_reused,
                 faces_engine_ok,
                 ocr_engine_ok,
+                ocr_completed,
                 tags: merge_zero_shot_tags(raw_tags),
                 faces,
                 face_qualities,
@@ -1003,6 +1018,7 @@ async fn process_active_stage2_batch(
                     }
                 }
 
+                let mut ocr_saved = false;
                 if let Some(ocr) = data.ocr {
                     let trimmed = ocr.full_text.trim();
                     if trimmed.chars().count() >= 2 {
@@ -1014,7 +1030,12 @@ async fn process_active_stage2_batch(
                             &ocr.model_id,
                             now_ms,
                         )?;
+                        ocr_saved = true;
                     }
+                }
+                if data.ocr_completed && !ocr_saved {
+                    // The current model found no text: drop any text the other model read.
+                    repo::ai::delete_ocr_document(tx, &aid_write)?;
                 }
 
                 if mark_stage2 {

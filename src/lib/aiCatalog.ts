@@ -1,6 +1,6 @@
 // Plain-language descriptions of the on-device AI models, shared by Settings, the status drawer
 // and Ask AI so people who do not know model names can still tell what each choice does.
-import type { AiTier, ChatTier } from '../types/api';
+import type { AiTier, ChatTier, OcrQuality } from '../types/api';
 
 export interface AiChoice<T extends string> {
   tier: T;
@@ -63,6 +63,13 @@ export const ASK_AI_CHOICES: ReadonlyArray<AiChoice<ChatTier>> = [
     requirements: '2.8 GB download · 16 GB+ memory',
   },
   {
+    tier: 'tier2_plus',
+    modelId: 'gemma4-12b',
+    label: 'Smarter',
+    summary: 'Sharper answers to tricky questions, and it looks at the top photos to double-check results.',
+    requirements: '7.2 GB download · 32 GB+ memory',
+  },
+  {
     tier: 'tier3',
     modelId: 'gemma4-26b-a4b',
     label: 'Best',
@@ -70,6 +77,44 @@ export const ASK_AI_CHOICES: ReadonlyArray<AiChoice<ChatTier>> = [
     requirements: '15 GB download · 48 GB+ memory',
   },
 ];
+
+/** Ask AI choices that can look at photos to double-check results. */
+const DOUBLE_CHECK_TIERS: ReadonlySet<ChatTier> = new Set<ChatTier>(['tier2_plus', 'tier3']);
+
+export function askAiCanDoubleCheck(tier: ChatTier | null | undefined): boolean {
+  return tier != null && DOUBLE_CHECK_TIERS.has(tier);
+}
+
+export interface TextQualityChoice {
+  quality: OcrQuality;
+  /** Text finder and text reader downloads this choice needs. */
+  modelIds: readonly [string, string];
+  label: string;
+  summary: string;
+  requirements: string;
+}
+
+/** Text in Photos quality (OCR models). Changing it re-reads text in the background. */
+export const TEXT_QUALITY_CHOICES: ReadonlyArray<TextQualityChoice> = [
+  {
+    quality: 'standard',
+    modelIds: ['pp-ocrv6-det', 'pp-ocrv6-rec'],
+    label: 'Standard',
+    summary: 'Reads clear text on signs, receipts, notes and screenshots. Quickest.',
+    requirements: '31 MB download · any computer',
+  },
+  {
+    quality: 'better',
+    modelIds: ['pp-ocrv6-medium-det', 'pp-ocrv6-medium-rec'],
+    label: 'Better',
+    summary: 'Reads small, faded or tilted text more accurately. Takes a little longer per photo.',
+    requirements: '140 MB download · 8 GB+ memory',
+  },
+];
+
+export function textQualityChoice(quality: OcrQuality | null | undefined): TextQualityChoice {
+  return TEXT_QUALITY_CHOICES.find((c) => c.quality === quality) ?? TEXT_QUALITY_CHOICES[0];
+}
 
 export type AiFeature = 'search' | 'people' | 'text' | 'askAi' | 'map';
 
@@ -117,13 +162,23 @@ const MODEL_INFO: Record<string, AiModelInfo> = {
   },
   'pp-ocrv6-det': {
     feature: 'text',
-    title: 'Text finder',
+    title: 'Text finder · Standard',
     purpose: 'Spots words on signs, receipts, notes and screenshots.',
   },
   'pp-ocrv6-rec': {
     feature: 'text',
-    title: 'Text reader',
+    title: 'Text reader · Standard',
     purpose: 'Reads the words it finds so you can search for them.',
+  },
+  'pp-ocrv6-medium-det': {
+    feature: 'text',
+    title: 'Text finder · Better',
+    purpose: 'Spots words more reliably, including small or faded text.',
+  },
+  'pp-ocrv6-medium-rec': {
+    feature: 'text',
+    title: 'Text reader · Better',
+    purpose: 'Reads the words it finds more accurately so searches find them.',
   },
   'gemma4-e2b': {
     feature: 'askAi',
@@ -139,6 +194,11 @@ const MODEL_INFO: Record<string, AiModelInfo> = {
     feature: 'askAi',
     title: 'Ask AI · Smart (alternative)',
     purpose: 'An alternative to Ask AI · Smart from a different model family.',
+  },
+  'gemma4-12b': {
+    feature: 'askAi',
+    title: 'Ask AI · Smarter',
+    purpose: 'Sharper answers to tricky questions, and it looks at photos to double-check results.',
   },
   'gemma4-26b-a4b': {
     feature: 'askAi',

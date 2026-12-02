@@ -127,7 +127,7 @@ pub async fn system_info(
             total_ram_bytes: 0,
             cpu_cores: 0,
             recommended_vision_tier: truongphoto_core::AiTier::Tier1,
-            recommended_chat_tier: truongphoto_core::AiTier::Tier1,
+            recommended_chat_tier: truongphoto_core::ChatTier::Tier1,
         }
     };
 

@@ -1088,7 +1088,7 @@ pub async fn send_message(
     };
     let mut reranked = false;
 
-    if active_chat_tier == ChatTier::Tier3
+    if active_chat_tier.supports_visual_rerank()
         && ai_state.vlm_rerank_enabled
         && search_resp.items.len() >= 2
         && should_trigger_vlm_rerank(&content, &plan)
@@ -1148,7 +1148,7 @@ pub async fn send_message(
                 .collect();
             pipeline
                 .chat
-                .rerank_thumbnails(ChatTier::Tier3, &query_for_vlm, &candidates)
+                .rerank_thumbnails(active_chat_tier, &query_for_vlm, &candidates)
         })
         .await
         .map_err(|e| AppError::internal(format!("VLM reranker worker panicked: {e}")))?;

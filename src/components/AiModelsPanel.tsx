@@ -30,15 +30,18 @@ import {
   AI_FEATURE_LABELS,
   ASK_AI_CHOICES,
   SEARCH_QUALITY_CHOICES,
+  TEXT_QUALITY_CHOICES,
   aiModelInfo,
+  askAiCanDoubleCheck,
   askAiLabel,
   searchQualityLabel,
+  textQualityChoice,
   type AiFeature,
 } from '../lib/aiCatalog';
 import { formatBytes } from '../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { errorMessage, useAppStore } from '../store/useAppStore';
-import type { AiModelStatus, AiModelView, AiTier, ChatTier } from '../types/api';
+import type { AiModelStatus, AiModelView, AiTier, ChatTier, OcrQuality } from '../types/api';
 import { Dropdown } from './Dropdown';
 import { Badge, ToggleRow } from './ui';
 
@@ -268,9 +271,10 @@ export const AiModelsPanel: React.FC = () => {
 
   const handleSetChatTier = async (tier: ChatTier, vlmRerankEnabled?: boolean) => {
     if (!aiDashboard) return;
-    // Selecting Tier 3 ("Pro + VLM") enables VLM visual reranking by default unless explicitly toggled off.
+    // Choices that can look at photos ("Smarter", "Best") turn the visual double-check on by
+    // default unless it is explicitly toggled off.
     const nextVlm =
-      vlmRerankEnabled !== undefined ? vlmRerankEnabled : tier === 'tier3';
+      vlmRerankEnabled !== undefined ? vlmRerankEnabled : askAiCanDoubleCheck(tier);
     setBusyControl('chat-tier');
     try {
       await setAiChatTier({ tier, vlm_rerank_enabled: nextVlm });
@@ -278,6 +282,20 @@ export const AiModelsPanel: React.FC = () => {
       notifySuccess(`Ask AI set to ${askAiLabel(tier)}`);
     } catch (err) {
       notifyError(err, 'Could not update Ask AI mode');
+    } finally {
+      setBusyControl(null);
+    }
+  };
+
+  const handleSetOcrQuality = async (quality: OcrQuality) => {
+    if (!aiDashboard || (aiDashboard.state.ocr_quality ?? 'standard') === quality) return;
+    setBusyControl('ocr-quality');
+    try {
+      await updateAiSettings({ ocr_quality: quality });
+      await refreshAiDashboard();
+      notifySuccess(`Text in Photos set to ${textQualityChoice(quality).label}`);
+    } catch (err) {
+      notifyError(err, 'Could not change Text in Photos quality');
     } finally {
       setBusyControl(null);
     }
@@ -356,6 +374,8 @@ export const AiModelsPanel: React.FC = () => {
   const activeVisionModelId = visionModelIdForTier(activeVisionTier);
   const activeChatTier: ChatTier = state.active_chat_tier ?? 'tier0';
   const vlmRerankEnabled = Boolean(state.vlm_rerank_enabled);
+  const activeOcrQuality: OcrQuality = state.ocr_quality ?? 'standard';
+  const ocrModelIds: string[] = [...textQualityChoice(activeOcrQuality).modelIds];
 
   const totalAssets = queue.indexed_assets + queue.pending_assets;
   const indexedPct =
@@ -367,8 +387,8 @@ export const AiModelsPanel: React.FC = () => {
 
   const visionModels = models.filter((m) => m.id === activeVisionModelId);
   const faceModels = models.filter((m) => m.id === 'yunet' || m.id === 'auraface-v1');
-  const ocrModels = models.filter((m) => m.id === 'pp-ocrv6-det' || m.id === 'pp-ocrv6-rec');
-  const essentialIds = [activeVisionModelId, 'yunet', 'auraface-v1', 'pp-ocrv6-det', 'pp-ocrv6-rec'];
+  const ocrModels = models.filter((m) => ocrModelIds.includes(m.id));
+  const essentialIds = [activeVisionModelId, 'yunet', 'auraface-v1', ...ocrModelIds];
   const essentialModels = models.filter((m) => essentialIds.includes(m.id));
 
   const visionStatus = aggregateBundleStatus(visionModels);
@@ -383,8 +403,7 @@ export const AiModelsPanel: React.FC = () => {
     ...(state.staging_vision_tier ? [visionModelIdForTier(state.staging_vision_tier)] : []),
     'yunet',
     'auraface-v1',
-    'pp-ocrv6-det',
-    'pp-ocrv6-rec',
+    ...ocrModelIds,
     ...(selectedChatPreset.modelId ? [selectedChatPreset.modelId] : []),
   ]);
   const modelsByFeature = FEATURE_ORDER.map((feature) => ({
@@ -622,7 +641,32 @@ export const AiModelsPanel: React.FC = () => {
           </div>
           <p className="view-subtitle" style={{ margin: 0 }}>
             Finds words inside receipts, signs, notes, and screenshots so you can search for them.
+            Changing the quality re-reads your photos in the background.
           </p>
+
+          <div className="preset-pill-grid">
+            {TEXT_QUALITY_CHOICES.map((choice) => {
+              const active = activeOcrQuality === choice.quality;
+              return (
+                <button
+                  key={choice.quality}
+                  type="button"
+                  className={`preset-choice-card ${active ? 'is-selected' : ''}`}
+                  aria-pressed={active}
+                  disabled={busyControl !== null}
+                  onClick={() => void handleSetOcrQuality(choice.quality)}
+                >
+                  <div className="row" style={{ justifyContent: 'space-between', width: '100%' }}>
+                    <strong>{choice.label}</strong>
+                  </div>
+                  <span className="preset-choice-summary">{choice.summary}</span>
+                  <span className="view-subtitle" style={{ marginTop: 2 }}>
+                    {choice.requirements}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
           {ocrStatus.status === 'downloading' && (
             <div className="stack" style={{ gap: 4 }}>
@@ -649,9 +693,7 @@ export const AiModelsPanel: React.FC = () => {
                 type="button"
                 className="button button-primary"
                 disabled={busyControl === 'bundle-Text Recognition'}
-                onClick={() =>
-                  void handleDownloadBundle(['pp-ocrv6-det', 'pp-ocrv6-rec'], 'Text Recognition')
-                }
+                onClick={() => void handleDownloadBundle(ocrModelIds, 'Text Recognition')}
               >
                 <Download size={13} />
                 <span>Install Text Models</span>
@@ -936,9 +978,9 @@ export const AiModelsPanel: React.FC = () => {
             <div className="ai-tier-bar">
               <ToggleRow
                 label="Double-check Ask AI results by looking at photos"
-                description="Ask AI · Best only. Looks at the top matching photos before answering. More accurate, a little slower."
+                description="Ask AI · Smarter and Best only. Looks at the top matching photos before answering. More accurate, a little slower."
                 checked={vlmRerankEnabled}
-                disabled={activeChatTier !== 'tier3' || busyControl === 'chat-tier'}
+                disabled={!askAiCanDoubleCheck(activeChatTier) || busyControl === 'chat-tier'}
                 onChange={(next) => void handleSetChatTier(activeChatTier, next)}
               />
 

@@ -4,7 +4,9 @@ use crate::repo::{bool_to_int, to_sql_err, with_savepoint};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use truongphoto_core::models::{AiIndexStateView, AiModelStatus, AiQueueStats, AiTier, ChatTier};
+use truongphoto_core::models::{
+    AiIndexStateView, AiModelStatus, AiQueueStats, AiTier, ChatTier, OcrQuality,
+};
 use truongphoto_core::rbac::RbacScope;
 
 /// Database projection for a row in `ai_models`.
@@ -46,6 +48,10 @@ fn row_to_ai_index_state(row: &Row<'_>) -> rusqlite::Result<AiIndexStateView> {
     let active_chat_tier = chat_tier_str
         .parse::<ChatTier>()
         .map_err(|e| to_sql_err(e, 5))?;
+    let ocr_quality_str: String = row.get(7)?;
+    let ocr_quality = ocr_quality_str
+        .parse::<OcrQuality>()
+        .map_err(|e| to_sql_err(e, 7))?;
     Ok(AiIndexStateView {
         active_vision_tier,
         staging_vision_tier,
@@ -54,6 +60,7 @@ fn row_to_ai_index_state(row: &Row<'_>) -> rusqlite::Result<AiIndexStateView> {
         updated_at_ms: row.get(4)?,
         active_chat_tier,
         vlm_rerank_enabled: row.get::<_, i64>(6)? != 0,
+        ocr_quality,
     })
 }
 
@@ -80,7 +87,7 @@ fn row_to_ai_model(row: &Row<'_>) -> rusqlite::Result<AiModelRow> {
 pub fn get_ai_index_state(conn: &Connection) -> DbResult<AiIndexStateView> {
     conn.query_row(
         "SELECT active_vision_tier, staging_vision_tier, paused, idle_unload_secs, updated_at_ms,
-                active_chat_tier, vlm_rerank_enabled
+                active_chat_tier, vlm_rerank_enabled, ocr_quality
          FROM ai_index_state
          WHERE id = 1",
         [],
@@ -105,6 +112,21 @@ pub fn set_chat_tier(
              updated_at_ms = ?3
          WHERE id = 1",
         params![tier.as_str(), rerank_int, now_ms],
+    )?;
+    get_ai_index_state(conn)
+}
+
+/// Updates the Text in Photos model choice (`ocr_quality`) in `ai_index_state`.
+pub fn set_ocr_quality(
+    conn: &Connection,
+    quality: OcrQuality,
+    now_ms: i64,
+) -> DbResult<AiIndexStateView> {
+    conn.execute(
+        "UPDATE ai_index_state
+         SET ocr_quality = ?1, updated_at_ms = ?2
+         WHERE id = 1",
+        params![quality.as_str(), now_ms],
     )?;
     get_ai_index_state(conn)
 }
@@ -621,6 +643,15 @@ pub fn upsert_ocr_document(
             model_id = excluded.model_id,
             updated_at_ms = excluded.updated_at_ms",
         params![asset_id, full_text, lang_hint, model_id, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Removes the OCR text stored for `asset_id` (the `ocr_fts` delete trigger keeps search in sync).
+pub fn delete_ocr_document(conn: &Connection, asset_id: &str) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM ocr_documents WHERE asset_id = ?1",
+        params![asset_id],
     )?;
     Ok(())
 }

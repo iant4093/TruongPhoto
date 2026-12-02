@@ -12,7 +12,10 @@ export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancell
 
 export type AiTier = 'tier1' | 'tier2' | 'tier3';
 
-export type ChatTier = 'tier0' | 'tier1' | 'tier2' | 'tier3';
+export type ChatTier = 'tier0' | 'tier1' | 'tier2' | 'tier2_plus' | 'tier3';
+
+/** Text in Photos model: PP-OCRv6 small (`standard`) or medium (`better`). */
+export type OcrQuality = 'standard' | 'better';
 
 export type MapTileMode = 'offline_pmtiles' | 'online_openfreemap';
 
@@ -52,7 +55,7 @@ export interface HardwareInfo {
   total_ram_bytes: number;
   cpu_cores: number;
   recommended_vision_tier: AiTier;
-  recommended_chat_tier: AiTier;
+  recommended_chat_tier: ChatTier;
 }
 
 export interface PowerState {
@@ -230,7 +233,7 @@ export interface AppSettings {
   backup_interval_hours?: number;
   video_max_frames: number;
   ai_tier_vision: AiTier;
-  ai_tier_chat: AiTier;
+  ai_tier_chat: ChatTier;
   map_tile_mode?: MapTileMode;
   map_pmtiles_dir?: string;
   pause_on_battery?: boolean;
@@ -828,6 +831,7 @@ export interface AiIndexStateView {
   updated_at_ms: number;
   active_chat_tier?: ChatTier;
   vlm_rerank_enabled?: boolean;
+  ocr_quality?: OcrQuality;
 }
 
 export interface AiQueueStats {
@@ -858,6 +862,7 @@ export interface ReindexAiRequest {
 export interface UpdateAiSettingsRequest {
   idle_unload_secs?: number | null;
   video_max_frames?: number | null;
+  ocr_quality?: OcrQuality | null;
 }
 
 // Phase 3 DTOs matching crates/truongphoto-core/src/models.rs & REST API contracts

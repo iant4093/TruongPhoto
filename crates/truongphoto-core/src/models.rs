@@ -536,7 +536,7 @@ pub struct HardwareInfo {
     pub total_ram_bytes: u64,
     pub cpu_cores: usize,
     pub recommended_vision_tier: AiTier,
-    pub recommended_chat_tier: AiTier,
+    pub recommended_chat_tier: ChatTier,
 }
 
 /// OS sleep, lock, and battery state reported by `src-tauri/src/power.rs`.
@@ -1382,6 +1382,8 @@ pub struct AiIndexStateView {
     pub active_chat_tier: ChatTier,
     #[serde(default)]
     pub vlm_rerank_enabled: bool,
+    #[serde(default)]
+    pub ocr_quality: OcrQuality,
 }
 
 /// Stage 2 background AI indexing queue counters.
@@ -1458,6 +1460,69 @@ pub struct ReindexAiRequest {
 pub struct UpdateAiSettingsRequest {
     pub idle_unload_secs: Option<u64>,
     pub video_max_frames: Option<u32>,
+    pub ocr_quality: Option<OcrQuality>,
+}
+
+/// Text in Photos model choice (`ai_index_state.ocr_quality`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrQuality {
+    /// PP-OCRv6 small detector + recognizer (~30 MB, fastest).
+    #[default]
+    Standard,
+    /// PP-OCRv6 medium detector + recognizer (~140 MB, reads small or messy text more accurately).
+    Better,
+}
+
+impl OcrQuality {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Better => "better",
+        }
+    }
+
+    /// Manifest ID of the text detector model for this quality.
+    pub const fn det_model_id(self) -> &'static str {
+        match self {
+            Self::Standard => "pp-ocrv6-det",
+            Self::Better => "pp-ocrv6-medium-det",
+        }
+    }
+
+    /// Manifest ID of the text recognizer model for this quality.
+    pub const fn rec_model_id(self) -> &'static str {
+        match self {
+            Self::Standard => "pp-ocrv6-rec",
+            Self::Better => "pp-ocrv6-medium-rec",
+        }
+    }
+
+    /// `ocr_documents.model_id` written for text read with this quality.
+    pub const fn document_model_id(self) -> &'static str {
+        match self {
+            Self::Standard => "pp-ocrv6",
+            Self::Better => "pp-ocrv6-medium",
+        }
+    }
+}
+
+impl fmt::Display for OcrQuality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OcrQuality {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "better" => Ok(Self::Better),
+            other => Err(CoreError::InvalidEnum(format!("ocr_quality: {other}"))),
+        }
+    }
 }
 
 /// Conversational query router tier (`ai_index_state.active_chat_tier`).
@@ -1468,6 +1533,8 @@ pub enum ChatTier {
     Tier0,
     Tier1,
     Tier2,
+    /// Gemma 4 12B: between `Tier2` and `Tier3`, sized for 32 GB machines, with vision support.
+    Tier2Plus,
     Tier3,
 }
 
@@ -1477,6 +1544,7 @@ impl ChatTier {
             Self::Tier0 => "tier0",
             Self::Tier1 => "tier1",
             Self::Tier2 => "tier2",
+            Self::Tier2Plus => "tier2_plus",
             Self::Tier3 => "tier3",
         }
     }
@@ -1487,8 +1555,20 @@ impl ChatTier {
             Self::Tier0 => None,
             Self::Tier1 => Some("gemma4-e2b"),
             Self::Tier2 => Some("gemma4-e4b"),
+            Self::Tier2Plus => Some("gemma4-12b"),
             Self::Tier3 => Some("gemma4-26b-a4b"),
         }
+    }
+
+    /// `true` for tiers whose model ships a vision projector (mmproj) and can look at
+    /// thumbnails to double-check Ask AI results.
+    pub const fn supports_visual_rerank(self) -> bool {
+        matches!(self, Self::Tier2Plus | Self::Tier3)
+    }
+
+    /// `true` for multi-GB models that need longer load timeouts.
+    pub const fn is_large_model(self) -> bool {
+        matches!(self, Self::Tier2Plus | Self::Tier3)
     }
 }
 
@@ -1506,6 +1586,7 @@ impl FromStr for ChatTier {
             "tier0" => Ok(Self::Tier0),
             "tier1" => Ok(Self::Tier1),
             "tier2" => Ok(Self::Tier2),
+            "tier2_plus" => Ok(Self::Tier2Plus),
             "tier3" => Ok(Self::Tier3),
             other => Err(CoreError::InvalidEnum(format!("chat_tier: {other}"))),
         }
@@ -2031,7 +2112,7 @@ mod tests {
                 total_ram_bytes: 36 * 1024 * 1024 * 1024,
                 cpu_cores: 12,
                 recommended_vision_tier: AiTier::Tier3,
-                recommended_chat_tier: AiTier::Tier3,
+                recommended_chat_tier: ChatTier::Tier2Plus,
             },
             state: AiIndexStateView {
                 active_vision_tier: AiTier::Tier2,
@@ -2041,6 +2122,7 @@ mod tests {
                 updated_at_ms: 1_700_000_000_000,
                 active_chat_tier: ChatTier::Tier0,
                 vlm_rerank_enabled: false,
+                ocr_quality: OcrQuality::Better,
             },
             models: vec![AiModelView {
                 id: "siglip2-large".to_string(),
@@ -2078,6 +2160,29 @@ mod tests {
         assert_eq!(ChatTier::Tier1.chat_model_id(), Some("gemma4-e2b"));
         assert_eq!(ChatTier::Tier2.chat_model_id(), Some("gemma4-e4b"));
         assert_eq!(ChatTier::Tier3.chat_model_id(), Some("gemma4-26b-a4b"));
+        assert_eq!(ChatTier::Tier2Plus.as_str(), "tier2_plus");
+        assert_eq!(ChatTier::Tier2Plus.chat_model_id(), Some("gemma4-12b"));
+        assert_eq!(
+            serde_json::to_string(&ChatTier::Tier2Plus).unwrap(),
+            "\"tier2_plus\""
+        );
+        assert_eq!(
+            "tier2_plus".parse::<ChatTier>().unwrap(),
+            ChatTier::Tier2Plus
+        );
+        assert!(ChatTier::Tier2Plus.supports_visual_rerank());
+        assert!(ChatTier::Tier3.supports_visual_rerank());
+        assert!(!ChatTier::Tier2.supports_visual_rerank());
+
+        assert_eq!(OcrQuality::default(), OcrQuality::Standard);
+        assert_eq!(
+            serde_json::to_string(&OcrQuality::Better).unwrap(),
+            "\"better\""
+        );
+        assert_eq!("better".parse::<OcrQuality>().unwrap(), OcrQuality::Better);
+        assert_eq!(OcrQuality::Better.det_model_id(), "pp-ocrv6-medium-det");
+        assert_eq!(OcrQuality::Standard.rec_model_id(), "pp-ocrv6-rec");
+        assert!("best".parse::<OcrQuality>().is_err());
         assert_eq!(
             serde_json::to_string(&ChatTier::Tier2).unwrap(),
             "\"tier2\""

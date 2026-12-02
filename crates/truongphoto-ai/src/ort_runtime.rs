@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use truongphoto_core::AiTier;
+use truongphoto_core::{AiTier, OcrQuality};
 
 /// Cache key identifying a lazy-loaded ONNX Runtime inference session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,10 +17,11 @@ pub enum SessionKey {
     VisionText(AiTier),
     FaceDet,
     FaceRec,
-    OcrDet,
-    /// Keyed by padded width bucket (`320`, `640`, `960`) so CoreML static-shape
+    /// Keyed by model choice so switching Text in Photos quality loads the other model file.
+    OcrDet(OcrQuality),
+    /// Keyed by model choice and padded width bucket (`320`, `640`, `960`) so CoreML static-shape
     /// compilation does not reject dynamic width changes across OCR crops.
-    OcrRec(u32),
+    OcrRec(OcrQuality, u32),
 }
 
 struct CachedSession {
@@ -263,10 +264,11 @@ impl OrtRuntimeManager {
 
         // CoreML needs per-width-bucket static sessions for OCR recognition, whereas DirectML/CPU
         // handle dynamic widths cleanly in a single session (saving 3× VRAM on Windows).
-        let effective_key = if !cfg!(target_os = "macos") && matches!(key, SessionKey::OcrRec(_)) {
-            SessionKey::OcrRec(0)
-        } else {
-            key
+        let effective_key = match key {
+            SessionKey::OcrRec(quality, _) if !cfg!(target_os = "macos") => {
+                SessionKey::OcrRec(quality, 0)
+            }
+            other => other,
         };
 
         let slot = {

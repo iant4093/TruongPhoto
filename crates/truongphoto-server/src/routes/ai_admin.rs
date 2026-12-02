@@ -274,14 +274,20 @@ async fn run_model_download(
                 error_message: None,
                 updated_at_ms: now_ms,
             };
-            let should_reset_stage2 = matches!(
-                spec.role,
-                "face_detector" | "face_embedder" | "ocr_det" | "ocr_rec"
-            );
+            let is_face_model = matches!(spec.role, "face_detector" | "face_embedder");
+            let is_ocr_model = matches!(spec.role, "ocr_det" | "ocr_rec");
+            let model_id = spec.id;
             let _ = state
                 .db
                 .write(move |conn| {
                     repo::ai::upsert_ai_model_row(conn, &row)?;
+                    // Re-run analysis when the new model is one the library uses. Downloading the
+                    // Text in Photos pair that is not selected must not trigger a full pass.
+                    let should_reset_stage2 = is_face_model
+                        || (is_ocr_model && {
+                            let quality = repo::ai::get_ai_index_state(conn)?.ocr_quality;
+                            model_id == quality.det_model_id() || model_id == quality.rec_model_id()
+                        });
                     if should_reset_stage2 {
                         let _ = repo::ai::reset_all_assets_ai_stage_to_1(conn, now_ms)?;
                     }
@@ -590,13 +596,32 @@ pub async fn update_ai_settings(
 
     let now_ms = Utc::now().timestamp_millis();
     let default_paths = state.default_paths.clone();
+    // Re-read text only once the chosen pair is on disk; otherwise the download's completion
+    // triggers the pass instead.
+    let ocr_models_ready = req.ocr_quality.is_some_and(|quality| {
+        [quality.det_model_id(), quality.rec_model_id()]
+            .into_iter()
+            .filter_map(find_model_spec)
+            .all(|spec| is_model_installed(state.ai.models_dir(), spec))
+    });
 
-    let (ai_state, updated_settings) = state
+    let (ai_state, updated_settings, ocr_quality_changed) = state
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
             if let Some(secs) = req.idle_unload_secs {
                 repo::ai::update_ai_idle_unload_secs(&tx, secs, now_ms)?;
+            }
+            let mut ocr_quality_changed = false;
+            if let Some(quality) = req.ocr_quality {
+                let previous = repo::ai::get_ai_index_state(&tx)?.ocr_quality;
+                if previous != quality {
+                    repo::ai::set_ocr_quality(&tx, quality, now_ms)?;
+                    ocr_quality_changed = true;
+                    if ocr_models_ready {
+                        repo::ai::reset_all_assets_ai_stage_to_1(&tx, now_ms)?;
+                    }
+                }
             }
             let updated_settings = if let Some(frames) = req.video_max_frames {
                 let mut settings = repo::settings::load_app_settings(&tx, &default_paths)?;
@@ -608,7 +633,7 @@ pub async fn update_ai_settings(
             };
             let st = repo::ai::get_ai_index_state(&tx)?;
             tx.commit()?;
-            Ok((st, updated_settings))
+            Ok((st, updated_settings, ocr_quality_changed))
         })
         .await?;
 
@@ -616,6 +641,15 @@ pub async fn update_ai_settings(
         let _ = state
             .ws_tx
             .send(WsServerEvent::SettingsChanged { settings });
+    }
+    if ocr_quality_changed {
+        state.ai.pipeline().ocr.set_quality(ai_state.ocr_quality);
+        state.ai.notify_work();
+        let _ = state.ws_tx.send(WsServerEvent::AiStateChanged {
+            active_vision_tier: ai_state.active_vision_tier,
+            staging_vision_tier: ai_state.staging_vision_tier,
+            paused: ai_state.paused,
+        });
     }
 
     Ok(Json(ai_state))

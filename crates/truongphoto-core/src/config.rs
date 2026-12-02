@@ -1,5 +1,5 @@
 use crate::error::CoreError;
-use crate::models::AiTier;
+use crate::models::{AiTier, ChatTier};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -227,7 +227,7 @@ pub struct AppSettings {
     pub backup_interval_hours: u32,
     pub video_max_frames: u32,
     pub ai_tier_vision: AiTier,
-    pub ai_tier_chat: AiTier,
+    pub ai_tier_chat: ChatTier,
     #[serde(default)]
     pub map_tile_mode: MapTileMode,
     #[serde(default = "default_map_pmtiles_dir")]
@@ -255,7 +255,7 @@ impl AppSettings {
             backup_interval_hours: default_backup_interval_hours(),
             video_max_frames: 30,
             ai_tier_vision: AiTier::Tier2,
-            ai_tier_chat: AiTier::Tier2,
+            ai_tier_chat: ChatTier::Tier2,
             map_tile_mode: MapTileMode::OfflinePmtiles,
             map_pmtiles_dir: paths.map_pmtiles_dir.to_string_lossy().into_owned(),
             pause_on_battery: default_pause_on_battery(),
@@ -345,7 +345,7 @@ pub struct PartialAppSettings {
     pub backup_interval_hours: Option<u32>,
     pub video_max_frames: Option<u32>,
     pub ai_tier_vision: Option<AiTier>,
-    pub ai_tier_chat: Option<AiTier>,
+    pub ai_tier_chat: Option<ChatTier>,
     pub map_tile_mode: Option<MapTileMode>,
     pub map_pmtiles_dir: Option<String>,
     pub pause_on_battery: Option<bool>,
@@ -392,7 +392,7 @@ mod tests {
 
         assert!(!settings.mdns_enabled);
         assert_eq!(settings.cache_limit_gb, 25);
-        assert_eq!(settings.ai_tier_chat, AiTier::Tier3);
+        assert_eq!(settings.ai_tier_chat, ChatTier::Tier3);
         assert_eq!(settings.port, 38420);
         assert_eq!(settings.map_tile_mode, MapTileMode::OnlineOpenfreemap);
         assert_eq!(settings.map_pmtiles_dir, "/custom/maps");

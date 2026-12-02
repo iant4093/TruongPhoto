@@ -460,7 +460,9 @@ async fn fresh_empty_db_search_models_and_people_return_clean_200() {
         .await;
     assert_eq!(status, StatusCode::OK, "models failed: {models_body}");
     let models = models_body["models"].as_array().expect("models array");
-    assert_eq!(models.len(), 12);
+    assert_eq!(models.len(), 15);
+    assert!(models.iter().any(|m| m["id"] == "gemma4-12b"));
+    assert!(models.iter().any(|m| m["id"] == "pp-ocrv6-medium-det"));
     assert!(models.iter().any(|m| m["id"] == "siglip2-large"));
 
     let (status, _, people_body) = app
@@ -473,6 +475,141 @@ async fn fresh_empty_db_search_models_and_people_return_clean_200() {
         .await;
     assert_eq!(status, StatusCode::OK, "people failed: {people_body}");
     assert_eq!(people_body["items"], json!([]));
+}
+
+async fn ocr_rows(app: &TestHarness) -> Vec<(String, String, String)> {
+    app.db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT asset_id, model_id, full_text FROM ocr_documents ORDER BY asset_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .expect("read ocr_documents")
+}
+
+#[tokio::test]
+async fn ocr_quality_switch_rereads_text_with_the_chosen_models() {
+    let app = TestHarness::new_deterministic();
+    let (_admin_id, admin_cookie) = app.initialize_admin().await;
+    let folder_dir = app._tmp.path().join("ocr_quality");
+    let folder_id = app
+        .create_folder(&admin_cookie, "OCR Quality", &folder_dir)
+        .await;
+    write_receipt_png(&folder_dir.join("receipt.png"), 96, 96);
+    write_solid_png(&folder_dir.join("plain.png"), 96, 96, [30, 120, 200]);
+    app.scan_folder_and_wait(&admin_cookie, &folder_id).await;
+    app.drain_stage2().await;
+
+    // Standard (PP-OCRv6 small) is the default and tags the text it reads.
+    let rows = ocr_rows(&app).await;
+    assert_eq!(rows.len(), 1, "only the receipt has text: {rows:?}");
+    assert_eq!(rows[0].1, "pp-ocrv6");
+    let receipt_id = rows[0].0.clone();
+    let plain_id: String = app
+        .db
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT id FROM assets WHERE id <> ?1",
+                params![receipt_id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .expect("plain asset id");
+    // Text an earlier model misread on a photo without text must not survive a re-read.
+    let plain_for_insert = plain_id.clone();
+    app.db
+        .write(move |conn| {
+            truongphoto_db::repo::ai::upsert_ocr_document(
+                conn,
+                &plain_for_insert,
+                "STALE MISREAD",
+                None,
+                "pp-ocrv6",
+                1,
+            )
+        })
+        .await
+        .expect("seed stale ocr doc");
+
+    // Unknown choices are rejected.
+    let (status, _, _) = app
+        .send(TestHarness::req_json(
+            Method::PATCH,
+            "/api/admin/ai/settings",
+            &[&admin_cookie],
+            Some(json!({ "ocr_quality": "best" })),
+        ))
+        .await;
+    assert!(status.is_client_error(), "got {status}");
+
+    // Pretend the PP-OCRv6 medium pair is downloaded so switching re-reads the library.
+    for id in ["pp-ocrv6-medium-det", "pp-ocrv6-medium-rec"] {
+        let spec = truongphoto_ai::find_model_spec(id).expect("medium OCR spec");
+        let dir = truongphoto_ai::model_dir(app.state.ai.models_dir(), id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in spec.files {
+            std::fs::write(dir.join(f.filename), b"stub").unwrap();
+        }
+    }
+
+    let (status, _, state) = app
+        .send(TestHarness::req_json(
+            Method::PATCH,
+            "/api/admin/ai/settings",
+            &[&admin_cookie],
+            Some(json!({ "ocr_quality": "better" })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "switch to better: {state}");
+    assert_eq!(state["ocr_quality"], "better");
+    assert_eq!(
+        app.state.ai.pipeline().ocr.quality(),
+        truongphoto_core::OcrQuality::Better
+    );
+
+    let (status, _, dash) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/admin/ai/models",
+            &[&admin_cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dash["state"]["ocr_quality"], "better");
+    assert_eq!(
+        dash["queue"]["pending_assets"], 2,
+        "switch queues a re-read"
+    );
+
+    app.drain_stage2().await;
+    let rows = ocr_rows(&app).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "stale text removed, receipt re-read: {rows:?}"
+    );
+    assert_eq!(rows[0].1, "pp-ocrv6-medium");
+    assert!(rows[0].2.contains("42.00"));
+    assert!(rows.iter().all(|r| r.0 != plain_id));
+
+    // Re-selecting the current choice is a no-op: nothing is queued again.
+    let (status, _, _) = app
+        .send(TestHarness::req_json(
+            Method::PATCH,
+            "/api/admin/ai/settings",
+            &[&admin_cookie],
+            Some(json!({ "ocr_quality": "better" })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(process_stage2_batch(&app.state, 10).await.unwrap(), 0);
 }
 
 #[tokio::test]

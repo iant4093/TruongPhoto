@@ -533,7 +533,7 @@ fn sidecar_router_graceful_fallback_without_binary() {
 
 #[test]
 fn phase3_manifest_entries_are_apache2_and_exact_filenames() {
-    assert_eq!(MODEL_MANIFEST.len(), 12);
+    assert_eq!(MODEL_MANIFEST.len(), 15);
 
     let gemma_e2b = find_model_spec("gemma4-e2b").expect("gemma4-e2b missing");
     assert_eq!(gemma_e2b.license, "Apache-2.0");
@@ -565,6 +565,27 @@ fn phase3_manifest_entries_are_apache2_and_exact_filenames() {
     assert_eq!(
         gemma_26b.files[1].filename,
         "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf"
+    );
+
+    let gemma_12b = find_model_spec("gemma4-12b").expect("gemma4-12b missing");
+    assert_eq!(
+        Some(gemma_12b.id),
+        truongphoto_core::ChatTier::Tier2Plus.chat_model_id()
+    );
+    assert_eq!(gemma_12b.license, "Apache-2.0");
+    assert_eq!(gemma_12b.hf_repo, "google/gemma-4-12B-it-qat-q4_0-gguf");
+    assert_eq!(gemma_12b.files.len(), 2);
+    assert_eq!(gemma_12b.files[0].filename, "gemma-4-12b-it-qat-q4_0.gguf");
+    assert_eq!(
+        gemma_12b.files[1].filename,
+        "mmproj-gemma-4-12b-it-qat-q4_0.gguf"
+    );
+    assert!(gemma_12b.files.iter().all(|f| f
+        .expected_sha256
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))));
+    assert_eq!(
+        gemma_12b.approx_bytes,
+        gemma_12b.files.iter().map(|f| f.approx_bytes).sum::<u64>()
     );
 
     let basemap = find_model_spec("world-basemap-pmtiles").expect("world-basemap-pmtiles missing");
