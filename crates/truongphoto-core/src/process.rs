@@ -125,6 +125,24 @@ pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io
     })
 }
 
+/// Directories where an installer-bundled resource folder `sub` (e.g. `"ffmpeg"`, `"maps"`) may
+/// live relative to the running executable, most specific first:
+/// - Windows installs and dev builds: `<exe dir>/<sub>`
+/// - macOS `.app` bundles: `<App>.app/Contents/Resources/<sub>`
+pub fn bundled_resource_dirs(sub: &str) -> Vec<std::path::PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut dirs = vec![exe_dir.join(sub)];
+    if let Some(contents) = exe_dir.parent() {
+        dirs.push(contents.join("Resources").join(sub));
+    }
+    dirs
+}
+
 /// Normalizes a filesystem folder path consistently across Windows, macOS, and Linux:
 /// - canonicalizes when the directory exists (stripping Windows `\\?\` / `\\?\UNC\` prefixes)
 /// - unifies separators (`/` -> `\` on Windows) and uppercases Windows drive letters

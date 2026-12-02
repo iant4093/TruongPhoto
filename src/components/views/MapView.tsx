@@ -378,7 +378,13 @@ export const MapView: React.FC = () => {
       style: buildMapStyle(styleConfig),
       center: [0, 20],
       zoom: 2,
-      attributionControl: false,
+      // OpenStreetMap data (offline Protomaps basemap and online OpenFreeMap) must be credited.
+      attributionControl: {
+        compact: true,
+        customAttribution: mapPmtilesUrl || mapTileMode === 'online_openfreemap'
+          ? '© OpenStreetMap contributors'
+          : 'Natural Earth',
+      },
     });
     mapInstanceRef.current = map;
     setMapInstanceVersion((v) => v + 1);

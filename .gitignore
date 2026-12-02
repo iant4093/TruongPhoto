@@ -15,6 +15,8 @@ src-tauri/resources/llama/*
 !src-tauri/resources/llama/.gitkeep
 src-tauri/resources/ffmpeg/*
 !src-tauri/resources/ffmpeg/.gitkeep
+src-tauri/resources/maps/*
+!src-tauri/resources/maps/.gitkeep
 src-tauri/tauri.macos.conf.json
 # Local agent task files and test media
 .agents

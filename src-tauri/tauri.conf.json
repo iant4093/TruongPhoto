@@ -31,7 +31,8 @@
     ],
     "createUpdaterArtifacts": true,
     "resources": {
-      "resources/llama/*": "llama/"
+      "resources/llama/*": "llama/",
+      "resources/maps/*": "maps/"
     },
     "macOS": {
       "signingIdentity": "-",

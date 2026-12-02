@@ -176,9 +176,12 @@ const GEMMA4_26B_A4B_FILES: &[ModelFileSpec] = &[
 
 const WORLD_BASEMAP_PMTILES_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "world-z0-z6.pmtiles",
-    url: "https://build.protomaps.com/world-z0-z6.pmtiles",
-    expected_sha256: None,
-    approx_bytes: 35_000_000,
+    // Zoom 0-6 extract of the Protomaps daily build 20261129, hosted on this project's
+    // `basemap-20261129` pre-release (the old build.protomaps.com/world-z0-z6 URL is gone).
+    // Installers bundle the same file, so this download is only a fallback.
+    url: "https://github.com/iant4093/TruongPhoto/releases/download/basemap-20261129/world-z0-z6.pmtiles",
+    expected_sha256: Some("c3cfa55ab04da34648c8b32884ed0448b49c7406715cad9c9bebfa711c389265"),
+    approx_bytes: 45_147_986,
 }];
 
 /// Verified 100% Apache-2.0 / MIT local ONNX / GGUF model and basemap manifest.

@@ -53,6 +53,14 @@ const fetchFfmpeg = spawnSync(process.execPath, [join(root, 'scripts', 'fetch-ff
 });
 if (fetchFfmpeg.status !== 0) process.exit(fetchFfmpeg.status ?? 1);
 
+// 1d. Fetch the bundled offline world basemap for the Map view
+const fetchBasemap = spawnSync(process.execPath, [join(root, 'scripts', 'fetch-basemap.mjs')], {
+  cwd: root,
+  env,
+  stdio: 'inherit',
+});
+if (fetchBasemap.status !== 0) process.exit(fetchBasemap.status ?? 1);
+
 // Run the local Tauri CLI through Node: `npx` is `npx.cmd` on Windows, which spawnSync cannot
 // start without a shell.
 const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');

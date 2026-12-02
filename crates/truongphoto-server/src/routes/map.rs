@@ -16,6 +16,8 @@ use truongphoto_db::repo;
 
 const ONLINE_OPENFREEMAP_STYLE_URL: &str = "https://tiles.openfreemap.org/styles/dark";
 const PREFERRED_PMTILES_FILENAME: &str = "world-z0-z6.pmtiles";
+/// Model id of the downloadable "Offline world map" (stored under `models/<id>/`).
+pub(crate) const WORLD_BASEMAP_MODEL_ID: &str = "world-basemap-pmtiles";
 const DEFAULT_MAP_POINTS_LIMIT: usize = 100;
 const MAX_MAP_POINTS_LIMIT: usize = 500;
 
@@ -67,6 +69,24 @@ fn resolve_pmtiles_dir(state: &AppState, settings: &AppSettings) -> PathBuf {
     }
 }
 
+/// Every directory a PMTiles archive may live in, in priority order: the configured maps folder,
+/// the in-app "Offline world map" download, then the copy bundled with the installer.
+fn pmtiles_search_dirs(state: &AppState, settings: &AppSettings) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        resolve_pmtiles_dir(state, settings),
+        state.ai.models_dir().join(WORLD_BASEMAP_MODEL_ID),
+    ];
+    dirs.extend(truongphoto_core::process::bundled_resource_dirs("maps"));
+    dirs
+}
+
+/// Finds `name` in the first PMTiles directory that contains it.
+fn find_pmtiles_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| crate::ingest::cache_mgr::safe_join_no_symlinks(dir, name))
+        .find(|p| p.is_file())
+}
+
 fn is_valid_pmtiles_filename(name: &str) -> bool {
     !name.is_empty()
         && name.ends_with(".pmtiles")
@@ -115,10 +135,18 @@ pub async fn get_map_config(
         })
         .await?;
 
-    let pmtiles_dir = resolve_pmtiles_dir(&state, &settings);
-    let available_pmtiles = tokio::task::spawn_blocking(move || scan_pmtiles_dir(&pmtiles_dir))
-        .await
-        .map_err(|e| AppError::internal(format!("PMTiles scan worker panicked: {e}")))?;
+    let search_dirs = pmtiles_search_dirs(&state, &settings);
+    let available_pmtiles = tokio::task::spawn_blocking(move || {
+        let mut names: Vec<String> = search_dirs
+            .iter()
+            .flat_map(|d| scan_pmtiles_dir(d))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("PMTiles scan worker panicked: {e}")))?;
 
     let pmtiles_url = available_pmtiles
         .iter()
@@ -198,9 +226,13 @@ pub async fn get_pmtiles_tile(
         .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
         .await?;
 
-    let pmtiles_dir = resolve_pmtiles_dir(&state, &settings);
-    let tile_path = crate::ingest::cache_mgr::safe_join_no_symlinks(&pmtiles_dir, &name)
-        .ok_or_else(|| AppError::not_found("PMTiles archive not found."))?;
+    let search_dirs = pmtiles_search_dirs(&state, &settings);
+    let lookup_name = name.clone();
+    let tile_path =
+        tokio::task::spawn_blocking(move || find_pmtiles_file(&search_dirs, &lookup_name))
+            .await
+            .map_err(|e| AppError::internal(format!("PMTiles lookup worker panicked: {e}")))?
+            .ok_or_else(|| AppError::not_found("PMTiles archive not found."))?;
 
     let meta = tokio::fs::metadata(&tile_path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

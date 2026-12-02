@@ -126,6 +126,7 @@ jobs:
         run: |
           node scripts/fetch-llama-runtime.mjs
           node scripts/fetch-ffmpeg-runtime.mjs
+          node scripts/fetch-basemap.mjs
           # Signed updater archives need the private key (absent on fork PRs).
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
           npx tauri build --bundles "$BUNDLES" \
