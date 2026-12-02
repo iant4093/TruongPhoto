@@ -36,8 +36,13 @@ function releaseThumbOnUnmount(img: HTMLImageElement | null): (() => void) | und
 const SCROLL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
 /** How long the floating scroll date stays visible after scrolling stops. */
 const SCROLL_DATE_LINGER_MS = 900;
-/** Scroll speed (px per ms) above which tiles flying past do not request thumbnails. */
-const FLING_SPEED_PX_PER_MS = 3;
+/**
+ * Scroll speed (px per ms) above which tiles flying past do not request thumbnails. Only
+ * scrollbar drags and jumps go this fast; wheel/trackpad scrolling (even fast) keeps loading.
+ */
+const FLING_SPEED_PX_PER_MS = 25;
+/** Rows rendered beyond the viewport so thumbnails are already loading before they scroll in. */
+const ROW_OVERSCAN = 12;
 /** Thumbnails start loading this long after a fast scroll settles. */
 const FLING_SETTLE_MS = 150;
 
@@ -193,7 +198,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       if (!row) return targetRowHeight + ROW_GAP;
       return row.type === 'header' ? HEADER_ROW_HEIGHT : row.height + ROW_GAP;
     },
-    overscan: 5,
+    overscan: ROW_OVERSCAN,
     initialRect: { width: 960, height: 800 },
     getItemKey: (index) => rows[index]?.key ?? index,
   });
