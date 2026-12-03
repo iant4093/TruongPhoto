@@ -684,6 +684,17 @@ pub fn event_folder_title<'a>(paths: impl IntoIterator<Item = &'a str>) -> Optio
         .map(|(name, _)| name.trim().to_string())
 }
 
+/// Whether any photo or video has a location (camera GPS or one the user set).
+pub fn library_has_locations(conn: &Connection) -> DbResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deterministic_photo_meta WHERE gps_lat IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM deterministic_video_meta WHERE gps_lat IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM user_overrides WHERE gps_lat IS NOT NULL)",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
+}
+
 /// Pairs of people the user marked as "not the same person".
 pub fn list_person_merge_dismissals(conn: &Connection) -> DbResult<HashSet<(String, String)>> {
     let mut stmt = conn.prepare("SELECT person_a, person_b FROM person_merge_dismissals")?;

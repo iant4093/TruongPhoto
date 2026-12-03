@@ -6,6 +6,7 @@ import { AiModelsPanel } from '../src/components/AiModelsPanel';
 import { FeedbackHost } from '../src/components/Feedback';
 import { Lightbox } from '../src/components/Lightbox';
 import { SearchResultsView } from '../src/components/SearchResultsView';
+import { MergeSuggestionsPanel } from '../src/components/views/MergeSuggestionsPanel';
 import { PeopleView } from '../src/components/views/PeopleView';
 import { SettingsView } from '../src/components/views/SettingsView';
 import { GB, MB } from '../src/lib/format';
@@ -532,7 +533,7 @@ describe('PeopleView RBAC & Interactions', () => {
       expect(screen.queryByRole('button', { name: /Rename/i })).toBeNull();
       expect(screen.queryByRole('button', { name: /Merge People/i })).toBeNull();
       expect(screen.queryByRole('button', { name: /Run Face Clustering/i })).toBeNull();
-      expect(screen.queryByLabelText('Show Hidden')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'More people options' })).toBeNull();
       view.unmount();
     }
   });
@@ -562,7 +563,8 @@ describe('PeopleView RBAC & Interactions', () => {
     expect(screen.getByText('3 faces')).toBeTruthy();
     expect(screen.queryByText('2 faces')).toBeNull();
 
-    fireEvent.click(screen.getByLabelText('Show small groups'));
+    fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
+    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /small groups/i }));
     expect(screen.getByText('2 faces')).toBeTruthy();
     view.unmount();
   });
@@ -589,7 +591,12 @@ describe('PeopleView RBAC & Interactions', () => {
       }),
     );
     useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
-    const view = render(<PeopleView />);
+    // The People page only links to the suggestions; they are answered under Clean up.
+    const people = render(<PeopleView />);
+    await screen.findByText(/1 possible duplicate/);
+    people.unmount();
+
+    const view = render(<MergeSuggestionsPanel />);
     await screen.findByText('Same person?');
     fireEvent.click(screen.getByRole('button', { name: 'Not the same' }));
     await waitFor(() => expect(screen.queryByText('Same person?')).toBeNull());
@@ -641,19 +648,22 @@ describe('PeopleView RBAC & Interactions', () => {
     );
 
     await screen.findByText('Alice');
-    expect(screen.getByRole('button', { name: /Merge People/i })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /Run Face Clustering/i })).toBeTruthy();
-    expect(screen.getByLabelText('Show Hidden')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: /Rename/i }).length).toBeGreaterThan(0);
+    // Less common tools live in the "⋯" menu.
+    fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
+    expect(screen.getByRole('menuitem', { name: /Merge people/i })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: /Run face clustering/i })).toBeTruthy();
+    expect(screen.getByRole('menuitemcheckbox', { name: /Show hidden people/i })).toBeTruthy();
 
     // Run Face Clustering
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /Run Face Clustering/i }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Run face clustering/i }));
     });
     expect(calls.some((c) => c.url === '/api/people/cluster' && c.method === 'POST')).toBe(true);
 
     // Merge People multi-select
-    fireEvent.click(screen.getByRole('button', { name: /Merge People/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /Merge people/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Alice' }));
     fireEvent.click(screen.getByRole('button', { name: 'Unnamed' }));
     await act(async () => {
@@ -675,7 +685,7 @@ describe('PeopleView RBAC & Interactions', () => {
     expect(screen.getByText('Alice T.')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Back to People/i }));
-    await screen.findByRole('button', { name: /Merge People/i });
+    await screen.findByRole('button', { name: 'More people options' });
   });
 });
 

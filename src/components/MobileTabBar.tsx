@@ -9,8 +9,6 @@ import {
   MoreHorizontal,
   Settings as SettingsIcon,
   Sparkles,
-  Star,
-  Trash2,
   Users,
 } from 'lucide-react';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
@@ -29,11 +27,9 @@ export const MOBILE_TABS: ReadonlyArray<
 const MORE_TABS: ReadonlyArray<
   readonly [NavTab, string, React.ComponentType<{ size?: number; strokeWidth?: number }>]
 > = [
-  ['favorites', 'Favorites', Star],
   ['memories', 'Memories', CalendarHeart],
   ['map', 'Map', MapPin],
   ['duplicates', 'Clean up', Copy],
-  ['trash', 'Trash', Trash2],
   ['settings', 'Settings', SettingsIcon],
 ];
 
@@ -50,6 +46,7 @@ export const MobileTabBar: React.FC<{
   const [moreOpen, setMoreOpen] = useState(false);
   const barRef = useRef<HTMLElement | null>(null);
 
+  const hasLocations = useAppStore((s) => s.systemInfo?.stats.has_locations === true);
   const currentNav = activeNavProp ?? storeActiveNav;
   const selectNav = onSelect ?? storeSetActiveNav;
   const moreActive = MORE_TAB_KEYS.has(currentNav);
@@ -82,7 +79,7 @@ export const MobileTabBar: React.FC<{
     <nav ref={barRef} aria-label="Mobile navigation" className="mobile-tabbar">
       {moreOpen && (
         <div className="mobile-more-sheet" role="menu" aria-label="More views">
-          {MORE_TABS.map(([key, label, Icon]) => {
+          {MORE_TABS.filter(([key]) => key !== 'map' || hasLocations).map(([key, label, Icon]) => {
             const active = currentNav === key;
             return (
               <button

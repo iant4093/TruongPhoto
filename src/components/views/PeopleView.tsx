@@ -11,6 +11,7 @@ import {
   User,
   Users,
   X,
+  MoreHorizontal,
 } from 'lucide-react';
 import {
   dismissMergeSuggestion,
@@ -18,7 +19,6 @@ import {
   getMergeSuggestions,
   getPersonLookalikes,
   listPeople,
-  mergeObviousPeople,
   listPersonAssets,
   mergePeople,
   triggerFaceClustering,
@@ -26,6 +26,7 @@ import {
 } from '../../lib/api';
 import { plural } from '../../lib/format';
 import { notifyError, notifySuccess } from '../../store/feedback';
+import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
 import { openContextMenu } from '../ContextMenu';
@@ -33,7 +34,7 @@ import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { Badge, EmptyState, ViewHeader } from '../ui';
 
-const PersonAvatar: React.FC<{
+export const PersonAvatar: React.FC<{
   person: PersonSummary;
   size?: number;
 }> = ({ person, size = 84 }) => {
@@ -369,15 +370,13 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   );
 };
 
-/** Matches at least this similar are merged by "Merge obvious" (same rule as the server). */
-const OBVIOUS_MATCH_SIMILARITY = 0.75;
-
 /** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
 const MIN_PERSON_FACES = 3;
 
 export const PeopleView: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const searchQuery = useAppStore((s) => s.searchQuery);
+  const setActiveNav = useAppStore((s) => s.setActiveNav);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
   const isAdmin = user?.role === 'admin';
 
@@ -436,9 +435,23 @@ export const PeopleView: React.FC = () => {
 
   // "These look like the same person" suggestions (admins only, since merging is admin-only).
   const [suggestions, setSuggestions] = useState<PersonMergeSuggestion[]>([]);
-  const [showAllSuggestions, setShowAllSuggestions] = useState(false);
-  const [busySuggestion, setBusySuggestion] = useState<string | null>(null);
-  const [mergingObvious, setMergingObvious] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: Event) => {
+      if (e.target instanceof Node && !menuRef.current?.contains(e.target)) setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen]);
   const loadSuggestions = useCallback(async () => {
     if (!isAdmin) return;
     try {
@@ -552,52 +565,6 @@ export const PeopleView: React.FC = () => {
     }
   };
 
-  const suggestionKey = (s: PersonMergeSuggestion) => `${s.keep.id}:${s.merge.id}`;
-
-  const handleAcceptSuggestion = async (s: PersonMergeSuggestion) => {
-    setBusySuggestion(suggestionKey(s));
-    try {
-      const res = await mergePeople({ source_person_ids: [s.merge.id], target_person_id: s.keep.id });
-      notifySuccess(`Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`);
-      setSuggestions((prev) =>
-        prev.filter((x) => x.keep.id !== s.merge.id && x.merge.id !== s.merge.id),
-      );
-      await load(showHidden);
-      void loadSuggestions();
-    } catch (err) {
-      notifyError(err, 'Could not merge people');
-    } finally {
-      setBusySuggestion(null);
-    }
-  };
-
-  const obviousCount = suggestions.filter((s) => s.similarity >= OBVIOUS_MATCH_SIMILARITY).length;
-  const handleMergeObvious = async () => {
-    setMergingObvious(true);
-    try {
-      const res = await mergeObviousPeople();
-      notifySuccess(`Merged ${plural(res.people_merged, 'duplicate person', 'duplicate people')}`);
-      await load(showHidden);
-      await loadSuggestions();
-    } catch (err) {
-      notifyError(err, 'Could not merge people');
-    } finally {
-      setMergingObvious(false);
-    }
-  };
-
-  const handleRejectSuggestion = async (s: PersonMergeSuggestion) => {
-    setBusySuggestion(suggestionKey(s));
-    try {
-      await dismissMergeSuggestion(s.keep.id, s.merge.id);
-      setSuggestions((prev) => prev.filter((x) => suggestionKey(x) !== suggestionKey(s)));
-    } catch (err) {
-      notifyError(err, 'Could not save your answer');
-    } finally {
-      setBusySuggestion(null);
-    }
-  };
-
   const handleRunClustering = async () => {
     if (!isAdmin) return;
     setClustering(true);
@@ -674,49 +641,77 @@ export const PeopleView: React.FC = () => {
         actions={
           isAdmin ? (
             <>
-              {smallGroupCount > 0 && (
-                <label
-                  className="row"
-                  style={{ fontSize: 12, cursor: 'pointer', gap: 6 }}
-                  title="Unnamed groups with fewer than 3 faces, often the same person from another angle"
+              <div className="people-menu-wrap" ref={menuRef}>
+                <button
+                  type="button"
+                  className="button"
+                  aria-label="More people options"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  onClick={() => setMenuOpen((v) => !v)}
                 >
-                  <input
-                    type="checkbox"
-                    aria-label="Show small groups"
-                    checked={showSmallGroups}
-                    onChange={(e) => setShowSmallGroups(e.target.checked)}
-                  />
-                  <span>Show {smallGroupCount.toLocaleString()} small groups</span>
-                </label>
-              )}
-              <label className="row" style={{ fontSize: 12, cursor: 'pointer', gap: 6 }}>
-                <input
-                  type="checkbox"
-                  aria-label="Show Hidden"
-                  checked={showHidden}
-                  onChange={(e) => setShowHidden(e.target.checked)}
-                />
-                <span>Show Hidden</span>
-              </label>
-
-              <button
-                type="button"
-                className={`button${mergeMode ? ' button-primary' : ''}`}
-                onClick={handleToggleMergeMode}
-              >
-                <GitMerge size={14} />
-                <span>{mergeMode ? 'Exit Merge' : 'Merge People'}</span>
-              </button>
-
-              <button
-                type="button"
-                className="button button-primary"
-                disabled={clustering}
-                onClick={() => void handleRunClustering()}
-              >
-                <Sparkles size={14} />
-                <span>{clustering ? 'Clustering…' : 'Run Face Clustering'}</span>
-              </button>
+                  <MoreHorizontal size={15} />
+                </button>
+                {menuOpen && (
+                  <div className="people-menu" role="menu" aria-label="People options">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        handleToggleMergeMode();
+                      }}
+                    >
+                      <GitMerge size={14} />
+                      <span>{mergeMode ? 'Exit merge' : 'Merge people'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={clustering}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void handleRunClustering();
+                      }}
+                    >
+                      <Sparkles size={14} />
+                      <span>{clustering ? 'Clustering…' : 'Run face clustering'}</span>
+                    </button>
+                    <div className="people-menu-sep" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={showHidden}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setShowHidden((v) => !v);
+                      }}
+                    >
+                      {showHidden ? <Check size={14} /> : <span className="people-menu-check" />}
+                      <span>Show hidden people</span>
+                    </button>
+                    {smallGroupCount > 0 && (
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={showSmallGroups}
+                        title="Unnamed groups with fewer than 3 faces, often the same person from another angle"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setShowSmallGroups((v) => !v);
+                        }}
+                      >
+                        {showSmallGroups ? (
+                          <Check size={14} />
+                        ) : (
+                          <span className="people-menu-check" />
+                        )}
+                        <span>Show {smallGroupCount.toLocaleString()} small groups</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
           ) : undefined
         }
@@ -776,84 +771,20 @@ export const PeopleView: React.FC = () => {
       )}
 
       {isAdmin && !mergeMode && !query && suggestions.length > 0 && (
-        <section className="merge-suggestions" aria-label="Suggested merges">
-          <div className="merge-suggestions-head">
-            <div>
-              <strong>Same person?</strong>
-              <span className="merge-suggestions-sub">
-                {plural(suggestions.length, 'pair')} of people look alike. Merging combines their
-                photos; nothing is deleted.
-              </span>
-            </div>
-            <div className="row" style={{ gap: 8 }}>
-              {obviousCount > 0 && (
-                <button
-                  type="button"
-                  className="button button-primary"
-                  disabled={mergingObvious}
-                  title="Merge the pairs whose faces are near-identical"
-                  onClick={() => void handleMergeObvious()}
-                >
-                  <GitMerge size={13} />
-                  <span>{mergingObvious ? 'Merging…' : `Merge ${obviousCount} obvious`}</span>
-                </button>
-              )}
-              {suggestions.length > 4 && (
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => setShowAllSuggestions((v) => !v)}
-                >
-                  {showAllSuggestions ? 'Show fewer' : `Show all ${suggestions.length}`}
-                </button>
-              )}
-            </div>
-          </div>
-          <div className="merge-suggestions-list">
-            {(showAllSuggestions ? suggestions : suggestions.slice(0, 4)).map((s) => {
-              const key = suggestionKey(s);
-              const busy = busySuggestion === key;
-              return (
-                <div key={key} className="merge-suggestion-card">
-                  <div className="merge-suggestion-faces">
-                    {[s.keep, s.merge].map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className="merge-suggestion-person"
-                        title={`Open ${p.name || 'Unnamed'}`}
-                        onClick={() => setSelectedPersonId(p.id)}
-                      >
-                        <PersonAvatar person={p} size={56} />
-                        <span className="merge-suggestion-name">{p.name || 'Unnamed'}</span>
-                        <span className="merge-suggestion-count">{plural(p.face_count, 'face')}</span>
-                      </button>
-                    ))}
-                  </div>
-                  <div className="merge-suggestion-actions">
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      disabled={busy}
-                      onClick={() => void handleAcceptSuggestion(s)}
-                    >
-                      <GitMerge size={13} />
-                      <span>Merge</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="button"
-                      disabled={busy}
-                      onClick={() => void handleRejectSuggestion(s)}
-                    >
-                      Not the same
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        <button
+          type="button"
+          className="people-suggest-link"
+          onClick={() => {
+            useCleanupTab.getState().setTab('people');
+            setActiveNav('duplicates');
+          }}
+        >
+          <Users size={14} />
+          <span>
+            {plural(suggestions.length, 'possible duplicate')}: some people may appear twice
+          </span>
+          <span className="people-suggest-link-cta">Review</span>
+        </button>
       )}
 
       {loading ? (

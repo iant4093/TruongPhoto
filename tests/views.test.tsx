@@ -488,12 +488,14 @@ describe('MobileTabBar', () => {
       screen.getByRole('button', { name: 'Timeline' }).getAttribute('aria-current'),
     ).toBeNull();
 
-    // Open More sheet to verify Favorites, Map, Trash, and Settings are reachable on mobile
+    // Open More sheet to verify Memories, Clean up, and Settings are reachable on mobile (Map
+    // stays hidden until some photo has a location; Favorites and Trash live inside other views)
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
-    for (const label of ['Favorites', 'Memories', 'Map', 'Clean up', 'Trash', 'Settings']) {
+    for (const label of ['Memories', 'Clean up', 'Settings']) {
       expect(screen.getByRole('menuitem', { name: label })).toBeTruthy();
     }
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Favorites' }));
-    expect(useAppStore.getState().activeNav).toBe('favorites');
+    expect(screen.queryByRole('menuitem', { name: 'Map' })).toBeNull();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Memories' }));
+    expect(useAppStore.getState().activeNav).toBe('memories');
   });
 });

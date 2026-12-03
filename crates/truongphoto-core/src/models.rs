@@ -762,6 +762,9 @@ pub struct LibraryStats {
     pub asset_count: u64,
     pub folder_count: u64,
     pub db_size_bytes: u64,
+    /// Whether any photo has a location (the Map is hidden while none do).
+    #[serde(default)]
+    pub has_locations: bool,
 }
 
 /// Payload returned by the `get_desktop_bootstrap` Tauri IPC command.

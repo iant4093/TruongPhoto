@@ -188,7 +188,7 @@ export const TrashView: React.FC = () => {
   return (
     <div>
       <ViewHeader
-        title="Trash"
+        title="Recently deleted"
         subtitle={
           loading && items.length === 0
             ? '\u00A0'

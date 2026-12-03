@@ -10,6 +10,7 @@ import {
   Layers,
   Upload,
   X,
+  Heart,
 } from 'lucide-react';
 import { getTimelineLayout, listFolderSubfolders, timelineLayoutToAssets } from '../../lib/api';
 import { readCachedLayout, writeCachedLayout } from '../../lib/layoutCache';
@@ -35,6 +36,8 @@ export const TimelineView: React.FC = () => {
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [selectedPathPrefix, setSelectedPathPrefix] = useState<string | null>(null);
   const [collapseStacks, setCollapseStacks] = useState<boolean>(true);
+  // Heart filter: show only favourites (replaces the separate Favorites page in the sidebar).
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [subfoldersByFolder, setSubfoldersByFolder] = useState<
     Record<string, FolderSubfolderView[]>
@@ -143,6 +146,7 @@ export const TimelineView: React.FC = () => {
       folder_id: selectedFolderId ?? undefined,
       path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
       collapse_stacks: collapseStacks,
+      favorite: favoritesOnly ? true : undefined,
     };
     const cacheKey = `${userId ?? 'anon'}|${JSON.stringify(params)}`;
     // Draw the last known layout straight away on first open, then refresh it from the server.
@@ -169,7 +173,7 @@ export const TimelineView: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [collapseStacks, selectedFolderId, selectedPathPrefix, userId]);
+  }, [collapseStacks, favoritesOnly, selectedFolderId, selectedPathPrefix, userId]);
 
   useEffect(() => {
     void loadInitial();
@@ -214,8 +218,17 @@ export const TimelineView: React.FC = () => {
         ? `${plural(totalCount, 'photo')} in ${selectedFolder.name} / ${selectedPathPrefix}`
         : `${plural(totalCount, 'photo')} in ${selectedFolder.name}`
       : `${plural(totalCount, 'photo')} in ${plural(folders.length, 'folder')}`;
-    return collapseStacks ? base : `${base} · unstacked`;
-  }, [collapseStacks, folders.length, loading, selectedFolder, selectedPathPrefix, totalCount]);
+    const scoped = favoritesOnly ? base.replace(/photos?/, (w) => `favorite ${w}`) : base;
+    return collapseStacks ? scoped : `${scoped} · unstacked`;
+  }, [
+    collapseStacks,
+    favoritesOnly,
+    folders.length,
+    loading,
+    selectedFolder,
+    selectedPathPrefix,
+    totalCount,
+  ]);
 
   // Helper to render nested subfolder tree rows for a given watched folder
   const renderSubfolderTree = (folderId: string, subs: FolderSubfolderView[]) => {
@@ -286,6 +299,17 @@ export const TimelineView: React.FC = () => {
         subtitle={subtitle}
         actions={
           folders.length > 0 ? (
+            <>
+            <button
+              type="button"
+              className={`button${favoritesOnly ? ' button-primary' : ''}`}
+              aria-pressed={favoritesOnly}
+              aria-label="Show only favorites"
+              title={favoritesOnly ? 'Showing favorites only' : 'Show only favorites'}
+              onClick={() => setFavoritesOnly((v) => !v)}
+            >
+              <Heart size={14} fill={favoritesOnly ? 'currentColor' : 'none'} />
+            </button>
             <div className="folder-picker-wrap" ref={pickerRef}>
               <button
                 type="button"
@@ -389,6 +413,7 @@ export const TimelineView: React.FC = () => {
                 </div>
               )}
             </div>
+            </>
           ) : undefined
         }
       />
@@ -443,7 +468,7 @@ export const TimelineView: React.FC = () => {
         </div>
       )}
 
-      {!selectedFolder && !loading && items.length > 0 && <OnThisDay />}
+      {!selectedFolder && !favoritesOnly && !loading && items.length > 0 && <OnThisDay />}
 
       {loading ? (
         <div className="view-loading" role="status">
@@ -455,6 +480,17 @@ export const TimelineView: React.FC = () => {
           showScrollDate
           onAssetUpdated={handleAssetUpdated}
           onAssetsTrashed={handleAssetsTrashed}
+        />
+      ) : favoritesOnly ? (
+        <EmptyState
+          icon={<Heart size={28} strokeWidth={1.3} />}
+          title="No favorites yet"
+          description="Tap the heart on a photo to add it to your favorites."
+          actions={
+            <button type="button" className="button" onClick={() => setFavoritesOnly(false)}>
+              Show all photos
+            </button>
+          }
         />
       ) : selectedFolder ? (
         <EmptyState

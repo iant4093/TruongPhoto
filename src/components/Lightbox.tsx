@@ -14,6 +14,7 @@ import {
   X,
   ZoomIn,
   ScanSearch,
+  MoreHorizontal,
 } from 'lucide-react';
 import {
   getAssetDetail,
@@ -1034,6 +1035,21 @@ export const Lightbox: React.FC = () => {
   // `will-change: transform` is rasterized once at 1x and then stretched, so zooming in would
   // show the stretched screen-sized bitmap instead of the full-resolution original (#12).
   const [zoomMoving, setZoomMoving] = useState(false);
+  // "⋯" menu holding the less common photo actions (Find similar, Move to Trash).
+  const [actionsOpen, setActionsOpen] = useState(false);
+  useEffect(() => {
+    if (!actionsOpen) return;
+    const onDown = (e: Event) => {
+      if (e.target instanceof Element && !e.target.closest('.lightbox-menu-wrap')) {
+        setActionsOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [actionsOpen]);
+  useEffect(() => {
+    setActionsOpen(false);
+  }, [lightboxAssetId]);
   useEffect(() => {
     setZoomMoving(true);
     const t = window.setTimeout(() => setZoomMoving(false), 250);
@@ -1688,16 +1704,6 @@ export const Lightbox: React.FC = () => {
                 </button>
               )}
 
-              <button
-                type="button"
-                className="icon-button"
-                aria-label="Find similar photos"
-                title="Find similar photos"
-                onClick={handleFindSimilar}
-              >
-                <ScanSearch size={16} />
-              </button>
-
               <a
                 className="icon-button"
                 href={mediaOriginalUrl(displayedAssetId, { download: true })}
@@ -1709,18 +1715,49 @@ export const Lightbox: React.FC = () => {
                 <Download size={16} />
               </a>
 
-              {canMutate && (
+              <div className="lightbox-menu-wrap">
                 <button
                   type="button"
                   className="icon-button"
-                  disabled={trashing}
-                  aria-label="Move to Trash"
-                  title="Move to Trash"
-                  onClick={() => void handleMoveToTrash()}
+                  aria-label="More photo actions"
+                  title="More"
+                  aria-haspopup="menu"
+                  aria-expanded={actionsOpen}
+                  onClick={() => setActionsOpen((v) => !v)}
                 >
-                  <Trash2 size={16} />
+                  <MoreHorizontal size={16} />
                 </button>
-              )}
+                {actionsOpen && (
+                  <div className="lightbox-menu" role="menu" aria-label="More photo actions">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setActionsOpen(false);
+                        handleFindSimilar();
+                      }}
+                    >
+                      <ScanSearch size={15} />
+                      <span>Find similar photos</span>
+                    </button>
+                    {canMutate && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="is-danger"
+                        disabled={trashing}
+                        onClick={() => {
+                          setActionsOpen(false);
+                          void handleMoveToTrash();
+                        }}
+                      >
+                        <Trash2 size={15} />
+                        <span>Move to Trash</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"
@@ -2108,16 +2145,6 @@ export const Lightbox: React.FC = () => {
 
           <button
             type="button"
-            className="lightbox-mobile-action"
-            aria-label="Find similar photos"
-            onClick={handleFindSimilar}
-          >
-            <ScanSearch size={19} />
-            <span>Similar</span>
-          </button>
-
-          <button
-            type="button"
             className={`lightbox-mobile-action${infoOpen ? ' is-active' : ''}`}
             aria-label="Toggle info"
             aria-pressed={infoOpen}
@@ -2127,18 +2154,49 @@ export const Lightbox: React.FC = () => {
             <span>Info</span>
           </button>
 
-          {canMutate && (
+          <div className="lightbox-menu-wrap">
             <button
               type="button"
-              className="lightbox-mobile-action is-danger"
-              disabled={trashing}
-              aria-label="Move to Trash"
-              onClick={() => void handleMoveToTrash()}
+              className={`lightbox-mobile-action${actionsOpen ? ' is-active' : ''}`}
+              aria-label="More photo actions"
+              aria-haspopup="menu"
+              aria-expanded={actionsOpen}
+              onClick={() => setActionsOpen((v) => !v)}
             >
-              <Trash2 size={19} />
-              <span>Trash</span>
+              <MoreHorizontal size={19} />
+              <span>More</span>
             </button>
-          )}
+            {actionsOpen && (
+              <div className="lightbox-menu" role="menu" aria-label="More photo actions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setActionsOpen(false);
+                    handleFindSimilar();
+                  }}
+                >
+                  <ScanSearch size={15} />
+                  <span>Find similar photos</span>
+                </button>
+                {canMutate && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="is-danger"
+                    disabled={trashing}
+                    onClick={() => {
+                      setActionsOpen(false);
+                      void handleMoveToTrash();
+                    }}
+                  >
+                    <Trash2 size={15} />
+                    <span>Move to Trash</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </nav>
       )}
     </div>

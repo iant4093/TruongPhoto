@@ -71,6 +71,8 @@ export interface LibraryStats {
   asset_count: number;
   folder_count: number;
   db_size_bytes: number;
+  /** Whether any photo has a location (the Map is hidden while none do). */
+  has_locations?: boolean;
 }
 
 export interface DefaultPathsDto {

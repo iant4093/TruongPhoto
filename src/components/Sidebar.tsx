@@ -7,8 +7,6 @@ import {
   MapPin,
   Settings as SettingsIcon,
   Sparkles,
-  Star,
-  Trash2,
   Users,
 } from 'lucide-react';
 import { isTauri } from '../lib/tauri';
@@ -24,11 +22,9 @@ export const PRIMARY_NAV_ITEMS: ReadonlyArray<
   ['chat', 'Ask AI', Sparkles],
   ['people', 'People', Users],
   ['albums', 'Albums', FolderHeart],
-  ['favorites', 'Favorites', Star],
   ['memories', 'Memories', CalendarHeart],
   ['map', 'Map', MapPin],
   ['duplicates', 'Clean up', Copy],
-  ['trash', 'Trash', Trash2],
 ];
 
 const SETTINGS_NAV_ITEM = [
@@ -58,6 +54,8 @@ export const Sidebar: React.FC<{ showStatusBanner?: boolean }> = ({ showStatusBa
   const activeNav = useAppStore((s) => s.activeNav);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const assetCount = useAppStore((s) => s.systemInfo?.stats.asset_count ?? 0);
+  // The Map only appears once some photo has a location (many cameras record none).
+  const hasLocations = useAppStore((s) => s.systemInfo?.stats.has_locations === true);
   const wsConnected = useAppStore((s) => s.wsConnected);
   const throttleStatus = useAppStore((s) => s.throttleStatus);
   const activeJobCount = useAppStore((s) => Object.keys(s.activeJobs).length);
@@ -98,7 +96,7 @@ export const Sidebar: React.FC<{ showStatusBanner?: boolean }> = ({ showStatusBa
         <span>TruongPhoto</span>
       </div>
       <nav aria-label="Library navigation" className="sidebar-nav">
-        {PRIMARY_NAV_ITEMS.map(renderNavButton)}
+        {PRIMARY_NAV_ITEMS.filter(([key]) => key !== 'map' || hasLocations).map(renderNavButton)}
         <div className="sidebar-spacer" />
         {showStatusBanner && <StatusBanner />}
         <button

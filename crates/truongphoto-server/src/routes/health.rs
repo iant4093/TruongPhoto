@@ -61,7 +61,7 @@ pub async fn system_info(
     let is_admin = rbac.auth.user.role == Role::Admin;
     let scope = rbac.scope;
     let default_paths = state.default_paths.clone();
-    let (settings, asset_count, folder_count) = state
+    let (settings, asset_count, folder_count, has_locations) = state
         .db
         .read(move |conn| {
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
@@ -71,7 +71,8 @@ pub async fn system_info(
             } else {
                 repo::folders::list_folders(conn, &scope)?.len() as u64
             };
-            Ok((settings, asset_count, folder_count))
+            let has_locations = repo::insights::library_has_locations(conn)?;
+            Ok((settings, asset_count, folder_count, has_locations))
         })
         .await?;
 
@@ -155,6 +156,7 @@ pub async fn system_info(
             } else {
                 0
             },
+            has_locations,
         },
         power,
         last_backup,

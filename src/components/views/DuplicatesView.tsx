@@ -6,7 +6,10 @@ import { confirmAction, notifyError, notifySuccess } from '../../store/feedback'
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, DuplicateGroup } from '../../types/api';
 import { EmptyState, ViewHeader } from '../ui';
+import { type CleanupTab, useCleanupTab } from '../../store/cleanupTab';
 import { BlurryPanel } from './BlurryPanel';
+import { MergeSuggestionsPanel } from './MergeSuggestionsPanel';
+import { TrashView } from './TrashView';
 
 /** Groups rendered at first; more are added with "Show more". */
 const PAGE_SIZE = 40;
@@ -313,32 +316,38 @@ const DuplicateGroupsPanel: React.FC = () => {
   );
 };
 
-/** "Clean up": duplicate groups and possibly blurry photos. */
+/** "Clean up": duplicates, possibly blurry photos, people who appear twice, and Trash. */
 export const DuplicatesView: React.FC = () => {
-  const [tab, setTab] = useState<'duplicates' | 'blurry'>('duplicates');
+  const tab = useCleanupTab((s) => s.tab);
+  const setTab = useCleanupTab((s) => s.setTab);
+  const isAdmin = useAppStore((s) => s.user?.role === 'admin');
+  const tabs: ReadonlyArray<readonly [CleanupTab, string]> = [
+    ['duplicates', 'Duplicates'],
+    ['blurry', 'Possibly blurry'],
+    ...(isAdmin ? ([['people', 'Same person?']] as const) : []),
+    ['deleted', 'Recently deleted'],
+  ];
+  const current = tab === 'people' && !isAdmin ? 'duplicates' : tab;
   return (
     <div>
       <div className="cleanup-tabs" role="tablist" aria-label="Clean up">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'duplicates'}
-          className={`year-chip${tab === 'duplicates' ? ' is-active' : ''}`}
-          onClick={() => setTab('duplicates')}
-        >
-          Duplicates
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'blurry'}
-          className={`year-chip${tab === 'blurry' ? ' is-active' : ''}`}
-          onClick={() => setTab('blurry')}
-        >
-          Possibly blurry
-        </button>
+        {tabs.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={current === key}
+            className={`year-chip${current === key ? ' is-active' : ''}`}
+            onClick={() => setTab(key)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
-      {tab === 'duplicates' ? <DuplicateGroupsPanel /> : <BlurryPanel />}
+      {current === 'duplicates' && <DuplicateGroupsPanel />}
+      {current === 'blurry' && <BlurryPanel />}
+      {current === 'people' && <MergeSuggestionsPanel />}
+      {current === 'deleted' && <TrashView />}
     </div>
   );
 };
