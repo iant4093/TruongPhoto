@@ -23,6 +23,8 @@ pub struct GeneratedThumb {
     pub dhash64: i64,
     /// Average colour (`0xRRGGBB`) for timeline placeholders.
     pub avg_rgb: u32,
+    /// ~25-byte blurred preview (ThumbHash) for timeline placeholders.
+    pub thumbhash: Vec<u8>,
 }
 
 /// Computes a 64-bit horizontal perceptual difference hash (`dHash`) from an RGB image.
@@ -63,14 +65,14 @@ pub fn compute_dhash64_from_file(path: &Path) -> Option<i64> {
     Some(compute_dhash64(&img.to_rgb8()))
 }
 
-/// Average colour (`0xRRGGBB`) of an existing thumbnail/image file on disk.
-pub fn average_rgb_from_file(path: &Path) -> Option<u32> {
+/// Timeline placeholder data (average colour `0xRRGGBB`, ThumbHash) of an existing thumbnail.
+pub fn placeholder_from_file(path: &Path) -> Option<(u32, Vec<u8>)> {
     let file = File::open(path).ok()?;
     let reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .ok()?;
-    let img = reader.decode().ok()?;
-    Some(average_rgb(&img.to_rgb8()))
+    let rgb = reader.decode().ok()?.to_rgb8();
+    Some((average_rgb(&rgb), crate::thumbhash::rgb_to_thumbhash(&rgb)))
 }
 
 fn decode_standard_image_reader(
@@ -452,6 +454,7 @@ pub fn generate_thumb_and_histogram(
     let histogram = compute_histogram(&work);
     let dhash64 = compute_dhash64(&work);
     let avg_rgb = average_rgb(&work);
+    let thumbhash = crate::thumbhash::rgb_to_thumbhash(&work);
     let webp_bytes = encode_webp_resized(&work, THUMB_MAX_EDGE, 80.0)?;
     atomic_write_bytes(thumb_out, &webp_bytes)?;
     Ok(GeneratedThumb {
@@ -461,6 +464,7 @@ pub fn generate_thumb_and_histogram(
         histogram,
         dhash64,
         avg_rgb,
+        thumbhash,
     })
 }
 

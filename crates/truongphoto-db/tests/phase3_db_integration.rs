@@ -250,6 +250,7 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
             (7, "0007_face_quality".to_string()),
             (8, "0008_asset_avg_rgb".to_string()),
             (9, "0009_ai_model_choices".to_string()),
+            (10, "0010_merge_dupes_thumbhash".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

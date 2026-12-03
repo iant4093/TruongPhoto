@@ -7,6 +7,7 @@ rust-version.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 roaring.workspace = true

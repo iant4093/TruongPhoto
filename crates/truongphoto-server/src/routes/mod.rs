@@ -5,6 +5,7 @@ pub mod auth;
 pub mod chat;
 pub mod folders;
 pub mod health;
+pub mod insights;
 pub mod library;
 pub mod map;
 pub mod media;
@@ -133,6 +134,17 @@ pub fn api_router() -> Router<Arc<AppState>> {
         // Phase 2 People & Face Clustering
         .route("/people", get(people::list_people))
         .route("/people/merge", post(people::merge_people))
+        .route(
+            "/people/merge-suggestions",
+            get(insights::list_merge_suggestions),
+        )
+        .route(
+            "/people/merge-suggestions/dismiss",
+            post(insights::dismiss_merge_suggestion),
+        )
+        .route("/duplicates", get(insights::list_duplicates))
+        .route("/duplicates/dismiss", post(insights::dismiss_duplicates))
+        .route("/memories/on-this-day", get(insights::on_this_day))
         .route("/people/cluster", post(people::cluster_people))
         .route(
             "/people/{id}",

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Copy,
   FolderHeart,
   Images,
   LogOut,
@@ -29,11 +30,12 @@ const MORE_TABS: ReadonlyArray<
 > = [
   ['favorites', 'Favorites', Star],
   ['map', 'Map', MapPin],
+  ['duplicates', 'Duplicates', Copy],
   ['trash', 'Trash', Trash2],
   ['settings', 'Settings', SettingsIcon],
 ];
 
-const MORE_TAB_KEYS = new Set<NavTab>(['favorites', 'map', 'trash', 'settings']);
+const MORE_TAB_KEYS = new Set<NavTab>(['favorites', 'map', 'duplicates', 'trash', 'settings']);
 
 export const MobileTabBar: React.FC<{
   activeNav?: NavTab;

@@ -207,6 +207,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (7, "0007_face_quality".to_string()),
             (8, "0008_asset_avg_rgb".to_string()),
             (9, "0009_ai_model_choices".to_string()),
+            (10, "0010_merge_dupes_thumbhash".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");

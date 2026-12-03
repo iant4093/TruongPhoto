@@ -17,6 +17,7 @@ import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, FolderSubfolderView } from '../../types/api';
 import { JustifiedTimeline } from '../JustifiedTimeline';
+import { OnThisDay } from '../OnThisDay';
 import { EmptyState, ViewHeader } from '../ui';
 
 export const TimelineView: React.FC = () => {
@@ -427,6 +428,8 @@ export const TimelineView: React.FC = () => {
           </button>
         </div>
       )}
+
+      {!selectedFolder && !loading && items.length > 0 && <OnThisDay />}
 
       {loading ? (
         <div className="view-loading" role="status">

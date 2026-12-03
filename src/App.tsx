@@ -12,6 +12,7 @@ import { Badge } from './components/ui';
 import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
 import { AlbumsView } from './components/views/AlbumsView';
 import { ChatView } from './components/views/ChatView';
+import { DuplicatesView } from './components/views/DuplicatesView';
 import { FavoritesView } from './components/views/FavoritesView';
 import { MapView } from './components/views/MapView';
 import { PeopleView } from './components/views/PeopleView';
@@ -39,6 +40,7 @@ const NAV_TITLES: Record<NavTab, string> = {
   albums: 'Albums',
   favorites: 'Favorites',
   map: 'Map',
+  duplicates: 'Duplicates',
   trash: 'Recently Deleted',
   settings: 'Settings',
 };
@@ -478,6 +480,8 @@ export const App: React.FC = () => {
         return <FavoritesView />;
       case 'map':
         return <MapView />;
+      case 'duplicates':
+        return <DuplicatesView />;
       case 'trash':
         return <TrashView />;
       case 'settings':

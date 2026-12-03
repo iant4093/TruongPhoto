@@ -11,6 +11,7 @@ import {
   triggerAssetDownload,
 } from '../lib/api';
 import { computeJustifiedRows, type JustifiedRow } from '../lib/justifiedLayout';
+import { hasCachedThumbHash, thumbHashDataUrl } from '../lib/thumbhash';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
@@ -50,6 +51,19 @@ const FLING_SETTLE_MS = 150;
 function placeholderColor(rgb: number | null | undefined): string | undefined {
   if (rgb === null || rgb === undefined || rgb < 0 || rgb > 0xffffff) return undefined;
   return `#${rgb.toString(16).padStart(6, '0')}`;
+}
+
+/**
+ * Blurred ThumbHash preview behind a tile. Decoding is skipped while flinging past tiles (the
+ * average colour shows instead) unless it is already cached.
+ */
+function placeholderImageStyle(
+  hash: string | null | undefined,
+  allowDecode: boolean,
+): React.CSSProperties {
+  if (!hash || !allowDecode) return {};
+  const url = thumbHashDataUrl(hash);
+  return url ? { backgroundImage: `url(${url})`, backgroundSize: '100% 100%' } : {};
 }
 
 function formatVideoDuration(ms: number | null): string {
@@ -196,9 +210,30 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     return (viewport as HTMLElement | null) ?? el;
   }, []);
 
+  // Distance from the top of the scroll area to the timeline (headers, "On this day" strip), so
+  // the virtualizer's visible range and the floating date match what is actually on screen.
+  const [scrollMargin, setScrollMargin] = useState(0);
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    const scroller = getScrollElement();
+    if (!el || !scroller || scroller === el) return;
+    const measure = () => {
+      const offset =
+        el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+      setScrollMargin((prev) => (Math.abs(prev - offset) > 0.5 ? Math.max(0, offset) : prev));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    if (el.parentElement) observer.observe(el.parentElement);
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [getScrollElement]);
+
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement,
+    scrollMargin,
     estimateSize: (index) => {
       const row = rows[index];
       if (!row) return targetRowHeight + ROW_GAP;
@@ -538,7 +573,15 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
               role="button"
               tabIndex={0}
               className={`timeline-tile${isSelected ? ' is-selected' : ''}`}
-              style={{ width, height, backgroundColor: placeholderColor(asset.placeholder_rgb) }}
+              style={{
+                width,
+                height,
+                backgroundColor: placeholderColor(asset.placeholder_rgb),
+                ...placeholderImageStyle(
+                  asset.placeholder_hash,
+                  !flinging || hasCachedThumbHash(asset.placeholder_hash),
+                ),
+              }}
               aria-label={asset.title || `${asset.kind} item`}
               onTouchStart={(e) => {
                 if (!(canMutate || Boolean(extraBulkActions)) || e.touches.length !== 1) return;
@@ -784,7 +827,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                   height: `${virtualRow.size}px`,
                   boxSizing: 'border-box',
                   overflow: 'hidden',
-                  transform: `translateY(${virtualRow.start}px)`,
+                  transform: `translateY(${virtualRow.start - scrollMargin}px)`,
                 }}
               >
                 {renderRow(row)}

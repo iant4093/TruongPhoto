@@ -13,7 +13,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  dismissMergeSuggestion,
   faceThumbUrl,
+  getMergeSuggestions,
   listPeople,
   listPersonAssets,
   mergePeople,
@@ -23,7 +25,7 @@ import {
 import { plural } from '../../lib/format';
 import { notifyError, notifySuccess } from '../../store/feedback';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
-import type { AssetSummary, PersonSummary } from '../../types/api';
+import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
 import { openContextMenu } from '../ContextMenu';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
@@ -342,6 +344,23 @@ export const PeopleView: React.FC = () => {
     void load(showHidden);
   }, [load, showHidden, libraryRevision]);
 
+  // "These look like the same person" suggestions (admins only, since merging is admin-only).
+  const [suggestions, setSuggestions] = useState<PersonMergeSuggestion[]>([]);
+  const [showAllSuggestions, setShowAllSuggestions] = useState(false);
+  const [busySuggestion, setBusySuggestion] = useState<string | null>(null);
+  const loadSuggestions = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const res = await getMergeSuggestions();
+      setSuggestions(res.items);
+    } catch {
+      setSuggestions([]);
+    }
+  }, [isAdmin]);
+  useEffect(() => {
+    void loadSuggestions();
+  }, [loadSuggestions, libraryRevision]);
+
   useEffect(() => {
     const viewport = document.querySelector('.content-viewport');
     if (viewport) viewport.scrollTop = 0;
@@ -438,6 +457,37 @@ export const PeopleView: React.FC = () => {
       notifyError(err, 'Could not merge people');
     } finally {
       setMerging(false);
+    }
+  };
+
+  const suggestionKey = (s: PersonMergeSuggestion) => `${s.keep.id}:${s.merge.id}`;
+
+  const handleAcceptSuggestion = async (s: PersonMergeSuggestion) => {
+    setBusySuggestion(suggestionKey(s));
+    try {
+      const res = await mergePeople({ source_person_ids: [s.merge.id], target_person_id: s.keep.id });
+      notifySuccess(`Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`);
+      setSuggestions((prev) =>
+        prev.filter((x) => x.keep.id !== s.merge.id && x.merge.id !== s.merge.id),
+      );
+      await load(showHidden);
+      void loadSuggestions();
+    } catch (err) {
+      notifyError(err, 'Could not merge people');
+    } finally {
+      setBusySuggestion(null);
+    }
+  };
+
+  const handleRejectSuggestion = async (s: PersonMergeSuggestion) => {
+    setBusySuggestion(suggestionKey(s));
+    try {
+      await dismissMergeSuggestion(s.keep.id, s.merge.id);
+      setSuggestions((prev) => prev.filter((x) => suggestionKey(x) !== suggestionKey(s)));
+    } catch (err) {
+      notifyError(err, 'Could not save your answer');
+    } finally {
+      setBusySuggestion(null);
     }
   };
 
@@ -614,6 +664,73 @@ export const PeopleView: React.FC = () => {
             Retry
           </button>
         </div>
+      )}
+
+      {isAdmin && !mergeMode && !query && suggestions.length > 0 && (
+        <section className="merge-suggestions" aria-label="Suggested merges">
+          <div className="merge-suggestions-head">
+            <div>
+              <strong>Same person?</strong>
+              <span className="merge-suggestions-sub">
+                {plural(suggestions.length, 'pair')} of people look alike. Merging combines their
+                photos; nothing is deleted.
+              </span>
+            </div>
+            {suggestions.length > 4 && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => setShowAllSuggestions((v) => !v)}
+              >
+                {showAllSuggestions ? 'Show fewer' : `Show all ${suggestions.length}`}
+              </button>
+            )}
+          </div>
+          <div className="merge-suggestions-list">
+            {(showAllSuggestions ? suggestions : suggestions.slice(0, 4)).map((s) => {
+              const key = suggestionKey(s);
+              const busy = busySuggestion === key;
+              return (
+                <div key={key} className="merge-suggestion-card">
+                  <div className="merge-suggestion-faces">
+                    {[s.keep, s.merge].map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className="merge-suggestion-person"
+                        title={`Open ${p.name || 'Unnamed'}`}
+                        onClick={() => setSelectedPersonId(p.id)}
+                      >
+                        <PersonAvatar person={p} size={56} />
+                        <span className="merge-suggestion-name">{p.name || 'Unnamed'}</span>
+                        <span className="merge-suggestion-count">{plural(p.face_count, 'face')}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="merge-suggestion-actions">
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      disabled={busy}
+                      onClick={() => void handleAcceptSuggestion(s)}
+                    >
+                      <GitMerge size={13} />
+                      <span>Merge</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => void handleRejectSuggestion(s)}
+                    >
+                      Not the same
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
 
       {loading ? (

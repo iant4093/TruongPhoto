@@ -13,6 +13,9 @@ import type {
   AssetDetail,
   AssetListResponse,
   AssetSummary,
+  DuplicatesResponse,
+  OnThisDayResponse,
+  PersonMergeSuggestionsResponse,
   TimelineLayoutResponse,
   AuthLoginResponse,
   AuthStatusResponse,
@@ -382,6 +385,7 @@ export const timelineLayoutToAssets = (layout: TimelineLayoutResponse): AssetSum
       stack_has_raw: (flags & 4) !== 0,
       thumb_v: layout.thumb_versions?.[i],
       placeholder_rgb: layout.placeholder_colors?.[i] ?? null,
+      placeholder_hash: layout.placeholder_hashes?.[i] ?? null,
     };
   });
 
@@ -767,6 +771,39 @@ export const updatePerson = (id: string, req: UpdatePersonRequest): Promise<Pers
     method: 'PATCH',
     body: JSON.stringify(req),
   });
+
+export const getMergeSuggestions = (): Promise<PersonMergeSuggestionsResponse> =>
+  request<PersonMergeSuggestionsResponse>('/api/people/merge-suggestions', { method: 'GET' });
+
+/** Remembers that two people are different, so they are not suggested again. */
+export const dismissMergeSuggestion = (personA: string, personB: string): Promise<void> =>
+  request<void>('/api/people/merge-suggestions/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ person_a: personA, person_b: personB }),
+  });
+
+/** Groups of photos that look the same (burst shots, re-saved or copied files). */
+export const getDuplicates = (): Promise<DuplicatesResponse> =>
+  request<DuplicatesResponse>('/api/duplicates', { method: 'GET' });
+
+/** Remembers that these photos are not duplicates of each other. */
+export const dismissDuplicates = (assetIds: string[]): Promise<void> =>
+  request<void>('/api/duplicates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ asset_ids: assetIds }),
+  });
+
+/** Photos taken on `date`'s month and day in earlier years (viewer's local date). */
+export const getOnThisDay = (date: Date = new Date()): Promise<OnThisDayResponse> => {
+  const query = new URLSearchParams({
+    year: String(date.getFullYear()),
+    month: String(date.getMonth() + 1),
+    day: String(date.getDate()),
+  });
+  return request<OnThisDayResponse>(`/api/memories/on-this-day?${query.toString()}`, {
+    method: 'GET',
+  });
+};
 
 export const mergePeople = (req: MergePeopleRequest): Promise<MergePeopleResponse> =>
   request<MergePeopleResponse>('/api/people/merge', {

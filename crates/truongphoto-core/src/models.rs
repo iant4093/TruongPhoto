@@ -374,6 +374,55 @@ pub struct TimelineLayoutResponse {
     /// thumbnail loads; `null` until computed.
     #[serde(default)]
     pub placeholder_colors: Vec<Option<u32>>,
+    /// Per-tile ThumbHash (base64) of the thumbnail, decoded by clients into a blurred
+    /// placeholder; `null` until computed.
+    #[serde(default)]
+    pub placeholder_hashes: Vec<Option<String>>,
+}
+
+/// Photos taken on today's month and day in earlier years (`GET /api/memories/on-this-day`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OnThisDayResponse {
+    pub month: u32,
+    pub day: u32,
+    /// Newest year first.
+    pub years: Vec<OnThisDayYear>,
+}
+
+/// One earlier year's photos for "On this day".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OnThisDayYear {
+    pub year: i32,
+    pub years_ago: i32,
+    pub total: u64,
+    /// Newest first, capped (see `total` for the full count).
+    pub items: Vec<AssetSummary>,
+}
+
+/// Groups of visually identical or near-identical photos (`GET /api/duplicates`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DuplicatesResponse {
+    pub groups: Vec<DuplicateGroup>,
+    /// Photos in the returned groups.
+    pub total_assets: u64,
+    /// Groups found, including any beyond the returned (newest) ones.
+    #[serde(default)]
+    pub total_groups: u64,
+}
+
+/// Photos that look the same (burst shots, re-saved or copied files).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateGroup {
+    /// Newest first.
+    pub items: Vec<AssetSummary>,
+    /// Every photo in the group has the same visual fingerprint.
+    pub identical: bool,
+}
+
+/// Request payload accepted by `POST /api/duplicates/dismiss`: these photos are not duplicates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissDuplicatesRequest {
+    pub asset_ids: Vec<String>,
 }
 
 /// Year/month asset count bucket for the timeline scrubber.
@@ -1273,6 +1322,29 @@ pub struct UpdatePersonRequest {
     pub is_hidden: Option<bool>,
     pub is_pinned: Option<bool>,
     pub cover_face_id: Option<String>,
+}
+
+/// "These look like the same person" suggestion on the People page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonMergeSuggestion {
+    /// Suggested merge target (named, or the one with more faces).
+    pub keep: PersonSummary,
+    pub merge: PersonSummary,
+    /// Cosine similarity of the two people's average faces.
+    pub similarity: f32,
+}
+
+/// Response returned by `GET /api/people/merge-suggestions`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PersonMergeSuggestionsResponse {
+    pub items: Vec<PersonMergeSuggestion>,
+}
+
+/// Request payload accepted by `POST /api/people/merge-suggestions/dismiss`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissPersonMergeRequest {
+    pub person_a: String,
+    pub person_b: String,
 }
 
 /// Request payload accepted by `POST /api/people/merge`.

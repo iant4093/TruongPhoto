@@ -26,6 +26,7 @@ export type NavTab =
   | 'albums'
   | 'favorites'
   | 'map'
+  | 'duplicates'
   | 'trash'
   | 'settings';
 
@@ -147,6 +148,8 @@ export interface AssetSummary {
   thumb_v?: number;
   /** Average thumbnail colour (0xRRGGBB) shown while the thumbnail loads. */
   placeholder_rgb?: number | null;
+  /** ThumbHash (base64) of the thumbnail, decoded into a blurred placeholder. */
+  placeholder_hash?: string | null;
 }
 
 export interface StackMemberView {
@@ -407,6 +410,33 @@ export interface TimelineLayoutResponse {
   thumb_versions?: number[];
   /** Per-tile average thumbnail colour (0xRRGGBB), null until computed. */
   placeholder_colors?: (number | null)[];
+  /** Per-tile ThumbHash (base64, unpadded), null until computed. */
+  placeholder_hashes?: (string | null)[];
+}
+
+export interface OnThisDayYear {
+  year: number;
+  years_ago: number;
+  total: number;
+  items: AssetSummary[];
+}
+
+export interface OnThisDayResponse {
+  month: number;
+  day: number;
+  years: OnThisDayYear[];
+}
+
+export interface DuplicateGroup {
+  items: AssetSummary[];
+  identical: boolean;
+}
+
+export interface DuplicatesResponse {
+  groups: DuplicateGroup[];
+  total_assets: number;
+  /** Groups found, including any beyond the returned (newest) ones. */
+  total_groups?: number;
 }
 
 export interface AssetListResponse {
@@ -779,6 +809,16 @@ export interface UpdatePersonRequest {
   is_hidden?: boolean | null;
   is_pinned?: boolean | null;
   cover_face_id?: string | null;
+}
+
+export interface PersonMergeSuggestion {
+  keep: PersonSummary;
+  merge: PersonSummary;
+  similarity: number;
+}
+
+export interface PersonMergeSuggestionsResponse {
+  items: PersonMergeSuggestion[];
 }
 
 export interface MergePeopleRequest {

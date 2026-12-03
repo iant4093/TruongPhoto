@@ -1,6 +1,7 @@
 use crate::error::{DbError, DbResult};
 use crate::rbac_sql;
 use crate::repo::{bool_to_int, folders, now_ms, tags, to_sql_err, with_savepoint};
+use base64::Engine as _;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use truongphoto_core::models::{
@@ -426,7 +427,7 @@ pub(crate) fn parse_cursor(cursor: &str) -> DbResult<(i64, String)> {
     Ok((ts, id.to_string()))
 }
 
-const ASSET_SUMMARY_JOIN_COLUMNS: &str = "
+pub(crate) const ASSET_SUMMARY_JOIN_COLUMNS: &str = "
     a.id,
     a.folder_id,
     a.kind,
@@ -569,7 +570,7 @@ fn year_month_from_unix_ms(ms: i64) -> (i32, u32) {
 /// Returns `(items, next_cursor, total_count)`.
 /// Builds the shared `WHERE` clause (RBAC, folder, subfolder, favorite, `before_ms`, stack
 /// collapse) for timeline listings. Returns `None` when the requested folder is not visible.
-fn build_asset_list_filter(
+pub(crate) fn build_asset_list_filter(
     scope: &RbacScope,
     query: &AssetListQuery,
 ) -> DbResult<Option<(Vec<Value>, String)>> {
@@ -755,7 +756,8 @@ pub fn list_timeline_layout(
             o.title,
             a.stack_group_id,
             a.updated_at_ms,
-            a.avg_rgb
+            a.avg_rgb,
+            a.thumbhash
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
@@ -794,6 +796,7 @@ pub fn list_timeline_layout(
         let group_id: Option<String> = row.get(9)?;
         let updated_at_ms: i64 = row.get(10)?;
         let avg_rgb: Option<i64> = row.get(11)?;
+        let thumbhash: Option<Vec<u8>> = row.get(12)?;
         let (stack_count, has_edited, has_raw) = group_id
             .as_deref()
             .and_then(|gid| stack_stats.get(gid).copied())
@@ -809,6 +812,11 @@ pub fn list_timeline_layout(
         out.thumb_versions.push(updated_at_ms.div_euclid(1000));
         out.placeholder_colors
             .push(avg_rgb.and_then(|c| u32::try_from(c).ok()));
+        out.placeholder_hashes.push(
+            thumbhash
+                .filter(|h| !h.is_empty())
+                .map(|h| base64::engine::general_purpose::STANDARD_NO_PAD.encode(h)),
+        );
         if let Some(ms) = duration.filter(|_| kind == AssetKind::Video) {
             out.durations_ms.insert(idx, ms);
         }
@@ -820,39 +828,45 @@ pub fn list_timeline_layout(
     Ok(out)
 }
 
-/// Stores the average thumbnail colour (`0xRRGGBB`) for `asset_id`.
-pub fn set_asset_avg_rgb(conn: &Connection, asset_id: &str, avg_rgb: u32) -> DbResult<()> {
+/// Stores the timeline placeholder (average colour `0xRRGGBB` and ThumbHash) for `asset_id`.
+pub fn set_asset_placeholder(
+    conn: &Connection,
+    asset_id: &str,
+    avg_rgb: u32,
+    thumbhash: &[u8],
+) -> DbResult<()> {
     conn.execute(
-        "UPDATE assets SET avg_rgb = ?1 WHERE id = ?2",
-        params![i64::from(avg_rgb), asset_id],
+        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2 WHERE id = ?3",
+        params![i64::from(avg_rgb), thumbhash, asset_id],
     )?;
     Ok(())
 }
 
-/// Stores the average colour of `thumb_rel_path` only if it is still `asset_id`'s thumbnail.
-pub fn set_asset_avg_rgb_for_thumb(
+/// Stores the placeholder of `thumb_rel_path` only if it is still `asset_id`'s thumbnail.
+pub fn set_asset_placeholder_for_thumb(
     conn: &Connection,
     asset_id: &str,
     avg_rgb: u32,
+    thumbhash: &[u8],
     thumb_rel_path: &str,
 ) -> DbResult<()> {
     conn.execute(
-        "UPDATE assets SET avg_rgb = ?1 WHERE id = ?2 AND thumb_rel_path = ?3",
-        params![i64::from(avg_rgb), asset_id, thumb_rel_path],
+        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2 WHERE id = ?3 AND thumb_rel_path = ?4",
+        params![i64::from(avg_rgb), thumbhash, asset_id, thumb_rel_path],
     )?;
     Ok(())
 }
 
 /// Lists up to `limit` `(asset_id, thumb_rel_path)` pairs for visible assets that have a
-/// thumbnail but no average colour yet (newest first).
-pub fn list_assets_missing_avg_rgb(
+/// thumbnail but no placeholder (average colour or ThumbHash) yet (newest first).
+pub fn list_assets_missing_placeholder(
     conn: &Connection,
     limit: usize,
 ) -> DbResult<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
         "SELECT a.id, a.thumb_rel_path
          FROM assets a
-         WHERE a.avg_rgb IS NULL
+         WHERE (a.avg_rgb IS NULL OR a.thumbhash IS NULL)
            AND a.thumb_ready = 1
            AND a.thumb_rel_path IS NOT NULL
            AND a.deleted_at_ms IS NULL

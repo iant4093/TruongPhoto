@@ -19,6 +19,9 @@ const BATCH: usize = 16;
 /// Average colours are read from existing 400 px thumbnails on the app drive: cheap, so larger.
 const COLOUR_BATCH: usize = 1024;
 
+/// Average colour (`0xRRGGBB`) and ThumbHash of a thumbnail.
+type Placeholder = (u32, Vec<u8>);
+
 /// Spawns the low-priority thumbnail backfill loop. Generates one thumbnail at a time, so
 /// on-demand requests for tiles on screen always get a decode slot first.
 pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
@@ -66,7 +69,7 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
     })
 }
 
-/// Computes average placeholder colours from existing thumbnails that do not have one yet.
+/// Computes placeholders (average colour + ThumbHash) from existing thumbnails that lack one.
 async fn colour_pass(
     state: &Arc<AppState>,
     pool: &Arc<rayon::ThreadPool>,
@@ -82,7 +85,7 @@ async fn colour_pass(
         let (rows, settings) = state
             .db
             .read(move |conn| {
-                let rows = repo::assets::list_assets_missing_avg_rgb(conn, fetch)?;
+                let rows = repo::assets::list_assets_missing_placeholder(conn, fetch)?;
                 let settings = repo::settings::load_app_settings(conn, &default_paths)?;
                 Ok((rows, settings))
             })
@@ -97,24 +100,25 @@ async fn colour_pass(
             return Ok(updated);
         }
         let pool = Arc::clone(pool);
-        let computed: Vec<(String, Option<u32>)> = tokio::task::spawn_blocking(move || {
+        let computed: Vec<(String, Option<Placeholder>)> = tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
             pool.install(|| {
                 batch
                     .into_par_iter()
                     .map(|(id, rel)| {
-                        let rgb = crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel)
-                            .and_then(|p| truongphoto_media::average_rgb_from_file(&p));
-                        (id, rgb)
+                        let placeholder =
+                            crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel)
+                                .and_then(|p| truongphoto_media::placeholder_from_file(&p));
+                        (id, placeholder)
                     })
                     .collect()
             })
         })
         .await?;
         let mut writes = Vec::with_capacity(computed.len());
-        for (id, rgb) in computed {
-            match rgb {
-                Some(rgb) => writes.push((id, rgb)),
+        for (id, placeholder) in computed {
+            match placeholder {
+                Some((rgb, hash)) => writes.push((id, rgb, hash)),
                 None => {
                     failed.insert(id);
                 }
@@ -126,8 +130,8 @@ async fn colour_pass(
                 .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
-                    for (id, rgb) in &writes {
-                        repo::assets::set_asset_avg_rgb(&tx, id, *rgb)?;
+                    for (id, rgb, hash) in &writes {
+                        repo::assets::set_asset_placeholder(&tx, id, *rgb, hash)?;
                     }
                     tx.commit()?;
                     Ok(())

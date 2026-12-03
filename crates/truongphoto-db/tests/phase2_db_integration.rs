@@ -123,6 +123,7 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (7, "0007_face_quality".to_string()),
             (8, "0008_asset_avg_rgb".to_string()),
             (9, "0009_ai_model_choices".to_string()),
+            (10, "0010_merge_dupes_thumbhash".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

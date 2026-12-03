@@ -1,0 +1,296 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Check, Copy, RefreshCw, Trash2 } from 'lucide-react';
+import { dismissDuplicates, getDuplicates, mediaThumbUrl, trashAssets } from '../../lib/api';
+import { formatDateTime, plural } from '../../lib/format';
+import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
+import { errorMessage, useAppStore } from '../../store/useAppStore';
+import type { AssetSummary, DuplicateGroup } from '../../types/api';
+import { EmptyState, ViewHeader } from '../ui';
+
+/** Groups rendered at first; more are added with "Show more". */
+const PAGE_SIZE = 40;
+
+const pixelCount = (a: AssetSummary): number => (a.width ?? 0) * (a.height ?? 0);
+
+/** The copy to suggest keeping: most pixels, then a favourite or rated one, then the oldest. */
+function bestItemId(items: AssetSummary[]): string | undefined {
+  return [...items].sort(
+    (a, b) =>
+      pixelCount(b) - pixelCount(a) ||
+      Number(b.is_favorite) - Number(a.is_favorite) ||
+      (b.rating ?? 0) - (a.rating ?? 0) ||
+      a.capture_at_ms - b.capture_at_ms,
+  )[0]?.id;
+}
+
+const groupKey = (g: DuplicateGroup) => g.items.map((a) => a.id).join('|');
+
+export const DuplicatesView: React.FC = () => {
+  const user = useAppStore((s) => s.user);
+  const openLightbox = useAppStore((s) => s.openLightbox);
+  const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
+  const libraryRevision = useAppStore((s) => s.libraryRevision);
+  const canMutate = user?.role === 'admin' || user?.role === 'contributor';
+
+  const [groups, setGroups] = useState<DuplicateGroup[]>([]);
+  const [totalAssets, setTotalAssets] = useState(0);
+  const [totalGroups, setTotalGroups] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [busyGroup, setBusyGroup] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setError(null);
+    try {
+      const res = await getDuplicates();
+      setGroups(res.groups);
+      setTotalAssets(res.total_assets);
+      setTotalGroups(res.total_groups ?? res.groups.length);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load, libraryRevision]);
+
+  const bestIds = useMemo(() => {
+    const map = new Map<string, string | undefined>();
+    for (const g of groups) map.set(groupKey(g), bestItemId(g.items));
+    return map;
+  }, [groups]);
+
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const removeGroup = (key: string, removedIds: string[]) => {
+    setGroups((prev) => prev.filter((g) => groupKey(g) !== key));
+    setTotalAssets((n) => Math.max(0, n - removedIds.length));
+    setTotalGroups((n) => Math.max(0, n - 1));
+    setSelected((prev) => {
+      const next = new Set(prev);
+      removedIds.forEach((id) => next.delete(id));
+      return next;
+    });
+  };
+
+  const handleTrash = async (group: DuplicateGroup) => {
+    const key = groupKey(group);
+    const ids = group.items.filter((a) => selected.has(a.id)).map((a) => a.id);
+    if (ids.length === 0) return;
+    const keepsOne = ids.length < group.items.length;
+    const confirmed = await confirmAction(
+      `Move ${plural(ids.length, 'photo')} to Trash?`,
+      'Move to Trash',
+      keepsOne
+        ? 'You can restore them from Recently Deleted until they are permanently removed.'
+        : 'This moves every copy in this group. You can restore them from Recently Deleted until they are permanently removed.',
+    );
+    if (!confirmed) return;
+    setBusyGroup(key);
+    try {
+      const res = await trashAssets(ids);
+      notifySuccess(`Moved ${plural(res.trashed_count, 'photo')} to Trash`);
+      removeGroup(key, group.items.map((a) => a.id));
+      bumpLibraryRevision();
+    } catch (err) {
+      notifyError(err, 'Could not move photos to Trash');
+    } finally {
+      setBusyGroup(null);
+    }
+  };
+
+  const handleNotDuplicates = async (group: DuplicateGroup) => {
+    const key = groupKey(group);
+    setBusyGroup(key);
+    try {
+      await dismissDuplicates(group.items.map((a) => a.id));
+      removeGroup(key, group.items.map((a) => a.id));
+    } catch (err) {
+      notifyError(err, 'Could not save your answer');
+    } finally {
+      setBusyGroup(null);
+    }
+  };
+
+  const selectAllButBest = (group: DuplicateGroup) => {
+    const best = bestIds.get(groupKey(group));
+    setSelected((prev) => {
+      const next = new Set(prev);
+      group.items.forEach((a) => {
+        if (a.id === best) next.delete(a.id);
+        else next.add(a.id);
+      });
+      return next;
+    });
+  };
+
+  return (
+    <div>
+      <ViewHeader
+        title="Duplicates"
+        subtitle={
+          loading
+            ? ' '
+            : groups.length > 0
+              ? `${
+                  totalGroups > groups.length
+                    ? `Newest ${groups.length.toLocaleString()} of ${totalGroups.toLocaleString()} groups`
+                    : plural(groups.length, 'group')
+                } · ${plural(totalAssets, 'photo')} that look the same. Nothing is removed unless you choose Move to Trash.`
+              : 'Burst shots and copies of the same photo show up here.'
+        }
+        actions={
+          <button type="button" className="button" onClick={() => void load()} disabled={loading}>
+            <RefreshCw size={13} />
+            <span>Refresh</span>
+          </button>
+        }
+      />
+
+      {error && (
+        <div className="error-banner error-banner-dismissible" role="alert">
+          <span>{error}</span>
+          <button type="button" className="button" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="view-loading" role="status">
+          Looking for duplicates…
+        </div>
+      ) : groups.length === 0 ? (
+        <EmptyState
+          icon={<Copy size={28} strokeWidth={1.3} />}
+          title="No duplicates found"
+          description="Photos that look the same (burst shots, re-saved or copied files) will be grouped here."
+        />
+      ) : (
+        <div className="duplicate-groups">
+          {groups.slice(0, visibleCount).map((group) => {
+            const key = groupKey(group);
+            const ids = group.items.map((a) => a.id);
+            const best = bestIds.get(key);
+            const selectedCount = group.items.filter((a) => selected.has(a.id)).length;
+            const busy = busyGroup === key;
+            return (
+              <section key={key} className="duplicate-group" aria-label="Duplicate group">
+                <div className="duplicate-group-head">
+                  <span>
+                    <strong>{group.identical ? 'Look identical' : 'Look alike'}</strong>
+                    {' · '}
+                    {plural(group.items.length, 'photo')}
+                    {' · '}
+                    {formatDateTime(group.items[0]?.capture_at_ms ?? 0)}
+                  </span>
+                </div>
+                <div className="duplicate-group-items">
+                  {group.items.map((asset) => {
+                    const isSelected = selected.has(asset.id);
+                    const dims =
+                      asset.width && asset.height ? `${asset.width} × ${asset.height}` : null;
+                    return (
+                      <div
+                        key={asset.id}
+                        className={`duplicate-item${isSelected ? ' is-selected' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          className="duplicate-item-thumb"
+                          aria-label={`Open ${asset.title || 'photo'}`}
+                          onClick={() => openLightbox(asset.id, ids)}
+                        >
+                          <img
+                            src={mediaThumbUrl(asset.id)}
+                            alt={asset.title ?? 'Photo'}
+                            loading="lazy"
+                            decoding="async"
+                          />
+                        </button>
+                        {canMutate && (
+                          <button
+                            type="button"
+                            className="duplicate-item-check"
+                            role="checkbox"
+                            aria-checked={isSelected}
+                            aria-label={isSelected ? 'Unselect' : 'Select for Trash'}
+                            onClick={() => toggle(asset.id)}
+                          >
+                            {isSelected && <Check size={13} />}
+                          </button>
+                        )}
+                        <div className="duplicate-item-meta">
+                          {asset.id === best && (
+                            <span className="duplicate-item-badge">Best quality</span>
+                          )}
+                          <span>{formatDateTime(asset.capture_at_ms)}</span>
+                          {dims && <span>{dims}</span>}
+                          {asset.camera_model && <span>{asset.camera_model}</span>}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {canMutate && (
+                  <div className="duplicate-group-actions">
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => selectAllButBest(group)}
+                    >
+                      Select all but best
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-danger-quiet"
+                      disabled={busy || selectedCount === 0}
+                      onClick={() => void handleTrash(group)}
+                    >
+                      <Trash2 size={13} />
+                      <span>
+                        {selectedCount > 0
+                          ? `Move ${plural(selectedCount, 'photo')} to Trash`
+                          : 'Move to Trash'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => void handleNotDuplicates(group)}
+                    >
+                      Not duplicates
+                    </button>
+                  </div>
+                )}
+              </section>
+            );
+          })}
+          {visibleCount < groups.length && (
+            <button
+              type="button"
+              className="button"
+              style={{ alignSelf: 'center' }}
+              onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}
+            >
+              Show more ({groups.length - visibleCount} left)
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

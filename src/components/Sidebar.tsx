@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Copy,
   FolderHeart,
   Images,
   MapPin,
@@ -24,6 +25,7 @@ export const PRIMARY_NAV_ITEMS: ReadonlyArray<
   ['albums', 'Albums', FolderHeart],
   ['favorites', 'Favorites', Star],
   ['map', 'Map', MapPin],
+  ['duplicates', 'Duplicates', Copy],
   ['trash', 'Trash', Trash2],
 ];
 

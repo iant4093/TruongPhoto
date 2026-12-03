@@ -55,6 +55,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0009_ai_model_choices",
         sql: include_str!("../migrations/0009_ai_model_choices.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_merge_dupes_thumbhash",
+        sql: include_str!("../migrations/0010_merge_dupes_thumbhash.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.

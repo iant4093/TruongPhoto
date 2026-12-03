@@ -7,6 +7,7 @@ pub mod decode;
 pub mod geocode;
 pub mod metadata;
 pub mod raw;
+pub mod thumbhash;
 pub mod video;
 pub mod volume;
 
@@ -18,9 +19,9 @@ pub use classify::{
 };
 pub use color::{average_rgb, bake_icc_to_srgb, composite_to_rgb, compute_histogram};
 pub use decode::{
-    average_rgb_from_file, compute_dhash64, compute_dhash64_from_file, decode_image_to_srgb,
-    dhash_hamming_distance, encode_webp_resized, generate_preview_webp,
-    generate_thumb_and_histogram, GeneratedThumb,
+    compute_dhash64, compute_dhash64_from_file, decode_image_to_srgb, dhash_hamming_distance,
+    encode_webp_resized, generate_preview_webp, generate_thumb_and_histogram,
+    placeholder_from_file, GeneratedThumb,
 };
 pub use geocode::{reverse_geocode, GeoLocation};
 pub use metadata::{
@@ -29,6 +30,7 @@ pub use metadata::{
     parse_isobmff_content_id_bytes, parse_subsec_ms, ExtractedMetadata, LivpContents, LivpEntries,
 };
 pub use raw::{demosaic_raw_to_jpeg, extract_embedded_raw_jpeg, try_libraw_demosaic_jpeg};
+pub use thumbhash::rgb_to_thumbhash;
 pub use video::{
     decide_playback_mode, extract_video_poster_frame, transcode_to_hls, video_capabilities,
     VideoCapabilities,
