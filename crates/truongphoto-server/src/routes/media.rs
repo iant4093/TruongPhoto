@@ -23,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use truongphoto_core::{
     AssetFileView, AssetKind, AssetSummary, CacheEntryKind, FileRole, FolderRecord, LruCacheEntry,
+    RbacScope,
 };
 use truongphoto_db::repo;
 use truongphoto_media::{
@@ -397,8 +398,11 @@ pub(crate) async fn generate_missing_thumb(
 
     let aid_upd = asset_id.to_string();
     let hist = generated.histogram;
-    let avg_rgb = generated.avg_rgb;
-    let thumbhash = generated.thumbhash;
+    let stats = repo::assets::ThumbStatsRow {
+        avg_rgb: generated.avg_rgb,
+        thumbhash: generated.thumbhash,
+        sharpness: generated.sharpness,
+    };
     let now_ms = Utc::now().timestamp_millis();
     state
         .db
@@ -410,7 +414,7 @@ pub(crate) async fn generate_missing_thumb(
                 truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd],
             )?;
             repo::assets::upsert_asset_histogram(conn, &aid_upd, &hist)?;
-            repo::assets::set_asset_placeholder(conn, &aid_upd, avg_rgb, &thumbhash)?;
+            repo::assets::set_asset_thumb_stats(conn, &aid_upd, &stats)?;
             Ok(())
         })
         .await?;
@@ -426,15 +430,35 @@ pub async fn get_thumb(
     Query(thumb_query): Query<ThumbQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
+    let include_trashed = rbac.auth.user.role.can_contribute();
+    thumb_response(
+        state,
+        rbac.scope,
+        include_trashed,
+        asset_id,
+        thumb_query.v.is_some(),
+        req_headers,
+    )
+    .await
+}
+
+/// Serves (generating if needed) the 400 px thumbnail of `asset_id` visible within `scope`.
+pub(crate) async fn thumb_response(
+    state: Arc<AppState>,
+    scope: RbacScope,
+    include_trashed: bool,
+    asset_id: String,
+    versioned: bool,
+    req_headers: HeaderMap,
+) -> Result<Response, AppError> {
     // Versioned URLs (`?v=<asset version>`) never change content, so the browser may keep them;
     // unversioned URLs still revalidate so regenerated thumbnails show up.
-    let thumb_cache_control = if thumb_query.v.is_some() {
+    let thumb_cache_control = if versioned {
         "private, max-age=31536000, immutable"
     } else {
         "private, no-cache"
     };
-    let include_trashed = rbac.auth.user.role.can_contribute();
-    let scope = rbac.scope.clone();
+    let scope_refresh = scope.clone();
     let aid_lookup = asset_id.clone();
     let default_paths = state.default_paths.clone();
 
@@ -468,7 +492,7 @@ pub async fn get_thumb(
         let lock_key = format!("thumb:{asset_id}");
         let _guard = state.cache_mgr.singleflight_lock(&lock_key).await;
 
-        let scope2 = rbac.scope;
+        let scope2 = scope_refresh;
         let aid2 = asset_id.clone();
         let refreshed = state
             .db
@@ -528,7 +552,17 @@ pub async fn get_preview(
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let include_trashed = rbac.auth.user.role.can_contribute();
-    let scope = rbac.scope.clone();
+    preview_response(state, rbac.scope, include_trashed, asset_id, req_headers).await
+}
+
+/// Serves (generating if needed) the 2048 px preview of `asset_id` visible within `scope`.
+pub(crate) async fn preview_response(
+    state: Arc<AppState>,
+    scope: RbacScope,
+    include_trashed: bool,
+    asset_id: String,
+    req_headers: HeaderMap,
+) -> Result<Response, AppError> {
     let aid_lookup = asset_id.clone();
     let default_paths = state.default_paths.clone();
 

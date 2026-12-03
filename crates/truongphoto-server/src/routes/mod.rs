@@ -10,6 +10,7 @@ pub mod library;
 pub mod map;
 pub mod media;
 pub mod people;
+pub mod public_share;
 pub mod search;
 pub mod setup;
 pub mod tailscale;
@@ -142,9 +143,17 @@ pub fn api_router() -> Router<Arc<AppState>> {
             "/people/merge-suggestions/dismiss",
             post(insights::dismiss_merge_suggestion),
         )
+        .route(
+            "/people/merge-suggestions/auto",
+            post(insights::merge_obvious_people),
+        )
+        .route("/assets/{id}/similar", get(insights::similar_assets))
         .route("/duplicates", get(insights::list_duplicates))
         .route("/duplicates/dismiss", post(insights::dismiss_duplicates))
         .route("/memories/on-this-day", get(insights::on_this_day))
+        .route("/memories/trips", get(insights::list_trips))
+        .route("/memories/range", get(insights::list_range))
+        .route("/memories/year-in-review", get(insights::year_in_review))
         .route("/people/cluster", post(people::cluster_people))
         .route(
             "/people/{id}",
@@ -188,6 +197,25 @@ pub fn api_router() -> Router<Arc<AppState>> {
             post(albums::add_album_assets).delete(albums::remove_album_assets),
         )
         .route("/albums/{id}/shares", put(albums::replace_album_shares))
+        .route(
+            "/albums/{id}/link",
+            get(public_share::get_album_link)
+                .post(public_share::create_album_link)
+                .delete(public_share::delete_album_link),
+        )
+        // Read-only album links (no account; access limited to the linked album's photos)
+        .route(
+            "/public/albums/{token}",
+            get(public_share::get_public_album),
+        )
+        .route(
+            "/public/albums/{token}/thumb/{asset_id}",
+            get(public_share::get_public_thumb),
+        )
+        .route(
+            "/public/albums/{token}/preview/{asset_id}",
+            get(public_share::get_public_preview),
+        )
         // Live WebSocket channel
         .route("/ws", get(ws_handler))
         // Unmatched /api/* -> unified JSON 404

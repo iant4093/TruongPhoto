@@ -15,14 +15,23 @@ pub const NEAR_DUPLICATE_MAX_BITS: u32 = 5;
 pub const NEAR_DUPLICATE_WINDOW_MS: i64 = 15 * 60 * 1000;
 /// A fingerprint shared by more photos than this is a low-detail pattern, not one photo.
 const DEGENERATE_HASH_MIN_COUNT: usize = 13;
+/// When AI image embeddings are available, fingerprint matches must also look alike to the
+/// model (filters out unrelated low-detail shots such as night skies or plain walls).
+pub const VISUAL_CONFIRM_MIN_SIMILARITY: f32 = 0.88;
+/// Photos taken within [`VISUAL_MATCH_WINDOW_MS`] whose embeddings are at least this similar are
+/// duplicates even when their fingerprints differ (crops, edits, exposure brackets).
+pub const VISUAL_MATCH_MIN_SIMILARITY: f32 = 0.98;
+pub const VISUAL_MATCH_WINDOW_MS: i64 = 60 * 1000;
 
 /// A timeline tile with its visual fingerprint, for duplicate detection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DuplicateCandidate {
     pub id: String,
     pub dhash64: i64,
     pub capture_at_ms: i64,
     pub stack_group_id: Option<String>,
+    /// Focus/detail score of the thumbnail, when computed.
+    pub sharpness: Option<f32>,
 }
 
 /// Lists visible photo tiles (stacks collapsed to their cover) that have a fingerprint.
@@ -38,7 +47,7 @@ pub fn list_duplicate_candidates(
         return Ok(Vec::new());
     };
     let sql = format!(
-        "SELECT a.id, a.dhash64, a.capture_at_ms, a.stack_group_id
+        "SELECT a.id, a.dhash64, a.capture_at_ms, a.stack_group_id, a.sharpness
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
@@ -53,6 +62,7 @@ pub fn list_duplicate_candidates(
             dhash64: row.get(1)?,
             capture_at_ms: row.get(2)?,
             stack_group_id: row.get(3)?,
+            sharpness: row.get::<_, Option<f64>>(4)?.map(|v| v as f32),
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -91,13 +101,19 @@ pub fn dismiss_duplicates(conn: &Connection, asset_ids: &[String], now_ms: i64) 
 }
 
 /// Groups candidates that look the same: identical fingerprints at any time, or fingerprints
-/// within [`NEAR_DUPLICATE_MAX_BITS`] taken within [`NEAR_DUPLICATE_WINDOW_MS`]. Versions in
-/// the same stack and dismissed pairs never link. Returns `(member indices, identical)` with
-/// members newest first and groups ordered by their newest photo.
+/// within [`NEAR_DUPLICATE_MAX_BITS`] taken within [`NEAR_DUPLICATE_WINDOW_MS`]. When
+/// `similarity(a, b)` (AI embedding cosine) is known, fingerprint matches must also reach
+/// [`VISUAL_CONFIRM_MIN_SIMILARITY`], and photos within [`VISUAL_MATCH_WINDOW_MS`] reaching
+/// [`VISUAL_MATCH_MIN_SIMILARITY`] link even with different fingerprints. Versions in the same
+/// stack and dismissed pairs never link. Returns `(member indices, identical)` with members
+/// newest first and groups ordered by their newest photo.
 pub fn group_duplicates(
     candidates: &[DuplicateCandidate],
     dismissed: &HashSet<(String, String)>,
+    similarity: &dyn Fn(usize, usize) -> Option<f32>,
 ) -> Vec<(Vec<usize>, bool)> {
+    let confirmed =
+        |a: usize, b: usize| similarity(a, b).is_none_or(|s| s >= VISUAL_CONFIRM_MIN_SIMILARITY);
     let mut hash_counts: HashMap<i64, usize> = HashMap::new();
     for c in candidates {
         *hash_counts.entry(c.dhash64).or_insert(0) += 1;
@@ -141,7 +157,7 @@ pub fn group_duplicates(
     for members in by_hash.values().filter(|m| m.len() > 1) {
         for (k, &a) in members.iter().enumerate() {
             for &b in &members[k + 1..] {
-                if linkable(&candidates[a], &candidates[b]) {
+                if linkable(&candidates[a], &candidates[b]) && confirmed(a, b) {
                     union(&mut parent, a, b);
                 }
             }
@@ -156,7 +172,14 @@ pub fn group_duplicates(
                 break;
             }
             let dist = ((ca.dhash64 as u64) ^ (cb.dhash64 as u64)).count_ones();
-            if dist <= NEAR_DUPLICATE_MAX_BITS && linkable(ca, cb) {
+            if !linkable(ca, cb) {
+                continue;
+            }
+            let near = dist <= NEAR_DUPLICATE_MAX_BITS && confirmed(a, b);
+            let visual = !near
+                && cb.capture_at_ms - ca.capture_at_ms <= VISUAL_MATCH_WINDOW_MS
+                && similarity(a, b).is_some_and(|s| s >= VISUAL_MATCH_MIN_SIMILARITY);
+            if near || visual {
                 union(&mut parent, a, b);
             }
         }
@@ -241,6 +264,285 @@ pub fn list_on_this_day(
     Ok(out)
 }
 
+/// A visible timeline tile reduced to what trips and year-in-review need.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileMoment {
+    pub id: String,
+    /// Effective capture time (override, EXIF, file time) in epoch ms.
+    pub capture_at_ms: i64,
+    /// Capture time shifted to the photo's own recorded time zone (for local dates).
+    pub local_ms: i64,
+    pub rel_path: Option<String>,
+    pub is_video: bool,
+    pub is_favorite: bool,
+    pub sharpness: Option<f32>,
+    pub camera_model: Option<String>,
+    pub geo_city: Option<String>,
+    pub geo_country: Option<String>,
+}
+
+/// Every visible timeline tile (stacks collapsed) as a [`TileMoment`], oldest first.
+pub fn list_tile_moments(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<TileMoment>> {
+    let query = AssetListQuery {
+        collapse_stacks: true,
+        ..AssetListQuery::default()
+    };
+    let Some((params, where_sql)) = build_asset_list_filter(scope, &query)? else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT a.id,
+                COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms),
+                COALESCE(a.capture_tz_offset_m, 0),
+                af.rel_path,
+                a.kind,
+                a.is_favorite,
+                a.sharpness,
+                p.camera_model,
+                COALESCE(o.geo_city, p.geo_city, v.geo_city),
+                COALESCE(o.geo_country, p.geo_country, v.geo_country)
+         FROM assets a
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
+         LEFT JOIN user_overrides o ON o.asset_id = a.id
+         LEFT JOIN asset_files af ON af.id = a.primary_file_id
+         WHERE {where_sql}
+         ORDER BY a.capture_at_ms ASC, a.id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
+        let capture_at_ms: i64 = row.get(1)?;
+        let offset_m: i64 = row.get(2)?;
+        let kind: String = row.get(4)?;
+        Ok(TileMoment {
+            id: row.get(0)?,
+            capture_at_ms,
+            local_ms: capture_at_ms + offset_m * 60_000,
+            rel_path: row.get(3)?,
+            is_video: kind == "video",
+            is_favorite: row.get::<_, i64>(5)? != 0,
+            sharpness: row.get::<_, Option<f64>>(6)?.map(|v| v as f32),
+            camera_model: row.get(7)?,
+            geo_city: row.get(8)?,
+            geo_country: row.get(9)?,
+        })
+    })?;
+    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+    out.sort_by_key(|m| m.capture_at_ms);
+    Ok(out)
+}
+
+/// Visible tiles (stacks collapsed) captured between `start_ms` and `end_ms` inclusive, newest
+/// first, at most `limit`.
+pub fn list_tiles_in_range(
+    conn: &Connection,
+    scope: &RbacScope,
+    start_ms: i64,
+    end_ms: i64,
+    limit: usize,
+) -> DbResult<Vec<AssetSummary>> {
+    let query = AssetListQuery {
+        collapse_stacks: true,
+        ..AssetListQuery::default()
+    };
+    let Some((mut params, where_sql)) = build_asset_list_filter(scope, &query)? else {
+        return Ok(Vec::new());
+    };
+    let start_idx = params.len() + 1;
+    params.push(Value::Integer(start_ms));
+    let end_idx = params.len() + 1;
+    params.push(Value::Integer(end_ms));
+    let limit_idx = params.len() + 1;
+    params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let sql = format!(
+        "SELECT {cols}
+         FROM assets a
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
+         LEFT JOIN user_overrides o ON o.asset_id = a.id
+         LEFT JOIN asset_files af ON af.id = a.primary_file_id
+         WHERE {where_sql}
+           AND COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms)
+               BETWEEN ?{start_idx} AND ?{end_idx}
+         ORDER BY a.capture_at_ms DESC, a.id DESC
+         LIMIT ?{limit_idx}",
+        cols = crate::repo::assets::ASSET_SUMMARY_JOIN_COLUMNS,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut items = stmt
+        .query_map(params_from_iter(params), row_to_asset_summary)?
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::repo::stacks::hydrate_stack_summaries(conn, scope, &mut items)?;
+    Ok(items)
+}
+
+/// People appearing in the most photos captured between `start_ms` and `end_ms`, as
+/// `(person_id, photo_count)` (unhidden people only, newest data wins ties).
+pub fn top_people_in_range(
+    conn: &Connection,
+    scope: &RbacScope,
+    start_ms: i64,
+    end_ms: i64,
+    limit: usize,
+) -> DbResult<Vec<(String, u64)>> {
+    let mut params: Vec<Value> = vec![
+        Value::Integer(start_ms),
+        Value::Integer(end_ms),
+        Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+    ];
+    let rbac_clause = crate::rbac_sql::folder_clause("a", scope, &mut params);
+    let sql = format!(
+        "SELECT f.person_id, COUNT(DISTINCT f.asset_id) AS n
+         FROM faces f
+         JOIN assets a ON a.id = f.asset_id
+         JOIN people pe ON pe.id = f.person_id
+         WHERE f.person_id IS NOT NULL
+           AND pe.is_hidden = 0
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND a.capture_at_ms BETWEEN ?1 AND ?2
+           AND {rbac_clause}
+         GROUP BY f.person_id
+         ORDER BY n DESC
+         LIMIT ?3"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
+        let n: i64 = row.get(1)?;
+        Ok((row.get::<_, String>(0)?, u64::try_from(n).unwrap_or(0)))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// `(asset_id, stack_group_id)` of every visible timeline tile (stacks collapsed to their cover).
+pub fn list_visible_tiles(
+    conn: &Connection,
+    scope: &RbacScope,
+) -> DbResult<Vec<(String, Option<String>)>> {
+    let query = AssetListQuery {
+        collapse_stacks: true,
+        ..AssetListQuery::default()
+    };
+    let Some((params, where_sql)) = build_asset_list_filter(scope, &query)? else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT a.id, a.stack_group_id
+         FROM assets a
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN asset_files af ON af.id = a.primary_file_id
+         WHERE {where_sql}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// `asset_id -> vector_id` of the still-image embedding of every photo in `tier`.
+pub fn list_photo_vision_vector_ids(
+    conn: &Connection,
+    tier: truongphoto_core::models::AiTier,
+) -> DbResult<HashMap<String, u32>> {
+    let mut stmt = conn.prepare(
+        "SELECT asset_id, vector_id FROM vision_embeddings
+         WHERE model_tier = ?1 AND timestamp_ms = 0",
+    )?;
+    let rows = stmt.query_map(params![tier.as_str()], |row| {
+        let vid: i64 = row.get(1)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            u32::try_from(vid).unwrap_or(u32::MAX),
+        ))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}
+
+/// A pause in shooting longer than this ends a trip or event (overnight breaks stay inside).
+pub const EVENT_GAP_MS: i64 = 30 * 60 * 60 * 1000;
+/// Events need at least this many photos to be listed.
+pub const EVENT_MIN_PHOTOS: usize = 30;
+
+/// Splits `moments` (oldest first) into events separated by more than [`EVENT_GAP_MS`] without
+/// photos, keeping those with at least [`EVENT_MIN_PHOTOS`]. Returns index ranges.
+pub fn detect_events(moments: &[TileMoment]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..=moments.len() {
+        let split = i == moments.len()
+            || moments[i].capture_at_ms - moments[i - 1].capture_at_ms > EVENT_GAP_MS;
+        if split {
+            if i - start >= EVENT_MIN_PHOTOS {
+                out.push(start..i);
+            }
+            start = i;
+        }
+    }
+    out
+}
+
+fn is_generic_folder(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return true;
+    }
+    const GENERIC: &[&str] = &[
+        "jpeg",
+        "jpg",
+        "raw",
+        "raws",
+        "cr3",
+        "cr2",
+        "dng",
+        "heic",
+        "edited",
+        "edited photos",
+        "edits",
+        "export",
+        "exports",
+        "photo dump",
+        "photos",
+        "pictures",
+        "dcim",
+        "camera",
+        "camera roll",
+        "videos",
+        "video",
+        "selects",
+        "all photos",
+        "originals",
+    ];
+    if GENERIC.contains(&n.as_str()) {
+        return true;
+    }
+    // Years ("2026"), bare dates ("10-18", "2026-10-18") and "Day 3 - ..." sub-folders.
+    let digits_only = n
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '-' || c == '_' || c == ' ');
+    digits_only
+        || (n.starts_with("day ") && n[4..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+        || n.starts_with("100canon")
+        || n.starts_with("dcim")
+}
+
+/// Names an event after the deepest non-generic folder most of its photos live in (for
+/// example "Prague 2026" for ".../Prague 2026/Day 7 - Last Day/JPEG/x.jpg").
+pub fn event_folder_title<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for path in paths {
+        let mut segments: Vec<&str> = path.split(['/', '\\']).collect();
+        segments.pop(); // file name
+        if let Some(name) = segments.into_iter().rev().find(|s| !is_generic_folder(s)) {
+            *counts.entry(name).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(name, _)| name.trim().to_string())
+}
+
 /// Pairs of people the user marked as "not the same person".
 pub fn list_person_merge_dismissals(conn: &Connection) -> DbResult<HashSet<(String, String)>> {
     let mut stmt = conn.prepare("SELECT person_a, person_b FROM person_merge_dismissals")?;
@@ -279,7 +581,12 @@ mod tests {
             dhash64: hash,
             capture_at_ms: minute * 60_000,
             stack_group_id: group.map(str::to_string),
+            sharpness: None,
         }
+    }
+
+    fn no_similarity(_: usize, _: usize) -> Option<f32> {
+        None
     }
 
     #[test]
@@ -295,7 +602,7 @@ mod tests {
             cand("f", base ^ 0b1, 3, Some("g1")),
             cand("g", base ^ 0b1, 3, Some("g1")), // same stack as f
         ];
-        let groups = group_duplicates(&candidates, &HashSet::new());
+        let groups = group_duplicates(&candidates, &HashSet::new(), &no_similarity);
         assert_eq!(groups.len(), 1, "{groups:?}");
         let mut ids: Vec<&str> = groups[0]
             .0
@@ -313,7 +620,7 @@ mod tests {
         dismissed.insert(ordered_pair("a", "d"));
         dismissed.insert(ordered_pair("a", "f"));
         dismissed.insert(ordered_pair("a", "g"));
-        let groups = group_duplicates(&candidates, &dismissed);
+        let groups = group_duplicates(&candidates, &dismissed, &no_similarity);
         let ids: HashSet<&str> = groups
             .iter()
             .flat_map(|g| g.0.iter().map(|&i| candidates[i].id.as_str()))
@@ -323,14 +630,84 @@ mod tests {
     }
 
     #[test]
+    fn names_events_after_their_folder_and_splits_on_long_breaks() {
+        assert_eq!(
+            event_folder_title([
+                "Photo Dump/2026/Prague 2026/Day 7 - Last Day/JPEG/4K1A1551.JPG",
+                "Photo Dump/2026/Prague 2026/Day 6/JPEG/4K1A1400.JPG",
+                "Edited Photos/2026/Hikes/Stagman Ridge 10-3/20261003-4K1A1697.jpg",
+            ])
+            .as_deref(),
+            Some("Prague 2026")
+        );
+        assert_eq!(
+            event_folder_title(["JPEG/IMG_1.JPG", "2026/IMG_2.JPG"]),
+            None
+        );
+
+        let hour = 60 * 60 * 1000;
+        let moment = |i: usize, ms: i64| TileMoment {
+            id: format!("m{i}"),
+            capture_at_ms: ms,
+            local_ms: ms,
+            rel_path: None,
+            is_video: false,
+            is_favorite: false,
+            sharpness: None,
+            camera_model: None,
+            geo_city: None,
+            geo_country: None,
+        };
+        let mut moments: Vec<TileMoment> = Vec::new();
+        // 40 photos over two days with an overnight break, then 5 photos a week later.
+        for i in 0..20 {
+            moments.push(moment(i, i as i64 * 60_000));
+        }
+        for i in 20..40 {
+            moments.push(moment(i, 14 * hour + i as i64 * 60_000));
+        }
+        for i in 40..45 {
+            moments.push(moment(i, 24 * 7 * hour + i as i64 * 60_000));
+        }
+        assert_eq!(detect_events(&moments), vec![0..40]);
+    }
+
+    #[test]
     fn ignores_low_detail_fingerprints_shared_by_many_photos() {
         let flat: i64 = 0xf0f0_f0f0_f0f0_f0f0_u64 as i64;
         let candidates: Vec<DuplicateCandidate> = (0..20)
             .map(|i| cand(&format!("x{i}"), flat, i * 60 * 24, None))
             .collect();
-        assert!(group_duplicates(&candidates, &HashSet::new()).is_empty());
+        assert!(group_duplicates(&candidates, &HashSet::new(), &no_similarity).is_empty());
         // Nearly blank frames (almost no gradient bits) never match either.
         let blank = vec![cand("p", 0b11, 0, None), cand("q", 0b11, 1, None)];
-        assert!(group_duplicates(&blank, &HashSet::new()).is_empty());
+        assert!(group_duplicates(&blank, &HashSet::new(), &no_similarity).is_empty());
+    }
+
+    #[test]
+    fn ai_similarity_vetoes_lookalike_fingerprints_and_links_edited_copies() {
+        let base: i64 = 0x5a58_79b4_b0b0_342c;
+        let candidates = vec![
+            cand("sky1", base, 0, None),
+            cand("sky2", base ^ 0b11, 1, None), // same fingerprint family, different content
+            cand("crop", 0x1234_5678_9abc_def0, 1, None), // different fingerprint, same photo
+        ];
+        let sim = |a: usize, b: usize| -> Option<f32> {
+            let pair = (a.min(b), a.max(b));
+            Some(match pair {
+                (0, 1) => 0.70,
+                (0, 2) => 0.98,
+                _ => 0.50,
+            })
+        };
+        let groups = group_duplicates(&candidates, &HashSet::new(), &sim);
+        assert_eq!(groups.len(), 1);
+        let mut ids: Vec<&str> = groups[0]
+            .0
+            .iter()
+            .map(|&i| candidates[i].id.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["crop", "sky1"]);
     }
 }

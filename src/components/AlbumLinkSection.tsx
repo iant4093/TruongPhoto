@@ -1,0 +1,172 @@
+import React, { useEffect, useState } from 'react';
+import { Copy, Link2, Link2Off } from 'lucide-react';
+import { createAlbumLink, deleteAlbumLink, getAlbumLink, systemQrUrl } from '../lib/api';
+import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
+import { useAppStore } from '../store/useAppStore';
+
+/**
+ * Preference for a network address guests can reach: home routers (192.168.x, except
+ * VirtualBox's 192.168.56.x), then 10.x, then 172.16-31.x (often WSL/Hyper-V adapters), then
+ * anything else (Tailscale 100.x addresses only work for your own devices).
+ */
+function addressRank(url: string): number {
+  if (/^https?:\/\/192\.168\.56\./.test(url)) return 3;
+  if (/^https?:\/\/192\.168\./.test(url)) return 0;
+  if (/^https?:\/\/10\./.test(url)) return 1;
+  if (/^https?:\/\/172\.(1[6-9]|2\d|3[01])\./.test(url)) return 2;
+  return 4;
+}
+
+/** Network addresses of this library, most likely reachable first. */
+function shareBaseUrls(lanUrls: string[] | undefined): string[] {
+  const urls = (lanUrls ?? [])
+    .filter((u) => /^https?:\/\//.test(u))
+    .map((u) => u.replace(/\/+$/, ''))
+    .sort((a, b) => addressRank(a) - addressRank(b));
+  if (urls.length > 0) return urls;
+  if (typeof window !== 'undefined' && /^https?:/.test(window.location.protocol)) {
+    return [window.location.origin];
+  }
+  return [];
+}
+
+/** "Share by link" controls inside the album Share dialog (owner or admin only). */
+export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => {
+  const lanUrls = useAppStore((s) => s.systemInfo?.lan_urls);
+  const [token, setToken] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    getAlbumLink(albumId)
+      .then((res) => {
+        if (!cancelled) setToken(res.token ?? null);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [albumId]);
+
+  const bases = shareBaseUrls(lanUrls);
+  const [chosenBase, setChosenBase] = useState<string | null>(null);
+  const base = chosenBase && bases.includes(chosenBase) ? chosenBase : bases[0];
+  const url = token && base ? `${base}/s/${token}` : null;
+
+  const create = async () => {
+    setBusy(true);
+    try {
+      const res = await createAlbumLink(albumId);
+      setToken(res.token ?? null);
+    } catch (err) {
+      notifyError(err, 'Could not create a link');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stop = async () => {
+    const confirmed = await confirmAction(
+      'Stop sharing this link?',
+      'Stop sharing',
+      'Anyone who has the link will no longer be able to open the album.',
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    try {
+      await deleteAlbumLink(albumId);
+      setToken(null);
+      notifySuccess('Link turned off');
+    } catch (err) {
+      notifyError(err, 'Could not turn off the link');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = async () => {
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      notifySuccess('Link copied');
+    } catch (err) {
+      notifyError(err, 'Could not copy the link');
+    }
+  };
+
+  return (
+    <div className="share-link-box">
+      <strong style={{ fontSize: 13 }}>Share by link</strong>
+      <div className="view-subtitle" style={{ marginTop: 0 }}>
+        Anyone on your network with the link can view this album&apos;s photos. They can&apos;t
+        change anything or see the rest of your library.
+      </div>
+      {loading ? null : url ? (
+        <>
+          <div className="share-link-row">
+            <input
+              className="text-input"
+              readOnly
+              value={url}
+              aria-label="Album link"
+              onFocus={(e) => e.currentTarget.select()}
+            />
+            <button type="button" className="button" onClick={() => void copy()}>
+              <Copy size={13} />
+              <span>Copy</span>
+            </button>
+          </div>
+          {bases.length > 1 && (
+            <label className="row" style={{ gap: 6, fontSize: 12 }}>
+              <span className="workspace-label">Network address</span>
+              <select
+                className="text-input"
+                value={base}
+                aria-label="Network address for the link"
+                onChange={(e) => setChosenBase(e.target.value)}
+              >
+                {bases.map((b) => (
+                  <option key={b} value={b}>
+                    {b.replace(/^https?:\/\//, '')}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <img
+            src={systemQrUrl(url)}
+            alt="QR code for the album link"
+            width={140}
+            height={140}
+            style={{ borderRadius: 6, alignSelf: 'flex-start' }}
+          />
+          <button
+            type="button"
+            className="button button-danger-quiet"
+            style={{ alignSelf: 'flex-start' }}
+            disabled={busy}
+            onClick={() => void stop()}
+          >
+            <Link2Off size={13} />
+            <span>Stop sharing link</span>
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          className="button"
+          style={{ alignSelf: 'flex-start' }}
+          disabled={busy}
+          onClick={() => void create()}
+        >
+          <Link2 size={13} />
+          <span>{busy ? 'Creating…' : 'Create link'}</span>
+        </button>
+      )}
+    </div>
+  );
+};

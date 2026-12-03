@@ -14,7 +14,7 @@ use truongphoto_core::Histogram256;
 
 /// Thumbnail generation result containing oriented pixel dimensions, WebP size, RGB/Luma histogram,
 /// and 64-bit perceptual difference hash (`dhash64`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedThumb {
     pub width: u32,
     pub height: u32,
@@ -25,6 +25,8 @@ pub struct GeneratedThumb {
     pub avg_rgb: u32,
     /// ~25-byte blurred preview (ThumbHash) for timeline placeholders.
     pub thumbhash: Vec<u8>,
+    /// Focus/detail score (see [`sharpness_score`]).
+    pub sharpness: f32,
 }
 
 /// Computes a 64-bit horizontal perceptual difference hash (`dHash`) from an RGB image.
@@ -65,14 +67,84 @@ pub fn compute_dhash64_from_file(path: &Path) -> Option<i64> {
     Some(compute_dhash64(&img.to_rgb8()))
 }
 
-/// Timeline placeholder data (average colour `0xRRGGBB`, ThumbHash) of an existing thumbnail.
-pub fn placeholder_from_file(path: &Path) -> Option<(u32, Vec<u8>)> {
+/// Per-thumbnail statistics used by the timeline and the duplicate finder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThumbStats {
+    /// Average colour (`0xRRGGBB`).
+    pub avg_rgb: u32,
+    /// ~25-byte blurred preview (ThumbHash).
+    pub thumbhash: Vec<u8>,
+    /// Focus/detail score (variance of the Laplacian at 400 px); higher is sharper.
+    pub sharpness: f32,
+}
+
+impl ThumbStats {
+    /// Computes the statistics from any decoded image (sharpness is measured at 400 px).
+    pub fn from_rgb(rgb: &RgbImage) -> Self {
+        Self {
+            avg_rgb: average_rgb(rgb),
+            thumbhash: crate::thumbhash::rgb_to_thumbhash(rgb),
+            sharpness: sharpness_score(rgb),
+        }
+    }
+}
+
+/// Statistics of an existing thumbnail file on disk.
+pub fn thumb_stats_from_file(path: &Path) -> Option<ThumbStats> {
     let file = File::open(path).ok()?;
     let reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .ok()?;
     let rgb = reader.decode().ok()?.to_rgb8();
-    Some((average_rgb(&rgb), crate::thumbhash::rgb_to_thumbhash(&rgb)))
+    Some(ThumbStats::from_rgb(&rgb))
+}
+
+/// Edge size at which sharpness is measured, so scores compare across source resolutions.
+const SHARPNESS_EDGE: u32 = 400;
+
+/// Focus/detail score: variance of the 4-neighbour Laplacian of the luma at 400 px.
+/// Blurry or missed-focus frames score low; within a burst the sharpest frame scores highest.
+pub fn sharpness_score(rgb: &RgbImage) -> f32 {
+    let (w0, h0) = rgb.dimensions();
+    if w0 < 3 || h0 < 3 {
+        return 0.0;
+    }
+    let scale = (SHARPNESS_EDGE as f32 / w0.max(h0) as f32).min(1.0);
+    let resized;
+    let img = if scale < 1.0 {
+        let w = ((w0 as f32 * scale).round() as u32).max(3);
+        let h = ((h0 as f32 * scale).round() as u32).max(3);
+        resized = image::imageops::resize(rgb, w, h, FilterType::Triangle);
+        &resized
+    } else {
+        rgb
+    };
+    let (w, h) = img.dimensions();
+    let luma: Vec<f32> = img
+        .pixels()
+        .map(|p| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
+        .collect();
+    let (wu, hu) = (w as usize, h as usize);
+    let (mut sum, mut sum_sq, mut n) = (0.0f64, 0.0f64, 0u64);
+    for y in 1..hu - 1 {
+        for x in 1..wu - 1 {
+            let c = luma[y * wu + x];
+            let lap = luma[(y - 1) * wu + x]
+                + luma[(y + 1) * wu + x]
+                + luma[y * wu + x - 1]
+                + luma[y * wu + x + 1]
+                - 4.0 * c;
+            let v = f64::from(lap);
+            sum += v;
+            sum_sq += v * v;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    let mean = sum / n as f64;
+    ((sum_sq / n as f64) - mean * mean).max(0.0) as f32
 }
 
 fn decode_standard_image_reader(
@@ -455,6 +527,7 @@ pub fn generate_thumb_and_histogram(
     let dhash64 = compute_dhash64(&work);
     let avg_rgb = average_rgb(&work);
     let thumbhash = crate::thumbhash::rgb_to_thumbhash(&work);
+    let sharpness = sharpness_score(&work);
     let webp_bytes = encode_webp_resized(&work, THUMB_MAX_EDGE, 80.0)?;
     atomic_write_bytes(thumb_out, &webp_bytes)?;
     Ok(GeneratedThumb {
@@ -465,6 +538,7 @@ pub fn generate_thumb_and_histogram(
         dhash64,
         avg_rgb,
         thumbhash,
+        sharpness,
     })
 }
 
@@ -484,6 +558,24 @@ pub fn generate_preview_webp(
 mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
+
+    #[test]
+    fn sharpness_score_ranks_detailed_images_above_blurred_copies() {
+        let sharp = RgbImage::from_fn(800, 600, |x, y| {
+            let v = if (x / 4 + y / 4) % 2 == 0 { 230 } else { 20 };
+            image::Rgb([v, v, v])
+        });
+        let blurred = image::imageops::blur(&sharp, 3.0);
+        let flat = RgbImage::from_pixel(800, 600, image::Rgb([90, 90, 90]));
+        let (s, b, f) = (
+            sharpness_score(&sharp),
+            sharpness_score(&blurred),
+            sharpness_score(&flat),
+        );
+        assert!(s > b * 4.0, "sharp {s} blurred {b}");
+        assert!(b > f, "blurred {b} flat {f}");
+        assert_eq!(f, 0.0);
+    }
 
     #[test]
     fn jpeg_without_exif_orientation_applies_outer_raw_fallback_orientation() {

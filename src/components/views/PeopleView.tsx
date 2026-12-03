@@ -17,6 +17,7 @@ import {
   faceThumbUrl,
   getMergeSuggestions,
   listPeople,
+  mergeObviousPeople,
   listPersonAssets,
   mergePeople,
   triggerFaceClustering,
@@ -282,6 +283,9 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   );
 };
 
+/** Matches at least this similar are merged by "Merge obvious" (same rule as the server). */
+const OBVIOUS_MATCH_SIMILARITY = 0.75;
+
 /** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
 const MIN_PERSON_FACES = 3;
 
@@ -348,6 +352,7 @@ export const PeopleView: React.FC = () => {
   const [suggestions, setSuggestions] = useState<PersonMergeSuggestion[]>([]);
   const [showAllSuggestions, setShowAllSuggestions] = useState(false);
   const [busySuggestion, setBusySuggestion] = useState<string | null>(null);
+  const [mergingObvious, setMergingObvious] = useState(false);
   const loadSuggestions = useCallback(async () => {
     if (!isAdmin) return;
     try {
@@ -480,6 +485,21 @@ export const PeopleView: React.FC = () => {
     }
   };
 
+  const obviousCount = suggestions.filter((s) => s.similarity >= OBVIOUS_MATCH_SIMILARITY).length;
+  const handleMergeObvious = async () => {
+    setMergingObvious(true);
+    try {
+      const res = await mergeObviousPeople();
+      notifySuccess(`Merged ${plural(res.people_merged, 'duplicate person', 'duplicate people')}`);
+      await load(showHidden);
+      await loadSuggestions();
+    } catch (err) {
+      notifyError(err, 'Could not merge people');
+    } finally {
+      setMergingObvious(false);
+    }
+  };
+
   const handleRejectSuggestion = async (s: PersonMergeSuggestion) => {
     setBusySuggestion(suggestionKey(s));
     try {
@@ -497,9 +517,11 @@ export const PeopleView: React.FC = () => {
     setClustering(true);
     try {
       const res = await triggerFaceClustering();
+      const merged = res.people_merged ?? 0;
       notifySuccess(
-        `Clustering complete: ${plural(res.clusters_created, 'cluster')}, ${plural(res.faces_assigned, 'face')} assigned`,
+        `Clustering complete: ${plural(res.clusters_created, 'cluster')}, ${plural(res.faces_assigned, 'face')} assigned${merged > 0 ? `, ${plural(merged, 'duplicate person', 'duplicate people')} merged` : ''}`,
       );
+      void loadSuggestions();
       await load(showHidden);
     } catch (err) {
       notifyError(err, 'Face clustering failed');
@@ -677,15 +699,29 @@ export const PeopleView: React.FC = () => {
                 photos; nothing is deleted.
               </span>
             </div>
-            {suggestions.length > 4 && (
-              <button
-                type="button"
-                className="button"
-                onClick={() => setShowAllSuggestions((v) => !v)}
-              >
-                {showAllSuggestions ? 'Show fewer' : `Show all ${suggestions.length}`}
-              </button>
-            )}
+            <div className="row" style={{ gap: 8 }}>
+              {obviousCount > 0 && (
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={mergingObvious}
+                  title="Merge the pairs whose faces are near-identical"
+                  onClick={() => void handleMergeObvious()}
+                >
+                  <GitMerge size={13} />
+                  <span>{mergingObvious ? 'Merging…' : `Merge ${obviousCount} obvious`}</span>
+                </button>
+              )}
+              {suggestions.length > 4 && (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => setShowAllSuggestions((v) => !v)}
+                >
+                  {showAllSuggestions ? 'Show fewer' : `Show all ${suggestions.length}`}
+                </button>
+              )}
+            </div>
           </div>
           <div className="merge-suggestions-list">
             {(showAllSuggestions ? suggestions : suggestions.slice(0, 4)).map((s) => {

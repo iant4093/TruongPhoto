@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  CalendarHeart,
   Copy,
   FolderHeart,
   Images,
@@ -24,6 +25,7 @@ export const PRIMARY_NAV_ITEMS: ReadonlyArray<
   ['people', 'People', Users],
   ['albums', 'Albums', FolderHeart],
   ['favorites', 'Favorites', Star],
+  ['memories', 'Memories', CalendarHeart],
   ['map', 'Map', MapPin],
   ['duplicates', 'Duplicates', Copy],
   ['trash', 'Trash', Trash2],

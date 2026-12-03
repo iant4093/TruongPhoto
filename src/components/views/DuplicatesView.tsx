@@ -12,15 +12,30 @@ const PAGE_SIZE = 40;
 
 const pixelCount = (a: AssetSummary): number => (a.width ?? 0) * (a.height ?? 0);
 
-/** The copy to suggest keeping: most pixels, then a favourite or rated one, then the oldest. */
-function bestItemId(items: AssetSummary[]): string | undefined {
-  return [...items].sort(
+/**
+ * The copy to suggest keeping: a favourite or higher-rated one, then the sharpest among copies
+ * with (nearly) the most pixels, then the oldest. Burst shots share a size, so sharpness decides.
+ */
+function bestItemId(group: DuplicateGroup): string | undefined {
+  const sharp = new Map(group.items.map((a, i) => [a.id, group.sharpness?.[i] ?? null]));
+  const maxPixels = Math.max(...group.items.map(pixelCount));
+  const bigEnough = (a: AssetSummary) => pixelCount(a) >= maxPixels * 0.9;
+  return [...group.items].sort(
     (a, b) =>
-      pixelCount(b) - pixelCount(a) ||
       Number(b.is_favorite) - Number(a.is_favorite) ||
       (b.rating ?? 0) - (a.rating ?? 0) ||
+      Number(bigEnough(b)) - Number(bigEnough(a)) ||
+      (sharp.get(b.id) ?? -1) - (sharp.get(a.id) ?? -1) ||
+      pixelCount(b) - pixelCount(a) ||
       a.capture_at_ms - b.capture_at_ms,
   )[0]?.id;
+}
+
+/** Whether sharpness, rather than size, picked the best copy (worth saying so). */
+function pickedBySharpness(group: DuplicateGroup, bestId: string | undefined): boolean {
+  if (!bestId || !group.sharpness) return false;
+  const values = group.sharpness.filter((v): v is number => typeof v === 'number');
+  return values.length > 1 && Math.max(...values) > Math.min(...values) * 1.15;
 }
 
 const groupKey = (g: DuplicateGroup) => g.items.map((a) => a.id).join('|');
@@ -61,7 +76,7 @@ export const DuplicatesView: React.FC = () => {
 
   const bestIds = useMemo(() => {
     const map = new Map<string, string | undefined>();
-    for (const g of groups) map.set(groupKey(g), bestItemId(g.items));
+    for (const g of groups) map.set(groupKey(g), bestItemId(g));
     return map;
   }, [groups]);
 
@@ -233,7 +248,9 @@ export const DuplicatesView: React.FC = () => {
                         )}
                         <div className="duplicate-item-meta">
                           {asset.id === best && (
-                            <span className="duplicate-item-badge">Best quality</span>
+                            <span className="duplicate-item-badge">
+                              {pickedBySharpness(group, best) ? 'Sharpest' : 'Best quality'}
+                            </span>
                           )}
                           <span>{formatDateTime(asset.capture_at_ms)}</span>
                           {dims && <span>{dims}</span>}

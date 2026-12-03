@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { ensureWindowStateWatcher } from './components/WindowControls';
+import { PublicAlbumView, sharedAlbumTokenFromPath } from './components/views/PublicAlbumView';
 import { isTauri } from './lib/tauri';
 import './styles/theme.css';
 
@@ -15,8 +16,11 @@ if (isTauri()) {
   ensureWindowStateWatcher();
 }
 
+// Share links (`/s/<token>`) open a read-only album page without signing in.
+const sharedAlbumToken = sharedAlbumTokenFromPath(window.location.pathname);
+
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    {sharedAlbumToken ? <PublicAlbumView token={sharedAlbumToken} /> : <App />}
   </React.StrictMode>,
 );

@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_core::RbacScope;
 use truongphoto_db::repo;
+use truongphoto_media::ThumbStats;
 
 /// First pass waits for startup work (stack/EXIF backfill, watchers) to settle.
 const STARTUP_DELAY: Duration = Duration::from_secs(20);
@@ -18,9 +19,6 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(120);
 const BATCH: usize = 16;
 /// Average colours are read from existing 400 px thumbnails on the app drive: cheap, so larger.
 const COLOUR_BATCH: usize = 1024;
-
-/// Average colour (`0xRRGGBB`) and ThumbHash of a thumbnail.
-type Placeholder = (u32, Vec<u8>);
 
 /// Spawns the low-priority thumbnail backfill loop. Generates one thumbnail at a time, so
 /// on-demand requests for tiles on screen always get a decode slot first.
@@ -85,7 +83,7 @@ async fn colour_pass(
         let (rows, settings) = state
             .db
             .read(move |conn| {
-                let rows = repo::assets::list_assets_missing_placeholder(conn, fetch)?;
+                let rows = repo::assets::list_assets_missing_thumb_stats(conn, fetch)?;
                 let settings = repo::settings::load_app_settings(conn, &default_paths)?;
                 Ok((rows, settings))
             })
@@ -100,7 +98,7 @@ async fn colour_pass(
             return Ok(updated);
         }
         let pool = Arc::clone(pool);
-        let computed: Vec<(String, Option<Placeholder>)> = tokio::task::spawn_blocking(move || {
+        let computed: Vec<(String, Option<ThumbStats>)> = tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
             pool.install(|| {
                 batch
@@ -108,7 +106,7 @@ async fn colour_pass(
                     .map(|(id, rel)| {
                         let placeholder =
                             crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel)
-                                .and_then(|p| truongphoto_media::placeholder_from_file(&p));
+                                .and_then(|p| truongphoto_media::thumb_stats_from_file(&p));
                         (id, placeholder)
                     })
                     .collect()
@@ -118,7 +116,14 @@ async fn colour_pass(
         let mut writes = Vec::with_capacity(computed.len());
         for (id, placeholder) in computed {
             match placeholder {
-                Some((rgb, hash)) => writes.push((id, rgb, hash)),
+                Some(stats) => writes.push((
+                    id,
+                    repo::assets::ThumbStatsRow {
+                        avg_rgb: stats.avg_rgb,
+                        thumbhash: stats.thumbhash,
+                        sharpness: stats.sharpness,
+                    },
+                )),
                 None => {
                     failed.insert(id);
                 }
@@ -130,8 +135,8 @@ async fn colour_pass(
                 .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
-                    for (id, rgb, hash) in &writes {
-                        repo::assets::set_asset_placeholder(&tx, id, *rgb, hash)?;
+                    for (id, stats) in &writes {
+                        repo::assets::set_asset_thumb_stats(&tx, id, stats)?;
                     }
                     tx.commit()?;
                     Ok(())

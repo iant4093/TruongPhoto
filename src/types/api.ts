@@ -26,6 +26,7 @@ export type NavTab =
   | 'albums'
   | 'favorites'
   | 'map'
+  | 'memories'
   | 'duplicates'
   | 'trash'
   | 'settings';
@@ -430,6 +431,66 @@ export interface OnThisDayResponse {
 export interface DuplicateGroup {
   items: AssetSummary[];
   identical: boolean;
+  /** Focus/detail score per item (same order as items), when computed. */
+  sharpness?: (number | null)[];
+}
+
+export interface TripSummary {
+  title: string;
+  start_ms: number;
+  end_ms: number;
+  days: number;
+  total: number;
+  cover: AssetSummary;
+}
+
+export interface TripsResponse {
+  trips: TripSummary[];
+}
+
+export interface RangeAssetsResponse {
+  items: AssetSummary[];
+}
+
+export interface NamedCount {
+  name: string;
+  count: number;
+}
+
+export interface YearPerson {
+  person: PersonSummary;
+  photos: number;
+}
+
+export interface YearInReviewResponse {
+  year: number;
+  years: number[];
+  photos: number;
+  videos: number;
+  months: number[];
+  top_people: YearPerson[];
+  top_cameras: NamedCount[];
+  top_places: NamedCount[];
+  trips: TripSummary[];
+  highlights: AssetSummary[];
+}
+
+export interface AlbumLinkResponse {
+  token: string | null;
+}
+
+export interface PublicAlbumItem {
+  id: string;
+  kind: AssetKind;
+  aspect_ratio: number | null;
+  capture_at_ms: number;
+  duration_ms: number | null;
+}
+
+export interface PublicAlbumResponse {
+  title: string;
+  description: string | null;
+  items: PublicAlbumItem[];
 }
 
 export interface DuplicatesResponse {
@@ -844,6 +905,8 @@ export interface ReassignFaceResponse {
 export interface ClusterFacesResponse {
   clusters_created: number;
   faces_assigned: number;
+  /** People merged automatically because their faces are near-identical. */
+  people_merged?: number;
 }
 
 export type AiModelStatus = 'not_installed' | 'downloading' | 'installed' | 'error';

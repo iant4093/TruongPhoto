@@ -15,6 +15,7 @@ import { ChatView } from './components/views/ChatView';
 import { DuplicatesView } from './components/views/DuplicatesView';
 import { FavoritesView } from './components/views/FavoritesView';
 import { MapView } from './components/views/MapView';
+import { MemoriesView } from './components/views/MemoriesView';
 import { PeopleView } from './components/views/PeopleView';
 import { PinGateView } from './components/views/PinGateView';
 import { SettingsView } from './components/views/SettingsView';
@@ -40,6 +41,7 @@ const NAV_TITLES: Record<NavTab, string> = {
   albums: 'Albums',
   favorites: 'Favorites',
   map: 'Map',
+  memories: 'Memories',
   duplicates: 'Duplicates',
   trash: 'Recently Deleted',
   settings: 'Settings',
@@ -480,6 +482,8 @@ export const App: React.FC = () => {
         return <FavoritesView />;
       case 'map':
         return <MapView />;
+      case 'memories':
+        return <MemoriesView />;
       case 'duplicates':
         return <DuplicatesView />;
       case 'trash':

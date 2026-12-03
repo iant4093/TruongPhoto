@@ -828,45 +828,63 @@ pub fn list_timeline_layout(
     Ok(out)
 }
 
-/// Stores the timeline placeholder (average colour `0xRRGGBB` and ThumbHash) for `asset_id`.
-pub fn set_asset_placeholder(
+/// Per-thumbnail statistics stored on `assets` (placeholder colour/ThumbHash and sharpness).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThumbStatsRow {
+    pub avg_rgb: u32,
+    pub thumbhash: Vec<u8>,
+    pub sharpness: f32,
+}
+
+/// Stores thumbnail statistics for `asset_id`.
+pub fn set_asset_thumb_stats(
     conn: &Connection,
     asset_id: &str,
-    avg_rgb: u32,
-    thumbhash: &[u8],
+    stats: &ThumbStatsRow,
 ) -> DbResult<()> {
     conn.execute(
-        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2 WHERE id = ?3",
-        params![i64::from(avg_rgb), thumbhash, asset_id],
+        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2, sharpness = ?3 WHERE id = ?4",
+        params![
+            i64::from(stats.avg_rgb),
+            stats.thumbhash,
+            f64::from(stats.sharpness),
+            asset_id
+        ],
     )?;
     Ok(())
 }
 
-/// Stores the placeholder of `thumb_rel_path` only if it is still `asset_id`'s thumbnail.
-pub fn set_asset_placeholder_for_thumb(
+/// Stores the statistics of `thumb_rel_path` only if it is still `asset_id`'s thumbnail.
+pub fn set_asset_thumb_stats_for_thumb(
     conn: &Connection,
     asset_id: &str,
-    avg_rgb: u32,
-    thumbhash: &[u8],
+    stats: &ThumbStatsRow,
     thumb_rel_path: &str,
 ) -> DbResult<()> {
     conn.execute(
-        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2 WHERE id = ?3 AND thumb_rel_path = ?4",
-        params![i64::from(avg_rgb), thumbhash, asset_id, thumb_rel_path],
+        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2, sharpness = ?3
+         WHERE id = ?4 AND thumb_rel_path = ?5",
+        params![
+            i64::from(stats.avg_rgb),
+            stats.thumbhash,
+            f64::from(stats.sharpness),
+            asset_id,
+            thumb_rel_path
+        ],
     )?;
     Ok(())
 }
 
 /// Lists up to `limit` `(asset_id, thumb_rel_path)` pairs for visible assets that have a
-/// thumbnail but no placeholder (average colour or ThumbHash) yet (newest first).
-pub fn list_assets_missing_placeholder(
+/// thumbnail but no statistics (colour, ThumbHash or sharpness) yet (newest first).
+pub fn list_assets_missing_thumb_stats(
     conn: &Connection,
     limit: usize,
 ) -> DbResult<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
         "SELECT a.id, a.thumb_rel_path
          FROM assets a
-         WHERE (a.avg_rgb IS NULL OR a.thumbhash IS NULL)
+         WHERE (a.avg_rgb IS NULL OR a.thumbhash IS NULL OR a.sharpness IS NULL)
            AND a.thumb_ready = 1
            AND a.thumb_rel_path IS NOT NULL
            AND a.deleted_at_ms IS NULL

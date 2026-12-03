@@ -22,6 +22,7 @@ import {
   sendChatMessage,
   setUnauthorizedHandler,
   verifyServerPin,
+  getSimilarAssets,
 } from '../lib/api';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
 import { useFeedback } from './feedback';
@@ -102,6 +103,8 @@ export interface AppState {
   searchLoading: boolean;
   searchLoadingMore: boolean;
   searchError: string | null;
+  /** Title shown while the search results are "photos similar to" an asset (not a text query). */
+  searchSimilarTo: string | null;
   aiDashboard: AiModelsDashboardResponse | null;
 
   // Phase 3 Conversational Search state
@@ -133,6 +136,8 @@ export interface AppState {
   loadMoreSearch: () => Promise<void>;
   setSearchFilters: (partial: Partial<SearchRequest>) => void;
   clearSearch: () => void;
+  /** Shows photos that look like `assetId` in the search results view. */
+  showSimilar: (assetId: string, label: string) => Promise<void>;
   refreshAiDashboard: () => Promise<void>;
 
   setChatDrawerOpen: (open: boolean) => void;
@@ -209,6 +214,7 @@ const initialDataState = {
   searchLoading: false,
   searchLoadingMore: false,
   searchError: null as string | null,
+  searchSimilarTo: null as string | null,
   aiDashboard: null as AiModelsDashboardResponse | null,
   chatDrawerOpen: false,
   chatSessions: [] as ChatSessionSummary[],
@@ -298,6 +304,7 @@ const signedOutState = () => ({
   searchLoading: false,
   searchLoadingMore: false,
   searchError: null as string | null,
+  searchSimilarTo: null as string | null,
   aiDashboard: null as AiModelsDashboardResponse | null,
   chatDrawerOpen: false,
   chatSessions: [] as ChatSessionSummary[],
@@ -478,6 +485,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const nextQuery = merged.query ?? '';
       const seq = ++searchSeq;
       set({
+        searchSimilarTo: null,
         searchActive: true,
         searchLoading: true,
         searchLoadingMore: false,
@@ -550,9 +558,31 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(partial && 'query' in partial ? { searchQuery: partial.query ?? '' } : {}),
       })),
 
+    showSimilar: async (assetId, label) => {
+      const seq = ++searchSeq;
+      set({
+        lightboxAssetId: null,
+        lightboxAssetIds: [],
+        searchActive: true,
+        searchSimilarTo: label,
+        searchQuery: '',
+        searchLoading: true,
+        searchLoadingMore: false,
+        searchError: null,
+        searchResponse: null,
+      });
+      try {
+        const res = await getSimilarAssets(assetId);
+        if (seq === searchSeq) set({ searchResponse: res, searchLoading: false });
+      } catch (err) {
+        if (seq === searchSeq) set({ searchError: errorMessage(err), searchLoading: false });
+      }
+    },
+
     clearSearch: () => {
       searchSeq += 1;
       set({
+        searchSimilarTo: null,
         searchActive: false,
         searchQuery: '',
         searchRequest: defaultSearchRequest(),

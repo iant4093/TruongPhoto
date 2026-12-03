@@ -399,6 +399,87 @@ pub struct OnThisDayYear {
     pub items: Vec<AssetSummary>,
 }
 
+/// Read-only link state of an album (`GET/POST /api/albums/{id}/link`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AlbumLinkResponse {
+    /// Link token, or `None` when the album is not shared by link.
+    pub token: Option<String>,
+}
+
+/// One photo of a link-shared album (only what a guest needs to see it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicAlbumItem {
+    pub id: String,
+    pub kind: AssetKind,
+    pub aspect_ratio: Option<f64>,
+    pub capture_at_ms: i64,
+    pub duration_ms: Option<i64>,
+}
+
+/// A link-shared album as returned to guests (`GET /api/public/albums/{token}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicAlbumResponse {
+    pub title: String,
+    pub description: Option<String>,
+    pub items: Vec<PublicAlbumItem>,
+}
+
+/// A trip or day out detected from shooting dates (`GET /api/memories/trips`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TripSummary {
+    pub title: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// Calendar days with photos.
+    pub days: u32,
+    pub total: u64,
+    pub cover: AssetSummary,
+}
+
+/// Response returned by `GET /api/memories/trips` (newest first).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TripsResponse {
+    pub trips: Vec<TripSummary>,
+}
+
+/// Photos captured in a time range (`GET /api/memories/range`), newest first.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RangeAssetsResponse {
+    pub items: Vec<AssetSummary>,
+}
+
+/// A name with a count, e.g. a camera or a place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedCount {
+    pub name: String,
+    pub count: u64,
+}
+
+/// A person and how many photos of the year they appear in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct YearPerson {
+    pub person: PersonSummary,
+    pub photos: u64,
+}
+
+/// Year in review (`GET /api/memories/year-in-review?year`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct YearInReviewResponse {
+    pub year: i32,
+    /// Every year with photos, newest first.
+    pub years: Vec<i32>,
+    pub photos: u64,
+    pub videos: u64,
+    /// Photos per month, January first (12 entries).
+    pub months: Vec<u64>,
+    pub top_people: Vec<YearPerson>,
+    pub top_cameras: Vec<NamedCount>,
+    pub top_places: Vec<NamedCount>,
+    pub trips: Vec<TripSummary>,
+    /// Favourites, then the sharpest photos spread across the year.
+    pub highlights: Vec<AssetSummary>,
+}
+
 /// Groups of visually identical or near-identical photos (`GET /api/duplicates`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct DuplicatesResponse {
@@ -417,6 +498,9 @@ pub struct DuplicateGroup {
     pub items: Vec<AssetSummary>,
     /// Every photo in the group has the same visual fingerprint.
     pub identical: bool,
+    /// Focus/detail score per item (same order as `items`), when computed.
+    #[serde(default)]
+    pub sharpness: Vec<Option<f32>>,
 }
 
 /// Request payload accepted by `POST /api/duplicates/dismiss`: these photos are not duplicates.
@@ -1381,6 +1465,9 @@ pub struct ReassignFaceResponse {
 pub struct ClusterFacesResponse {
     pub clusters_created: u64,
     pub faces_assigned: u64,
+    /// People merged automatically because their faces are near-identical.
+    #[serde(default)]
+    pub people_merged: u64,
 }
 
 /// Installation lifecycle status of a local AI model (`ai_models.status`).

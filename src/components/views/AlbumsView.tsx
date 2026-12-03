@@ -32,6 +32,7 @@ import type {
   AssetSummary,
   ShareableUser,
 } from '../../types/api';
+import { AlbumLinkSection } from '../AlbumLinkSection';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { openContextMenu } from '../ContextMenu';
@@ -546,6 +547,9 @@ export const AlbumsView: React.FC = () => {
                   <X size={16} />
                 </button>
               </div>
+              {detail && <AlbumLinkSection albumId={detail.album.id} />}
+
+              <strong style={{ fontSize: 13 }}>Share with people who have an account</strong>
               <div className="view-subtitle" style={{ marginTop: 0 }}>
                 Shared users only see items inside folders they have permission to access.
               </div>

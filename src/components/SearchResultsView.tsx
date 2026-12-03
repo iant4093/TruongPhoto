@@ -109,6 +109,7 @@ export const SearchResultsView: React.FC = () => {
   const searchLoading = useAppStore((s) => s.searchLoading);
   const searchLoadingMore = useAppStore((s) => s.searchLoadingMore);
   const searchError = useAppStore((s) => s.searchError);
+  const searchSimilarTo = useAppStore((s) => s.searchSimilarTo);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
   const runSearch = useAppStore((s) => s.runSearch);
   const loadMoreSearch = useAppStore((s) => s.loadMoreSearch);
@@ -119,6 +120,8 @@ export const SearchResultsView: React.FC = () => {
   React.useEffect(() => {
     if (libraryRevision === initialRevisionRef.current) return;
     initialRevisionRef.current = libraryRevision;
+    // "Similar photos" results are not a text query and cannot be re-run here.
+    if (useAppStore.getState().searchSimilarTo) return;
     void runSearch({ offset: 0 }).catch(() => {});
   }, [libraryRevision, runSearch]);
 
@@ -141,11 +144,13 @@ export const SearchResultsView: React.FC = () => {
   return (
     <div>
       <ViewHeader
-        title="Search"
+        title={searchSimilarTo ? 'Similar photos' : 'Search'}
         subtitle={
-          searchQuery.trim()
-            ? `Results for "${searchQuery.trim()}"`
-            : 'Filtered hybrid library search'
+          searchSimilarTo
+            ? `Photos that look like ${searchSimilarTo}`
+            : searchQuery.trim()
+              ? `Results for "${searchQuery.trim()}"`
+              : 'Filtered hybrid library search'
         }
         actions={
           telemetryText ? (
@@ -156,7 +161,7 @@ export const SearchResultsView: React.FC = () => {
         }
       />
 
-      <SearchFilterBar />
+      {!searchSimilarTo && <SearchFilterBar />}
 
       {searchError && (
         <div className="error-banner error-banner-dismissible" role="alert" style={{ marginBottom: 14 }}>

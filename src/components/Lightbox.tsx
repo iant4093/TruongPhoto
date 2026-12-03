@@ -13,6 +13,7 @@ import {
   Unlink,
   X,
   ZoomIn,
+  ScanSearch,
 } from 'lucide-react';
 import {
   getAssetDetail,
@@ -482,11 +483,13 @@ export const Lightbox: React.FC = () => {
     };
   }, [clearLongPress, displayedAssetId]);
 
-  // Preload adjacent ±1 and ±2 preview images AND AssetDetail metadata so photo switching is instant & flash-free.
+  // Preload neighbouring previews AND AssetDetail metadata so photo switching is instant &
+  // flash-free: ±1 and ±2, plus two more in the direction the user is moving.
   useEffect(() => {
     if (!lightboxAssetId || currentIndex < 0) return;
     let cancelled = false;
-    const offsets = [1, -1, 2, -2];
+    const ahead = navDir === 'prev' ? -1 : 1;
+    const offsets = [ahead, -ahead, 2 * ahead, -2 * ahead, 3 * ahead, 4 * ahead];
     const neighbors = offsets
       .map((delta) => lightboxAssetIds[currentIndex + delta])
       .filter((id): id is string => Boolean(id) && id !== lightboxAssetId);
@@ -510,7 +513,7 @@ export const Lightbox: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [currentIndex, lightboxAssetId, lightboxAssetIds]);
+  }, [currentIndex, lightboxAssetId, lightboxAssetIds, navDir]);
 
   const activeDetail = detail?.summary.id === displayedAssetId ? detail : null;
   // Keep prior detail ONLY to stabilize non-conflicting toolbar layout during cold cache misses.
@@ -1038,6 +1041,11 @@ export const Lightbox: React.FC = () => {
   }, [zoom, pan]);
 
   if (!lightboxAssetId || !displayedAssetId) return null;
+
+  const handleFindSimilar = () => {
+    const label = titleText.trim() ? titleText.trim() : 'this photo';
+    void useAppStore.getState().showSimilar(displayedAssetId, label);
+  };
 
   const titleDetail = activeDetail ?? toolbarDetail;
   const titlePrimaryFile =
@@ -1680,6 +1688,16 @@ export const Lightbox: React.FC = () => {
                 </button>
               )}
 
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Find similar photos"
+                title="Find similar photos"
+                onClick={handleFindSimilar}
+              >
+                <ScanSearch size={16} />
+              </button>
+
               <a
                 className="icon-button"
                 href={mediaOriginalUrl(displayedAssetId, { download: true })}
@@ -2087,6 +2105,16 @@ export const Lightbox: React.FC = () => {
               <span>Save</span>
             </a>
           )}
+
+          <button
+            type="button"
+            className="lightbox-mobile-action"
+            aria-label="Find similar photos"
+            onClick={handleFindSimilar}
+          >
+            <ScanSearch size={19} />
+            <span>Similar</span>
+          </button>
 
           <button
             type="button"

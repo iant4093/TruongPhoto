@@ -770,3 +770,116 @@ pub fn list_shareable_users(conn: &Connection) -> DbResult<Vec<ShareableUser>> {
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
+
+/// The read-only link token of `album_id`, if one exists.
+pub fn get_album_public_link(conn: &Connection, album_id: &str) -> DbResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT token FROM album_public_links WHERE album_id = ?1",
+            params![album_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Creates the read-only link of `album_id` with `token` unless one exists; returns the
+/// album's token.
+pub fn ensure_album_public_link(
+    conn: &Connection,
+    album_id: &str,
+    token: &str,
+    created_by: &str,
+    now_ms: i64,
+) -> DbResult<String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO album_public_links (token, album_id, created_by, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![token, album_id, created_by, now_ms],
+    )?;
+    get_album_public_link(conn, album_id)?
+        .ok_or_else(|| crate::error::DbError::NotFound("Album not found.".to_string()))
+}
+
+/// Stops the read-only link of `album_id`; returns whether one existed.
+pub fn delete_album_public_link(conn: &Connection, album_id: &str) -> DbResult<bool> {
+    Ok(conn.execute(
+        "DELETE FROM album_public_links WHERE album_id = ?1",
+        params![album_id],
+    )? > 0)
+}
+
+/// One photo of a link-shared album: `(asset_id, kind, aspect_ratio, capture_at_ms, duration_ms)`.
+pub type PublicAlbumRow = (String, String, Option<f64>, i64, Option<i64>);
+
+/// A shared album as seen through its read-only link.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublicAlbum {
+    pub album_id: String,
+    pub title: String,
+    pub description: Option<String>,
+    /// `(asset_id, kind, aspect_ratio, capture_at_ms, duration_ms)` newest first, excluding
+    /// trashed and hidden photos.
+    pub items: Vec<PublicAlbumRow>,
+}
+
+/// Resolves a read-only link token to its album and visible photos.
+pub fn get_public_album(conn: &Connection, token: &str) -> DbResult<Option<PublicAlbum>> {
+    let album: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT al.id, al.title, al.description
+             FROM album_public_links l
+             JOIN albums al ON al.id = l.album_id
+             WHERE l.token = ?1",
+            params![token],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((album_id, title, description)) = album else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.kind, a.aspect_ratio,
+                COALESCE(o.capture_at_ms, a.capture_at_ms), a.duration_ms
+         FROM album_assets aa
+         JOIN assets a ON a.id = aa.asset_id
+         LEFT JOIN user_overrides o ON o.asset_id = a.id
+         WHERE aa.album_id = ?1
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+         ORDER BY COALESCE(o.capture_at_ms, a.capture_at_ms) DESC, a.id DESC",
+    )?;
+    let items = stmt
+        .query_map(params![album_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(PublicAlbum {
+        album_id,
+        title,
+        description,
+        items,
+    }))
+}
+
+/// Whether `asset_id` is a visible photo of the album behind `token`.
+pub fn public_album_contains(conn: &Connection, token: &str, asset_id: &str) -> DbResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1
+             FROM album_public_links l
+             JOIN album_assets aa ON aa.album_id = l.album_id
+             JOIN assets a ON a.id = aa.asset_id
+             WHERE l.token = ?1 AND aa.asset_id = ?2
+               AND a.deleted_at_ms IS NULL AND a.is_hidden = 0",
+            params![token, asset_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}

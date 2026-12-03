@@ -60,6 +60,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "0010_merge_dupes_thumbhash",
         sql: include_str!("../migrations/0010_merge_dupes_thumbhash.sql"),
     },
+    Migration {
+        version: 11,
+        name: "0011_asset_sharpness",
+        sql: include_str!("../migrations/0011_asset_sharpness.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "0012_album_public_links",
+        sql: include_str!("../migrations/0012_album_public_links.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.

@@ -13,7 +13,12 @@ import type {
   AssetDetail,
   AssetListResponse,
   AssetSummary,
+  AlbumLinkResponse,
   DuplicatesResponse,
+  PublicAlbumResponse,
+  RangeAssetsResponse,
+  TripsResponse,
+  YearInReviewResponse,
   OnThisDayResponse,
   PersonMergeSuggestionsResponse,
   TimelineLayoutResponse,
@@ -781,6 +786,55 @@ export const dismissMergeSuggestion = (personA: string, personB: string): Promis
     method: 'POST',
     body: JSON.stringify({ person_a: personA, person_b: personB }),
   });
+
+/** Merges people whose faces are near-identical; returns how many were merged away. */
+export const mergeObviousPeople = (): Promise<{ people_merged: number }> =>
+  request<{ people_merged: number }>('/api/people/merge-suggestions/auto', { method: 'POST' });
+
+/** Photos that look like `assetId` according to the AI analysis. */
+export const getSimilarAssets = (assetId: string, limit = 60): Promise<SearchResponse> =>
+  request<SearchResponse>(
+    `/api/assets/${encodeURIComponent(assetId)}/similar?limit=${limit}`,
+    { method: 'GET' },
+  );
+
+export const getTrips = (): Promise<TripsResponse> =>
+  request<TripsResponse>('/api/memories/trips', { method: 'GET' });
+
+export const getRangeAssets = (startMs: number, endMs: number): Promise<RangeAssetsResponse> =>
+  request<RangeAssetsResponse>(
+    `/api/memories/range?start_ms=${startMs}&end_ms=${endMs}`,
+    { method: 'GET' },
+  );
+
+export const getYearInReview = (year?: number): Promise<YearInReviewResponse> =>
+  request<YearInReviewResponse>(
+    year === undefined ? '/api/memories/year-in-review' : `/api/memories/year-in-review?year=${year}`,
+    { method: 'GET' },
+  );
+
+export const getAlbumLink = (albumId: string): Promise<AlbumLinkResponse> =>
+  request<AlbumLinkResponse>(`/api/albums/${encodeURIComponent(albumId)}/link`, { method: 'GET' });
+
+export const createAlbumLink = (albumId: string): Promise<AlbumLinkResponse> =>
+  request<AlbumLinkResponse>(`/api/albums/${encodeURIComponent(albumId)}/link`, {
+    method: 'POST',
+  });
+
+export const deleteAlbumLink = (albumId: string): Promise<void> =>
+  request<void>(`/api/albums/${encodeURIComponent(albumId)}/link`, { method: 'DELETE' });
+
+/** The read-only album behind a share link (no account needed). */
+export const getPublicAlbum = (token: string): Promise<PublicAlbumResponse> =>
+  request<PublicAlbumResponse>(`/api/public/albums/${encodeURIComponent(token)}`, {
+    method: 'GET',
+  });
+
+export const publicThumbUrl = (token: string, assetId: string): string =>
+  `/api/public/albums/${encodeURIComponent(token)}/thumb/${encodeURIComponent(assetId)}`;
+
+export const publicPreviewUrl = (token: string, assetId: string): string =>
+  `/api/public/albums/${encodeURIComponent(token)}/preview/${encodeURIComponent(assetId)}`;
 
 /** Groups of photos that look the same (burst shots, re-saved or copied files). */
 export const getDuplicates = (): Promise<DuplicatesResponse> =>

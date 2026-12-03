@@ -490,7 +490,7 @@ describe('MobileTabBar', () => {
 
     // Open More sheet to verify Favorites, Map, Trash, and Settings are reachable on mobile
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
-    for (const label of ['Favorites', 'Map', 'Duplicates', 'Trash', 'Settings']) {
+    for (const label of ['Favorites', 'Memories', 'Map', 'Duplicates', 'Trash', 'Settings']) {
       expect(screen.getByRole('menuitem', { name: label })).toBeTruthy();
     }
     fireEvent.click(screen.getByRole('menuitem', { name: 'Favorites' }));
