@@ -26,7 +26,7 @@ const WRITER_PRAGMAS: &str = "
     PRAGMA busy_timeout = 5000;
     PRAGMA temp_store = MEMORY;
     PRAGMA cache_size = -64000;
-    PRAGMA mmap_size = 268435456;
+    PRAGMA mmap_size = 1073741824;
 ";
 
 /// Cloneable handle to TruongPhoto's SQLite persistence layer.

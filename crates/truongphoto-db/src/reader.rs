@@ -12,6 +12,7 @@ const READ_PRAGMAS: &str = "
     PRAGMA foreign_keys = ON;
     PRAGMA temp_store = MEMORY;
     PRAGMA cache_size = -16000;
+    PRAGMA mmap_size = 1073741824;
 ";
 
 /// Custom leak-proof read-only SQLite WAL connection pool.
