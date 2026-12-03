@@ -107,7 +107,7 @@ impl CacheManager {
 
         let victims = self
             .db
-            .write(move |conn| {
+            .write_bookkeeping(move |conn| {
                 let tx = conn.transaction()?;
                 repo::cache::upsert_cache_entry(&tx, &entry)?;
                 let total = repo::cache::total_cache_bytes(&tx)?;
@@ -179,7 +179,7 @@ impl CacheManager {
             let key = cache_key.to_string();
             let _ = self
                 .db
-                .write(move |conn| repo::cache::touch_cache_entry(conn, &key, now_ms))
+                .write_bookkeeping(move |conn| repo::cache::touch_cache_entry(conn, &key, now_ms))
                 .await;
         }
     }

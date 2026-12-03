@@ -27,7 +27,7 @@ export const PRIMARY_NAV_ITEMS: ReadonlyArray<
   ['favorites', 'Favorites', Star],
   ['memories', 'Memories', CalendarHeart],
   ['map', 'Map', MapPin],
-  ['duplicates', 'Duplicates', Copy],
+  ['duplicates', 'Clean up', Copy],
   ['trash', 'Trash', Trash2],
 ];
 

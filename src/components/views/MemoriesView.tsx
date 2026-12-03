@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, CalendarHeart, MapPin } from 'lucide-react';
+import { ArrowLeft, CalendarHeart, FolderOutput, MapPin, Play } from 'lucide-react';
 import { faceThumbUrl, getRangeAssets, getTrips, getYearInReview, mediaThumbUrl } from '../../lib/api';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, TripSummary, YearInReviewResponse } from '../../types/api';
+import { canExportToFolder, exportPhotosToFolder } from '../../lib/exportPhotos';
 import { JustifiedTimeline } from '../JustifiedTimeline';
+import { playSlideshow } from '../Slideshow';
 import { EmptyState, ViewHeader } from '../ui';
 
 const MONTH_LABELS = ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'];
@@ -89,6 +91,35 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
       <ViewHeader
         title={trip.title}
         subtitle={`${formatTripDates(trip)} · ${plural(trip.total, 'photo')}`}
+        actions={
+          items.length > 0 ? (
+            <>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() =>
+                  playSlideshow(
+                    items.filter((a) => a.kind !== 'video').map((a) => a.id).reverse(),
+                    trip.title,
+                  )
+                }
+              >
+                <Play size={14} />
+                <span>Slideshow</span>
+              </button>
+              {canExportToFolder() && (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => void exportPhotosToFolder(items.map((a) => a.id), trip.title)}
+                >
+                  <FolderOutput size={14} />
+                  <span>Export</span>
+                </button>
+              )}
+            </>
+          ) : undefined
+        }
       />
       {error && (
         <div className="error-banner" role="alert">
@@ -285,7 +316,17 @@ export const MemoriesView: React.FC = () => {
 
             {review.highlights.length > 0 && (
               <div className="review-block">
-                <h4>Highlights</h4>
+                <h4 style={{ justifyContent: 'space-between' }}>
+                  <span>Highlights</span>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => playSlideshow(highlightIds, `${review.year} highlights`)}
+                  >
+                    <Play size={13} />
+                    <span>Play</span>
+                  </button>
+                </h4>
                 <div className="review-highlights">
                   {review.highlights.map((a) => (
                     <button

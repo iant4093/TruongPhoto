@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Play, X } from 'lucide-react';
-import { getPublicAlbum, publicPreviewUrl, publicThumbUrl } from '../../lib/api';
+import { ChevronLeft, ChevronRight, Download, Play, X } from 'lucide-react';
+import {
+  getPublicAlbum,
+  publicOriginalUrl,
+  publicPreviewUrl,
+  publicThumbUrl,
+} from '../../lib/api';
 import { plural } from '../../lib/format';
 import type { PublicAlbumResponse } from '../../types/api';
 
@@ -98,11 +103,37 @@ export const PublicAlbumView: React.FC<{ token: string }> = ({ token }) => {
           aria-label="Photo"
           onClick={() => setOpenIndex(null)}
         >
-          <img
-            src={publicPreviewUrl(token, open.id)}
-            alt=""
-            onClick={(e) => e.stopPropagation()}
-          />
+          {open.kind === 'video' ? (
+            <video
+              key={open.id}
+              src={publicOriginalUrl(token, open.id)}
+              poster={publicPreviewUrl(token, open.id)}
+              controls
+              autoPlay
+              playsInline
+              style={{ maxWidth: '100%', maxHeight: '100%' }}
+              onClick={(e) => e.stopPropagation()}
+            />
+          ) : (
+            <img
+              src={publicPreviewUrl(token, open.id)}
+              alt=""
+              onClick={(e) => e.stopPropagation()}
+            />
+          )}
+          {album.allow_download && (
+            <a
+              className="icon-button"
+              style={{ top: 16, right: 60 }}
+              href={publicOriginalUrl(token, open.id, true)}
+              download
+              aria-label="Download original"
+              title="Download original"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <Download size={20} />
+            </a>
+          )}
           <button
             type="button"
             className="icon-button"

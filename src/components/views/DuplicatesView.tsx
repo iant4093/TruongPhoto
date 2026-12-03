@@ -6,6 +6,7 @@ import { confirmAction, notifyError, notifySuccess } from '../../store/feedback'
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, DuplicateGroup } from '../../types/api';
 import { EmptyState, ViewHeader } from '../ui';
+import { BlurryPanel } from './BlurryPanel';
 
 /** Groups rendered at first; more are added with "Show more". */
 const PAGE_SIZE = 40;
@@ -40,7 +41,7 @@ function pickedBySharpness(group: DuplicateGroup, bestId: string | undefined): b
 
 const groupKey = (g: DuplicateGroup) => g.items.map((a) => a.id).join('|');
 
-export const DuplicatesView: React.FC = () => {
+const DuplicateGroupsPanel: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
@@ -308,6 +309,36 @@ export const DuplicatesView: React.FC = () => {
           )}
         </div>
       )}
+    </div>
+  );
+};
+
+/** "Clean up": duplicate groups and possibly blurry photos. */
+export const DuplicatesView: React.FC = () => {
+  const [tab, setTab] = useState<'duplicates' | 'blurry'>('duplicates');
+  return (
+    <div>
+      <div className="cleanup-tabs" role="tablist" aria-label="Clean up">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'duplicates'}
+          className={`year-chip${tab === 'duplicates' ? ' is-active' : ''}`}
+          onClick={() => setTab('duplicates')}
+        >
+          Duplicates
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'blurry'}
+          className={`year-chip${tab === 'blurry' ? ' is-active' : ''}`}
+          onClick={() => setTab('blurry')}
+        >
+          Possibly blurry
+        </button>
+      </div>
+      {tab === 'duplicates' ? <DuplicateGroupsPanel /> : <BlurryPanel />}
     </div>
   );
 };

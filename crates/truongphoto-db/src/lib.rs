@@ -38,6 +38,8 @@ pub struct DbHandle {
     db_path: Arc<PathBuf>,
     writer: DbWriter,
     reader: ReadPool,
+    /// Incremented after every write; lets callers cache derived results until data changes.
+    write_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DbHandle {
@@ -69,7 +71,20 @@ impl DbHandle {
             db_path: Arc::new(db_path),
             writer,
             reader,
+            write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
+    }
+
+    /// A number that changes whenever any write has been made through this handle (all writes
+    /// go through it), so results computed at one generation stay valid until it moves.
+    pub fn write_generation(&self) -> u64 {
+        self.write_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump_generation(&self) {
+        self.write_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Returns the filesystem path to the primary SQLite database file.
@@ -93,6 +108,20 @@ impl DbHandle {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
     {
+        let result = self.writer.write(f).await;
+        self.bump_generation();
+        result
+    }
+
+    /// Like [`DbHandle::write`] for bookkeeping that never changes library content (cache
+    /// accounting), so it does not invalidate results cached against [`write_generation`].
+    ///
+    /// [`write_generation`]: DbHandle::write_generation
+    pub async fn write_bookkeeping<T, F>(&self, f: F) -> DbResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
+    {
         self.writer.write(f).await
     }
 
@@ -102,7 +131,9 @@ impl DbHandle {
     where
         F: FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()> + Send + 'static,
     {
-        self.writer.write_batched(f).await
+        let result = self.writer.write_batched(f).await;
+        self.bump_generation();
+        result
     }
 
     /// Executes a read-only closure on a pooled `PRAGMA query_only = ON` connection.

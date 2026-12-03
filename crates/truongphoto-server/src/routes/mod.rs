@@ -3,6 +3,7 @@ pub mod ai_admin;
 pub mod albums;
 pub mod auth;
 pub mod chat;
+pub mod export;
 pub mod folders;
 pub mod health;
 pub mod insights;
@@ -148,6 +149,15 @@ pub fn api_router() -> Router<Arc<AppState>> {
             post(insights::merge_obvious_people),
         )
         .route("/assets/{id}/similar", get(insights::similar_assets))
+        .route("/people/{id}/lookalikes", get(insights::person_lookalikes))
+        .route("/cleanup/blurry", get(insights::list_blurry))
+        .route("/cleanup/blurry/keep", post(insights::keep_blurry))
+        .route(
+            "/smart-albums",
+            get(insights::list_smart_albums).post(insights::create_smart_album),
+        )
+        .route("/smart-albums/{id}", delete(insights::delete_smart_album))
+        .route("/export", post(export::start_export))
         .route("/duplicates", get(insights::list_duplicates))
         .route("/duplicates/dismiss", post(insights::dismiss_duplicates))
         .route("/memories/on-this-day", get(insights::on_this_day))
@@ -201,6 +211,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
             "/albums/{id}/link",
             get(public_share::get_album_link)
                 .post(public_share::create_album_link)
+                .patch(public_share::update_album_link)
                 .delete(public_share::delete_album_link),
         )
         // Read-only album links (no account; access limited to the linked album's photos)
@@ -215,6 +226,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route(
             "/public/albums/{token}/preview/{asset_id}",
             get(public_share::get_public_preview),
+        )
+        .route(
+            "/public/albums/{token}/original/{asset_id}",
+            get(public_share::get_public_original),
         )
         // Live WebSocket channel
         .route("/ws", get(ws_handler))

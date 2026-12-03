@@ -210,6 +210,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (10, "0010_merge_dupes_thumbhash".to_string()),
             (11, "0011_asset_sharpness".to_string()),
             (12, "0012_album_public_links".to_string()),
+            (13, "0013_cleanup_smart_albums_links".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");

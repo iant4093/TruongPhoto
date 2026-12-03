@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { getTimelineLayout, listFolderSubfolders, timelineLayoutToAssets } from '../../lib/api';
+import { readCachedLayout, writeCachedLayout } from '../../lib/layoutCache';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
@@ -23,6 +24,7 @@ import { EmptyState, ViewHeader } from '../ui';
 export const TimelineView: React.FC = () => {
   const folders = useAppStore((s) => s.folders);
   const user = useAppStore((s) => s.user);
+  const userId = user?.id ?? null;
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const setUploadModalOpen = useAppStore((s) => s.setUploadModalOpen);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
@@ -137,16 +139,28 @@ export const TimelineView: React.FC = () => {
       setLoading(true);
     }
     setError(null);
-    try {
-      const layout = await getTimelineLayout({
-        folder_id: selectedFolderId ?? undefined,
-        path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
-        collapse_stacks: collapseStacks,
+    const params = {
+      folder_id: selectedFolderId ?? undefined,
+      path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
+      collapse_stacks: collapseStacks,
+    };
+    const cacheKey = `${userId ?? 'anon'}|${JSON.stringify(params)}`;
+    // Draw the last known layout straight away on first open, then refresh it from the server.
+    if (!hasLoadedOnceRef.current) {
+      void readCachedLayout(cacheKey).then((cached) => {
+        if (!cached || seq !== seqRef.current || hasLoadedOnceRef.current) return;
+        setItems(timelineLayoutToAssets(cached));
+        setTotalCount(cached.total_count);
+        setLoading(false);
       });
+    }
+    try {
+      const layout = await getTimelineLayout(params);
       if (seq !== seqRef.current) return;
       hasLoadedOnceRef.current = true;
       setItems(timelineLayoutToAssets(layout));
       setTotalCount(layout.total_count);
+      void writeCachedLayout(cacheKey, layout);
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));
@@ -155,7 +169,7 @@ export const TimelineView: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [collapseStacks, selectedFolderId, selectedPathPrefix]);
+  }, [collapseStacks, selectedFolderId, selectedPathPrefix, userId]);
 
   useEffect(() => {
     void loadInitial();

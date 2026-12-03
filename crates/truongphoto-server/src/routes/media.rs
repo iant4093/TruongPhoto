@@ -48,7 +48,7 @@ pub struct LiveVideoQuery {
     pub raw: Option<String>,
 }
 
-fn asset_prefix(asset_id: &str) -> &str {
+pub(crate) fn asset_prefix(asset_id: &str) -> &str {
     let len = asset_id.len().min(2);
     &asset_id[..len]
 }
@@ -63,7 +63,7 @@ fn asset_prefix_two(asset_id: &str) -> (&str, &str) {
     }
 }
 
-fn resolve_asset_file_path(
+pub(crate) fn resolve_asset_file_path(
     folder: &FolderRecord,
     file: &AssetFileView,
 ) -> Result<PathBuf, AppError> {
@@ -556,13 +556,14 @@ pub async fn get_preview(
 }
 
 /// Serves (generating if needed) the 2048 px preview of `asset_id` visible within `scope`.
-pub(crate) async fn preview_response(
-    state: Arc<AppState>,
+/// Path of the cached 2048 px preview of `asset_id`, generating it first if needed.
+pub(crate) async fn ensure_preview(
+    state: &AppState,
     scope: RbacScope,
     include_trashed: bool,
-    asset_id: String,
-    req_headers: HeaderMap,
-) -> Result<Response, AppError> {
+    asset_id: &str,
+) -> Result<PathBuf, AppError> {
+    let asset_id = asset_id.to_string();
     let aid_lookup = asset_id.clone();
     let default_paths = state.default_paths.clone();
 
@@ -629,6 +630,17 @@ pub(crate) async fn preview_response(
         }
     }
 
+    Ok(dest_path)
+}
+
+pub(crate) async fn preview_response(
+    state: Arc<AppState>,
+    scope: RbacScope,
+    include_trashed: bool,
+    asset_id: String,
+    req_headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let dest_path = ensure_preview(&state, scope, include_trashed, &asset_id).await?;
     let meta = tokio::fs::metadata(&dest_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to stat preview: {e}")))?;
@@ -664,7 +676,26 @@ pub async fn get_original(
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let include_trashed = rbac.auth.user.role.can_contribute();
-    let scope = rbac.scope.clone();
+    original_response(
+        state,
+        rbac.scope,
+        include_trashed,
+        asset_id,
+        query,
+        req_headers,
+    )
+    .await
+}
+
+/// Serves the original file (or a RAW demosaic) of `asset_id` visible within `scope`.
+pub(crate) async fn original_response(
+    state: Arc<AppState>,
+    scope: RbacScope,
+    include_trashed: bool,
+    asset_id: String,
+    query: OriginalQuery,
+    req_headers: HeaderMap,
+) -> Result<Response, AppError> {
     let aid_lookup = asset_id.clone();
     let default_paths = state.default_paths.clone();
 

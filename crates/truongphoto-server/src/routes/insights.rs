@@ -14,10 +14,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use truongphoto_ai::{decode_centroid_le, l2_normalize};
 use truongphoto_core::{
+    AssetIdsPayload, BlurryPhoto, BlurryPhotosResponse, CreateSmartAlbumRequest,
     DismissDuplicatesRequest, DismissPersonMergeRequest, DuplicateGroup, DuplicatesResponse,
     NamedCount, OnThisDayResponse, OnThisDayYear, PersonMergeSuggestion,
     PersonMergeSuggestionsResponse, PersonSummary, RangeAssetsResponse, RbacScope, SearchHit,
-    SearchResponse, TripSummary, TripsResponse, YearInReviewResponse, YearPerson,
+    SearchRequest, SearchResponse, SmartAlbumView, SmartAlbumsResponse, TripSummary, TripsResponse,
+    YearInReviewResponse, YearPerson,
 };
 use truongphoto_db::repo;
 
@@ -27,6 +29,35 @@ const MERGE_SUGGESTION_MIN_SIMILARITY: f32 = 0.5;
 const MAX_MERGE_SUGGESTIONS: usize = 60;
 const MAX_DUPLICATE_GROUPS: usize = 1_000;
 const MAX_ON_THIS_DAY_ITEMS_PER_YEAR: usize = 60;
+
+/// Results reused while nothing in the library has been written (and for at most 10 minutes):
+/// trips, year in review, duplicates and merge suggestions each scan the whole library.
+const MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+type MemoMap<T> = parking_lot::Mutex<HashMap<String, (u64, std::time::Instant, T)>>;
+
+fn memo_get<T: Clone>(memo: &MemoMap<T>, key: &str, generation: u64) -> Option<T> {
+    let map = memo.lock();
+    let (generation_then, at, value) = map.get(key)?;
+    (*generation_then == generation && at.elapsed() < MEMO_TTL).then(|| value.clone())
+}
+
+fn memo_put<T>(memo: &MemoMap<T>, key: String, generation: u64, value: T) {
+    let mut map = memo.lock();
+    if map.len() > 64 {
+        map.clear();
+    }
+    map.insert(key, (generation, std::time::Instant::now(), value));
+}
+
+static SUGGESTIONS_MEMO: std::sync::LazyLock<MemoMap<PersonMergeSuggestionsResponse>> =
+    std::sync::LazyLock::new(Default::default);
+static DUPLICATES_MEMO: std::sync::LazyLock<MemoMap<DuplicatesResponse>> =
+    std::sync::LazyLock::new(Default::default);
+static TRIPS_MEMO: std::sync::LazyLock<MemoMap<TripsResponse>> =
+    std::sync::LazyLock::new(Default::default);
+static YEAR_MEMO: std::sync::LazyLock<MemoMap<YearInReviewResponse>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// A duplicate group as `(asset ids, identical fingerprints, sharpness per asset)`.
 type DuplicateGroupIds = (Vec<String>, bool, Vec<Option<f32>>);
@@ -59,6 +90,10 @@ pub async fn list_merge_suggestions(
     RequireAdmin(_auth): RequireAdmin,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
+    let generation = state.db.write_generation();
+    if let Some(hit) = memo_get(&SUGGESTIONS_MEMO, "admin", generation) {
+        return Ok(Json(hit));
+    }
     let (people, centroids, dismissed) = state
         .db
         .read(|conn| {
@@ -114,7 +149,14 @@ pub async fn list_merge_suggestions(
     .await
     .map_err(|e| AppError::internal(format!("Merge suggestion worker panicked: {e}")))?;
 
-    Ok(Json(PersonMergeSuggestionsResponse { items }))
+    let response = PersonMergeSuggestionsResponse { items };
+    memo_put(
+        &SUGGESTIONS_MEMO,
+        "admin".to_string(),
+        generation,
+        response.clone(),
+    );
+    Ok(Json(response))
 }
 
 /// People whose average faces are at least this similar are merged automatically after face
@@ -263,6 +305,11 @@ pub async fn list_duplicates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DuplicatesResponse>, AppError> {
     let scope = rbac.scope;
+    let generation = state.db.write_generation();
+    let memo_key = format!("{scope:?}");
+    if let Some(hit) = memo_get(&DUPLICATES_MEMO, &memo_key, generation) {
+        return Ok(Json(hit));
+    }
     let scope_for_load = scope.clone();
     let (candidates, dismissed, tier, vids) = state
         .db
@@ -346,11 +393,13 @@ pub async fn list_duplicates(
         })
         .collect();
 
-    Ok(Json(DuplicatesResponse {
+    let response = DuplicatesResponse {
         groups,
         total_assets,
         total_groups,
-    }))
+    };
+    memo_put(&DUPLICATES_MEMO, memo_key, generation, response.clone());
+    Ok(Json(response))
 }
 
 /// Query string for `GET /api/assets/{id}/similar`.
@@ -671,6 +720,11 @@ pub async fn list_trips(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TripsResponse>, AppError> {
     let scope = rbac.scope;
+    let generation = state.db.write_generation();
+    let memo_key = format!("{scope:?}");
+    if let Some(hit) = memo_get(&TRIPS_MEMO, &memo_key, generation) {
+        return Ok(Json(hit));
+    }
     let scope_load = scope.clone();
     let moments = state
         .db
@@ -680,7 +734,9 @@ pub async fn list_trips(
         .await
         .map_err(|e| AppError::internal(format!("Trips worker panicked: {e}")))?;
     let trips = finish_trips(&state, scope_load, drafts).await?;
-    Ok(Json(TripsResponse { trips }))
+    let response = TripsResponse { trips };
+    memo_put(&TRIPS_MEMO, memo_key, generation, response.clone());
+    Ok(Json(response))
 }
 
 /// Query string for `GET /api/memories/range`.
@@ -723,6 +779,11 @@ pub async fn year_in_review(
     Query(q): Query<YearQuery>,
 ) -> Result<Json<YearInReviewResponse>, AppError> {
     let scope = rbac.scope;
+    let generation = state.db.write_generation();
+    let memo_key = format!("{scope:?}|{:?}", q.year);
+    if let Some(hit) = memo_get(&YEAR_MEMO, &memo_key, generation) {
+        return Ok(Json(hit));
+    }
     let scope_moments = scope.clone();
     let moments = state
         .db
@@ -857,7 +918,7 @@ pub async fn year_in_review(
             .collect::<Vec<_>>()
     };
 
-    Ok(Json(YearInReviewResponse {
+    let response = YearInReviewResponse {
         year,
         years,
         photos: stats.photos,
@@ -868,5 +929,182 @@ pub async fn year_in_review(
         top_places: named(stats.places),
         trips,
         highlights,
+    };
+    memo_put(&YEAR_MEMO, memo_key, generation, response.clone());
+    Ok(Json(response))
+}
+
+// ---- "Is this also …?", blurry cleanup, smart albums -----------------------------------------
+
+/// Unnamed groups at least this similar to a named person are offered as "is this also …?".
+const LOOKALIKE_MIN_SIMILARITY: f32 = 0.42;
+const MAX_LOOKALIKES: usize = 24;
+/// Photos scoring below this are listed as possibly blurry (about 1% of a typical library).
+const BLURRY_MAX_SHARPNESS: f32 = 40.0;
+const MAX_BLURRY: usize = 500;
+
+/// `GET /api/people/{id}/lookalikes` (RequireAdmin): groups that may be the same person.
+pub async fn person_lookalikes(
+    RequireAdmin(_auth): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    AxumPath(person_id): AxumPath<String>,
+) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
+    let (people, centroids, dismissed) = state
+        .db
+        .read(|conn| {
+            let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
+            let centroids = repo::ai::list_person_centroids(conn)?;
+            let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
+            Ok((people, centroids, dismissed))
+        })
+        .await?;
+    let items = tokio::task::spawn_blocking(move || {
+        let by_id: HashMap<&str, &PersonSummary> =
+            people.iter().map(|p| (p.id.as_str(), p)).collect();
+        let Some(target) = by_id.get(person_id.as_str()).copied() else {
+            return Vec::new();
+        };
+        let vectors: HashMap<&str, Vec<f32>> = centroids
+            .iter()
+            .filter_map(|(pid, _, blob)| Some((pid.as_str(), decode_centroid_le(blob)?)))
+            .collect();
+        let Some(target_vec) = vectors.get(person_id.as_str()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PersonMergeSuggestion> = people
+            .iter()
+            .filter(|p| p.id != target.id)
+            .filter(|p| p.name.is_none() || p.name == target.name)
+            .filter(|p| !repo::insights::is_dismissed_pair(&dismissed, &target.id, &p.id))
+            .filter_map(|p| {
+                let similarity = cosine(target_vec, vectors.get(p.id.as_str())?);
+                (similarity >= LOOKALIKE_MIN_SIMILARITY).then(|| PersonMergeSuggestion {
+                    keep: target.clone(),
+                    merge: p.clone(),
+                    similarity,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+        out.truncate(MAX_LOOKALIKES);
+        out
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Lookalike worker panicked: {e}")))?;
+    Ok(Json(PersonMergeSuggestionsResponse { items }))
+}
+
+/// `GET /api/cleanup/blurry` (Authenticated + RbacContext): possibly blurry photos.
+pub async fn list_blurry(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<BlurryPhotosResponse>, AppError> {
+    let scope = rbac.scope;
+    let rows = state
+        .db
+        .read(move |conn| {
+            repo::insights::list_blurry_photos(conn, &scope, BLURRY_MAX_SHARPNESS, MAX_BLURRY)
+        })
+        .await?;
+    Ok(Json(BlurryPhotosResponse {
+        items: rows
+            .into_iter()
+            .map(|(asset, sharpness)| BlurryPhoto { asset, sharpness })
+            .collect(),
     }))
+}
+
+/// `POST /api/cleanup/blurry/keep` (RequireContributor): keep these photos, stop listing them.
+pub async fn keep_blurry(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<AssetIdsPayload>,
+) -> Result<StatusCode, AppError> {
+    if !rbac.auth.user.role.can_contribute() {
+        return Err(AppError::forbidden(
+            "Contributor or Administrator privileges are required.",
+        ));
+    }
+    if req.asset_ids.is_empty() || req.asset_ids.len() > 2_000 {
+        return Err(AppError::validation(
+            "asset_ids must list 1 to 2000 photos.",
+        ));
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    state
+        .db
+        .write(move |conn| repo::insights::keep_blurry_photos(conn, &req.asset_ids, now_ms))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn smart_album_view(row: repo::insights::SmartAlbumRow) -> Option<SmartAlbumView> {
+    let request: SearchRequest = serde_json::from_str(&row.request_json).ok()?;
+    Some(SmartAlbumView {
+        id: row.id,
+        title: row.title,
+        request,
+        created_at_ms: row.created_at_ms,
+    })
+}
+
+/// `GET /api/smart-albums` (Authenticated): the user's saved searches.
+pub async fn list_smart_albums(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<SmartAlbumsResponse>, AppError> {
+    let user_id = rbac.auth.user.id;
+    let rows = state
+        .db
+        .read(move |conn| repo::insights::list_smart_albums(conn, &user_id))
+        .await?;
+    Ok(Json(SmartAlbumsResponse {
+        items: rows.into_iter().filter_map(smart_album_view).collect(),
+    }))
+}
+
+/// `POST /api/smart-albums` (Authenticated): saves a search as a smart album.
+pub async fn create_smart_album(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<CreateSmartAlbumRequest>,
+) -> Result<Json<SmartAlbumView>, AppError> {
+    let title = req.title.trim().to_string();
+    if title.is_empty() || title.len() > 200 {
+        return Err(AppError::validation("Title must be 1 to 200 characters."));
+    }
+    let mut request = req.request;
+    // Paging belongs to whoever opens the album, not to the saved search.
+    request.offset = Some(0);
+    let request_json = serde_json::to_string(&request)
+        .map_err(|e| AppError::internal(format!("Could not save search: {e}")))?;
+    let user_id = rbac.auth.user.id;
+    let now_ms = Utc::now().timestamp_millis();
+    let row = state
+        .db
+        .write(move |conn| {
+            repo::insights::create_smart_album(conn, &user_id, &title, &request_json, now_ms)
+        })
+        .await?;
+    smart_album_view(row)
+        .map(Json)
+        .ok_or_else(|| AppError::internal("Saved search could not be read back."))
+}
+
+/// `DELETE /api/smart-albums/{id}` (owner).
+pub async fn delete_smart_album(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, AppError> {
+    let user_id = rbac.auth.user.id;
+    let deleted = state
+        .db
+        .write(move |conn| repo::insights::delete_smart_album(conn, &user_id, &id))
+        .await?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::not_found("Smart album not found."))
+    }
 }

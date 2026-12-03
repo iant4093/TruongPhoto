@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Play, X } from 'lucide-react';
 import { getOnThisDay, mediaThumbUrl } from '../lib/api';
 import { plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { OnThisDayYear } from '../types/api';
+import { playSlideshow } from './Slideshow';
 
 const DISMISS_KEY = 'tp.onThisDay.hiddenDate';
 
@@ -51,6 +52,24 @@ export const OnThisDay: React.FC = () => {
     <section className="on-this-day" aria-label="On this day">
       <div className="on-this-day-head">
         <span className="on-this-day-title">On this day · {today}</span>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Play On this day as a slideshow"
+          title="Play as a slideshow"
+          style={{ marginLeft: 'auto' }}
+          onClick={() =>
+            playSlideshow(
+              years
+                .slice()
+                .reverse()
+                .flatMap((y) => y.items.filter((a) => a.kind !== 'video').map((a) => a.id).reverse()),
+              `On this day · ${today}`,
+            )
+          }
+        >
+          <Play size={14} />
+        </button>
         <button
           type="button"
           className="icon-button"

@@ -6,6 +6,7 @@ import { notifyError } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { PlannerMode, SearchHit } from '../types/api';
 import { SearchFilterBar } from './SearchFilterBar';
+import { SaveSmartAlbumButton } from './SmartAlbums';
 import { EmptyState, ViewHeader } from './ui';
 
 function formatPlannerMode(mode: PlannerMode): string {
@@ -153,11 +154,14 @@ export const SearchResultsView: React.FC = () => {
               : 'Filtered hybrid library search'
         }
         actions={
-          telemetryText ? (
-            <span className="search-telemetry-pill" data-testid="search-telemetry-pill">
-              {telemetryText}
-            </span>
-          ) : undefined
+          <>
+            {!searchSimilarTo && <SaveSmartAlbumButton />}
+            {telemetryText && (
+              <span className="search-telemetry-pill" data-testid="search-telemetry-pill">
+                {telemetryText}
+              </span>
+            )}
+          </>
         }
       />
 

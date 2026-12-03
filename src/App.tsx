@@ -4,6 +4,7 @@ import { ContextMenuHost, useContextMenuStore } from './components/ContextMenu';
 import { FeedbackHost } from './components/Feedback';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { Lightbox } from './components/Lightbox';
+import { SlideshowHost } from './components/Slideshow';
 import { MobileTabBar } from './components/MobileTabBar';
 import { SearchResultsView } from './components/SearchResultsView';
 import { Sidebar } from './components/Sidebar';
@@ -42,7 +43,7 @@ const NAV_TITLES: Record<NavTab, string> = {
   favorites: 'Favorites',
   map: 'Map',
   memories: 'Memories',
-  duplicates: 'Duplicates',
+  duplicates: 'Clean up',
   trash: 'Recently Deleted',
   settings: 'Settings',
 };
@@ -530,6 +531,7 @@ export const App: React.FC = () => {
       <FeedbackHost floatingToasts={isMobileViewport || lightboxAssetId !== null} />
       <ContextMenuHost />
       <Lightbox />
+      <SlideshowHost />
       <UploadModal
         open={uploadModalOpen}
         initialFiles={droppedFiles}

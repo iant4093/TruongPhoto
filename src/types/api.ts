@@ -477,6 +477,34 @@ export interface YearInReviewResponse {
 
 export interface AlbumLinkResponse {
   token: string | null;
+  /** When the link stops working (epoch ms); null = never. */
+  expires_at_ms?: number | null;
+  allow_download?: boolean;
+}
+
+export interface BlurryPhoto {
+  asset: AssetSummary;
+  sharpness: number;
+}
+
+export interface BlurryPhotosResponse {
+  items: BlurryPhoto[];
+}
+
+export interface SmartAlbumView {
+  id: string;
+  title: string;
+  request: SearchRequest;
+  created_at_ms: number;
+}
+
+export interface SmartAlbumsResponse {
+  items: SmartAlbumView[];
+}
+
+export interface ExportStartedResponse {
+  job_id: number;
+  total_files: number;
 }
 
 export interface PublicAlbumItem {
@@ -490,6 +518,7 @@ export interface PublicAlbumItem {
 export interface PublicAlbumResponse {
   title: string;
   description: string | null;
+  allow_download?: boolean;
   items: PublicAlbumItem[];
 }
 

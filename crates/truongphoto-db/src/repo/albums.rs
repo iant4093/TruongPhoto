@@ -771,26 +771,39 @@ pub fn list_shareable_users(conn: &Connection) -> DbResult<Vec<ShareableUser>> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// The read-only link token of `album_id`, if one exists.
-pub fn get_album_public_link(conn: &Connection, album_id: &str) -> DbResult<Option<String>> {
+/// Settings of an album's read-only link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumLinkRow {
+    pub token: String,
+    pub expires_at_ms: Option<i64>,
+    pub allow_download: bool,
+}
+
+/// The read-only link of `album_id`, if one exists.
+pub fn get_album_public_link(conn: &Connection, album_id: &str) -> DbResult<Option<AlbumLinkRow>> {
     Ok(conn
         .query_row(
-            "SELECT token FROM album_public_links WHERE album_id = ?1",
+            "SELECT token, expires_at_ms, allow_download FROM album_public_links WHERE album_id = ?1",
             params![album_id],
-            |row| row.get(0),
+            |row| {
+                Ok(AlbumLinkRow {
+                    token: row.get(0)?,
+                    expires_at_ms: row.get(1)?,
+                    allow_download: row.get::<_, i64>(2)? != 0,
+                })
+            },
         )
         .optional()?)
 }
 
-/// Creates the read-only link of `album_id` with `token` unless one exists; returns the
-/// album's token.
+/// Creates the read-only link of `album_id` with `token` unless one exists; returns the link.
 pub fn ensure_album_public_link(
     conn: &Connection,
     album_id: &str,
     token: &str,
     created_by: &str,
     now_ms: i64,
-) -> DbResult<String> {
+) -> DbResult<AlbumLinkRow> {
     conn.execute(
         "INSERT OR IGNORE INTO album_public_links (token, album_id, created_by, created_at_ms)
          VALUES (?1, ?2, ?3, ?4)",
@@ -798,6 +811,20 @@ pub fn ensure_album_public_link(
     )?;
     get_album_public_link(conn, album_id)?
         .ok_or_else(|| crate::error::DbError::NotFound("Album not found.".to_string()))
+}
+
+/// Changes an existing link's expiry and download permission.
+pub fn update_album_public_link(
+    conn: &Connection,
+    album_id: &str,
+    expires_at_ms: Option<i64>,
+    allow_download: bool,
+) -> DbResult<Option<AlbumLinkRow>> {
+    conn.execute(
+        "UPDATE album_public_links SET expires_at_ms = ?1, allow_download = ?2 WHERE album_id = ?3",
+        params![expires_at_ms, i64::from(allow_download), album_id],
+    )?;
+    get_album_public_link(conn, album_id)
 }
 
 /// Stops the read-only link of `album_id`; returns whether one existed.
@@ -817,24 +844,33 @@ pub struct PublicAlbum {
     pub album_id: String,
     pub title: String,
     pub description: Option<String>,
-    /// `(asset_id, kind, aspect_ratio, capture_at_ms, duration_ms)` newest first, excluding
-    /// trashed and hidden photos.
+    pub allow_download: bool,
+    /// Visible photos newest first (trashed and hidden ones excluded).
     pub items: Vec<PublicAlbumRow>,
 }
 
-/// Resolves a read-only link token to its album and visible photos.
-pub fn get_public_album(conn: &Connection, token: &str) -> DbResult<Option<PublicAlbum>> {
-    let album: Option<(String, String, Option<String>)> = conn
+/// SQL condition for a link that is still valid at `?2` (epoch ms).
+const LINK_NOT_EXPIRED: &str = "(l.expires_at_ms IS NULL OR l.expires_at_ms > ?2)";
+
+/// Resolves an unexpired read-only link token to its album and visible photos.
+pub fn get_public_album(
+    conn: &Connection,
+    token: &str,
+    now_ms: i64,
+) -> DbResult<Option<PublicAlbum>> {
+    let album: Option<(String, String, Option<String>, i64)> = conn
         .query_row(
-            "SELECT al.id, al.title, al.description
-             FROM album_public_links l
-             JOIN albums al ON al.id = l.album_id
-             WHERE l.token = ?1",
-            params![token],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            &format!(
+                "SELECT al.id, al.title, al.description, l.allow_download
+                 FROM album_public_links l
+                 JOIN albums al ON al.id = l.album_id
+                 WHERE l.token = ?1 AND {LINK_NOT_EXPIRED}"
+            ),
+            params![token, now_ms],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let Some((album_id, title, description)) = album else {
+    let Some((album_id, title, description, allow_download)) = album else {
         return Ok(None);
     };
     let mut stmt = conn.prepare(
@@ -863,23 +899,31 @@ pub fn get_public_album(conn: &Connection, token: &str) -> DbResult<Option<Publi
         album_id,
         title,
         description,
+        allow_download: allow_download != 0,
         items,
     }))
 }
 
-/// Whether `asset_id` is a visible photo of the album behind `token`.
-pub fn public_album_contains(conn: &Connection, token: &str, asset_id: &str) -> DbResult<bool> {
+/// If `asset_id` is a visible photo of the unexpired link `token`, returns
+/// `Some((allow_download, kind))`.
+pub fn public_album_item(
+    conn: &Connection,
+    token: &str,
+    asset_id: &str,
+    now_ms: i64,
+) -> DbResult<Option<(bool, String)>> {
     Ok(conn
         .query_row(
-            "SELECT 1
-             FROM album_public_links l
-             JOIN album_assets aa ON aa.album_id = l.album_id
-             JOIN assets a ON a.id = aa.asset_id
-             WHERE l.token = ?1 AND aa.asset_id = ?2
-               AND a.deleted_at_ms IS NULL AND a.is_hidden = 0",
-            params![token, asset_id],
-            |_| Ok(()),
+            &format!(
+                "SELECT l.allow_download, a.kind
+                 FROM album_public_links l
+                 JOIN album_assets aa ON aa.album_id = l.album_id
+                 JOIN assets a ON a.id = aa.asset_id
+                 WHERE l.token = ?1 AND {LINK_NOT_EXPIRED} AND aa.asset_id = ?3
+                   AND a.deleted_at_ms IS NULL AND a.is_hidden = 0"
+            ),
+            params![token, now_ms, asset_id],
+            |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, String>(1)?)),
         )
-        .optional()?
-        .is_some())
+        .optional()?)
 }

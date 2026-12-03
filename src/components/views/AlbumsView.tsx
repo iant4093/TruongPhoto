@@ -7,6 +7,8 @@ import {
   Share2,
   Trash2,
   X,
+  FolderOutput,
+  Play,
 } from 'lucide-react';
 import {
   createAlbum,
@@ -33,6 +35,9 @@ import type {
   ShareableUser,
 } from '../../types/api';
 import { AlbumLinkSection } from '../AlbumLinkSection';
+import { canExportToFolder, exportPhotosToFolder } from '../../lib/exportPhotos';
+import { playSlideshow } from '../Slideshow';
+import { SmartAlbumsSection } from '../SmartAlbums';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { openContextMenu } from '../ContextMenu';
@@ -412,6 +417,36 @@ export const AlbumsView: React.FC = () => {
               actions={
                 canManage ? (
                   <>
+                    {detail.assets.length > 0 && (
+                      <button
+                        type="button"
+                        className="button"
+                        onClick={() =>
+                          playSlideshow(
+                            detail.assets.filter((a) => a.kind !== 'video').map((a) => a.id),
+                            detail.album.title,
+                          )
+                        }
+                      >
+                        <Play size={14} />
+                        <span>Slideshow</span>
+                      </button>
+                    )}
+                    {detail.assets.length > 0 && canExportToFolder() && (
+                      <button
+                        type="button"
+                        className="button"
+                        onClick={() =>
+                          void exportPhotosToFolder(
+                            detail.assets.map((a) => a.id),
+                            detail.album.title,
+                          )
+                        }
+                      >
+                        <FolderOutput size={14} />
+                        <span>Export</span>
+                      </button>
+                    )}
                     <button type="button" className="button" onClick={() => void handleOpenShareModal()}>
                       <Share2 size={14} />
                       <span>Share</span>
@@ -671,6 +706,8 @@ export const AlbumsView: React.FC = () => {
           </button>
         </div>
       )}
+
+      <SmartAlbumsSection />
 
       {loading ? (
         <div className="view-loading" role="status">

@@ -399,11 +399,83 @@ pub struct OnThisDayYear {
     pub items: Vec<AssetSummary>,
 }
 
+/// A possibly blurry photo (`GET /api/cleanup/blurry`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlurryPhoto {
+    pub asset: AssetSummary,
+    pub sharpness: f32,
+}
+
+/// Response returned by `GET /api/cleanup/blurry`, blurriest first.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BlurryPhotosResponse {
+    pub items: Vec<BlurryPhoto>,
+}
+
+/// Request payload listing assets (keep blurry photos, export).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetIdsPayload {
+    pub asset_ids: Vec<String>,
+}
+
+/// A saved search shown as an album that fills itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartAlbumView {
+    pub id: String,
+    pub title: String,
+    pub request: SearchRequest,
+    pub created_at_ms: i64,
+}
+
+/// Response returned by `GET /api/smart-albums`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SmartAlbumsResponse {
+    pub items: Vec<SmartAlbumView>,
+}
+
+/// Request payload accepted by `POST /api/smart-albums`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateSmartAlbumRequest {
+    pub title: String,
+    pub request: SearchRequest,
+}
+
+/// Request payload accepted by `POST /api/export` (desktop app only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRequest {
+    pub asset_ids: Vec<String>,
+    /// Folder to copy the originals into (created if missing; never inside a library folder).
+    pub dest_dir: String,
+    /// Also copy RAW files of RAW+JPEG pairs.
+    #[serde(default)]
+    pub include_raw: bool,
+}
+
+/// Response returned by `POST /api/export` (progress follows as `job_progress` events).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportStartedResponse {
+    pub job_id: i64,
+    pub total_files: u64,
+}
+
 /// Read-only link state of an album (`GET/POST /api/albums/{id}/link`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AlbumLinkResponse {
     /// Link token, or `None` when the album is not shared by link.
     pub token: Option<String>,
+    /// When the link stops working (epoch ms); `None` = never.
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    /// Whether guests may download the original files.
+    #[serde(default)]
+    pub allow_download: bool,
+}
+
+/// Request payload accepted by `PATCH /api/albums/{id}/link`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAlbumLinkRequest {
+    pub expires_at_ms: Option<i64>,
+    pub allow_download: bool,
 }
 
 /// One photo of a link-shared album (only what a guest needs to see it).
@@ -421,6 +493,9 @@ pub struct PublicAlbumItem {
 pub struct PublicAlbumResponse {
     pub title: String,
     pub description: Option<String>,
+    /// Whether guests may download the original files.
+    #[serde(default)]
+    pub allow_download: bool,
     pub items: Vec<PublicAlbumItem>,
 }
 

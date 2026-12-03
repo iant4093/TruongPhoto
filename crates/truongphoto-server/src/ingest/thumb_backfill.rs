@@ -17,6 +17,9 @@ const STARTUP_DELAY: Duration = Duration::from_secs(20);
 /// How often to look for newly missing thumbnails once the backlog is done.
 const IDLE_INTERVAL: Duration = Duration::from_secs(120);
 const BATCH: usize = 16;
+/// Favourites plus the newest photos get their 2048 px viewer preview built ahead of time, so
+/// opening them never waits on decoding an original from a slow disk.
+const PREVIEW_PREWARM_COUNT: usize = 400;
 /// Average colours are read from existing 400 px thumbnails on the app drive: cheap, so larger.
 const COLOUR_BATCH: usize = 1024;
 
@@ -31,6 +34,7 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
         // Assets that failed in this process are not retried until the next app start.
         let mut failed: HashSet<String> = HashSet::new();
         let mut colour_failed: HashSet<String> = HashSet::new();
+        let mut preview_failed: HashSet<String> = HashSet::new();
         // A small dedicated pool (a quarter of the cores, at most 4) so the one-time colour
         // backfill never noticeably slows timeline loading or AI analysis.
         let colour_threads =
@@ -58,6 +62,11 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
                 }
                 Ok(_) => {}
                 Err(err) => tracing::warn!(error = %err, "background thumbnail backfill failed"),
+            }
+            match preview_prewarm_pass(&state, &mut preview_failed).await {
+                Ok(n) if n > 0 => tracing::info!(n, "viewer previews prepared in the background"),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "preview prewarm failed"),
             }
             tokio::select! {
                 _ = state.shutdown_token.cancelled() => return,
@@ -144,6 +153,47 @@ async fn colour_pass(
                 .await?;
         }
     }
+}
+
+/// Builds missing viewer previews for favourites and the newest photos, one at a time.
+async fn preview_prewarm_pass(
+    state: &Arc<AppState>,
+    failed: &mut HashSet<String>,
+) -> anyhow::Result<usize> {
+    let default_paths = state.default_paths.clone();
+    let (ids, settings) = state
+        .db
+        .read(move |conn| {
+            let ids = repo::insights::list_preview_prewarm_candidates(conn, PREVIEW_PREWARM_COUNT)?;
+            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
+            Ok((ids, settings))
+        })
+        .await?;
+    let cache_dir = PathBuf::from(&settings.cache_dir);
+    let mut built = 0usize;
+    for id in ids {
+        if state.shutdown_token.is_cancelled() || should_pause(state) {
+            break;
+        }
+        if failed.contains(&id) {
+            continue;
+        }
+        let preview = cache_dir
+            .join("previews")
+            .join(crate::routes::media::asset_prefix(&id))
+            .join(format!("{id}.webp"));
+        if preview.is_file() {
+            continue;
+        }
+        match crate::routes::media::ensure_preview(state, RbacScope::AdminAll, false, &id).await {
+            Ok(_) => built += 1,
+            Err(err) => {
+                tracing::debug!(asset_id = %id, error = ?err, "preview prewarm skipped asset");
+                failed.insert(id);
+            }
+        }
+    }
+    Ok(built)
 }
 
 fn should_pause(state: &AppState) -> bool {

@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Link2, Link2Off } from 'lucide-react';
-import { createAlbumLink, deleteAlbumLink, getAlbumLink, systemQrUrl } from '../lib/api';
+import {
+  createAlbumLink,
+  deleteAlbumLink,
+  getAlbumLink,
+  systemQrUrl,
+  updateAlbumLink,
+} from '../lib/api';
 import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 
@@ -34,6 +40,8 @@ function shareBaseUrls(lanUrls: string[] | undefined): string[] {
 export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => {
   const lanUrls = useAppStore((s) => s.systemInfo?.lan_urls);
   const [token, setToken] = useState<string | null>(null);
+  const [expiresAt, setExpiresAt] = useState<number | null>(null);
+  const [allowDownload, setAllowDownload] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -41,7 +49,10 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
     let cancelled = false;
     getAlbumLink(albumId)
       .then((res) => {
-        if (!cancelled) setToken(res.token ?? null);
+        if (cancelled) return;
+        setToken(res.token ?? null);
+        setExpiresAt(res.expires_at_ms ?? null);
+        setAllowDownload(Boolean(res.allow_download));
       })
       .catch(() => {})
       .finally(() => {
@@ -80,9 +91,27 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
     try {
       await deleteAlbumLink(albumId);
       setToken(null);
+      setExpiresAt(null);
+      setAllowDownload(false);
       notifySuccess('Link turned off');
     } catch (err) {
       notifyError(err, 'Could not turn off the link');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveSettings = async (nextExpires: number | null, nextDownload: boolean) => {
+    setBusy(true);
+    try {
+      const res = await updateAlbumLink(albumId, {
+        expires_at_ms: nextExpires,
+        allow_download: nextDownload,
+      });
+      setExpiresAt(res.expires_at_ms ?? null);
+      setAllowDownload(Boolean(res.allow_download));
+    } catch (err) {
+      notifyError(err, 'Could not update the link');
     } finally {
       setBusy(false);
     }
@@ -137,6 +166,43 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
               </select>
             </label>
           )}
+          <div className="row" style={{ gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
+            <label className="row" style={{ gap: 6 }}>
+              <span className="workspace-label">Link works</span>
+              <select
+                className="text-input"
+                aria-label="Link expiry"
+                disabled={busy}
+                value={expiresAt === null ? 'never' : 'custom'}
+                onChange={(e) => {
+                  const days = Number(e.target.value);
+                  const next =
+                    e.target.value === 'never' ? null : Date.now() + days * 24 * 60 * 60 * 1000;
+                  void saveSettings(next, allowDownload);
+                }}
+              >
+                <option value="never">until you stop it</option>
+                {expiresAt !== null && (
+                  <option value="custom">
+                    until {new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+                  </option>
+                )}
+                <option value="1">for 1 day</option>
+                <option value="7">for 7 days</option>
+                <option value="30">for 30 days</option>
+              </select>
+            </label>
+            <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                aria-label="Allow downloads"
+                checked={allowDownload}
+                disabled={busy}
+                onChange={(e) => void saveSettings(expiresAt, e.target.checked)}
+              />
+              <span>Allow downloading originals</span>
+            </label>
+          </div>
           <img
             src={systemQrUrl(url)}
             alt="QR code for the album link"

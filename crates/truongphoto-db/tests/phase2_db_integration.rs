@@ -126,6 +126,7 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (10, "0010_merge_dupes_thumbhash".to_string()),
             (11, "0011_asset_sharpness".to_string()),
             (12, "0012_album_public_links".to_string()),
+            (13, "0013_cleanup_smart_albums_links".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

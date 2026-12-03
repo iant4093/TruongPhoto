@@ -14,6 +14,10 @@ import type {
   AssetListResponse,
   AssetSummary,
   AlbumLinkResponse,
+  BlurryPhotosResponse,
+  ExportStartedResponse,
+  SmartAlbumView,
+  SmartAlbumsResponse,
   DuplicatesResponse,
   PublicAlbumResponse,
   RangeAssetsResponse,
@@ -819,6 +823,57 @@ export const getAlbumLink = (albumId: string): Promise<AlbumLinkResponse> =>
 export const createAlbumLink = (albumId: string): Promise<AlbumLinkResponse> =>
   request<AlbumLinkResponse>(`/api/albums/${encodeURIComponent(albumId)}/link`, {
     method: 'POST',
+  });
+
+export const updateAlbumLink = (
+  albumId: string,
+  settings: { expires_at_ms: number | null; allow_download: boolean },
+): Promise<AlbumLinkResponse> =>
+  request<AlbumLinkResponse>(`/api/albums/${encodeURIComponent(albumId)}/link`, {
+    method: 'PATCH',
+    body: JSON.stringify(settings),
+  });
+
+export const publicOriginalUrl = (token: string, assetId: string, download = false): string =>
+  `/api/public/albums/${encodeURIComponent(token)}/original/${encodeURIComponent(assetId)}${download ? '?download=1' : ''}`;
+
+/** Unnamed groups that may be the same person as `personId`. */
+export const getPersonLookalikes = (personId: string): Promise<PersonMergeSuggestionsResponse> =>
+  request<PersonMergeSuggestionsResponse>(
+    `/api/people/${encodeURIComponent(personId)}/lookalikes`,
+    { method: 'GET' },
+  );
+
+export const getBlurryPhotos = (): Promise<BlurryPhotosResponse> =>
+  request<BlurryPhotosResponse>('/api/cleanup/blurry', { method: 'GET' });
+
+export const keepBlurryPhotos = (assetIds: string[]): Promise<void> =>
+  request<void>('/api/cleanup/blurry/keep', {
+    method: 'POST',
+    body: JSON.stringify({ asset_ids: assetIds }),
+  });
+
+export const listSmartAlbums = (): Promise<SmartAlbumsResponse> =>
+  request<SmartAlbumsResponse>('/api/smart-albums', { method: 'GET' });
+
+export const createSmartAlbum = (title: string, req: SearchRequest): Promise<SmartAlbumView> =>
+  request<SmartAlbumView>('/api/smart-albums', {
+    method: 'POST',
+    body: JSON.stringify({ title, request: req }),
+  });
+
+export const deleteSmartAlbum = (id: string): Promise<void> =>
+  request<void>(`/api/smart-albums/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+/** Copies the originals of `assetIds` into `destDir` (desktop app only). */
+export const startExport = (
+  assetIds: string[],
+  destDir: string,
+  includeRaw: boolean,
+): Promise<ExportStartedResponse> =>
+  request<ExportStartedResponse>('/api/export', {
+    method: 'POST',
+    body: JSON.stringify({ asset_ids: assetIds, dest_dir: destDir, include_raw: includeRaw }),
   });
 
 export const deleteAlbumLink = (albumId: string): Promise<void> =>

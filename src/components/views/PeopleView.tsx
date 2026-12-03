@@ -16,6 +16,7 @@ import {
   dismissMergeSuggestion,
   faceThumbUrl,
   getMergeSuggestions,
+  getPersonLookalikes,
   listPeople,
   mergeObviousPeople,
   listPersonAssets,
@@ -63,6 +64,81 @@ interface PersonDetailProps {
   onBack: () => void;
   onPersonUpdated: (updated: PersonSummary) => void;
 }
+
+/** "Is this also …?": unnamed groups that look like a named person, answered one by one. */
+const Lookalikes: React.FC<{
+  person: PersonSummary;
+  onMerged: (updated: PersonSummary) => void;
+}> = ({ person, onMerged }) => {
+  const [items, setItems] = useState<PersonMergeSuggestion[]>([]);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    getPersonLookalikes(person.id)
+      .then((res) => {
+        if (!cancelled) setItems(Array.isArray(res?.items) ? res.items : []);
+      })
+      .catch(() => {
+        if (!cancelled) setItems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [person.id]);
+
+  if (!person.name || items.length === 0) return null;
+
+  const answer = async (s: PersonMergeSuggestion, same: boolean) => {
+    setBusyId(s.merge.id);
+    try {
+      if (same) {
+        const res = await mergePeople({ source_person_ids: [s.merge.id], target_person_id: person.id });
+        onMerged(res.person);
+        notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${person.name}`);
+      } else {
+        await dismissMergeSuggestion(person.id, s.merge.id);
+      }
+      setItems((prev) => prev.filter((x) => x.merge.id !== s.merge.id));
+    } catch (err) {
+      notifyError(err, 'Could not save your answer');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <section className="lookalikes" aria-label={`Is this also ${person.name}?`}>
+      <h4 style={{ margin: '0 0 8px', fontSize: 13 }}>Is this also {person.name}?</h4>
+      <div className="lookalikes-list">
+        {items.map((s) => (
+          <div key={s.merge.id} className="lookalike-card">
+            <PersonAvatar person={s.merge} size={64} />
+            <span>{plural(s.merge.face_count, 'face')}</span>
+            <div className="row">
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={busyId === s.merge.id}
+                onClick={() => void answer(s, true)}
+              >
+                Yes
+              </button>
+              <button
+                type="button"
+                className="button"
+                disabled={busyId === s.merge.id}
+                onClick={() => void answer(s, false)}
+              >
+                No
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+};
 
 const PersonDetail: React.FC<PersonDetailProps> = ({
   person,
@@ -242,6 +318,16 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
           </div>
         )}
       </div>
+
+      {isAdmin && (
+        <Lookalikes
+          person={person}
+          onMerged={(updated) => {
+            onPersonUpdated(updated);
+            void loadAssets();
+          }}
+        />
+      )}
 
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">

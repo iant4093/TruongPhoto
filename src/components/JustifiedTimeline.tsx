@@ -1,6 +1,18 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Check, Download, Eye, FolderPlus, Heart, Info, Layers, Star, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  Download,
+  Eye,
+  FolderOutput,
+  FolderPlus,
+  Heart,
+  Info,
+  Layers,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   addAlbumAssets,
   createStack,
@@ -12,6 +24,8 @@ import {
 } from '../lib/api';
 import { computeJustifiedRows, type JustifiedRow } from '../lib/justifiedLayout';
 import { hasCachedThumbHash, thumbHashDataUrl } from '../lib/thumbhash';
+import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
+import { plural } from '../lib/format';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
@@ -964,6 +978,24 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           )}
 
           {extraBulkActions?.(Array.from(selectedIds), clearSelection)}
+
+          {canExportToFolder() && (
+            <button
+              type="button"
+              className="button"
+              disabled={bulkBusy}
+              title="Copy the original files to a folder"
+              onClick={() =>
+                void exportPhotosToFolder(
+                  Array.from(selectedIds),
+                  plural(selectedIds.size, 'photo'),
+                )
+              }
+            >
+              <FolderOutput size={14} />
+              <span>Export</span>
+            </button>
+          )}
 
           {canMutate && (
             <button

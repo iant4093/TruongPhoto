@@ -24,6 +24,7 @@ import {
   verifyServerPin,
   getSimilarAssets,
 } from '../lib/api';
+import { clearCachedLayouts } from '../lib/layoutCache';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
 import { useFeedback } from './feedback';
 import type {
@@ -900,6 +901,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       abortActiveChatRequest();
       get().disconnectWs();
+      void clearCachedLayouts();
       useFeedback.getState().clearAll();
       searchSeq += 1;
       chatSeq += 1;

@@ -414,6 +414,147 @@ pub fn top_people_in_range(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Visible photo tiles (stacks collapsed, videos excluded) whose sharpness is below
+/// `max_sharpness`, blurriest first, skipping ones the user chose to keep.
+pub fn list_blurry_photos(
+    conn: &Connection,
+    scope: &RbacScope,
+    max_sharpness: f32,
+    limit: usize,
+) -> DbResult<Vec<(AssetSummary, f32)>> {
+    let query = AssetListQuery {
+        collapse_stacks: true,
+        ..AssetListQuery::default()
+    };
+    let Some((mut params, where_sql)) = build_asset_list_filter(scope, &query)? else {
+        return Ok(Vec::new());
+    };
+    let max_idx = params.len() + 1;
+    params.push(Value::Real(f64::from(max_sharpness)));
+    let limit_idx = params.len() + 1;
+    params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let sql = format!(
+        "SELECT {cols}, a.sharpness
+         FROM assets a
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
+         LEFT JOIN user_overrides o ON o.asset_id = a.id
+         LEFT JOIN asset_files af ON af.id = a.primary_file_id
+         WHERE {where_sql}
+           AND a.kind != 'video'
+           AND a.sharpness IS NOT NULL
+           AND a.sharpness < ?{max_idx}
+           AND NOT EXISTS (SELECT 1 FROM blurry_dismissals bd WHERE bd.asset_id = a.id)
+         ORDER BY a.sharpness ASC, a.id ASC
+         LIMIT ?{limit_idx}",
+        cols = crate::repo::assets::ASSET_SUMMARY_JOIN_COLUMNS,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
+        let summary = row_to_asset_summary(row)?;
+        let sharpness: f64 = row.get(21)?;
+        Ok((summary, sharpness as f32))
+    })?;
+    let out = rows.collect::<Result<Vec<_>, _>>()?;
+    let (mut items, scores): (Vec<_>, Vec<_>) = out.into_iter().unzip();
+    crate::repo::stacks::hydrate_stack_summaries(conn, scope, &mut items)?;
+    Ok(items.into_iter().zip(scores).collect())
+}
+
+/// Remembers that the user wants to keep these "possibly blurry" photos.
+pub fn keep_blurry_photos(conn: &Connection, asset_ids: &[String], now_ms: i64) -> DbResult<()> {
+    let mut stmt = conn.prepare(
+        "INSERT OR IGNORE INTO blurry_dismissals (asset_id, created_at_ms) VALUES (?1, ?2)",
+    )?;
+    for id in asset_ids {
+        stmt.execute(params![id, now_ms])?;
+    }
+    Ok(())
+}
+
+/// A saved search shown as a self-updating album.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartAlbumRow {
+    pub id: String,
+    pub title: String,
+    pub request_json: String,
+    pub created_at_ms: i64,
+}
+
+/// Smart albums owned by `user_id`, newest first.
+pub fn list_smart_albums(conn: &Connection, user_id: &str) -> DbResult<Vec<SmartAlbumRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, request_json, created_at_ms FROM smart_albums
+         WHERE owner_user_id = ?1 ORDER BY created_at_ms DESC",
+    )?;
+    let rows = stmt.query_map(params![user_id], |row| {
+        Ok(SmartAlbumRow {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            request_json: row.get(2)?,
+            created_at_ms: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Saves a smart album for `user_id`.
+pub fn create_smart_album(
+    conn: &Connection,
+    user_id: &str,
+    title: &str,
+    request_json: &str,
+    now_ms: i64,
+) -> DbResult<SmartAlbumRow> {
+    let id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO smart_albums (id, owner_user_id, title, request_json, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, user_id, title, request_json, now_ms],
+    )?;
+    Ok(SmartAlbumRow {
+        id,
+        title: title.to_string(),
+        request_json: request_json.to_string(),
+        created_at_ms: now_ms,
+    })
+}
+
+/// Deletes `user_id`'s smart album `id`; returns whether it existed.
+pub fn delete_smart_album(conn: &Connection, user_id: &str, id: &str) -> DbResult<bool> {
+    Ok(conn.execute(
+        "DELETE FROM smart_albums WHERE id = ?1 AND owner_user_id = ?2",
+        params![id, user_id],
+    )? > 0)
+}
+
+/// Up to `limit` visible tiles worth having a ready-made preview for: favourites first, then
+/// the newest photos.
+pub fn list_preview_prewarm_candidates(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
+    let query = AssetListQuery {
+        collapse_stacks: true,
+        ..AssetListQuery::default()
+    };
+    let Some((mut params, where_sql)) = build_asset_list_filter(&RbacScope::AdminAll, &query)?
+    else {
+        return Ok(Vec::new());
+    };
+    let limit_idx = params.len() + 1;
+    params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+    let sql = format!(
+        "SELECT a.id
+         FROM assets a
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN asset_files af ON af.id = a.primary_file_id
+         WHERE {where_sql}
+         ORDER BY a.is_favorite DESC, a.capture_at_ms DESC, a.id DESC
+         LIMIT ?{limit_idx}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// `(asset_id, stack_group_id)` of every visible timeline tile (stacks collapsed to their cover).
 pub fn list_visible_tiles(
     conn: &Connection,
