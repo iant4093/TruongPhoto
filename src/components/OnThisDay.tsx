@@ -30,7 +30,10 @@ export const OnThisDay: React.FC = () => {
     let cancelled = false;
     getOnThisDay(new Date())
       .then((res) => {
-        if (!cancelled) setYears(res.years.filter((y) => y.items.length > 0));
+        if (!cancelled) {
+          const list = Array.isArray(res?.years) ? res.years : [];
+          setYears(list.filter((y) => Array.isArray(y?.items) && y.items.length > 0));
+        }
       })
       .catch(() => {
         if (!cancelled) setYears([]);

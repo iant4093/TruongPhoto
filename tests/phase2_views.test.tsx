@@ -547,6 +547,9 @@ describe('PeopleView RBAC & Interactions', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.startsWith('/api/people/merge-suggestions')) {
+          return jsonResponse({ items: [] });
+        }
         if (url.startsWith('/api/people')) {
           return jsonResponse({ items: [...samplePeople, smallGroup] });
         }
@@ -561,6 +564,39 @@ describe('PeopleView RBAC & Interactions', () => {
 
     fireEvent.click(screen.getByLabelText('Show small groups'));
     expect(screen.getByText('2 faces')).toBeTruthy();
+    view.unmount();
+  });
+
+  it('suggests merging look-alike people and remembers "Not the same"', async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const twin: PersonSummary = { ...samplePeople[0], id: 'p-twin', name: null, face_count: 7 };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        if (url === '/api/people/merge-suggestions/dismiss') {
+          return new Response(null, { status: 204 });
+        }
+        if (url.startsWith('/api/people/merge-suggestions')) {
+          return jsonResponse({ items: [{ keep: samplePeople[0], merge: twin, similarity: 0.9 }] });
+        }
+        if (url.startsWith('/api/people')) {
+          return jsonResponse({ items: [...samplePeople, twin] });
+        }
+        return jsonResponse({});
+      }),
+    );
+    useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
+    const view = render(<PeopleView />);
+    await screen.findByText('Same person?');
+    fireEvent.click(screen.getByRole('button', { name: 'Not the same' }));
+    await waitFor(() => expect(screen.queryByText('Same person?')).toBeNull());
+    expect(calls.find((c) => c.url === '/api/people/merge-suggestions/dismiss')?.body).toEqual({
+      person_a: samplePeople[0].id,
+      person_b: 'p-twin',
+    });
     view.unmount();
   });
 

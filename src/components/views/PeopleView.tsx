@@ -352,7 +352,8 @@ export const PeopleView: React.FC = () => {
     if (!isAdmin) return;
     try {
       const res = await getMergeSuggestions();
-      setSuggestions(res.items);
+      const items = Array.isArray(res?.items) ? res.items : [];
+      setSuggestions(items.filter((s) => s?.keep?.id && s?.merge?.id));
     } catch {
       setSuggestions([]);
     }
