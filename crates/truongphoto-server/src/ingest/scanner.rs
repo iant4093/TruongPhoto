@@ -341,8 +341,6 @@ async fn run_folder_scan(
     let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
     let mut processed = 0u64;
     let mut last_progress_at = Instant::now();
-    let read_ahead = ReadAhead::start(&candidates);
-    let mut dispatched = 0usize;
     let mut iter = candidates.into_iter().peekable();
     let mut active: JoinSet<anyhow::Result<()>> = JoinSet::new();
 
@@ -362,8 +360,6 @@ async fn run_folder_scan(
         let limit = target_worker_concurrency(state, *state.power_rx.borrow());
         while active.len() < limit && iter.peek().is_some() {
             if let Some(cand) = iter.next() {
-                dispatched += 1;
-                read_ahead.set_dispatched(dispatched);
                 let st = state.clone();
                 let fld = folder.clone();
                 let tdir = thumbs_dir.clone();
@@ -484,93 +480,6 @@ async fn run_folder_scan(
     state.ai.notify_work();
 
     Ok(())
-}
-
-/// Files the read-ahead thread may stream ahead of the ingest workers.
-const READ_AHEAD_FILES: usize = 8;
-/// RAW files and videos are only read from the start (embedded preview, metadata, poster).
-const READ_AHEAD_PARTIAL_BYTES: u64 = 8 * 1024 * 1024;
-/// Larger standard images are left to the workers rather than buffered ahead.
-const READ_AHEAD_MAX_FULL_BYTES: u64 = 48 * 1024 * 1024;
-
-/// Streams upcoming scan candidates from disk one at a time, in walk order, a few files ahead of
-/// the ingest workers. Workers then read from the OS file cache instead of making a spinning
-/// disk seek between several files at once; on SSDs the extra cached read is negligible.
-struct ReadAhead {
-    dispatched: Arc<std::sync::atomic::AtomicUsize>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl ReadAhead {
-    fn start(candidates: &[CandidateFile]) -> Self {
-        use std::io::Read;
-        use std::sync::atomic::Ordering;
-
-        let dispatched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let plan: Vec<(PathBuf, u64)> = candidates
-            .iter()
-            .map(|c| {
-                let partial = matches!(
-                    classify_path(&c.abs_path),
-                    Some(MediaCategory::Raw | MediaCategory::Video)
-                );
-                let bytes = if partial {
-                    c.file_size.min(READ_AHEAD_PARTIAL_BYTES)
-                } else if c.file_size <= READ_AHEAD_MAX_FULL_BYTES {
-                    c.file_size
-                } else {
-                    0
-                };
-                (c.abs_path.clone(), bytes)
-            })
-            .collect();
-        let (d, s) = (Arc::clone(&dispatched), Arc::clone(&stop));
-        let spawned = std::thread::Builder::new()
-            .name("tp-scan-readahead".to_string())
-            .spawn(move || {
-                let mut buf = vec![0u8; 1024 * 1024];
-                for (i, (path, bytes)) in plan.into_iter().enumerate() {
-                    // Stay a few files ahead of the workers, never behind them.
-                    loop {
-                        if s.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        if i < d.load(Ordering::Relaxed) + READ_AHEAD_FILES {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    if bytes == 0 || i < d.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let Ok(file) = std::fs::File::open(&path) else {
-                        continue;
-                    };
-                    let mut limited = file.take(bytes);
-                    while let Ok(n) = limited.read(&mut buf) {
-                        if n == 0 || s.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-                }
-            });
-        if let Err(err) = spawned {
-            tracing::debug!(error = %err, "scan read-ahead thread not started");
-        }
-        Self { dispatched, stop }
-    }
-
-    fn set_dispatched(&self, n: usize) {
-        self.dispatched
-            .store(n, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl Drop for ReadAhead {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 fn walk_folder_candidates(
