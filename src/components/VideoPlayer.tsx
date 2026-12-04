@@ -1,5 +1,4 @@
 import React, { useEffect, useRef } from 'react';
-import Hls from 'hls.js';
 import type { PlaybackInfo } from '../types/api';
 
 export interface VideoPlayerProps {
@@ -94,57 +93,77 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       };
     }
 
-    if (Hls.isSupported()) {
-      const hls = new Hls({
-        xhrSetup: (xhr) => {
-          xhr.withCredentials = true;
-        },
-      });
-      if (targetTimestampSec !== null) {
-        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-      }
-      hls.loadSource(hlsUrl);
-      hls.attachMedia(video);
-      let recoveryAttempts = 0;
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal) return;
-        if (recoveryAttempts < 2) {
-          recoveryAttempts += 1;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad();
-            return;
+    // hls.js (~400 KB) is only needed for streamed videos in browsers without native HLS
+    // (it needs Media Source Extensions), so it loads the first time one plays.
+    const mseAvailable =
+      typeof window !== 'undefined' && ('MediaSource' in window || 'ManagedMediaSource' in window);
+    if (mseAvailable) {
+      let cancelled = false;
+      let hls: import('hls.js').default | null = null;
+      void import('hls.js').then(({ default: Hls }) => {
+        if (cancelled) return;
+        if (!Hls.isSupported()) {
+          if (playback.direct_url) {
+            video.src = playback.direct_url;
+            if (autoPlay) {
+              void video.play().catch(() => {});
+            }
           }
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-            return;
-          }
+          return;
         }
-        hls.destroy();
-        if (playback.direct_url) {
-          video.src = playback.direct_url;
+        const player = new Hls({
+          xhrSetup: (xhr) => {
+            xhr.withCredentials = true;
+          },
+        });
+        hls = player;
+        if (targetTimestampSec !== null) {
+          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+        }
+        player.loadSource(hlsUrl);
+        player.attachMedia(video);
+        let recoveryAttempts = 0;
+        player.on(Hls.Events.ERROR, (_event, data) => {
+          if (!data.fatal) return;
+          if (recoveryAttempts < 2) {
+            recoveryAttempts += 1;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              player.startLoad();
+              return;
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              player.recoverMediaError();
+              return;
+            }
+          }
+          player.destroy();
+          if (playback.direct_url) {
+            video.src = playback.direct_url;
+            if (autoPlay) {
+              void video.play().catch(() => {});
+            }
+          }
+        });
+        player.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (targetTimestampSec !== null && video.readyState >= 1) {
+            seekToInitial();
+          } else if (targetTimestampSec !== null) {
+            try {
+              video.currentTime = targetTimestampSec;
+              didSeek = true;
+            } catch {
+              // Will seek on loadedmetadata once init segment parses
+            }
+          }
           if (autoPlay) {
             void video.play().catch(() => {});
           }
-        }
-      });
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (targetTimestampSec !== null && video.readyState >= 1) {
-          seekToInitial();
-        } else if (targetTimestampSec !== null) {
-          try {
-            video.currentTime = targetTimestampSec;
-            didSeek = true;
-          } catch {
-            // Will seek on loadedmetadata once init segment parses
-          }
-        }
-        if (autoPlay) {
-          void video.play().catch(() => {});
-        }
+        });
       });
       return () => {
+        cancelled = true;
         video.removeEventListener('loadedmetadata', onLoadedMetadata);
-        hls.destroy();
+        hls?.destroy();
         releaseVideoMedia();
       };
     }

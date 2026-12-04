@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { LogOut, Search, Upload, UploadCloud, X } from 'lucide-react';
 import { ContextMenuHost, useContextMenuStore } from './components/ContextMenu';
 import { FeedbackHost } from './components/Feedback';
@@ -11,22 +11,44 @@ import { Sidebar } from './components/Sidebar';
 import { UploadModal } from './components/UploadModal';
 import { Badge } from './components/ui';
 import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
-import { AlbumsView } from './components/views/AlbumsView';
-import { ChatView } from './components/views/ChatView';
-import { DuplicatesView } from './components/views/DuplicatesView';
-import { FavoritesView } from './components/views/FavoritesView';
-import { MapView } from './components/views/MapView';
-import { MemoriesView } from './components/views/MemoriesView';
-import { PeopleView } from './components/views/PeopleView';
 import { PinGateView } from './components/views/PinGateView';
-import { SettingsView } from './components/views/SettingsView';
-import { SetupWizardView } from './components/views/SetupWizardView';
 import { TimelineView } from './components/views/TimelineView';
-import { TrashView } from './components/views/TrashView';
 import { isTauri } from './lib/tauri';
 import { notifyError, notifySuccess } from './store/feedback';
 import { useAppStore } from './store/useAppStore';
 import type { NavTab } from './types/api';
+
+// Views other than the timeline load the first time they are opened, keeping start-up small.
+const AlbumsView = lazy(() =>
+  import('./components/views/AlbumsView').then((m) => ({ default: m.AlbumsView })),
+);
+const ChatView = lazy(() =>
+  import('./components/views/ChatView').then((m) => ({ default: m.ChatView })),
+);
+const DuplicatesView = lazy(() =>
+  import('./components/views/DuplicatesView').then((m) => ({ default: m.DuplicatesView })),
+);
+const FavoritesView = lazy(() =>
+  import('./components/views/FavoritesView').then((m) => ({ default: m.FavoritesView })),
+);
+const MapView = lazy(() =>
+  import('./components/views/MapView').then((m) => ({ default: m.MapView })),
+);
+const MemoriesView = lazy(() =>
+  import('./components/views/MemoriesView').then((m) => ({ default: m.MemoriesView })),
+);
+const PeopleView = lazy(() =>
+  import('./components/views/PeopleView').then((m) => ({ default: m.PeopleView })),
+);
+const SettingsView = lazy(() =>
+  import('./components/views/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const SetupWizardView = lazy(() =>
+  import('./components/views/SetupWizardView').then((m) => ({ default: m.SetupWizardView })),
+);
+const TrashView = lazy(() =>
+  import('./components/views/TrashView').then((m) => ({ default: m.TrashView })),
+);
 
 const nativeMacTitlebar =
   typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
@@ -454,7 +476,9 @@ export const App: React.FC = () => {
   if (!initialized) {
     return (
       <>
-        <SetupWizardView />
+        <Suspense fallback={null}>
+          <SetupWizardView />
+        </Suspense>
         <FeedbackHost />
       </>
     );
@@ -636,7 +660,15 @@ export const App: React.FC = () => {
                       : 'view-content is-full-bleed'
                 }
               >
-                {renderActiveView()}
+                <Suspense
+                  fallback={
+                    <div className="view-loading" role="status">
+                      Loading…
+                    </div>
+                  }
+                >
+                  {renderActiveView()}
+                </Suspense>
               </div>
             )}
           </main>
