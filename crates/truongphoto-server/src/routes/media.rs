@@ -549,19 +549,47 @@ pub async fn get_preview(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     AxumPath(asset_id): AxumPath<String>,
+    Query(query): Query<PreviewQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let include_trashed = rbac.auth.user.role.can_contribute();
-    preview_response(state, rbac.scope, include_trashed, asset_id, req_headers).await
+    let edge = if query.size == Some(PHONE_PREVIEW_EDGE) {
+        PHONE_PREVIEW_EDGE
+    } else {
+        PREVIEW_EDGE
+    };
+    preview_response(
+        state,
+        rbac.scope,
+        include_trashed,
+        asset_id,
+        edge,
+        req_headers,
+    )
+    .await
 }
 
-/// Serves (generating if needed) the 2048 px preview of `asset_id` visible within `scope`.
-/// Path of the cached 2048 px preview of `asset_id`, generating it first if needed.
+/// Long edge of viewer previews.
+pub(crate) const PREVIEW_EDGE: u32 = 2048;
+/// Smaller previews requested by phones (`?size=1280`): same sharpness on a phone screen,
+/// about half the bytes over Wi-Fi.
+pub(crate) const PHONE_PREVIEW_EDGE: u32 = 1280;
+
+/// Query string for `GET /api/media/{id}/preview`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct PreviewQuery {
+    pub size: Option<u32>,
+}
+
+/// Path of the cached preview of `asset_id` with long edge `edge` ([`PREVIEW_EDGE`] or
+/// [`PHONE_PREVIEW_EDGE`]), generating it first if needed.
 pub(crate) async fn ensure_preview(
     state: &AppState,
     scope: RbacScope,
     include_trashed: bool,
     asset_id: &str,
+    edge: u32,
 ) -> Result<PathBuf, AppError> {
     let asset_id = asset_id.to_string();
     let aid_lookup = asset_id.clone();
@@ -585,9 +613,13 @@ pub(crate) async fn ensure_preview(
         asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let p0 = asset_prefix(&asset_id);
-    let rel_path = format!("previews/{p0}/{asset_id}.webp");
+    let rel_path = if edge == PREVIEW_EDGE {
+        format!("previews/{p0}/{asset_id}.webp")
+    } else {
+        format!("previews_{edge}/{p0}/{asset_id}.webp")
+    };
     let dest_path = cache_dir.join(&rel_path);
-    let cache_key = format!("preview_2048:{asset_id}");
+    let cache_key = format!("preview_{edge}:{asset_id}");
 
     if dest_path.is_file() {
         state.cache_mgr.touch_throttled(&cache_key).await;
@@ -603,7 +635,7 @@ pub(crate) async fn ensure_preview(
 
             let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
             let size_bytes = tokio::task::spawn_blocking(move || {
-                generate_preview_webp(&src_path, &dest_clone, 2048)
+                generate_preview_webp(&src_path, &dest_clone, edge)
             })
             .await
             .map_err(|e| AppError::internal(format!("Preview worker panicked: {e}")))?
@@ -633,14 +665,16 @@ pub(crate) async fn ensure_preview(
     Ok(dest_path)
 }
 
+/// Serves (generating if needed) the preview of `asset_id` visible within `scope`.
 pub(crate) async fn preview_response(
     state: Arc<AppState>,
     scope: RbacScope,
     include_trashed: bool,
     asset_id: String,
+    edge: u32,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let dest_path = ensure_preview(&state, scope, include_trashed, &asset_id).await?;
+    let dest_path = ensure_preview(&state, scope, include_trashed, &asset_id, edge).await?;
     let meta = tokio::fs::metadata(&dest_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to stat preview: {e}")))?;

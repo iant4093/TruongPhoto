@@ -76,6 +76,17 @@ function readIsMobileViewport(): boolean {
   return window.innerWidth <= 767;
 }
 
+/** Phones get 1280 px previews (`?size=1280`): as sharp on a phone screen, about half the bytes. */
+function sizedPreviewUrl(url: string): string {
+  if (!readIsMobileViewport() || !url.includes('/preview')) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}size=1280`;
+}
+
+/** Preview URL of an asset for this screen size. */
+function previewUrlFor(serverUrl: string | null | undefined, assetId: string): string {
+  return sizedPreviewUrl(serverUrl ?? mediaPreviewUrl(assetId));
+}
+
 function canUseNativeWebShare(): boolean {
   if (isTauri() || typeof navigator === 'undefined') return false;
   return typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
@@ -358,7 +369,7 @@ export const Lightbox: React.FC = () => {
         const curPreview =
           prevAssetRef.current?.id === lightboxAssetId
             ? prevAssetRef.current.previewUrl
-            : mediaPreviewUrl(lightboxAssetId);
+            : previewUrlFor(null, lightboxAssetId);
         slideSeqRef.current += 1;
         setExitingSlide({
           key: `${lightboxAssetId}-${slideSeqRef.current}`,
@@ -431,7 +442,7 @@ export const Lightbox: React.FC = () => {
     }
 
     const cached = getCachedDetail(displayedAssetId);
-    const nextPreview = cached?.playback.preview_url ?? mediaPreviewUrl(displayedAssetId);
+    const nextPreview = previewUrlFor(cached?.playback.preview_url, displayedAssetId);
     prevAssetRef.current = { id: displayedAssetId, previewUrl: nextPreview };
 
     let active = true;
@@ -465,7 +476,7 @@ export const Lightbox: React.FC = () => {
         setDetail(res);
         prevAssetRef.current = {
           id: displayedAssetId,
-          previewUrl: res.playback.preview_url ?? mediaPreviewUrl(displayedAssetId),
+          previewUrl: previewUrlFor(res.playback.preview_url, displayedAssetId),
         };
       })
       .catch((err) => {
@@ -497,14 +508,14 @@ export const Lightbox: React.FC = () => {
 
     for (const id of neighbors) {
       const cached = getCachedDetail(id);
-      preloadPreviewUrl(cached?.playback.preview_url ?? mediaPreviewUrl(id));
+      preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, id));
       if (!cached) {
         void getAssetDetail(id)
           .then((res) => {
             if (cancelled) return;
             setCachedDetail(id, res);
             if (res.playback.preview_url) {
-              preloadPreviewUrl(res.playback.preview_url);
+              preloadPreviewUrl(sizedPreviewUrl(res.playback.preview_url));
             }
           })
           .catch(() => {});
@@ -533,14 +544,14 @@ export const Lightbox: React.FC = () => {
     for (const member of stackMembers) {
       if (member.asset_id === displayedAssetId) continue;
       const cached = getCachedDetail(member.asset_id);
-      preloadPreviewUrl(cached?.playback.preview_url ?? mediaPreviewUrl(member.asset_id));
+      preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, member.asset_id));
       if (!cached) {
         void getAssetDetail(member.asset_id)
           .then((res) => {
             if (cancelled) return;
             setCachedDetail(member.asset_id, res);
             if (res.playback.preview_url) {
-              preloadPreviewUrl(res.playback.preview_url);
+              preloadPreviewUrl(sizedPreviewUrl(res.playback.preview_url));
             }
           })
           .catch(() => {});
@@ -967,7 +978,7 @@ export const Lightbox: React.FC = () => {
   // Dismiss thumbnail underlay after preview fade completes, even if onTransitionEnd doesn't fire
   // (e.g., prefers-reduced-motion or synchronous HTTP cache hits).
   const activePreviewUrl = displayedAssetId
-    ? activeDetail?.playback.preview_url ?? mediaPreviewUrl(displayedAssetId)
+    ? previewUrlFor(activeDetail?.playback.preview_url, displayedAssetId)
     : null;
   const activePreviewReady = Boolean(
     activePreviewUrl &&
@@ -1072,7 +1083,7 @@ export const Lightbox: React.FC = () => {
     titlePrimaryFile?.rel_path.split(/[\\/]/).pop() ||
     '\u00A0';
 
-  const previewUrl = activeDetail?.playback.preview_url ?? mediaPreviewUrl(displayedAssetId);
+  const previewUrl = previewUrlFor(activeDetail?.playback.preview_url, displayedAssetId);
   const thumbUrl = mediaThumbUrl(displayedAssetId);
   const previewIsReady = previewLoadedUrl === previewUrl || decodedUrlSet.has(previewUrl);
   const showUnderlay = !previewIsReady || underlayDismissedUrl !== previewUrl;

@@ -438,6 +438,17 @@ pub fn encode_webp_resized(
     max_edge: u32,
     quality: f32,
 ) -> Result<Vec<u8>, MediaError> {
+    encode_webp_resized_with(rgb, max_edge, quality, None)
+}
+
+/// Like [`encode_webp_resized`], optionally with a faster WebP encoder `method` (0 fastest -
+/// 6 smallest; the library default is 4).
+fn encode_webp_resized_with(
+    rgb: &RgbImage,
+    max_edge: u32,
+    quality: f32,
+    method: Option<i32>,
+) -> Result<Vec<u8>, MediaError> {
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return Err(MediaError::Decode(
@@ -451,14 +462,31 @@ pub fn encode_webp_resized(
         let scale = (max_edge as f64) / (max_dim as f64);
         let new_w = ((w as f64) * scale).round().max(1.0) as u32;
         let new_h = ((h as f64) * scale).round().max(1.0) as u32;
-        owned_resized = image::imageops::resize(rgb, new_w, new_h, FilterType::Lanczos3);
+        owned_resized = if scale < 0.5 {
+            // Big reductions (24 MP -> 2048 px): area averaging is ~8x faster than Lanczos3 and
+            // differs by ~1.4/255 per channel on average, which is invisible at viewing size.
+            image::imageops::thumbnail(rgb, new_w, new_h)
+        } else {
+            image::imageops::resize(rgb, new_w, new_h, FilterType::Lanczos3)
+        };
         &owned_resized
     } else {
         rgb
     };
 
     let encoder = webp::Encoder::from_rgb(target.as_raw(), target.width(), target.height());
-    let webp_mem = encoder.encode(quality);
+    let webp_mem = match method {
+        Some(method) => {
+            let mut config = webp::WebPConfig::new()
+                .map_err(|()| MediaError::Decode("WebP encoder config failed".to_string()))?;
+            config.quality = quality;
+            config.method = method;
+            encoder
+                .encode_advanced(&config)
+                .map_err(|e| MediaError::Decode(format!("WebP encoding failed: {e:?}")))?
+        }
+        None => encoder.encode(quality),
+    };
     Ok(webp_mem.to_vec())
 }
 
@@ -549,7 +577,9 @@ pub fn generate_preview_webp(
     max_edge: u32,
 ) -> Result<u64, MediaError> {
     let rgb = decode_image_to_srgb(src)?;
-    let webp_bytes = encode_webp_resized(&rgb, max_edge, 85.0)?;
+    // Encoder method 2 is ~2x faster than the default for ~3% larger previews; previews are
+    // made while someone waits to see the photo.
+    let webp_bytes = encode_webp_resized_with(&rgb, max_edge, 85.0, Some(2))?;
     atomic_write_bytes(preview_out, &webp_bytes)?;
     Ok(webp_bytes.len() as u64)
 }

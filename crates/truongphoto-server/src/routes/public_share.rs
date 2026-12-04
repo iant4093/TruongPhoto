@@ -210,7 +210,15 @@ pub async fn get_public_preview(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     public_item(&state, &token, &asset_id).await?;
-    preview_response(state, RbacScope::AdminAll, false, asset_id, headers).await
+    preview_response(
+        state,
+        RbacScope::AdminAll,
+        false,
+        asset_id,
+        crate::routes::media::PREVIEW_EDGE,
+        headers,
+    )
+    .await
 }
 
 /// Query string for the guest original endpoint.

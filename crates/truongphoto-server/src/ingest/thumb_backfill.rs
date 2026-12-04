@@ -185,7 +185,15 @@ async fn preview_prewarm_pass(
         if preview.is_file() {
             continue;
         }
-        match crate::routes::media::ensure_preview(state, RbacScope::AdminAll, false, &id).await {
+        match crate::routes::media::ensure_preview(
+            state,
+            RbacScope::AdminAll,
+            false,
+            &id,
+            crate::routes::media::PREVIEW_EDGE,
+        )
+        .await
+        {
             Ok(_) => built += 1,
             Err(err) => {
                 tracing::debug!(asset_id = %id, error = ?err, "preview prewarm skipped asset");
