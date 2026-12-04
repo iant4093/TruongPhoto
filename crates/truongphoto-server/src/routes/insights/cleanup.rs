@@ -9,6 +9,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
 use truongphoto_ai::l2_normalize;
+use truongphoto_core::RbacScope;
 use truongphoto_core::{
     AssetIdsPayload, BlurryPhoto, BlurryPhotosResponse, DismissDuplicatesRequest, DuplicateGroup,
     DuplicatesResponse,
@@ -140,6 +141,7 @@ pub async fn dismiss_duplicates(
     if req.asset_ids.len() < 2 || req.asset_ids.len() > 500 {
         return Err(AppError::validation("asset_ids must list 2 to 500 photos."));
     }
+    ensure_assets_in_scope(&state, &rbac.scope, &req.asset_ids).await?;
     let now_ms = Utc::now().timestamp_millis();
     state
         .db
@@ -189,10 +191,33 @@ pub async fn keep_blurry(
             "asset_ids must list 1 to 2000 photos.",
         ));
     }
+    ensure_assets_in_scope(&state, &rbac.scope, &req.asset_ids).await?;
     let now_ms = Utc::now().timestamp_millis();
     state
         .db
         .write(move |conn| repo::insights::keep_blurry_photos(conn, &req.asset_ids, now_ms))
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Rejects the request unless every asset exists and is visible to the caller, so users can't
+/// change cleanup lists for photos outside their folders.
+async fn ensure_assets_in_scope(
+    state: &AppState,
+    scope: &RbacScope,
+    asset_ids: &[String],
+) -> Result<(), AppError> {
+    let scope = scope.clone();
+    let ids = asset_ids.to_vec();
+    let unique: std::collections::HashSet<&String> = asset_ids.iter().collect();
+    let expected = unique.len();
+    let found = state
+        .db
+        .read(move |conn| repo::search::load_asset_summaries_by_ids(conn, &scope, &ids))
+        .await?
+        .len();
+    if found != expected {
+        return Err(AppError::not_found("Some of these photos were not found."));
+    }
+    Ok(())
 }

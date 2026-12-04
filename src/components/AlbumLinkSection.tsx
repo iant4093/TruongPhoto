@@ -30,7 +30,13 @@ function shareBaseUrls(lanUrls: string[] | undefined): string[] {
     .map((u) => u.replace(/\/+$/, ''))
     .sort((a, b) => addressRank(a) - addressRank(b));
   if (urls.length > 0) return urls;
-  if (typeof window !== 'undefined' && /^https?:/.test(window.location.protocol)) {
+  // In a browser on the network the page's own address works; the desktop app's internal
+  // address (tauri.localhost) is not reachable from other devices.
+  if (
+    typeof window !== 'undefined' &&
+    /^https?:/.test(window.location.protocol) &&
+    !/tauri\.localhost$/.test(window.location.hostname)
+  ) {
     return [window.location.origin];
   }
   return [];
@@ -38,7 +44,11 @@ function shareBaseUrls(lanUrls: string[] | undefined): string[] {
 
 /** "Share by link" controls inside the album Share dialog (owner or admin only). */
 export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => {
-  const lanUrls = useAppStore((s) => s.systemInfo?.lan_urls);
+  const systemLanUrls = useAppStore((s) => s.systemInfo?.lan_urls);
+  // The link response carries this computer's network addresses for anyone allowed to share
+  // (system info only lists them for administrators).
+  const [linkLanUrls, setLinkLanUrls] = useState<string[]>([]);
+  const lanUrls = linkLanUrls.length > 0 ? linkLanUrls : systemLanUrls;
   const [token, setToken] = useState<string | null>(null);
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [allowDownload, setAllowDownload] = useState(false);
@@ -51,6 +61,7 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
       .then((res) => {
         if (cancelled) return;
         setToken(res.token ?? null);
+        setLinkLanUrls(Array.isArray(res.lan_urls) ? res.lan_urls : []);
         setExpiresAt(res.expires_at_ms ?? null);
         setAllowDownload(Boolean(res.allow_download));
       })
@@ -134,7 +145,12 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
         Anyone on your network with the link can view this album&apos;s photos. They can&apos;t
         change anything or see the rest of your library.
       </div>
-      {loading ? null : url ? (
+      {loading ? null : token && !url ? (
+        <div className="error-banner" role="alert">
+          This computer&apos;s network address couldn&apos;t be found, so the link can&apos;t be
+          built. Check that this computer is connected to your network, then reopen this dialog.
+        </div>
+      ) : url ? (
         <>
           <div className="share-link-row">
             <input

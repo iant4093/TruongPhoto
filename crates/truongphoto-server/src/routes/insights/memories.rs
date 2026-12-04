@@ -85,7 +85,7 @@ pub async fn on_this_day(
 
 const MS_PER_DAY: i64 = 86_400_000;
 
-const MAX_RANGE_ITEMS: usize = 5_000;
+const MAX_RANGE_ITEMS: usize = 20_000;
 
 const MAX_HIGHLIGHTS: usize = 24;
 
@@ -253,13 +253,21 @@ pub async fn list_range(
         return Err(AppError::validation("end_ms must not be before start_ms."));
     }
     let scope = rbac.scope;
-    let items = state
+    let mut items = state
         .db
         .read(move |conn| {
-            repo::insights::list_tiles_in_range(conn, &scope, q.start_ms, q.end_ms, MAX_RANGE_ITEMS)
+            repo::insights::list_tiles_in_range(
+                conn,
+                &scope,
+                q.start_ms,
+                q.end_ms,
+                MAX_RANGE_ITEMS + 1,
+            )
         })
         .await?;
-    Ok(Json(RangeAssetsResponse { items }))
+    let truncated = items.len() > MAX_RANGE_ITEMS;
+    items.truncate(MAX_RANGE_ITEMS);
+    Ok(Json(RangeAssetsResponse { items, truncated }))
 }
 
 /// Query string for `GET /api/memories/year-in-review`.
@@ -302,7 +310,6 @@ pub async fn year_in_review(
         places: Vec<(String, u64)>,
         highlight_ids: Vec<String>,
         trip_drafts: Vec<TripDraft>,
-        range: Option<(i64, i64)>,
     }
     let stats = tokio::task::spawn_blocking(move || {
         let in_year: Vec<repo::insights::TileMoment> = moments
@@ -354,10 +361,6 @@ pub async fn year_in_review(
             .into_iter()
             .filter(|t| t.start_local_year == year)
             .collect();
-        let range = in_year
-            .first()
-            .zip(in_year.last())
-            .map(|(a, b)| (a.capture_at_ms, b.capture_at_ms));
         YearStats {
             photos: in_year.len() as u64 - videos,
             videos,
@@ -366,23 +369,22 @@ pub async fn year_in_review(
             places,
             highlight_ids,
             trip_drafts,
-            range,
         }
     })
     .await
     .map_err(|e| AppError::internal(format!("Year in review worker panicked: {e}")))?;
 
+    let stats_has_photos = stats.photos + stats.videos > 0;
     let scope_people = scope.clone();
     let scope_hl = scope.clone();
     let highlight_ids = stats.highlight_ids.clone();
-    let range = stats.range;
     let (top_people, highlights) = state
         .db
         .read(move |conn| {
             let mut top_people = Vec::new();
-            if let Some((start, end)) = range {
+            if stats_has_photos {
                 let counts =
-                    repo::insights::top_people_in_range(conn, &scope_people, start, end, 8)?;
+                    repo::insights::top_people_in_local_year(conn, &scope_people, year, 8)?;
                 let people: HashMap<String, PersonSummary> =
                     repo::people::list_people_filtered(conn, &scope_people, false)?
                         .into_iter()

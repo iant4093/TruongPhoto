@@ -45,14 +45,19 @@ async fn ensure_can_share(
     }
 }
 
-fn link_response(row: Option<repo::albums::AlbumLinkRow>) -> AlbumLinkResponse {
+fn link_response(state: &AppState, row: Option<repo::albums::AlbumLinkRow>) -> AlbumLinkResponse {
+    let lan_urls = crate::routes::health::collect_lan_urls(state.bound_port);
     match row {
         Some(row) => AlbumLinkResponse {
             token: Some(row.token),
             expires_at_ms: row.expires_at_ms,
             allow_download: row.allow_download,
+            lan_urls,
         },
-        None => AlbumLinkResponse::default(),
+        None => AlbumLinkResponse {
+            lan_urls,
+            ..AlbumLinkResponse::default()
+        },
     }
 }
 
@@ -67,7 +72,7 @@ pub async fn get_album_link(
         .db
         .read(move |conn| repo::albums::get_album_public_link(conn, &album_id))
         .await?;
-    Ok(Json(link_response(row)))
+    Ok(Json(link_response(&state, row)))
 }
 
 /// `POST /api/albums/{id}/link` (album owner or admin): creates the link if needed.
@@ -86,7 +91,7 @@ pub async fn create_album_link(
             repo::albums::ensure_album_public_link(conn, &album_id, &candidate, &user_id, now_ms)
         })
         .await?;
-    Ok(Json(link_response(Some(row))))
+    Ok(Json(link_response(&state, Some(row))))
 }
 
 /// `PATCH /api/albums/{id}/link` (album owner or admin): expiry and download permission.
@@ -109,7 +114,7 @@ pub async fn update_album_link(
         })
         .await?
         .ok_or_else(|| AppError::not_found("This album is not shared by link."))?;
-    Ok(Json(link_response(Some(row))))
+    Ok(Json(link_response(&state, Some(row))))
 }
 
 /// `DELETE /api/albums/{id}/link` (album owner or admin): stops the link.

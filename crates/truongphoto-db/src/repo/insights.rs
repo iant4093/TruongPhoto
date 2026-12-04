@@ -18,6 +18,9 @@ const DEGENERATE_HASH_MIN_COUNT: usize = 13;
 /// When AI image embeddings are available, fingerprint matches must also look alike to the
 /// model (filters out unrelated low-detail shots such as night skies or plain walls).
 pub const VISUAL_CONFIRM_MIN_SIMILARITY: f32 = 0.88;
+/// Without AI embeddings to confirm them, identical fingerprints must be taken within a day of
+/// each other (copies keep their capture time; unrelated low-detail shots rarely share a day).
+pub const IDENTICAL_WITHOUT_AI_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// Photos taken within [`VISUAL_MATCH_WINDOW_MS`] whose embeddings are at least this similar are
 /// duplicates even when their fingerprints differ (crops, edits, exposure brackets).
 pub const VISUAL_MATCH_MIN_SIMILARITY: f32 = 0.98;
@@ -100,7 +103,8 @@ pub fn dismiss_duplicates(conn: &Connection, asset_ids: &[String], now_ms: i64) 
     Ok(())
 }
 
-/// Groups candidates that look the same: identical fingerprints at any time, or fingerprints
+/// Groups candidates that look the same: identical fingerprints (any time when AI confirms them,
+/// otherwise within [`IDENTICAL_WITHOUT_AI_WINDOW_MS`]), or fingerprints
 /// within [`NEAR_DUPLICATE_MAX_BITS`] taken within [`NEAR_DUPLICATE_WINDOW_MS`]. When
 /// `similarity(a, b)` (AI embedding cosine) is known, fingerprint matches must also reach
 /// [`VISUAL_CONFIRM_MIN_SIMILARITY`], and photos within [`VISUAL_MATCH_WINDOW_MS`] reaching
@@ -149,7 +153,7 @@ pub fn group_duplicates(
         }
     };
 
-    // Identical fingerprints, whenever they were taken.
+    // Identical fingerprints: confirmed by AI at any time, otherwise taken within a day.
     let mut by_hash: HashMap<i64, Vec<usize>> = HashMap::new();
     for &i in &order {
         by_hash.entry(candidates[i].dhash64).or_default().push(i);
@@ -157,7 +161,15 @@ pub fn group_duplicates(
     for members in by_hash.values().filter(|m| m.len() > 1) {
         for (k, &a) in members.iter().enumerate() {
             for &b in &members[k + 1..] {
-                if linkable(&candidates[a], &candidates[b]) && confirmed(a, b) {
+                let (ca, cb) = (&candidates[a], &candidates[b]);
+                let same_photo = match similarity(a, b) {
+                    Some(s) => s >= VISUAL_CONFIRM_MIN_SIMILARITY,
+                    None => {
+                        (cb.capture_at_ms - ca.capture_at_ms).abs()
+                            <= IDENTICAL_WITHOUT_AI_WINDOW_MS
+                    }
+                };
+                if linkable(ca, cb) && same_photo {
                     union(&mut parent, a, b);
                 }
             }
@@ -376,18 +388,17 @@ pub fn list_tiles_in_range(
     Ok(items)
 }
 
-/// People appearing in the most photos captured between `start_ms` and `end_ms`, as
-/// `(person_id, photo_count)` (unhidden people only, newest data wins ties).
-pub fn top_people_in_range(
+/// People appearing in the most photos taken in local calendar `year` (the same capture
+/// time and time-zone rule as [`list_tile_moments`]), as `(person_id, photo_count)`
+/// (unhidden people only).
+pub fn top_people_in_local_year(
     conn: &Connection,
     scope: &RbacScope,
-    start_ms: i64,
-    end_ms: i64,
+    year: i32,
     limit: usize,
 ) -> DbResult<Vec<(String, u64)>> {
     let mut params: Vec<Value> = vec![
-        Value::Integer(start_ms),
-        Value::Integer(end_ms),
+        Value::Text(format!("{year:04}")),
         Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
     ];
     let rbac_clause = crate::rbac_sql::folder_clause("a", scope, &mut params);
@@ -396,15 +407,19 @@ pub fn top_people_in_range(
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          JOIN people pe ON pe.id = f.person_id
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
+         LEFT JOIN user_overrides o ON o.asset_id = a.id
          WHERE f.person_id IS NOT NULL
            AND pe.is_hidden = 0
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
-           AND a.capture_at_ms BETWEEN ?1 AND ?2
+           AND strftime('%Y', (COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms)
+                               + COALESCE(a.capture_tz_offset_m, 0) * 60000) / 1000, 'unixepoch') = ?1
            AND {rbac_clause}
          GROUP BY f.person_id
          ORDER BY n DESC
-         LIMIT ?3"
+         LIMIT ?2"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params), |row| {
@@ -749,22 +764,37 @@ mod tests {
             cand("a", base, 0, None),
             cand("b", near, 2, None), // burst: near + close in time
             cand("c", base ^ 0b1111, 60 * 24 * 30, None), // near but a month later: not linked
-            cand("d", base, 60 * 24 * 365, None), // identical a year later: re-saved copy
+            cand("d", base, 60 * 24 * 365, None), // identical a year later: needs AI to confirm
             cand("e", 0x0f0f_1234_5678_9abc, 1, None), // unrelated
             cand("f", base ^ 0b1, 3, Some("g1")),
             cand("g", base ^ 0b1, 3, Some("g1")), // same stack as f
         ];
+        let group_ids = |groups: &[(Vec<usize>, bool)]| -> Vec<&str> {
+            groups[0]
+                .0
+                .iter()
+                .map(|&i| candidates[i].id.as_str())
+                .collect()
+        };
         let groups = group_duplicates(&candidates, &HashSet::new(), &no_similarity);
         assert_eq!(groups.len(), 1, "{groups:?}");
-        let mut ids: Vec<&str> = groups[0]
-            .0
-            .iter()
-            .map(|&i| candidates[i].id.as_str())
-            .collect();
+        let mut ids = group_ids(&groups);
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            ["a", "b", "f", "g"],
+            "a year apart is not linked without AI"
+        );
+        assert!(!groups[0].1);
+
+        // When AI confirms they look alike, the identical copy a year later joins.
+        let alike = |_: usize, _: usize| Some(0.95_f32);
+        let groups = group_duplicates(&candidates, &HashSet::new(), &alike);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        let mut ids = group_ids(&groups);
         assert_eq!(ids[0], "d", "newest first");
         ids.sort_unstable();
         assert_eq!(ids, ["a", "b", "d", "f", "g"]);
-        assert!(!groups[0].1);
 
         // Dismissing a-b and a-d leaves only the stack-separated near copies f/g linked via b.
         let mut dismissed = HashSet::new();

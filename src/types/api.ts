@@ -459,6 +459,8 @@ export interface TripsResponse {
 
 export interface RangeAssetsResponse {
   items: AssetSummary[];
+  /** More photos fall in the range than were returned. */
+  truncated?: boolean;
 }
 
 export interface NamedCount {
@@ -489,6 +491,8 @@ export interface AlbumLinkResponse {
   /** When the link stops working (epoch ms); null = never. */
   expires_at_ms?: number | null;
   allow_download?: boolean;
+  /** This computer's network addresses for building the link. */
+  lan_urls?: string[];
 }
 
 export interface BlurryPhoto {

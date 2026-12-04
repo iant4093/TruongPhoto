@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, X } from 'lucide-react';
 import { create } from 'zustand';
 import { mediaPreviewUrl } from '../lib/api';
+import { sizedPreviewUrl } from './lightbox/lightboxCache';
 
 /** Seconds each photo stays on screen. */
 const SLIDE_SECONDS = 4;
@@ -70,7 +71,7 @@ export const SlideshowHost: React.FC = () => {
   // Swap in the next photo only once it has loaded, so slides crossfade without flashing.
   useEffect(() => {
     if (count === 0) return;
-    const url = mediaPreviewUrl(ids[index]);
+    const url = sizedPreviewUrl(mediaPreviewUrl(ids[index]));
     const img = new Image();
     img.decoding = 'async';
     let cancelled = false;
@@ -83,7 +84,7 @@ export const SlideshowHost: React.FC = () => {
     img.onload = show;
     img.onerror = show;
     img.src = url;
-    preload(mediaPreviewUrl(ids[(index + 1) % count]));
+    preload(sizedPreviewUrl(mediaPreviewUrl(ids[(index + 1) % count])));
     return () => {
       cancelled = true;
     };

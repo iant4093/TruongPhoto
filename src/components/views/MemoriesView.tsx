@@ -59,6 +59,7 @@ const TripCard: React.FC<{ trip: TripSummary; onOpen: (trip: TripSummary) => voi
 
 const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip, onBack }) => {
   const [items, setItems] = useState<AssetSummary[]>([]);
+  const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -67,7 +68,9 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
     setLoading(true);
     getRangeAssets(trip.start_ms, trip.end_ms)
       .then((res) => {
-        if (!cancelled) setItems(res.items);
+        if (cancelled) return;
+        setItems(res.items);
+        setTruncated(Boolean(res.truncated));
       })
       .catch((err) => {
         if (!cancelled) setError(errorMessage(err));
@@ -124,6 +127,12 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
       {error && (
         <div className="error-banner" role="alert">
           {error}
+        </div>
+      )}
+      {!loading && truncated && (
+        <div className="view-subtitle" role="note">
+          Showing the first {items.length.toLocaleString()} photos of this trip. Open the Timeline
+          to see the rest.
         </div>
       )}
       {loading ? (

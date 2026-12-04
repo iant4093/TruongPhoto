@@ -165,7 +165,7 @@ pub async fn system_info(
     }))
 }
 
-fn collect_lan_urls(port: u16) -> Vec<String> {
+pub(crate) fn collect_lan_urls(port: u16) -> Vec<String> {
     let Ok(ifaces) = local_ip_address::list_afinet_netifas() else {
         return Vec::new();
     };

@@ -482,6 +482,10 @@ pub struct AlbumLinkResponse {
     /// Whether guests may download the original files.
     #[serde(default)]
     pub allow_download: bool,
+    /// This computer's network addresses (`http://ip:port`) for building the link; given to
+    /// whoever may share the album, not only administrators.
+    #[serde(default)]
+    pub lan_urls: Vec<String>,
 }
 
 /// Request payload accepted by `PATCH /api/albums/{id}/link`.
@@ -534,6 +538,9 @@ pub struct TripsResponse {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RangeAssetsResponse {
     pub items: Vec<AssetSummary>,
+    /// More photos fall in the range than were returned.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// A name with a count, e.g. a camera or a place.
