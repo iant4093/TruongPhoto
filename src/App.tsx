@@ -1,9 +1,10 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { LogOut, Search, Upload, UploadCloud, X } from 'lucide-react';
 import { ContextMenuHost, useContextMenuStore } from './components/ContextMenu';
 import { FeedbackHost } from './components/Feedback';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { Lightbox } from './components/Lightbox';
+import { PageErrorBoundary } from './components/PageErrorBoundary';
 import { SlideshowHost } from './components/Slideshow';
 import { MobileTabBar } from './components/MobileTabBar';
 import { SearchResultsView } from './components/SearchResultsView';
@@ -13,40 +14,41 @@ import { Badge } from './components/ui';
 import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
 import { PinGateView } from './components/views/PinGateView';
 import { TimelineView } from './components/views/TimelineView';
+import { lazyPage } from './lib/lazyPage';
 import { isTauri } from './lib/tauri';
 import { notifyError, notifySuccess } from './store/feedback';
 import { useAppStore } from './store/useAppStore';
 import type { NavTab } from './types/api';
 
 // Views other than the timeline load the first time they are opened, keeping start-up small.
-const AlbumsView = lazy(() =>
+const AlbumsView = lazyPage(() =>
   import('./components/views/AlbumsView').then((m) => ({ default: m.AlbumsView })),
 );
-const ChatView = lazy(() =>
+const ChatView = lazyPage(() =>
   import('./components/views/ChatView').then((m) => ({ default: m.ChatView })),
 );
-const DuplicatesView = lazy(() =>
+const DuplicatesView = lazyPage(() =>
   import('./components/views/DuplicatesView').then((m) => ({ default: m.DuplicatesView })),
 );
-const FavoritesView = lazy(() =>
+const FavoritesView = lazyPage(() =>
   import('./components/views/FavoritesView').then((m) => ({ default: m.FavoritesView })),
 );
-const MapView = lazy(() =>
+const MapView = lazyPage(() =>
   import('./components/views/MapView').then((m) => ({ default: m.MapView })),
 );
-const MemoriesView = lazy(() =>
+const MemoriesView = lazyPage(() =>
   import('./components/views/MemoriesView').then((m) => ({ default: m.MemoriesView })),
 );
-const PeopleView = lazy(() =>
+const PeopleView = lazyPage(() =>
   import('./components/views/PeopleView').then((m) => ({ default: m.PeopleView })),
 );
-const SettingsView = lazy(() =>
+const SettingsView = lazyPage(() =>
   import('./components/views/SettingsView').then((m) => ({ default: m.SettingsView })),
 );
-const SetupWizardView = lazy(() =>
+const SetupWizardView = lazyPage(() =>
   import('./components/views/SetupWizardView').then((m) => ({ default: m.SetupWizardView })),
 );
-const TrashView = lazy(() =>
+const TrashView = lazyPage(() =>
   import('./components/views/TrashView').then((m) => ({ default: m.TrashView })),
 );
 
@@ -660,15 +662,17 @@ export const App: React.FC = () => {
                       : 'view-content is-full-bleed'
                 }
               >
-                <Suspense
-                  fallback={
-                    <div className="view-loading" role="status">
-                      Loading…
-                    </div>
-                  }
-                >
-                  {renderActiveView()}
-                </Suspense>
+                <PageErrorBoundary key={activeNav}>
+                  <Suspense
+                    fallback={
+                      <div className="view-loading" role="status">
+                        Loading…
+                      </div>
+                    }
+                  >
+                    {renderActiveView()}
+                  </Suspense>
+                </PageErrorBoundary>
               </div>
             )}
           </main>

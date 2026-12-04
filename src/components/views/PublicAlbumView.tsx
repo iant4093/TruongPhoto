@@ -20,6 +20,7 @@ export const PublicAlbumView: React.FC<{ token: string }> = ({ token }) => {
   const [album, setAlbum] = useState<PublicAlbumResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openIndex, setOpenIndex] = useState<number | null>(null);
+  const [videoFailed, setVideoFailed] = useState<string | null>(null);
 
   useEffect(() => {
     getPublicAlbum(token)
@@ -103,8 +104,18 @@ export const PublicAlbumView: React.FC<{ token: string }> = ({ token }) => {
           aria-label="Photo"
           onClick={() => setOpenIndex(null)}
         >
-          {open.kind === 'video' ? (
+          {open.kind === 'video' && videoFailed === open.id ? (
+            <div
+              className="public-album-sub"
+              style={{ color: '#fff', textAlign: 'center', padding: 24 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              This video can&apos;t play in this browser.
+              {album.allow_download ? ' Use the download button to save it instead.' : ''}
+            </div>
+          ) : open.kind === 'video' ? (
             <video
+              onError={() => setVideoFailed(open.id)}
               key={open.id}
               src={publicOriginalUrl(token, open.id)}
               poster={publicPreviewUrl(token, open.id)}

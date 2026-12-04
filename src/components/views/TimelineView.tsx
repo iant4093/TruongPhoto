@@ -167,7 +167,13 @@ export const TimelineView: React.FC = () => {
       const layout = await getTimelineLayout(params);
       if (seq !== seqRef.current) return;
       hasLoadedOnceRef.current = true;
-      setItems(timelineLayoutToAssets(layout));
+      const fresh = timelineLayoutToAssets(layout);
+      // Keep the blurred previews already on screen until the fresh ones arrive.
+      setItems((prev) => {
+        if (prev.length === 0) return fresh;
+        const known = new Map(prev.map((a) => [a.id, a.placeholder_hash]));
+        return fresh.map((a) => (a.placeholder_hash ? a : { ...a, placeholder_hash: known.get(a.id) ?? null }));
+      });
       setTotalCount(layout.total_count);
       void writeCachedLayout(cacheKey, layout);
       // Blurred placeholders come separately so the timeline can draw first.

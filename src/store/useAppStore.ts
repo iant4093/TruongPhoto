@@ -26,7 +26,7 @@ import {
 } from '../lib/api';
 import { clearCachedLayouts } from '../lib/layoutCache';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
-import { useFeedback } from './feedback';
+import { notifyError, notifySuccess, useFeedback } from './feedback';
 import type {
   ActiveJobInfo,
   AdminUserView,
@@ -977,9 +977,14 @@ export const useAppStore = create<AppState>((set, get) => {
               active_jobs: event.active_jobs,
               updated_at_ms: Date.now(),
             },
+            // No queued jobs left on the server: clear them, but keep in-app tasks such as
+            // exports (negative ids), which are not queued jobs and report their own end.
             activeJobs:
-              event.active_jobs === 0 && Object.keys(state.activeJobs).length > 0
-                ? {}
+              event.active_jobs === 0 &&
+              Object.keys(state.activeJobs).some((id) => Number(id) >= 0)
+                ? Object.fromEntries(
+                    Object.entries(state.activeJobs).filter(([id]) => Number(id) < 0),
+                  )
                 : state.activeJobs,
             systemInfo:
               state.systemInfo && state.systemInfo.stats.db_size_bytes !== event.db_size_bytes
@@ -1081,6 +1086,17 @@ export const useAppStore = create<AppState>((set, get) => {
             if (event.status === 'running') markAiBusy();
             liveAiQueue.schedule();
             break;
+          }
+          if (event.kind === 'export') {
+            if (event.status === 'completed') {
+              notifySuccess(
+                event.message
+                  ? `Export finished: ${event.message}`
+                  : `Exported ${event.processed} file${event.processed === 1 ? '' : 's'}`,
+              );
+            } else if (event.status === 'failed') {
+              notifyError(new Error(event.message ?? 'No files could be copied'), 'Export failed');
+            }
           }
           set((state) => {
             const nextJobs = { ...state.activeJobs };

@@ -159,6 +159,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             void video.play().catch(() => {});
           }
         });
+      }).catch(() => {
+        // The streaming library could not load (offline, or files changed by an update):
+        // play the original file directly instead.
+        if (cancelled || !playback.direct_url) return;
+        video.src = playback.direct_url;
+        if (autoPlay) {
+          void video.play().catch(() => {});
+        }
       });
       return () => {
         cancelled = true;

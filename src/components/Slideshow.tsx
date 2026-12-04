@@ -100,6 +100,19 @@ export const SlideshowHost: React.FC = () => {
     stop();
   }, [stop]);
 
+  // Browsers use the first Escape to leave fullscreen without passing the key on, so leaving
+  // fullscreen also ends the slideshow.
+  useEffect(() => {
+    if (count === 0) return;
+    let wasFullscreen = Boolean(document.fullscreenElement);
+    const onChange = () => {
+      if (wasFullscreen && !document.fullscreenElement) stop();
+      wasFullscreen = Boolean(document.fullscreenElement);
+    };
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, [count, stop]);
+
   useEffect(() => {
     if (count === 0) return;
     const onKey = (e: KeyboardEvent) => {
