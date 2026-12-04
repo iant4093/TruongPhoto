@@ -1259,13 +1259,18 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
         })
         .await?;
 
-    // New groups often turn out to be another angle of someone already known.
-    let people_merged = crate::routes::insights::auto_merge_people(state)
-        .await
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = ?err, "automatic people merge failed");
-            0
-        });
+    // New groups often turn out to be another angle of someone already known. Only new groups
+    // can create new duplicates, so the all-pairs check is skipped when none were made.
+    let people_merged = if clusters_created > 0 {
+        crate::routes::insights::auto_merge_people(state)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = ?err, "automatic people merge failed");
+                0
+            })
+    } else {
+        0
+    };
 
     Ok(ClusterFacesResponse {
         clusters_created,

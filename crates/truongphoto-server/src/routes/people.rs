@@ -56,6 +56,7 @@ pub(crate) fn recompute_person_centroid(
     now_ms: i64,
 ) -> Result<(), DbError> {
     let vids = repo::people::list_face_vector_ids_for_person(conn, person_id)?;
+    let face_count = vids.len();
     let mut count = 0u64;
     let mut sum: Vec<f32> = Vec::new();
     for vid in vids {
@@ -70,14 +71,48 @@ pub(crate) fn recompute_person_centroid(
         }
     }
 
-    if count == 0 || sum.is_empty() {
-        repo::ai::delete_person_centroid(conn, person_id)?;
-    } else {
-        let centroid = l2_normalize(&sum);
-        let blob = encode_centroid_le(&centroid);
-        repo::ai::upsert_person_centroid(conn, person_id, count, &blob, now_ms)?;
+    match centroid_update(face_count, count) {
+        CentroidUpdate::Remove => {
+            repo::ai::delete_person_centroid(conn, person_id)?;
+        }
+        CentroidUpdate::Keep => {
+            // The person still has faces but none of their embeddings could be read (for
+            // example a damaged or partly copied face index): keep the existing average face
+            // rather than deleting it, which would stop the person matching new photos.
+            tracing::warn!(
+                person_id,
+                face_count,
+                "face embeddings unavailable; keeping the existing average face"
+            );
+        }
+        CentroidUpdate::Replace => {
+            let centroid = l2_normalize(&sum);
+            let blob = encode_centroid_le(&centroid);
+            repo::ai::upsert_person_centroid(conn, person_id, count, &blob, now_ms)?;
+        }
     }
     Ok(())
+}
+
+/// What to do with a person's stored average face after recomputing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CentroidUpdate {
+    /// The person has no faces left.
+    Remove,
+    /// Faces exist but none of their embeddings could be read.
+    Keep,
+    /// At least one embedding was read.
+    Replace,
+}
+
+fn centroid_update(face_count: usize, embeddings_read: u64) -> CentroidUpdate {
+    if face_count == 0 {
+        CentroidUpdate::Remove
+    } else if embeddings_read == 0 {
+        CentroidUpdate::Keep
+    } else {
+        CentroidUpdate::Replace
+    }
 }
 
 /// `GET /api/people` (AuthSession + RbacContext; `?include_hidden=true|false`, Admin-only for hidden).
@@ -315,4 +350,16 @@ pub async fn cluster_people(
     let _worker_guard = state.ai.worker_lock.lock().await;
     let res = run_face_clustering(&state).await?;
     Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+#[cfg(test)]
+mod centroid_tests {
+    use super::{centroid_update, CentroidUpdate};
+
+    #[test]
+    fn unreadable_embeddings_never_delete_a_persons_average_face() {
+        assert_eq!(centroid_update(0, 0), CentroidUpdate::Remove);
+        assert_eq!(centroid_update(12, 0), CentroidUpdate::Keep);
+        assert_eq!(centroid_update(12, 3), CentroidUpdate::Replace);
+    }
 }
