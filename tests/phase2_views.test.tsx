@@ -569,9 +569,10 @@ describe('PeopleView RBAC & Interactions', () => {
     view.unmount();
   });
 
-  it('suggests merging look-alike people and remembers "Not the same"', async () => {
+  it('groups look-alike people into one card per person and answers a card in one click', async () => {
     const calls: Array<{ url: string; method: string; body?: unknown }> = [];
     const twin: PersonSummary = { ...samplePeople[0], id: 'p-twin', name: null, face_count: 7 };
+    const unsure: PersonSummary = { ...samplePeople[0], id: 'p-unsure', name: null, face_count: 3 };
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -581,11 +582,19 @@ describe('PeopleView RBAC & Interactions', () => {
         if (url === '/api/people/merge-suggestions/dismiss') {
           return new Response(null, { status: 204 });
         }
+        if (url === '/api/people/merge') {
+          return jsonResponse({ person: { ...samplePeople[0], face_count: 19 }, merged_faces: 7 });
+        }
         if (url.startsWith('/api/people/merge-suggestions')) {
-          return jsonResponse({ items: [{ keep: samplePeople[0], merge: twin, similarity: 0.9 }] });
+          return jsonResponse({
+            items: [
+              { keep: samplePeople[0], merge: twin, similarity: 0.7, confidence: 0.9 },
+              { keep: samplePeople[0], merge: unsure, similarity: 0.55, confidence: 0.1 },
+            ],
+          });
         }
         if (url.startsWith('/api/people')) {
-          return jsonResponse({ items: [...samplePeople, twin] });
+          return jsonResponse({ items: [...samplePeople, twin, unsure] });
         }
         return jsonResponse({});
       }),
@@ -593,16 +602,23 @@ describe('PeopleView RBAC & Interactions', () => {
     useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
     // The People page only links to the suggestions; they are answered under Clean up.
     const people = render(<PeopleView />);
-    await screen.findByText(/1 possible duplicate/);
+    await screen.findByText(/1 person may/);
     people.unmount();
 
     const view = render(<MergeSuggestionsPanel />);
-    await screen.findByText('Same person?');
-    fireEvent.click(screen.getByRole('button', { name: 'Not the same' }));
-    await waitFor(() => expect(screen.queryByText('Same person?')).toBeNull());
+    await screen.findByText(`Are these also ${samplePeople[0].name}?`);
+    // The confident match starts ticked, the unsure one doesn't.
+    expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(screen.getByRole('button', { name: 'Merge 1' }));
+    await screen.findByText('Nothing to check');
+    expect(calls.find((c) => c.url === '/api/people/merge')?.body).toEqual({
+      source_person_ids: ['p-twin'],
+      target_person_id: samplePeople[0].id,
+    });
     expect(calls.find((c) => c.url === '/api/people/merge-suggestions/dismiss')?.body).toEqual({
       person_a: samplePeople[0].id,
-      person_b: 'p-twin',
+      person_b: 'p-unsure',
     });
     view.unmount();
   });

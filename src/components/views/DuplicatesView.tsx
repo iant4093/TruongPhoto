@@ -48,7 +48,6 @@ const DuplicateGroupsPanel: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
-  const libraryRevision = useAppStore((s) => s.libraryRevision);
   const canMutate = user?.role === 'admin' || user?.role === 'contributor';
 
   const [groups, setGroups] = useState<DuplicateGroup[]>([]);
@@ -74,9 +73,11 @@ const DuplicateGroupsPanel: React.FC = () => {
     }
   }, []);
 
+  // Loaded once per visit (and by Refresh): acting on a group removes it in place, so the list
+  // doesn't reshuffle or grow while you work through it.
   useEffect(() => {
     void load();
-  }, [load, libraryRevision]);
+  }, [load]);
 
   const bestIds = useMemo(() => {
     const map = new Map<string, string | undefined>();

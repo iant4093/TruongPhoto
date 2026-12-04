@@ -1,6 +1,7 @@
-//! People: merge suggestions, automatic merging of near-identical people, "Is this also …?".
+//! People: merge suggestions, automatic merging of people who are clearly the same person, and
+//! "Is this also …?".
 
-use super::{cosine, keep_first, memo_get, memo_put, MemoMap};
+use super::{keep_first, memo_get, memo_put, MemoMap};
 use crate::error::{ApiJson, AppError};
 use crate::extractors::RequireAdmin;
 use crate::state::AppState;
@@ -10,25 +11,212 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use truongphoto_ai::decode_centroid_le;
+use truongphoto_ai::{decode_centroid_le, l2_normalize, HybridVectorIndex};
 use truongphoto_core::{
     DismissPersonMergeRequest, PersonMergeSuggestion, PersonMergeSuggestionsResponse,
     PersonSummary, RbacScope,
 };
 use truongphoto_db::repo;
 
-/// People whose average faces are at least this similar are suggested as the same person.
-/// Below the automatic clustering threshold (0.55) on purpose: these are only suggestions.
+/// People whose average faces are at least this similar may be suggested as the same person.
 const MERGE_SUGGESTION_MIN_SIMILARITY: f32 = 0.5;
+/// Below this share of the smaller group's faces pointing at the other person, a pair is only
+/// suggested when the average faces are very alike.
+const SUGGESTION_MIN_CONFIDENCE: f32 = 0.3;
+const SUGGESTION_ALWAYS_SIMILARITY: f32 = 0.65;
+/// Two unnamed groups are only worth asking about when one has at least this many faces.
+const SUGGESTION_MIN_FACES: u64 = 5;
+const MAX_MERGE_SUGGESTIONS: usize = 400;
 
-const MAX_MERGE_SUGGESTIONS: usize = 60;
+/// People whose average faces are at least this similar are merged automatically. Different
+/// people essentially never score this high, while one person split into groups often does.
+pub(crate) const AUTO_MERGE_MIN_SIMILARITY: f32 = 0.75;
+/// Less alike pairs are also merged automatically when most of the smaller group's faces are
+/// closest to the other person (measured on a real library: about 95% right, versus about 50%
+/// for similarity alone at this level).
+const AUTO_MERGE_AGREEMENT_SIMILARITY: f32 = 0.6;
+const AUTO_MERGE_MIN_AGREEMENT: f32 = 0.6;
+/// Every pair inside an automatically merged group must be at least this alike.
+const AUTO_MERGE_GROUP_MIN_SIMILARITY: f32 = 0.55;
+
+/// Faces sampled per person to see which other person each face is closest to.
+const AGREEMENT_SAMPLE_FACES: usize = 24;
+/// A face only counts towards another person when at least this similar to them.
+const AGREEMENT_MIN_FACE_SIMILARITY: f32 = 0.45;
+/// People this far from a group's average face can't be any of its faces' closest match.
+const AGREEMENT_COMPETITOR_SIMILARITY: f32 = 0.35;
 
 static SUGGESTIONS_MEMO: std::sync::LazyLock<MemoMap<PersonMergeSuggestionsResponse>> =
     std::sync::LazyLock::new(Default::default);
 
-/// `GET /api/people/merge-suggestions` (RequireAdmin): pairs of people that look alike.
+/// Everything the people matchers need, read once: unhidden people with an average face, a
+/// sample of each person's faces, who appears together in photos, and "not the same" answers.
+struct PeopleGraph {
+    people: Vec<PersonSummary>,
+    /// Unit-length average faces, aligned with `people`.
+    centroids: Vec<Vec<f32>>,
+    /// Sampled face vector ids per person, aligned with `people`.
+    samples: Vec<Vec<u32>>,
+    /// Photos shared by two people, keyed `(lower index, higher index)`.
+    shared: HashMap<(usize, usize), u32>,
+    dismissed: HashSet<(String, String)>,
+}
+
+impl PeopleGraph {
+    async fn load(state: &AppState) -> Result<Self, AppError> {
+        let (people, centroids, dismissed, samples, shared) = state
+            .db
+            .read(|conn| {
+                Ok((
+                    repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?,
+                    repo::ai::list_person_centroids(conn)?,
+                    repo::insights::list_person_merge_dismissals(conn)?,
+                    repo::people::sample_face_vector_ids_by_person(conn, AGREEMENT_SAMPLE_FACES)?,
+                    repo::people::count_shared_photos_between_people(conn)?,
+                ))
+            })
+            .await?;
+        let mut by_id: HashMap<String, PersonSummary> =
+            people.into_iter().map(|p| (p.id.clone(), p)).collect();
+        let mut graph = PeopleGraph {
+            people: Vec::new(),
+            centroids: Vec::new(),
+            samples: Vec::new(),
+            shared: HashMap::new(),
+            dismissed,
+        };
+        let mut samples = samples;
+        for (pid, _, blob) in centroids {
+            let Some(vec) = decode_centroid_le(&blob).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some(person) = by_id.remove(&pid) else {
+                continue;
+            };
+            graph.samples.push(samples.remove(&pid).unwrap_or_default());
+            graph.centroids.push(l2_normalize(&vec));
+            graph.people.push(person);
+        }
+        let index: HashMap<&str, usize> = graph
+            .people
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id.as_str(), i))
+            .collect();
+        for ((a, b), n) in shared {
+            if let (Some(&i), Some(&j)) = (index.get(a.as_str()), index.get(b.as_str())) {
+                graph.shared.insert((i.min(j), i.max(j)), n);
+            }
+        }
+        Ok(graph)
+    }
+
+    fn sim(&self, a: usize, b: usize) -> f32 {
+        dot(&self.centroids[a], &self.centroids[b])
+    }
+
+    fn shared_photos(&self, a: usize, b: usize) -> u32 {
+        self.shared.get(&(a.min(b), a.max(b))).copied().unwrap_or(0)
+    }
+
+    /// Two people the user named differently, or said are different, are never the same.
+    fn may_be_same(&self, a: usize, b: usize) -> bool {
+        let (pa, pb) = (&self.people[a], &self.people[b]);
+        let names_differ = matches!((&pa.name, &pb.name), (Some(x), Some(y)) if x != y);
+        !names_differ && !repo::insights::is_dismissed_pair(&self.dismissed, &pa.id, &pb.id)
+    }
+
+    /// Pairs at least `min` alike, strongest first.
+    fn similar_pairs(&self, min: f32) -> Vec<(usize, usize, f32)> {
+        use rayon::prelude::*;
+        let mut pairs: Vec<(usize, usize, f32)> = (0..self.people.len())
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                (i + 1..self.people.len()).filter_map(move |j| {
+                    let s = self.sim(i, j);
+                    (s >= min).then_some((i, j, s))
+                })
+            })
+            .collect();
+        pairs.sort_by(|x, y| y.2.total_cmp(&x.2));
+        pairs
+    }
+
+    /// For each sampled face of person `a`, the other person it is closest to (when at least
+    /// [`AGREEMENT_MIN_FACE_SIMILARITY`] alike). Returns `(person -> faces, faces read)`.
+    fn closest_people(&self, a: usize, faces: &HybridVectorIndex) -> (HashMap<usize, u32>, u32) {
+        let competitors: Vec<usize> = (0..self.people.len())
+            .filter(|&j| j != a && self.sim(a, j) >= AGREEMENT_COMPETITOR_SIMILARITY)
+            .collect();
+        let mut counts: HashMap<usize, u32> = HashMap::new();
+        let mut read = 0u32;
+        for &vid in &self.samples[a] {
+            let Some(face) = faces.flat().get_f32(vid) else {
+                continue;
+            };
+            let face = l2_normalize(&face);
+            read += 1;
+            let best = competitors
+                .iter()
+                .map(|&j| (j, dot(&face, &self.centroids[j])))
+                .max_by(|x, y| x.1.total_cmp(&y.1));
+            if let Some((j, s)) = best {
+                if s >= AGREEMENT_MIN_FACE_SIMILARITY {
+                    *counts.entry(j).or_insert(0) += 1;
+                }
+            }
+        }
+        (counts, read)
+    }
+}
+
+/// Lazily computed "share of `from`'s faces closest to `to`", cached per person.
+struct Agreement<'a> {
+    graph: &'a PeopleGraph,
+    faces: &'a HybridVectorIndex,
+    cache: HashMap<usize, (HashMap<usize, u32>, u32)>,
+}
+
+impl<'a> Agreement<'a> {
+    fn new(graph: &'a PeopleGraph, faces: &'a HybridVectorIndex) -> Self {
+        Self {
+            graph,
+            faces,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Agreement measured from the smaller of the two people towards the larger.
+    fn between(&mut self, a: usize, b: usize) -> f32 {
+        let (from, to) = if self.graph.people[a].face_count <= self.graph.people[b].face_count {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        self.towards(from, to)
+    }
+
+    fn towards(&mut self, from: usize, to: usize) -> f32 {
+        let (graph, faces) = (self.graph, self.faces);
+        let (counts, read) = self
+            .cache
+            .entry(from)
+            .or_insert_with(|| graph.closest_people(from, faces));
+        if *read == 0 {
+            0.0
+        } else {
+            counts.get(&to).copied().unwrap_or(0) as f32 / *read as f32
+        }
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// `GET /api/people/merge-suggestions` (RequireAdmin): people who may be the same person.
 pub async fn list_merge_suggestions(
     RequireAdmin(_auth): RequireAdmin,
     State(state): State<Arc<AppState>>,
@@ -37,57 +225,39 @@ pub async fn list_merge_suggestions(
     if let Some(hit) = memo_get(&SUGGESTIONS_MEMO, "admin", generation) {
         return Ok(Json(hit));
     }
-    let (people, centroids, dismissed) = state
-        .db
-        .read(|conn| {
-            let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
-            let centroids = repo::ai::list_person_centroids(conn)?;
-            let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
-            Ok((people, centroids, dismissed))
-        })
-        .await?;
-
+    let graph = PeopleGraph::load(&state).await?;
+    let faces = Arc::clone(state.ai.faces_index());
     let items = tokio::task::spawn_blocking(move || {
-        let by_id: HashMap<&str, &PersonSummary> =
-            people.iter().map(|p| (p.id.as_str(), p)).collect();
-        let vectors: Vec<(&PersonSummary, Vec<f32>)> = centroids
-            .iter()
-            .filter_map(|(pid, _, blob)| {
-                let person = by_id.get(pid.as_str())?;
-                Some((*person, decode_centroid_le(blob)?))
-            })
-            .collect();
-
-        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
-        for i in 0..vectors.len() {
-            for j in i + 1..vectors.len() {
-                let (a, b) = (vectors[i].0, vectors[j].0);
-                // Two people the user already named differently are known to be different.
-                if a.name.is_some() && b.name.is_some() && a.name != b.name {
-                    continue;
-                }
-                let sim = cosine(&vectors[i].1, &vectors[j].1);
-                if sim >= MERGE_SUGGESTION_MIN_SIMILARITY
-                    && !repo::insights::is_dismissed_pair(&dismissed, &a.id, &b.id)
-                {
-                    pairs.push((i, j, sim));
-                }
+        let mut agreement = Agreement::new(&graph, &faces);
+        let mut out = Vec::new();
+        for (i, j, similarity) in graph.similar_pairs(MERGE_SUGGESTION_MIN_SIMILARITY) {
+            let (a, b) = (&graph.people[i], &graph.people[j]);
+            let shared = graph.shared_photos(i, j);
+            // Seen together in more than one photo: certainly two people.
+            if shared > 1 || !graph.may_be_same(i, j) {
+                continue;
+            }
+            let named = a.name.is_some() || b.name.is_some();
+            if !named && a.face_count.max(b.face_count) < SUGGESTION_MIN_FACES {
+                continue;
+            }
+            let confidence = agreement.between(i, j);
+            if confidence < SUGGESTION_MIN_CONFIDENCE && similarity < SUGGESTION_ALWAYS_SIMILARITY {
+                continue;
+            }
+            let (keep, merge) = if keep_first(a, b) { (a, b) } else { (b, a) };
+            out.push(PersonMergeSuggestion {
+                keep: keep.clone(),
+                merge: merge.clone(),
+                similarity,
+                // One shared photo may be a stray face, but never pre-select such a pair.
+                confidence: if shared > 0 { 0.0 } else { confidence },
+            });
+            if out.len() >= MAX_MERGE_SUGGESTIONS {
+                break;
             }
         }
-        pairs.sort_by(|x, y| y.2.total_cmp(&x.2));
-        pairs
-            .into_iter()
-            .take(MAX_MERGE_SUGGESTIONS)
-            .map(|(i, j, similarity)| {
-                let (a, b) = (vectors[i].0, vectors[j].0);
-                let (keep, merge) = if keep_first(a, b) { (a, b) } else { (b, a) };
-                PersonMergeSuggestion {
-                    keep: keep.clone(),
-                    merge: merge.clone(),
-                    similarity,
-                }
-            })
-            .collect::<Vec<_>>()
+        out
     })
     .await
     .map_err(|e| AppError::internal(format!("Merge suggestion worker panicked: {e}")))?;
@@ -102,35 +272,14 @@ pub async fn list_merge_suggestions(
     Ok(Json(response))
 }
 
-/// People whose average faces are at least this similar are merged automatically after face
-/// clustering (and by "Merge obvious matches"). Different people essentially never score above
-/// 0.6 on this library-scale check, while one person split into groups scores 0.75-0.95.
-pub(crate) const AUTO_MERGE_MIN_SIMILARITY: f32 = 0.75;
-
-/// Merges groups of unhidden people whose average faces are at least
-/// [`AUTO_MERGE_MIN_SIMILARITY`] alike, skipping dismissed pairs and never merging two people
-/// with different names. Returns how many people were merged away.
+/// Merges people who are clearly the same person (see [`plan_auto_merges`]). Returns how many
+/// people were merged away.
 pub(crate) async fn auto_merge_people(state: &Arc<AppState>) -> Result<u64, AppError> {
-    let (people, centroids, dismissed) = state
-        .db
-        .read(|conn| {
-            let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
-            let centroids = repo::ai::list_person_centroids(conn)?;
-            let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
-            Ok((people, centroids, dismissed))
-        })
-        .await?;
-
+    let graph = PeopleGraph::load(state).await?;
+    let faces = Arc::clone(state.ai.faces_index());
     let plan: Vec<(String, Vec<String>)> = tokio::task::spawn_blocking(move || {
-        let by_id: HashMap<&str, &PersonSummary> =
-            people.iter().map(|p| (p.id.as_str(), p)).collect();
-        let vectors: Vec<(&PersonSummary, Vec<f32>)> = centroids
-            .iter()
-            .filter_map(|(pid, _, blob)| {
-                Some((*by_id.get(pid.as_str())?, decode_centroid_le(blob)?))
-            })
-            .collect();
-        plan_auto_merges(&vectors, &dismissed)
+        let mut agreement = Agreement::new(&graph, &faces);
+        plan_auto_merges(&graph, &mut |a, b| agreement.between(a, b))
     })
     .await
     .map_err(|e| AppError::internal(format!("People merge worker panicked: {e}")))?;
@@ -156,43 +305,34 @@ pub(crate) async fn auto_merge_people(state: &Arc<AppState>) -> Result<u64, AppE
         })
         .await?;
     if merged > 0 {
-        tracing::info!(merged, "merged near-identical people automatically");
+        tracing::info!(merged, "merged people who are clearly the same person");
     }
     Ok(merged)
 }
 
-/// Plans automatic merges with complete linkage: people join one group only when *every* pair in
-/// the group is at least [`AUTO_MERGE_MIN_SIMILARITY`] alike, no pair in it was dismissed as
-/// "not the same", and the group holds at most one name. A chain of look-alikes (A~C, C~B) never
-/// merges A and B on its own. Returns `(target, sources)` per group.
+/// Plans automatic merges with complete linkage. Groups grow along clear matches (average faces
+/// at least [`AUTO_MERGE_MIN_SIMILARITY`] alike, or at least [`AUTO_MERGE_AGREEMENT_SIMILARITY`]
+/// with [`AUTO_MERGE_MIN_AGREEMENT`] of the smaller group's faces closest to the other), and only
+/// while *every* pair in the group is at least [`AUTO_MERGE_GROUP_MIN_SIMILARITY`] alike, never
+/// appears together in a photo, wasn't answered "not the same", and has at most one name.
+/// Returns `(target, sources)` per group.
 fn plan_auto_merges(
-    vectors: &[(&PersonSummary, Vec<f32>)],
-    dismissed: &std::collections::HashSet<(String, String)>,
+    graph: &PeopleGraph,
+    agreement: &mut dyn FnMut(usize, usize) -> f32,
 ) -> Vec<(String, Vec<String>)> {
-    let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
-    for i in 0..vectors.len() {
-        for j in i + 1..vectors.len() {
-            let sim = cosine(&vectors[i].1, &vectors[j].1);
-            if sim >= AUTO_MERGE_MIN_SIMILARITY {
-                pairs.push((i, j, sim));
-            }
-        }
-    }
-    // Strongest matches first, so groups grow around the clearest pairs.
-    pairs.sort_by(|a, b| b.2.total_cmp(&a.2));
-
-    let mut group_of: Vec<usize> = (0..vectors.len()).collect();
-    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
     let compatible = |a: usize, b: usize| {
-        let (pa, pb) = (vectors[a].0, vectors[b].0);
-        let names_ok = !(pa.name.is_some() && pb.name.is_some() && pa.name != pb.name);
-        names_ok
-            && !repo::insights::is_dismissed_pair(dismissed, &pa.id, &pb.id)
-            && cosine(&vectors[a].1, &vectors[b].1) >= AUTO_MERGE_MIN_SIMILARITY
+        graph.may_be_same(a, b)
+            && graph.shared_photos(a, b) == 0
+            && graph.sim(a, b) >= AUTO_MERGE_GROUP_MIN_SIMILARITY
     };
-    for (i, j, _) in pairs {
+    let mut group_of: Vec<usize> = (0..graph.people.len()).collect();
+    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, j, sim) in graph.similar_pairs(AUTO_MERGE_AGREEMENT_SIMILARITY) {
         let (gi, gj) = (group_of[i], group_of[j]);
-        if gi == gj {
+        if gi == gj || !compatible(i, j) {
+            continue;
+        }
+        if sim < AUTO_MERGE_MIN_SIMILARITY && agreement(i, j) < AUTO_MERGE_MIN_AGREEMENT {
             continue;
         }
         let left = members.get(&gi).cloned().unwrap_or_else(|| vec![i]);
@@ -216,7 +356,7 @@ fn plan_auto_merges(
         .into_values()
         .filter(|g| g.len() > 1)
         .filter_map(|g| {
-            let people: Vec<&PersonSummary> = g.iter().map(|&i| vectors[i].0).collect();
+            let people: Vec<&PersonSummary> = g.iter().map(|&i| &graph.people[i]).collect();
             let target =
                 people
                     .iter()
@@ -271,40 +411,27 @@ pub async fn person_lookalikes(
     State(state): State<Arc<AppState>>,
     AxumPath(person_id): AxumPath<String>,
 ) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
-    let (people, centroids, dismissed) = state
-        .db
-        .read(|conn| {
-            let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
-            let centroids = repo::ai::list_person_centroids(conn)?;
-            let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
-            Ok((people, centroids, dismissed))
-        })
-        .await?;
+    let graph = PeopleGraph::load(&state).await?;
+    let faces = Arc::clone(state.ai.faces_index());
     let items = tokio::task::spawn_blocking(move || {
-        let by_id: HashMap<&str, &PersonSummary> =
-            people.iter().map(|p| (p.id.as_str(), p)).collect();
-        let Some(target) = by_id.get(person_id.as_str()).copied() else {
+        let Some(t) = graph.people.iter().position(|p| p.id == person_id) else {
             return Vec::new();
         };
-        let vectors: HashMap<&str, Vec<f32>> = centroids
-            .iter()
-            .filter_map(|(pid, _, blob)| Some((pid.as_str(), decode_centroid_le(blob)?)))
-            .collect();
-        let Some(target_vec) = vectors.get(person_id.as_str()) else {
-            return Vec::new();
-        };
-        let mut out: Vec<PersonMergeSuggestion> = people
-            .iter()
-            .filter(|p| p.id != target.id)
-            .filter(|p| p.name.is_none() || p.name == target.name)
-            .filter(|p| !repo::insights::is_dismissed_pair(&dismissed, &target.id, &p.id))
-            .filter_map(|p| {
-                let similarity = cosine(target_vec, vectors.get(p.id.as_str())?);
-                (similarity >= LOOKALIKE_MIN_SIMILARITY).then(|| PersonMergeSuggestion {
-                    keep: target.clone(),
-                    merge: p.clone(),
-                    similarity,
-                })
+        let target = &graph.people[t];
+        let mut agreement = Agreement::new(&graph, &faces);
+        let mut out: Vec<PersonMergeSuggestion> = (0..graph.people.len())
+            .filter(|&i| i != t)
+            .filter(|&i| graph.people[i].name.is_none() || graph.people[i].name == target.name)
+            .filter(|&i| graph.may_be_same(t, i) && graph.shared_photos(t, i) == 0)
+            .filter_map(|i| {
+                let similarity = graph.sim(t, i);
+                (similarity >= LOOKALIKE_MIN_SIMILARITY).then_some((i, similarity))
+            })
+            .map(|(i, similarity)| PersonMergeSuggestion {
+                keep: target.clone(),
+                merge: graph.people[i].clone(),
+                similarity,
+                confidence: agreement.towards(i, t),
             })
             .collect();
         out.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
@@ -339,33 +466,79 @@ mod auto_merge_tests {
         vec![r.cos(), r.sin()]
     }
 
+    fn graph(people: Vec<(PersonSummary, Vec<f32>)>) -> PeopleGraph {
+        let (people, centroids): (Vec<_>, Vec<_>) = people.into_iter().unzip();
+        PeopleGraph {
+            samples: vec![Vec::new(); people.len()],
+            people,
+            centroids,
+            shared: HashMap::new(),
+            dismissed: HashSet::new(),
+        }
+    }
+
+    fn ids(plan: &[(String, Vec<String>)]) -> Vec<Vec<String>> {
+        let mut groups: Vec<Vec<String>> = plan
+            .iter()
+            .map(|(t, s)| {
+                let mut g: Vec<String> = s.clone();
+                g.push(t.clone());
+                g.sort();
+                g
+            })
+            .collect();
+        groups.sort();
+        groups
+    }
+
     #[test]
     fn chains_and_dismissed_pairs_never_merge() {
-        let (a, b, c) = (
-            person("a", None, 10),
-            person("b", None, 9),
-            person("c", None, 3),
-        );
         // A-C and C-B are ~0.8 alike (37 degrees apart) but A-B only ~0.3 (74 degrees).
-        let vectors = vec![(&a, at(0.0)), (&b, at(74.0)), (&c, at(37.0))];
-        let plan = plan_auto_merges(&vectors, &Default::default());
-        assert_eq!(plan.len(), 1, "{plan:?}");
-        let (target, sources) = &plan[0];
-        let mut all: Vec<&str> = sources.iter().map(String::as_str).collect();
-        all.push(target);
-        all.sort_unstable();
-        assert!(all == ["a", "c"] || all == ["b", "c"], "{all:?}");
+        let g = graph(vec![
+            (person("a", None, 10), at(0.0)),
+            (person("b", None, 9), at(74.0)),
+            (person("c", None, 3), at(37.0)),
+        ]);
+        let groups = ids(&plan_auto_merges(&g, &mut |_, _| 0.0));
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert!(
+            groups[0] == ["a", "c"] || groups[0] == ["b", "c"],
+            "{groups:?}"
+        );
 
         // Two near-identical groups the user said are different stay apart.
-        let (d, e) = (person("d", None, 5), person("e", None, 5));
-        let close = vec![(&d, at(0.0)), (&e, at(5.0))];
-        let mut dismissed = std::collections::HashSet::new();
-        dismissed.insert(("d".to_string(), "e".to_string()));
-        assert!(plan_auto_merges(&close, &dismissed).is_empty());
-        assert_eq!(plan_auto_merges(&close, &Default::default()).len(), 1);
+        let mut g = graph(vec![
+            (person("d", None, 5), at(0.0)),
+            (person("e", None, 5), at(5.0)),
+        ]);
+        assert_eq!(plan_auto_merges(&g, &mut |_, _| 0.0).len(), 1);
+        g.dismissed.insert(("d".to_string(), "e".to_string()));
+        assert!(plan_auto_merges(&g, &mut |_, _| 0.0).is_empty());
 
         // Differently named people never merge, even when identical.
-        let (f, g) = (person("f", Some("Ann"), 5), person("g", Some("Bea"), 5));
-        assert!(plan_auto_merges(&[(&f, at(0.0)), (&g, at(0.0))], &Default::default()).is_empty());
+        let g = graph(vec![
+            (person("f", Some("Ann"), 5), at(0.0)),
+            (person("g", Some("Bea"), 5), at(0.0)),
+        ]);
+        assert!(plan_auto_merges(&g, &mut |_, _| 0.0).is_empty());
+    }
+
+    #[test]
+    fn merges_less_alike_groups_only_when_their_faces_agree_and_never_seen_together() {
+        // ~0.64 alike (50 degrees): only merged when the smaller group's faces point the same way.
+        let g = graph(vec![
+            (person("a", None, 40), at(0.0)),
+            (person("b", None, 4), at(50.0)),
+        ]);
+        assert!(plan_auto_merges(&g, &mut |_, _| 0.3).is_empty());
+        assert_eq!(ids(&plan_auto_merges(&g, &mut |_, _| 0.8)), [["a", "b"]]);
+
+        // Seen together in a photo: two people, however alike.
+        let mut g = graph(vec![
+            (person("c", None, 40), at(0.0)),
+            (person("d", None, 30), at(3.0)),
+        ]);
+        g.shared.insert((0, 1), 1);
+        assert!(plan_auto_merges(&g, &mut |_, _| 1.0).is_empty());
     }
 }

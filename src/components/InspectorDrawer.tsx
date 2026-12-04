@@ -98,6 +98,9 @@ export const InspectorDrawer: React.FC<{
   const procRam = liveMetrics?.process_ram_bytes ?? 0;
   const ramPct =
     totalRam > 0 && procRam > 0 ? Math.min(100, Math.max(2, (procRam / totalRam) * 100)) : 0;
+  const cpuPct = liveMetrics?.process_cpu_percent ?? 0;
+  const systemCpuPct = liveMetrics?.system_cpu_percent ?? 0;
+  const hasCpu = Boolean(liveMetrics) && (cpuPct > 0 || systemCpuPct > 0);
 
   const queue = aiDashboard?.queue ?? null;
   const aiState = aiDashboard?.state ?? null;
@@ -181,7 +184,9 @@ export const InspectorDrawer: React.FC<{
   return (
     <aside
       className="inspector-drawer status-drawer"
-      aria-label={showingAsset ? 'Photo details inspector' : 'Server status and activity'}
+      role={open ? 'dialog' : undefined}
+      aria-modal={open ? true : undefined}
+      aria-label={showingAsset ? 'Photo details' : 'Server status and activity'}
     >
       <div className="inspector-heading">
         <div className="row" style={{ gap: 8, minWidth: 0 }}>
@@ -409,9 +414,22 @@ export const InspectorDrawer: React.FC<{
           <section className="status-section">
             <h4 className="row">
               <Cpu size={12} style={{ marginRight: 5 }} />
-              <span>Resources &amp; Power</span>
+              <span>Resources</span>
             </h4>
             <div className="property-field" style={{ gap: 8 }}>
+              <div className="property-row">
+                <span>CPU</span>
+                <span className="property-value">
+                  {hasCpu ? `${Math.round(cpuPct)}%` : '—'}
+                  {hasCpu ? ` · computer ${Math.round(systemCpuPct)}%` : ''}
+                </span>
+              </div>
+              <div className="status-meter-track">
+                <div
+                  className="status-meter-fill"
+                  style={{ width: `${hasCpu ? Math.min(100, Math.max(2, cpuPct)) : 0}%` }}
+                />
+              </div>
               <div className="property-row">
                 <span>Memory</span>
                 <span className="property-value">
@@ -422,18 +440,10 @@ export const InspectorDrawer: React.FC<{
               <div className="status-meter-track">
                 <div className="status-meter-fill" style={{ width: `${ramPct}%` }} />
               </div>
-              {systemInfo && (
-                <div className="property-row">
-                  <span>CPU Cores</span>
-                  <span className="property-value">{systemInfo.hardware.cpu_cores} cores</span>
-                </div>
-              )}
-              {effectivePower && (
+              {effectivePower?.on_battery && (
                 <div className="property-row">
                   <span>Power</span>
-                  <Badge tone={effectivePower.on_battery ? 'warn' : 'ok'}>
-                    {effectivePower.on_battery ? 'On Battery' : 'AC Power'}
-                  </Badge>
+                  <Badge tone="warn">On battery</Badge>
                 </div>
               )}
               {throttleStatus?.active && (

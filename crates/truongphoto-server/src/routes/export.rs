@@ -65,6 +65,36 @@ fn unique_destination(dir: &Path, name: &str, taken: &mut HashSet<String>) -> Pa
     }
 }
 
+/// Copies `src` into `dir` under `name` or the next free `name (n)`, never replacing a file that
+/// already exists (another export may be writing to the same folder at the same time).
+fn copy_without_overwriting(
+    src: &Path,
+    dir: &Path,
+    name: &str,
+    taken: &mut HashSet<String>,
+) -> std::io::Result<PathBuf> {
+    for _ in 0..1000 {
+        let target = unique_destination(dir, name, taken);
+        let mut out = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let mut input = std::fs::File::open(src)?;
+        if let Err(err) = std::io::copy(&mut input, &mut out) {
+            drop(out);
+            let _ = std::fs::remove_file(&target);
+            return Err(err);
+        }
+        return Ok(target);
+    }
+    Err(std::io::Error::other("no free file name"))
+}
+
 /// `POST /api/export` (Administrator, desktop app on this computer only): copies originals
 /// into `dest_dir` in the background, reporting `job_progress` events of kind `export`.
 pub async fn start_export(
@@ -171,8 +201,7 @@ pub async fn start_export(
                 .and_then(|n| n.to_str())
                 .unwrap_or("photo")
                 .to_string();
-            let target = unique_destination(&dest, &name, &mut taken);
-            if let Err(err) = std::fs::copy(src, &target) {
+            if let Err(err) = copy_without_overwriting(src, &dest, &name, &mut taken) {
                 failed += 1;
                 tracing::warn!(error = %err, file = %src.display(), "export copy failed");
             }

@@ -27,6 +27,8 @@ const CW_SEED: u64 = 0x5452_554f_4e47_3230;
 /// A new person is only created from at least this many similar good-quality faces; pairs of
 /// look-alike shots were the main source of duplicate two-face "people".
 const MIN_NEW_PERSON_FACES: usize = 3;
+/// Delay before the once-per-start people merge, so it doesn't slow down opening the app.
+const STARTUP_PEOPLE_MERGE_DELAY: Duration = Duration::from_secs(20);
 const STAGE2_FALLBACK_POLL: Duration = Duration::from_secs(15);
 const ORT_EVICT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -1357,6 +1359,20 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
         }
     });
 
+    // Once per start, after the library has opened: merge people who are clearly the same
+    // (catches groups made before the current matching rules, without waiting for new photos).
+    let merge_state = Arc::clone(&state);
+    let startup_merge_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = merge_state.shutdown_token.cancelled() => return,
+            _ = tokio::time::sleep(STARTUP_PEOPLE_MERGE_DELAY) => {}
+        }
+        let _guard = merge_state.ai.worker_lock.lock().await;
+        if let Err(err) = crate::routes::insights::auto_merge_people(&merge_state).await {
+            tracing::warn!(error = ?err, "startup people merge failed");
+        }
+    });
+
     let evict_state = Arc::clone(&state);
     let eviction_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(ORT_EVICT_SWEEP_INTERVAL);
@@ -1399,5 +1415,5 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
         }
     });
 
-    vec![worker_task, eviction_task]
+    vec![worker_task, startup_merge_task, eviction_task]
 }

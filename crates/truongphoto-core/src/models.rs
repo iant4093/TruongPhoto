@@ -1514,6 +1514,9 @@ pub struct PersonMergeSuggestion {
     pub merge: PersonSummary,
     /// Cosine similarity of the two people's average faces.
     pub similarity: f32,
+    /// Share (0-1) of the smaller group's faces whose closest other person is the larger one.
+    #[serde(default)]
+    pub confidence: f32,
 }
 
 /// Response returned by `GET /api/people/merge-suggestions`.

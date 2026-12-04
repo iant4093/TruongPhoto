@@ -744,7 +744,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                       mediaThumbUrl(asset.id, asset.thumb_v))
                     : undefined
                 }
-                alt={asset.title ?? `${asset.kind} thumbnail`}
+                // The tile itself is labelled; an empty alt keeps the browser from drawing
+                // "photo thumbnail" text while the image is still loading during fast scrolls.
+                alt=""
                 loading="lazy"
                 decoding="async"
                 draggable={false}

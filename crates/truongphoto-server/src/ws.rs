@@ -179,6 +179,8 @@ fn sanitize_ws_event_for_role(role: Role, event: WsServerEvent) -> WsServerEvent
         WsServerEvent::Heartbeat { uptime_secs, .. } => WsServerEvent::Heartbeat {
             uptime_secs,
             process_ram_bytes: 0,
+            process_cpu_percent: 0.0,
+            system_cpu_percent: 0.0,
             db_size_bytes: 0,
             active_jobs: 0,
         },
@@ -304,9 +306,12 @@ pub fn spawn_background_broadcasters(state: Arc<AppState>) -> Vec<tokio::task::J
                         .read(repo::jobs::count_active_jobs)
                         .await
                         .unwrap_or(0);
+                    let usage = heartbeat_state.process_usage();
                     let evt = WsServerEvent::Heartbeat {
                         uptime_secs: heartbeat_state.started_at.elapsed().as_secs(),
-                        process_ram_bytes: heartbeat_state.process_ram_bytes(),
+                        process_ram_bytes: usage.ram_bytes,
+                        process_cpu_percent: usage.cpu_percent,
+                        system_cpu_percent: usage.system_cpu_percent,
                         db_size_bytes: heartbeat_state.db.db_size_bytes(),
                         active_jobs,
                     };

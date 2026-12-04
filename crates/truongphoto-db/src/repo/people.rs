@@ -657,6 +657,61 @@ pub fn create_person_for_cluster(
     Ok(person_id)
 }
 
+/// Up to `per_person` face vector ids for every person (visible photos only), best-quality
+/// faces first, keyed by person id.
+pub fn sample_face_vector_ids_by_person(
+    conn: &Connection,
+    per_person: usize,
+) -> DbResult<std::collections::HashMap<String, Vec<u32>>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.person_id, COALESCE(fe.vector_id, f.vector_id) AS vid
+         FROM faces f
+         JOIN assets a ON a.id = f.asset_id
+         LEFT JOIN face_embeddings fe ON fe.face_id = f.id
+         WHERE f.person_id IS NOT NULL
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
+         ORDER BY f.person_id, COALESCE(f.quality, 0.3) DESC, f.det_score DESC, vid ASC",
+    )?;
+    let mut out: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let person: String = row.get(0)?;
+        let vid: i64 = row.get(1)?;
+        let Ok(vid) = u32::try_from(vid) else {
+            continue;
+        };
+        let list = out.entry(person).or_default();
+        if list.len() < per_person {
+            list.push(vid);
+        }
+    }
+    Ok(out)
+}
+
+/// How many photos each pair of people appear in together, keyed `(lower id, higher id)`.
+/// Two people in the same photo are different people.
+pub fn count_shared_photos_between_people(
+    conn: &Connection,
+) -> DbResult<std::collections::HashMap<(String, String), u32>> {
+    let mut stmt = conn.prepare(
+        "SELECT f1.person_id, f2.person_id, COUNT(DISTINCT f1.asset_id)
+         FROM faces f1
+         JOIN faces f2 ON f2.asset_id = f1.asset_id AND f2.person_id > f1.person_id
+         WHERE f1.person_id IS NOT NULL
+         GROUP BY f1.person_id, f2.person_id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let n: i64 = row.get(2)?;
+        Ok((
+            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+            u32::try_from(n).unwrap_or(u32::MAX),
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Lists all face embedding `vector_id`s belonging to `person_id` on active, non-deleted assets.
 pub fn list_face_vector_ids_for_person(conn: &Connection, person_id: &str) -> DbResult<Vec<u32>> {
     let mut stmt = conn.prepare(

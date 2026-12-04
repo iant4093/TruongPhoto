@@ -577,6 +577,10 @@ export type WsServerEvent =
       type: 'heartbeat';
       uptime_secs: number;
       process_ram_bytes: number;
+      /** This app's CPU use as a percentage of the whole computer. */
+      process_cpu_percent?: number;
+      /** The whole computer's CPU use, in percent. */
+      system_cpu_percent?: number;
       db_size_bytes: number;
       active_jobs: number;
     }
@@ -918,6 +922,8 @@ export interface PersonMergeSuggestion {
   keep: PersonSummary;
   merge: PersonSummary;
   similarity: number;
+  /** Share (0-1) of the smaller group's faces whose closest other person is the larger one. */
+  confidence?: number;
 }
 
 export interface PersonMergeSuggestionsResponse {

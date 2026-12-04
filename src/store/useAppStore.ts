@@ -24,9 +24,10 @@ import {
   verifyServerPin,
   getSimilarAssets,
 } from '../lib/api';
+import { exportJobFinished } from '../lib/exportJobs';
 import { clearCachedLayouts } from '../lib/layoutCache';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
-import { notifyError, notifySuccess, useFeedback } from './feedback';
+import { useFeedback } from './feedback';
 import type {
   ActiveJobInfo,
   AdminUserView,
@@ -54,6 +55,8 @@ import type {
 export interface LiveMetrics {
   uptime_secs: number;
   process_ram_bytes: number;
+  process_cpu_percent: number;
+  system_cpu_percent: number;
   db_size_bytes: number;
   active_jobs: number;
   updated_at_ms: number;
@@ -973,6 +976,8 @@ export const useAppStore = create<AppState>((set, get) => {
             liveMetrics: {
               uptime_secs: event.uptime_secs,
               process_ram_bytes: event.process_ram_bytes,
+              process_cpu_percent: event.process_cpu_percent ?? 0,
+              system_cpu_percent: event.system_cpu_percent ?? 0,
               db_size_bytes: event.db_size_bytes,
               active_jobs: event.active_jobs,
               updated_at_ms: Date.now(),
@@ -1087,16 +1092,17 @@ export const useAppStore = create<AppState>((set, get) => {
             liveAiQueue.schedule();
             break;
           }
-          if (event.kind === 'export') {
-            if (event.status === 'completed') {
-              notifySuccess(
-                event.message
-                  ? `Export finished: ${event.message}`
-                  : `Exported ${event.processed} file${event.processed === 1 ? '' : 's'}`,
-              );
-            } else if (event.status === 'failed') {
-              notifyError(new Error(event.message ?? 'No files could be copied'), 'Export failed');
-            }
+          const finished =
+            event.status === 'completed' ||
+            event.status === 'failed' ||
+            event.status === 'cancelled';
+          // Exports are announced only in the window that started them.
+          if (event.kind === 'export' && finished) {
+            exportJobFinished(event.job_id, {
+              status: event.status,
+              processed: event.processed,
+              message: event.message,
+            });
           }
           set((state) => {
             const nextJobs = { ...state.activeJobs };

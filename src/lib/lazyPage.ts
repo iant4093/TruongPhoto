@@ -1,6 +1,8 @@
 import { lazy, type ComponentType } from 'react';
 
 const RELOAD_KEY = 'tp.pageReloadAt';
+/** Fallback for this page load when session storage can't be used. */
+let reloadedAtFallback = 0;
 
 /**
  * `React.lazy` for app pages that survives app updates: a page left open across an update asks
@@ -12,18 +14,18 @@ export function lazyPage<T extends ComponentType<object>>(load: () => Promise<{ 
     try {
       return await load();
     } catch (err) {
-      let last = 0;
+      let last = reloadedAtFallback;
+      let canRemember = true;
       try {
-        last = Number(sessionStorage.getItem(RELOAD_KEY) ?? 0);
+        last = Math.max(last, Number(sessionStorage.getItem(RELOAD_KEY) ?? 0));
+        sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
       } catch {
-        // Storage unavailable: fall through to the error boundary.
+        // Without storage a reload can't tell it already happened, which could reload
+        // forever: show the error (with its Reload button) instead.
+        canRemember = false;
       }
-      if (typeof window !== 'undefined' && Date.now() - last > 30_000) {
-        try {
-          sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
-        } catch {
-          // Ignore.
-        }
+      reloadedAtFallback = Date.now();
+      if (canRemember && typeof window !== 'undefined' && Date.now() - last > 30_000) {
         window.location.reload();
         return new Promise<{ default: T }>(() => {});
       }

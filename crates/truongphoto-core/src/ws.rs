@@ -15,6 +15,12 @@ pub enum WsServerEvent {
     Heartbeat {
         uptime_secs: u64,
         process_ram_bytes: u64,
+        /// This app's CPU use as a percentage of the whole computer.
+        #[serde(default)]
+        process_cpu_percent: f32,
+        /// The whole computer's CPU use, in percent.
+        #[serde(default)]
+        system_cpu_percent: f32,
         db_size_bytes: u64,
         active_jobs: u64,
     },

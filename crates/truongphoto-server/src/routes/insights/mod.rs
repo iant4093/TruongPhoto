@@ -36,20 +36,6 @@ fn memo_put<T>(memo: &MemoMap<T>, key: String, generation: u64, value: T) {
     map.insert(key, (generation, std::time::Instant::now(), value));
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
-    for (x, y) in a.iter().zip(b) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na <= 0.0 || nb <= 0.0 {
-        0.0
-    } else {
-        dot / (na.sqrt() * nb.sqrt())
-    }
-}
-
 /// Which of two people a merge should keep: a named person, otherwise the one with more faces.
 fn keep_first(a: &PersonSummary, b: &PersonSummary) -> bool {
     match (a.name.is_some(), b.name.is_some()) {

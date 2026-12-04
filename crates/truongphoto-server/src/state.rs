@@ -17,6 +17,14 @@ use truongphoto_core::{
 };
 use truongphoto_db::DbHandle;
 
+/// Resource use reported in the server status heartbeat.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessUsage {
+    pub ram_bytes: u64,
+    pub cpu_percent: f32,
+    pub system_cpu_percent: f32,
+}
+
 /// Shared application state injected into every Axum route and extractor.
 pub struct AppState {
     pub db: DbHandle,
@@ -121,14 +129,32 @@ impl AppState {
         self
     }
 
-    /// Returns the resident memory usage of the current process in bytes.
-    pub fn process_ram_bytes(&self) -> u64 {
+    /// This process's resident memory (bytes) and CPU use (percent of the whole computer), and
+    /// the whole computer's CPU use. CPU figures cover the time since the previous call.
+    pub fn process_usage(&self) -> ProcessUsage {
         let mut sys = self.sys.lock();
         sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[self.pid]),
             true,
-            ProcessRefreshKind::nothing().with_memory(),
+            ProcessRefreshKind::nothing().with_memory().with_cpu(),
         );
-        sys.process(self.pid).map(|p| p.memory()).unwrap_or(0)
+        sys.refresh_cpu_usage();
+        let cores = sys.cpus().len().max(1) as f32;
+        let (ram_bytes, cpu) = sys
+            .process(self.pid)
+            .map(|p| (p.memory(), p.cpu_usage() / cores))
+            .unwrap_or((0, 0.0));
+        let clamp = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        };
+        ProcessUsage {
+            ram_bytes,
+            cpu_percent: clamp(cpu),
+            system_cpu_percent: clamp(sys.global_cpu_usage()),
+        }
     }
 }

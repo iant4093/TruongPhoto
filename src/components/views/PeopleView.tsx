@@ -66,16 +66,125 @@ interface PersonDetailProps {
   onPersonUpdated: (updated: PersonSummary) => void;
 }
 
-/** "Is this also …?": unnamed groups that look like a named person, answered one by one. */
+/** Look-alikes at least this confident (share of their faces closest to the person) start ticked. */
+const PRESELECT_CONFIDENCE = 0.5;
+
+export interface MatchResult {
+  merged: string[];
+  dismissed: string[];
+  person?: PersonSummary;
+}
+
+/**
+ * "Are these all <person>?": the likely matches start ticked, so one click answers the whole
+ * card. Ticked groups are merged in; unticked ones are remembered as different people.
+ */
+export const PersonMatchCard: React.FC<{
+  keep: PersonSummary;
+  candidates: PersonMergeSuggestion[];
+  onDone: (result: MatchResult) => void;
+  onLater?: () => void;
+}> = ({ keep, candidates, onDone, onLater }) => {
+  const [selected, setSelected] = useState<Set<string>>(
+    () =>
+      new Set(
+        candidates.filter((c) => (c.confidence ?? 0) >= PRESELECT_CONFIDENCE).map((c) => c.merge.id),
+      ),
+  );
+  const [busy, setBusy] = useState(false);
+  const name = keep.name || 'this person';
+
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const submit = async () => {
+    const merged = candidates.map((c) => c.merge.id).filter((id) => selected.has(id));
+    const dismissed = candidates.map((c) => c.merge.id).filter((id) => !selected.has(id));
+    setBusy(true);
+    try {
+      let person: PersonSummary | undefined;
+      if (merged.length > 0) {
+        const res = await mergePeople({ source_person_ids: merged, target_person_id: keep.id });
+        person = res.person;
+        notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${keep.name || 'this person'}`);
+      }
+      await Promise.all(dismissed.map((id) => dismissMergeSuggestion(keep.id, id)));
+      onDone({ merged, dismissed, person });
+    } catch (err) {
+      notifyError(err, 'Could not save your answer');
+      setBusy(false);
+    }
+  };
+
+  const count = selected.size;
+  return (
+    <div className="match-card">
+      <div className="match-card-head">
+        <PersonAvatar person={keep} size={52} />
+        <div className="match-card-title">
+          <strong>{keep.name ? `Are these also ${keep.name}?` : 'Same person?'}</strong>
+          <span>
+            {plural(keep.face_count, 'face')} · tap to {count > 0 ? 'untick' : 'tick'} groups
+          </span>
+        </div>
+      </div>
+      <div className="match-candidates">
+        {candidates.map((c) => {
+          const on = selected.has(c.merge.id);
+          return (
+            <button
+              key={c.merge.id}
+              type="button"
+              className={`match-candidate${on ? ' is-selected' : ''}`}
+              aria-pressed={on}
+              aria-label={`${on ? 'Same as' : 'Not'} ${name}: ${plural(c.merge.face_count, 'face')}`}
+              disabled={busy}
+              onClick={() => toggle(c.merge.id)}
+            >
+              <PersonAvatar person={c.merge} size={56} />
+              <span className="match-candidate-check" aria-hidden="true">
+                {on && <Check size={12} strokeWidth={3} />}
+              </span>
+              <span className="match-candidate-count">{c.merge.face_count}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="match-card-actions">
+        <button
+          type="button"
+          className="button button-primary"
+          disabled={busy}
+          onClick={() => void submit()}
+        >
+          <GitMerge size={13} />
+          <span>{busy ? 'Saving…' : count > 0 ? `Merge ${count}` : 'None are the same'}</span>
+        </button>
+        {onLater && (
+          <button type="button" className="button" disabled={busy} onClick={onLater}>
+            Later
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/** "Is this also …?": groups that look like a named person, answered in one go. */
 const Lookalikes: React.FC<{
   person: PersonSummary;
   onMerged: (updated: PersonSummary) => void;
 }> = ({ person, onMerged }) => {
-  const [items, setItems] = useState<PersonMergeSuggestion[]>([]);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [items, setItems] = useState<PersonMergeSuggestion[] | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    setItems(null);
     getPersonLookalikes(person.id)
       .then((res) => {
         if (!cancelled) setItems(Array.isArray(res?.items) ? res.items : []);
@@ -88,55 +197,19 @@ const Lookalikes: React.FC<{
     };
   }, [person.id]);
 
-  if (!person.name || items.length === 0) return null;
-
-  const answer = async (s: PersonMergeSuggestion, same: boolean) => {
-    setBusyId(s.merge.id);
-    try {
-      if (same) {
-        const res = await mergePeople({ source_person_ids: [s.merge.id], target_person_id: person.id });
-        onMerged(res.person);
-        notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${person.name}`);
-      } else {
-        await dismissMergeSuggestion(person.id, s.merge.id);
-      }
-      setItems((prev) => prev.filter((x) => x.merge.id !== s.merge.id));
-    } catch (err) {
-      notifyError(err, 'Could not save your answer');
-    } finally {
-      setBusyId(null);
-    }
-  };
+  if (!person.name || !items || items.length === 0) return null;
 
   return (
     <section className="lookalikes" aria-label={`Is this also ${person.name}?`}>
-      <h4 style={{ margin: '0 0 8px', fontSize: 13 }}>Is this also {person.name}?</h4>
-      <div className="lookalikes-list">
-        {items.map((s) => (
-          <div key={s.merge.id} className="lookalike-card">
-            <PersonAvatar person={s.merge} size={64} />
-            <span>{plural(s.merge.face_count, 'face')}</span>
-            <div className="row">
-              <button
-                type="button"
-                className="button button-primary"
-                disabled={busyId === s.merge.id}
-                onClick={() => void answer(s, true)}
-              >
-                Yes
-              </button>
-              <button
-                type="button"
-                className="button"
-                disabled={busyId === s.merge.id}
-                onClick={() => void answer(s, false)}
-              >
-                No
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
+      <PersonMatchCard
+        key={items.map((s) => s.merge.id).join(',')}
+        keep={person}
+        candidates={items}
+        onDone={(result) => {
+          if (result.person) onMerged(result.person);
+          setItems([]);
+        }}
+      />
     </section>
   );
 };
@@ -781,7 +854,8 @@ export const PeopleView: React.FC = () => {
         >
           <Users size={14} />
           <span>
-            {plural(suggestions.length, 'possible duplicate')}: some people may appear twice
+            {plural(new Set(suggestions.map((s) => s.keep.id)).size, 'person', 'people')} may
+            also appear under another group
           </span>
           <span className="people-suggest-link-cta">Review</span>
         </button>

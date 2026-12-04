@@ -1,87 +1,89 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { GitMerge, Users } from 'lucide-react';
-import {
-  dismissMergeSuggestion,
-  getMergeSuggestions,
-  mergeObviousPeople,
-  mergePeople,
-} from '../../lib/api';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Users } from 'lucide-react';
+import { getMergeSuggestions } from '../../lib/api';
 import { plural } from '../../lib/format';
-import { notifyError, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
-import type { PersonMergeSuggestion } from '../../types/api';
+import type { PersonMergeSuggestion, PersonSummary } from '../../types/api';
 import { EmptyState } from '../ui';
-import { PersonAvatar } from './PeopleView';
+import { type MatchResult, PersonMatchCard } from './PeopleView';
 
-/** Matches at least this similar are merged by "Merge obvious" (same rule as the server). */
-const OBVIOUS_MATCH_SIMILARITY = 0.75;
+/** Cards shown at first; more are added with "Show more". */
+const PAGE_SIZE = 12;
 
-const suggestionKey = (s: PersonMergeSuggestion) => `${s.keep.id}:${s.merge.id}`;
+export interface MatchGroup {
+  keep: PersonSummary;
+  candidates: PersonMergeSuggestion[];
+}
 
-/** "Same person?": pairs of people whose faces look alike, answered with Merge or Not the same. */
+/**
+ * One card per person: every group that may be them. Each look-alike appears once (under its
+ * strongest match), and cards for named and larger people come first.
+ */
+export function groupSuggestions(items: PersonMergeSuggestion[]): MatchGroup[] {
+  const groups = new Map<string, MatchGroup>();
+  const placed = new Set<string>();
+  const sorted = [...items].sort((a, b) => b.similarity - a.similarity);
+  for (const s of sorted) {
+    if (!s?.keep?.id || !s?.merge?.id || placed.has(s.merge.id)) continue;
+    placed.add(s.merge.id);
+    const group = groups.get(s.keep.id) ?? { keep: s.keep, candidates: [] };
+    group.candidates.push(s);
+    groups.set(s.keep.id, group);
+  }
+  return [...groups.values()]
+    .sort(
+      (a, b) =>
+        Number(Boolean(b.keep.name)) - Number(Boolean(a.keep.name)) ||
+        b.keep.face_count - a.keep.face_count,
+    );
+}
+
+/** "Same person?": one card per person with every group that may be them. */
 export const MergeSuggestionsPanel: React.FC = () => {
-  const libraryRevision = useAppStore((s) => s.libraryRevision);
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
   const [items, setItems] = useState<PersonMergeSuggestion[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [mergingObvious, setMergingObvious] = useState(false);
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
-  const load = useCallback(async () => {
-    try {
-      const res = await getMergeSuggestions();
-      const list = Array.isArray(res?.items) ? res.items : [];
-      setItems(list.filter((s) => s?.keep?.id && s?.merge?.id));
-    } catch {
-      setItems([]);
-    } finally {
-      setLoading(false);
-    }
+  // Loaded once per visit: answering a card removes it in place instead of reloading, so the
+  // rest of the list doesn't jump around while you work through it.
+  useEffect(() => {
+    let cancelled = false;
+    getMergeSuggestions()
+      .then((res) => {
+        if (!cancelled) setItems(Array.isArray(res?.items) ? res.items : []);
+      })
+      .catch(() => {
+        if (!cancelled) setItems([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  useEffect(() => {
-    void load();
-  }, [load, libraryRevision]);
+  const groups = useMemo(
+    () => groupSuggestions(items).filter((g) => !hidden.has(g.keep.id)),
+    [items, hidden],
+  );
 
-  const accept = async (s: PersonMergeSuggestion) => {
-    setBusyKey(suggestionKey(s));
-    try {
-      const res = await mergePeople({ source_person_ids: [s.merge.id], target_person_id: s.keep.id });
-      notifySuccess(`Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`);
-      setItems((prev) => prev.filter((x) => x.keep.id !== s.merge.id && x.merge.id !== s.merge.id));
-      bumpLibraryRevision();
-    } catch (err) {
-      notifyError(err, 'Could not merge people');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const reject = async (s: PersonMergeSuggestion) => {
-    setBusyKey(suggestionKey(s));
-    try {
-      await dismissMergeSuggestion(s.keep.id, s.merge.id);
-      setItems((prev) => prev.filter((x) => suggestionKey(x) !== suggestionKey(s)));
-    } catch (err) {
-      notifyError(err, 'Could not save your answer');
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const obviousCount = items.filter((s) => s.similarity >= OBVIOUS_MATCH_SIMILARITY).length;
-  const mergeObvious = async () => {
-    setMergingObvious(true);
-    try {
-      const res = await mergeObviousPeople();
-      notifySuccess(`Merged ${plural(res.people_merged, 'duplicate person', 'duplicate people')}`);
-      bumpLibraryRevision();
-      await load();
-    } catch (err) {
-      notifyError(err, 'Could not merge people');
-    } finally {
-      setMergingObvious(false);
-    }
+  const handleDone = (keepId: string, result: MatchResult) => {
+    const gone = new Set(result.merged);
+    const answered = new Set([...result.merged, ...result.dismissed]);
+    setItems((prev) =>
+      prev.filter(
+        (s) =>
+          !gone.has(s.keep.id) &&
+          !gone.has(s.merge.id) &&
+          !(s.keep.id === keepId && answered.has(s.merge.id)) &&
+          !(s.merge.id === keepId && answered.has(s.keep.id)),
+      ),
+    );
+    setHidden((prev) => new Set(prev).add(keepId));
+    if (result.merged.length > 0) bumpLibraryRevision();
   };
 
   if (loading) {
@@ -91,12 +93,12 @@ export const MergeSuggestionsPanel: React.FC = () => {
       </div>
     );
   }
-  if (items.length === 0) {
+  if (groups.length === 0) {
     return (
       <EmptyState
         icon={<Users size={28} strokeWidth={1.3} />}
-        title="No look-alike people"
-        description="When the same person shows up as two groups on the People page, they appear here."
+        title="Nothing to check"
+        description="People who are clearly the same are merged automatically. Others that might be the same appear here."
       />
     );
   }
@@ -107,61 +109,32 @@ export const MergeSuggestionsPanel: React.FC = () => {
         <div>
           <strong>Same person?</strong>
           <span className="merge-suggestions-sub">
-            {plural(items.length, 'pair')} of people look alike. Merging combines their photos;
-            nothing is deleted.
+            {plural(groups.length, 'person', 'people')} may also appear under other groups. Likely
+            matches are ticked; unticked groups won&apos;t be suggested again. Nothing is deleted.
           </span>
         </div>
-        {obviousCount > 0 && (
-          <button
-            type="button"
-            className="button button-primary"
-            disabled={mergingObvious}
-            title="Merge the pairs whose faces are near-identical"
-            onClick={() => void mergeObvious()}
-          >
-            <GitMerge size={13} />
-            <span>{mergingObvious ? 'Merging…' : `Merge ${obviousCount} obvious`}</span>
-          </button>
-        )}
       </div>
-      <div className="merge-suggestions-list">
-        {items.map((s) => {
-          const key = suggestionKey(s);
-          const busy = busyKey === key;
-          return (
-            <div key={key} className="merge-suggestion-card">
-              <div className="merge-suggestion-faces">
-                {[s.keep, s.merge].map((p) => (
-                  <div key={p.id} className="merge-suggestion-person">
-                    <PersonAvatar person={p} size={56} />
-                    <span className="merge-suggestion-name">{p.name || 'Unnamed'}</span>
-                    <span className="merge-suggestion-count">{plural(p.face_count, 'face')}</span>
-                  </div>
-                ))}
-              </div>
-              <div className="merge-suggestion-actions">
-                <button
-                  type="button"
-                  className="button button-primary"
-                  disabled={busy}
-                  onClick={() => void accept(s)}
-                >
-                  <GitMerge size={13} />
-                  <span>Merge</span>
-                </button>
-                <button
-                  type="button"
-                  className="button"
-                  disabled={busy}
-                  onClick={() => void reject(s)}
-                >
-                  Not the same
-                </button>
-              </div>
-            </div>
-          );
-        })}
+      <div className="match-card-list">
+        {groups.slice(0, visibleCount).map((g) => (
+          <PersonMatchCard
+            key={`${g.keep.id}:${g.candidates.map((c) => c.merge.id).join(',')}`}
+            keep={g.keep}
+            candidates={g.candidates}
+            onDone={(result) => handleDone(g.keep.id, result)}
+            onLater={() => setHidden((prev) => new Set(prev).add(g.keep.id))}
+          />
+        ))}
       </div>
+      {groups.length > visibleCount && (
+        <button
+          type="button"
+          className="button"
+          style={{ marginTop: 12 }}
+          onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}
+        >
+          Show more
+        </button>
+      )}
     </section>
   );
 };

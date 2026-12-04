@@ -2902,36 +2902,41 @@ input[type='number'].text-input { width: 90px; }
 
 .status-drawer-slot {
   position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(360px, 94vw);
+  top: 50%;
+  left: 50%;
+  width: min(440px, 94vw);
   z-index: 950;
   pointer-events: none;
   visibility: hidden;
-  transform: translate3d(102%, 0, 0);
+  opacity: 0;
+  transform: translate(-50%, -48%) scale(0.98);
   transition:
-    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    visibility 0s linear 200ms;
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 140ms ease-out,
+    visibility 0s linear 160ms;
 }
 
 .status-drawer-slot.is-open {
   pointer-events: auto;
   visibility: visible;
-  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
   transition:
-    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 140ms ease-out,
     visibility 0s linear 0s;
 }
 
 .status-drawer {
   width: 100%;
-  height: 100%;
-  border-left: 1px solid var(--border-strong);
-  background: rgba(22, 22, 24, 0.96);
+  height: auto;
+  max-height: min(680px, 86dvh);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: rgba(22, 22, 24, 0.97);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
-  box-shadow: -14px 0 42px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
   display: flex;
   flex-direction: column;
 }
@@ -3065,16 +3070,6 @@ input[type='number'].text-input { width: 90px; }
 }
 
 @media (max-width: 767px) {
-  .status-drawer-slot {
-    bottom: 0;
-  }
-  .status-drawer {
-    padding-top: 0;
-    padding-bottom: env(safe-area-inset-bottom);
-  }
-  .status-drawer .inspector-heading {
-    padding-top: calc(12px + env(safe-area-inset-top));
-  }
   .content-viewport:has(.chat-enter) {
     padding: 0 0 calc(56px + env(safe-area-inset-bottom));
   }
@@ -3743,8 +3738,7 @@ input[type="search"]::-webkit-search-decoration {
   }
 }
 
-/* Keep Windows caption buttons clear of Status Drawer & use dvh for modals/map on mobile */
-.windows-caption .status-drawer-slot,
+/* Keep Windows caption buttons usable while the status popup is open; dvh for modals/map */
 .windows-caption .status-drawer-scrim {
   top: 51px;
 }
@@ -4216,6 +4210,99 @@ input[type="search"]::-webkit-search-decoration {
   gap: 8px;
 }
 .merge-suggestion-actions .button {
+  flex: 1;
+  justify-content: center;
+}
+
+/* One card per person: tick the groups that are them, then answer once. */
+.match-card-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 10px;
+}
+.match-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--surface-main);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+.match-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.match-card-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+}
+.match-card-title span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.match-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.match-candidate {
+  position: relative;
+  padding: 3px;
+  background: transparent;
+  border: 2px solid transparent;
+  border-radius: 18px;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+.match-candidate.is-selected {
+  border-color: var(--text-primary);
+  opacity: 1;
+}
+.match-candidate:hover {
+  opacity: 1;
+}
+.match-candidate-check {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--surface-card);
+  border: 1px solid var(--border-strong);
+  color: #fff;
+}
+.match-candidate.is-selected .match-candidate-check {
+  background: var(--text-primary);
+  border-color: transparent;
+  color: var(--surface-main);
+}
+.match-candidate-count {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  min-width: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #fff;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+.match-card-actions {
+  display: flex;
+  gap: 8px;
+}
+.match-card-actions .button-primary {
   flex: 1;
   justify-content: center;
 }
@@ -4912,4 +4999,12 @@ input[type="search"]::-webkit-search-decoration {
 .lightbox-toolbar .lightbox-menu {
   top: calc(100% + 6px);
   bottom: auto;
+}
+
+/* Server status opens from the sidebar's Photos/Server block; the header button is only needed
+   where that block is hidden (phones and the icon-only sidebar). */
+@media (min-width: 801px) {
+  .status-pill-btn {
+    display: none;
+  }
 }
