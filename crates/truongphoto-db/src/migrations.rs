@@ -75,6 +75,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0013_cleanup_smart_albums_links",
         sql: include_str!("../migrations/0013_cleanup_smart_albums_links.sql"),
     },
+    Migration {
+        version: 14,
+        name: "0014_stack_covers",
+        sql: include_str!("../migrations/0014_stack_covers.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.

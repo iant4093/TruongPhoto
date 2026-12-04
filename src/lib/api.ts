@@ -14,6 +14,7 @@ import type {
   AssetListResponse,
   AssetSummary,
   AlbumLinkResponse,
+  TimelinePlaceholdersResponse,
   BlurryPhotosResponse,
   ExportStartedResponse,
   SmartAlbumView,
@@ -360,6 +361,25 @@ export const getTimelineLayout = (
   const qs = query.toString();
   return request<TimelineLayoutResponse>(
     qs ? `/api/assets/layout?${qs}` : '/api/assets/layout',
+    { method: 'GET' },
+  );
+};
+
+/** Blurred placeholders for the layout with the same filters (loaded after the layout). */
+export const getTimelinePlaceholders = (
+  params: Omit<ListAssetsParams, 'cursor' | 'limit'> = {},
+): Promise<TimelinePlaceholdersResponse> => {
+  const query = new URLSearchParams();
+  if (params.folder_id) query.set('folder_id', params.folder_id);
+  if (params.path_prefix) query.set('path_prefix', params.path_prefix);
+  if (params.favorite !== undefined) query.set('favorite', String(params.favorite));
+  if (params.before_ms !== undefined) query.set('before_ms', String(params.before_ms));
+  if (params.collapse_stacks !== undefined) {
+    query.set('collapse_stacks', String(params.collapse_stacks));
+  }
+  const qs = query.toString();
+  return request<TimelinePlaceholdersResponse>(
+    qs ? `/api/assets/layout/placeholders?${qs}` : '/api/assets/layout/placeholders',
     { method: 'GET' },
   );
 };

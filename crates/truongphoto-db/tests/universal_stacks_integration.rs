@@ -11,6 +11,41 @@ use truongphoto_db::repo::stacks::{
 };
 use truongphoto_db::DbHandle;
 
+/// The covers kept by the `stack_covers` triggers must equal the covers computed from scratch.
+async fn assert_stack_covers_consistent(db: &DbHandle) {
+    let (stored, computed) = db
+        .read(|conn| {
+            let collect = |sql: &str| -> Result<Vec<(String, String)>, truongphoto_db::DbError> {
+                let mut stmt = conn.prepare(sql)?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let mut v = rows.collect::<Result<Vec<_>, _>>()?;
+                v.sort();
+                Ok(v)
+            };
+            let stored = collect("SELECT stack_group_id, asset_id FROM stack_covers")?;
+            let computed = collect(
+                "SELECT stack_group_id, id FROM (
+                    SELECT a.stack_group_id, a.id, ROW_NUMBER() OVER (
+                        PARTITION BY a.stack_group_id
+                        ORDER BY a.stack_rank DESC,
+                                 COALESCE(p.exif_modified_at_ms, af.mtime_ms, a.capture_at_ms) DESC,
+                                 a.id DESC) AS rn
+                    FROM assets a
+                    LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+                    LEFT JOIN asset_files af ON af.id = a.primary_file_id
+                    WHERE a.stack_group_id IS NOT NULL AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
+                ) WHERE rn = 1",
+            )?;
+            Ok((stored, computed))
+        })
+        .await
+        .expect("read stack covers");
+    assert_eq!(
+        stored, computed,
+        "stack_covers out of step with the collapse rule"
+    );
+}
+
 fn setup_db() -> (tempfile::TempDir, DbHandle) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = DbHandle::open(dir.path().join("test.db")).expect("open test db");
@@ -277,6 +312,7 @@ async fn universal_cross_folder_exif_stacking_ignores_filenames_and_nesting() {
     assert_eq!(detail.stack_members[1].stack_role, "jpeg");
     assert_eq!(detail.stack_members[2].asset_id, raw_id);
     assert_eq!(detail.stack_members[2].stack_role, "raw");
+    assert_stack_covers_consistent(&db).await;
 }
 
 #[tokio::test]
@@ -455,6 +491,7 @@ async fn burst_same_second_disambiguated_by_subsec_and_dhash_and_never_stacks_tw
     assert_eq!(by_id[&raw_b].stack_count, 1);
     assert_eq!(by_id[&ed_no_sub_b].stack_count, 2);
     assert!(!by_id.contains_key(&raw_a));
+    assert_stack_covers_consistent(&db).await;
 }
 
 #[tokio::test]
@@ -596,6 +633,7 @@ async fn timezone_mismatch_different_cameras_multiple_edits_and_rbac_isolation()
         .stack_members
         .iter()
         .all(|m| m.folder_id == "f-edited"));
+    assert_stack_covers_consistent(&db).await;
 }
 
 #[tokio::test]
@@ -783,6 +821,7 @@ async fn nested_subfolders_like_escaping_traversal_rejection_and_manual_stack_co
         .expect("a3 standalone");
     assert_eq!(a3_item.stack_count, 1);
     assert_eq!(a3_item.kind, AssetKind::Photo);
+    assert_stack_covers_consistent(&db).await;
 }
 
 /// Issue #10: Canon bodies save smaller in-camera JPEG sizes (e.g. EOS R7 JPEG M = 4800x3200) next
@@ -911,6 +950,7 @@ async fn in_camera_smaller_jpeg_size_is_not_marked_edited() {
     let (_, raw_b_group) = role_of(raw_b).await;
     assert_eq!(export_role, "edited");
     assert!(export_group.is_some() && export_group == raw_b_group);
+    assert_stack_covers_consistent(&db).await;
 }
 
 /// Issue #9: the compact timeline layout index lists the same tiles, in the same order and with
@@ -996,4 +1036,116 @@ async fn timeline_layout_index_matches_paged_listing() {
             assert!((f64::from(layout.aspect_ratios[i]) - 1.5).abs() < 0.01);
         }
     }
+    assert_stack_covers_consistent(&db).await;
+}
+
+/// Trashing, hiding and restoring stack versions moves the saved cover to the next visible
+/// version (or drops the stack when none is left), and the full-library timeline follows.
+#[tokio::test]
+async fn stack_covers_follow_trash_hide_and_restore() {
+    let (_dir, db) = setup_db();
+    let ts = 1_781_000_000_120i64;
+    db.write(move |conn| {
+        add_folder(conn, "f-dump", "Photo Dump", "/photos/dump");
+        for (i, offset) in [0i64, 30_000].into_iter().enumerate() {
+            let t = ts + offset;
+            for (path, ext, w, h) in [
+                (format!("Day/RAW/IMG_{i}.CR3"), "cr3", 6960, 4640),
+                (format!("Day/JPEG/IMG_{i}.JPG"), "jpg", 4800, 3200),
+            ] {
+                ingest_photo(
+                    conn,
+                    "f-dump",
+                    &path,
+                    ext,
+                    t,
+                    true,
+                    None,
+                    Some("Canon EOS R7"),
+                    Some(24.0),
+                    Some(4.0),
+                    Some(0.01),
+                    Some(100),
+                    None,
+                    Some(t),
+                    w,
+                    h,
+                    t,
+                    Some(0x0f0f_0f0f_0f0f_0f0f + i as i64),
+                );
+            }
+        }
+        reconcile_all_stacks(conn).expect("reconcile");
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let tiles = |db: DbHandle| async move {
+        db.read(|conn| list_timeline_layout(conn, &RbacScope::AdminAll, &AssetListQuery::default()))
+            .await
+            .unwrap()
+            .ids
+    };
+    let before = tiles(db.clone()).await;
+    assert_stack_covers_consistent(&db).await;
+
+    // Trash the cover of the first stack: another version takes its place.
+    let cover = before[0].clone();
+    let c = cover.clone();
+    db.write(move |conn| {
+        conn.execute("UPDATE assets SET deleted_at_ms = 1 WHERE id = ?1", [&c])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_stack_covers_consistent(&db).await;
+    let after_trash = tiles(db.clone()).await;
+    assert_eq!(after_trash.len(), before.len());
+    assert!(!after_trash.contains(&cover));
+
+    // Hide the remaining version too: the stack disappears from the timeline.
+    let replacement = after_trash
+        .iter()
+        .find(|id| !before.contains(id))
+        .cloned()
+        .expect("another version became the cover");
+    let r = replacement.clone();
+    db.write(move |conn| {
+        conn.execute("UPDATE assets SET is_hidden = 1 WHERE id = ?1", [&r])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_stack_covers_consistent(&db).await;
+    assert_eq!(tiles(db.clone()).await.len(), before.len() - 1);
+
+    // Restore both: back to the original cover.
+    db.write(move |conn| {
+        conn.execute("UPDATE assets SET deleted_at_ms = NULL, is_hidden = 0", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_stack_covers_consistent(&db).await;
+    assert_eq!(tiles(db.clone()).await, before);
+
+    // Separately loaded placeholders line up with the layout they were made for.
+    let (layout, (fingerprint, hashes)) = db
+        .read(|conn| {
+            let q = AssetListQuery::default();
+            Ok((
+                list_timeline_layout(conn, &RbacScope::AdminAll, &q)?,
+                truongphoto_db::repo::assets::list_timeline_placeholders(
+                    conn,
+                    &RbacScope::AdminAll,
+                    &q,
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(layout.ids_fingerprint, fingerprint);
+    assert_eq!(hashes.len(), layout.ids.len());
+    assert!(layout.placeholder_hashes.is_empty());
 }

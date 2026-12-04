@@ -511,6 +511,22 @@ fn append_stack_collapse_clause(
     params: &mut Vec<Value>,
     clauses: &mut Vec<String>,
 ) {
+    // Unfiltered full-library view: the cover of every stack is kept up to date in
+    // `stack_covers` by triggers (migration 0014), using exactly the rule below.
+    if matches!(scope, RbacScope::AdminAll)
+        && folder_id.is_none()
+        && path_prefix_like.is_none()
+        && favorite.is_none()
+    {
+        clauses.push(
+            "(a.stack_group_id IS NULL OR EXISTS (
+                SELECT 1 FROM stack_covers sc
+                WHERE sc.stack_group_id = a.stack_group_id AND sc.asset_id = a.id
+            ))"
+            .to_string(),
+        );
+        return;
+    }
     let mut sub_clauses = vec![
         "a2.stack_group_id = a.stack_group_id".to_string(),
         "a2.id != a.id".to_string(),
@@ -756,8 +772,7 @@ pub fn list_timeline_layout(
             o.title,
             a.stack_group_id,
             a.updated_at_ms,
-            a.avg_rgb,
-            a.thumbhash
+            a.avg_rgb
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
@@ -796,7 +811,6 @@ pub fn list_timeline_layout(
         let group_id: Option<String> = row.get(9)?;
         let updated_at_ms: i64 = row.get(10)?;
         let avg_rgb: Option<i64> = row.get(11)?;
-        let thumbhash: Option<Vec<u8>> = row.get(12)?;
         let (stack_count, has_edited, has_raw) = group_id
             .as_deref()
             .and_then(|gid| stack_stats.get(gid).copied())
@@ -812,11 +826,6 @@ pub fn list_timeline_layout(
         out.thumb_versions.push(updated_at_ms.div_euclid(1000));
         out.placeholder_colors
             .push(avg_rgb.and_then(|c| u32::try_from(c).ok()));
-        out.placeholder_hashes.push(
-            thumbhash
-                .filter(|h| !h.is_empty())
-                .map(|h| base64::engine::general_purpose::STANDARD_NO_PAD.encode(h)),
-        );
         if let Some(ms) = duration.filter(|_| kind == AssetKind::Video) {
             out.durations_ms.insert(idx, ms);
         }
@@ -825,7 +834,54 @@ pub fn list_timeline_layout(
         }
     }
     out.total_count = out.ids.len() as u64;
+    out.ids_fingerprint = ids_fingerprint(&out.ids);
     Ok(out)
+}
+
+/// FNV-1a fingerprint of an ordered id list, so separately loaded per-tile data can be checked
+/// against the layout it belongs to.
+pub fn ids_fingerprint(ids: &[String]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        for b in id.bytes().chain(std::iter::once(b'\n')) {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// ThumbHash placeholders (base64) of every tile of the layout for `query`, in layout order,
+/// with the layout's id fingerprint.
+pub fn list_timeline_placeholders(
+    conn: &Connection,
+    scope: &RbacScope,
+    query: &AssetListQuery,
+) -> DbResult<(String, Vec<Option<String>>)> {
+    let Some((params, where_sql)) = build_asset_list_filter(scope, query)? else {
+        return Ok((ids_fingerprint(&[]), Vec::new()));
+    };
+    let sql = format!(
+        "SELECT a.id, a.thumbhash
+         FROM assets a
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+         LEFT JOIN asset_files af ON af.id = a.primary_file_id
+         WHERE {where_sql}
+         ORDER BY a.capture_at_ms DESC, a.id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut ids = Vec::new();
+    let mut hashes = Vec::new();
+    let mut rows = stmt.query(params_from_iter(params))?;
+    while let Some(row) = rows.next()? {
+        ids.push(row.get::<_, String>(0)?);
+        let hash: Option<Vec<u8>> = row.get(1)?;
+        hashes.push(
+            hash.filter(|h| !h.is_empty())
+                .map(|h| base64::engine::general_purpose::STANDARD_NO_PAD.encode(h)),
+        );
+    }
+    Ok((ids_fingerprint(&ids), hashes))
 }
 
 /// Per-thumbnail statistics stored on `assets` (placeholder colour/ThumbHash and sharpness).

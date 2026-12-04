@@ -375,9 +375,22 @@ pub struct TimelineLayoutResponse {
     #[serde(default)]
     pub placeholder_colors: Vec<Option<u32>>,
     /// Per-tile ThumbHash (base64) of the thumbnail, decoded by clients into a blurred
-    /// placeholder; `null` until computed.
-    #[serde(default)]
+    /// placeholder; `null` until computed. Served separately by
+    /// `GET /api/assets/layout/placeholders` (empty here) so the timeline can draw sooner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placeholder_hashes: Vec<Option<String>>,
+    /// Fingerprint of `ids` (in order); placeholders apply only to a layout with the same one.
+    #[serde(default)]
+    pub ids_fingerprint: String,
+}
+
+/// Blurred placeholders for a timeline layout (`GET /api/assets/layout/placeholders`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TimelinePlaceholdersResponse {
+    /// Must equal the layout's `ids_fingerprint` for `hashes` to line up with its tiles.
+    pub ids_fingerprint: String,
+    /// ThumbHash (base64) per tile, in layout order.
+    pub hashes: Vec<Option<String>>,
 }
 
 /// Photos taken on today's month and day in earlier years (`GET /api/memories/on-this-day`).

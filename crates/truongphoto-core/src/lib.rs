@@ -41,10 +41,10 @@ pub use models::{
     SearchRequest, SearchResponse, SendChatMessageRequest, SendChatMessageResponse, SessionRecord,
     SetAiTierRequest, SetChatTierRequest, SetStackCoverRequest, ShareableUser, SmartAlbumView,
     SmartAlbumsResponse, StackMemberView, TagSource, TagState, TailscaleStatus, ThrottleStatus,
-    TimelineBucket, TimelineLayoutResponse, TripSummary, TripsResponse, UpdateAiSettingsRequest,
-    UpdateAlbumLinkRequest, UpdateFeedStatus, UpdateOverridesRequest, UpdatePersonRequest,
-    UploadItemError, UploadResponse, UserOverridesView, UserPublic, UserRecord, VideoMetaView,
-    YearInReviewResponse, YearPerson,
+    TimelineBucket, TimelineLayoutResponse, TimelinePlaceholdersResponse, TripSummary,
+    TripsResponse, UpdateAiSettingsRequest, UpdateAlbumLinkRequest, UpdateFeedStatus,
+    UpdateOverridesRequest, UpdatePersonRequest, UploadItemError, UploadResponse,
+    UserOverridesView, UserPublic, UserRecord, VideoMetaView, YearInReviewResponse, YearPerson,
 };
 pub use rbac::{RbacScope, Role};
 pub use ws::{WsClientMessage, WsServerEvent};

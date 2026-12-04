@@ -12,7 +12,12 @@ import {
   X,
   Heart,
 } from 'lucide-react';
-import { getTimelineLayout, listFolderSubfolders, timelineLayoutToAssets } from '../../lib/api';
+import {
+  getTimelineLayout,
+  getTimelinePlaceholders,
+  listFolderSubfolders,
+  timelineLayoutToAssets,
+} from '../../lib/api';
 import { readCachedLayout, writeCachedLayout } from '../../lib/layoutCache';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { plural } from '../../lib/format';
@@ -165,6 +170,19 @@ export const TimelineView: React.FC = () => {
       setItems(timelineLayoutToAssets(layout));
       setTotalCount(layout.total_count);
       void writeCachedLayout(cacheKey, layout);
+      // Blurred placeholders come separately so the timeline can draw first.
+      void getTimelinePlaceholders(params)
+        .then((ph) => {
+          if (seq !== seqRef.current || !ph || ph.ids_fingerprint !== layout.ids_fingerprint) return;
+          if (!Array.isArray(ph.hashes) || ph.hashes.length !== layout.ids.length) return;
+          setItems((prev) =>
+            prev.length === ph.hashes.length
+              ? prev.map((a, i) => ({ ...a, placeholder_hash: ph.hashes[i] ?? null }))
+              : prev,
+          );
+          void writeCachedLayout(cacheKey, { ...layout, placeholder_hashes: ph.hashes });
+        })
+        .catch(() => {});
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));

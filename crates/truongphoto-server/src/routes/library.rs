@@ -13,7 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 use truongphoto_core::{
     AssetDetail, AssetSummary, CreateStackRequest, MediaTagView, PurgeReport, SetStackCoverRequest,
-    ShareableUser, TimelineBucket, TimelineLayoutResponse, UpdateOverridesRequest, WsServerEvent,
+    ShareableUser, TimelineBucket, TimelineLayoutResponse, TimelinePlaceholdersResponse,
+    UpdateOverridesRequest, WsServerEvent,
 };
 use truongphoto_db::{repo, DbError};
 
@@ -184,6 +185,33 @@ pub async fn list_asset_layout(
         .read(move |conn| repo::assets::list_timeline_layout(conn, &scope, &query))
         .await?;
     Ok(Json(layout))
+}
+
+/// `GET /api/assets/layout/placeholders` (Authenticated + RbacContext): blurred previews for
+/// the tiles of `GET /api/assets/layout` with the same filters, loaded after the layout itself.
+pub async fn list_asset_layout_placeholders(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<AssetsQueryParams>,
+) -> Result<Json<TimelinePlaceholdersResponse>, AppError> {
+    let scope = rbac.scope;
+    let query = repo::assets::AssetListQuery {
+        folder_id: params.folder_id,
+        path_prefix: params.path_prefix,
+        favorite: params.favorite,
+        before_ms: params.before_ms,
+        cursor: None,
+        limit: 0,
+        collapse_stacks: params.collapse_stacks.unwrap_or(true),
+    };
+    let (ids_fingerprint, hashes) = state
+        .db
+        .read(move |conn| repo::assets::list_timeline_placeholders(conn, &scope, &query))
+        .await?;
+    Ok(Json(TimelinePlaceholdersResponse {
+        ids_fingerprint,
+        hashes,
+    }))
 }
 
 /// `GET /api/assets/buckets` (Authenticated + RbacContext).

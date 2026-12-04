@@ -413,8 +413,15 @@ export interface TimelineLayoutResponse {
   thumb_versions?: number[];
   /** Per-tile average thumbnail colour (0xRRGGBB), null until computed. */
   placeholder_colors?: (number | null)[];
-  /** Per-tile ThumbHash (base64, unpadded), null until computed. */
+  /** Per-tile ThumbHash (base64, unpadded), null until computed. Loaded separately. */
   placeholder_hashes?: (string | null)[];
+  /** Fingerprint of `ids`; separately loaded placeholders apply only when it matches. */
+  ids_fingerprint?: string;
+}
+
+export interface TimelinePlaceholdersResponse {
+  ids_fingerprint: string;
+  hashes: (string | null)[];
 }
 
 export interface OnThisDayYear {

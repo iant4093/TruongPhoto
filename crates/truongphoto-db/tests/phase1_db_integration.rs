@@ -211,6 +211,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (11, "0011_asset_sharpness".to_string()),
             (12, "0012_album_public_links".to_string()),
             (13, "0013_cleanup_smart_albums_links".to_string()),
+            (14, "0014_stack_covers".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");

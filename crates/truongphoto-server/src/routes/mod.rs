@@ -116,6 +116,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/assets", get(library::list_assets))
         .route("/assets/buckets", get(library::list_asset_buckets))
         .route("/assets/layout", get(library::list_asset_layout))
+        .route(
+            "/assets/layout/placeholders",
+            get(library::list_asset_layout_placeholders),
+        )
         .route("/assets/trash", post(library::trash_assets))
         .route("/assets/{id}", get(library::get_asset_detail))
         .route("/assets/{id}/favorite", patch(library::set_favorite))
