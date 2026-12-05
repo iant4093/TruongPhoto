@@ -58,6 +58,9 @@ export const TimelineView: React.FC = () => {
 
   const seqRef = useRef(0);
   const hasLoadedOnceRef = useRef(false);
+  // Blurred placeholders already received, by tile id and thumbnail version: a refresh that
+  // only changed favourites or removed photos needs no new placeholders.
+  const knownPlaceholdersRef = useRef(new Map<string, { hash: string | null; v?: number }>());
   const pickerRef = useRef<HTMLDivElement | null>(null);
 
   const selectedFolder = useMemo(
@@ -158,7 +161,8 @@ export const TimelineView: React.FC = () => {
     if (!hasLoadedOnceRef.current) {
       void readCachedLayout(cacheKey).then((cached) => {
         if (!cached || seq !== seqRef.current || hasLoadedOnceRef.current) return;
-        setItems(timelineLayoutToAssets(cached));
+        const assets = timelineLayoutToAssets(cached);
+        setItems(assets);
         setTotalCount(cached.total_count);
         setLoading(false);
       });
@@ -168,27 +172,50 @@ export const TimelineView: React.FC = () => {
       if (seq !== seqRef.current) return;
       hasLoadedOnceRef.current = true;
       const fresh = timelineLayoutToAssets(layout);
+      const known = knownPlaceholdersRef.current;
+      const allKnown =
+        known.size > 0 &&
+        fresh.every((a) => {
+          const k = known.get(a.id);
+          return k !== undefined && k.v === a.thumb_v;
+        });
+      const withKnown = fresh.map((a) =>
+        a.placeholder_hash ? a : { ...a, placeholder_hash: known.get(a.id)?.hash ?? null },
+      );
       // Keep the blurred previews already on screen until the fresh ones arrive.
       setItems((prev) => {
-        if (prev.length === 0) return fresh;
-        const known = new Map(prev.map((a) => [a.id, a.placeholder_hash]));
-        return fresh.map((a) => (a.placeholder_hash ? a : { ...a, placeholder_hash: known.get(a.id) ?? null }));
+        if (prev.length === 0) return withKnown;
+        const onScreen = new Map(prev.map((a) => [a.id, a.placeholder_hash]));
+        return withKnown.map((a) =>
+          a.placeholder_hash ? a : { ...a, placeholder_hash: onScreen.get(a.id) ?? null },
+        );
       });
       setTotalCount(layout.total_count);
-      void writeCachedLayout(cacheKey, layout);
-      // Blurred placeholders come separately so the timeline can draw first.
-      void getTimelinePlaceholders(params)
-        .then((ph) => {
-          if (seq !== seqRef.current || !ph || ph.ids_fingerprint !== layout.ids_fingerprint) return;
-          if (!Array.isArray(ph.hashes) || ph.hashes.length !== layout.ids.length) return;
-          setItems((prev) =>
-            prev.length === ph.hashes.length
-              ? prev.map((a, i) => ({ ...a, placeholder_hash: ph.hashes[i] ?? null }))
-              : prev,
-          );
-          void writeCachedLayout(cacheKey, { ...layout, placeholder_hashes: ph.hashes });
-        })
-        .catch(() => {});
+      if (allKnown) {
+        // Only favourites changed or photos were removed: every placeholder is already here.
+        void writeCachedLayout(cacheKey, {
+          ...layout,
+          placeholder_hashes: withKnown.map((a) => a.placeholder_hash ?? null),
+        });
+      } else {
+        void writeCachedLayout(cacheKey, layout);
+        // Blurred placeholders come separately so the timeline can draw first.
+        void getTimelinePlaceholders(params)
+          .then((ph) => {
+            if (seq !== seqRef.current || !ph || ph.ids_fingerprint !== layout.ids_fingerprint) return;
+            if (!Array.isArray(ph.hashes) || ph.hashes.length !== layout.ids.length) return;
+            const next = new Map<string, { hash: string | null; v?: number }>();
+            fresh.forEach((a, i) => next.set(a.id, { hash: ph.hashes[i] ?? null, v: a.thumb_v }));
+            knownPlaceholdersRef.current = next;
+            setItems((prev) =>
+              prev.length === ph.hashes.length
+                ? prev.map((a, i) => ({ ...a, placeholder_hash: ph.hashes[i] ?? null }))
+                : prev,
+            );
+            void writeCachedLayout(cacheKey, { ...layout, placeholder_hashes: ph.hashes });
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));

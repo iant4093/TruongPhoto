@@ -75,18 +75,18 @@ fn copy_without_overwriting(
 ) -> std::io::Result<PathBuf> {
     for _ in 0..1000 {
         let target = unique_destination(dir, name, taken);
-        let mut out = match std::fs::OpenOptions::new()
+        // Reserve the name atomically, then let the system copy fill it (fast, and it keeps
+        // the original's dates).
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&target)
         {
-            Ok(file) => file,
+            Ok(file) => drop(file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
-        };
-        let mut input = std::fs::File::open(src)?;
-        if let Err(err) = std::io::copy(&mut input, &mut out) {
-            drop(out);
+        }
+        if let Err(err) = std::fs::copy(src, &target) {
             let _ = std::fs::remove_file(&target);
             return Err(err);
         }

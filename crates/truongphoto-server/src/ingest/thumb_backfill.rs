@@ -35,6 +35,7 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
         let mut failed: HashSet<String> = HashSet::new();
         let mut colour_failed: HashSet<String> = HashSet::new();
         let mut preview_failed: HashSet<String> = HashSet::new();
+        let mut face_failed: HashSet<String> = HashSet::new();
         // A small dedicated pool (a quarter of the cores, at most 4) so the one-time colour
         // backfill never noticeably slows timeline loading or AI analysis.
         let colour_threads =
@@ -67,6 +68,11 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
                 Ok(n) if n > 0 => tracing::info!(n, "viewer previews prepared in the background"),
                 Ok(_) => {}
                 Err(err) => tracing::warn!(error = %err, "preview prewarm failed"),
+            }
+            match face_cover_prewarm_pass(&state, &mut face_failed).await {
+                Ok(n) if n > 0 => tracing::info!(n, "people avatars prepared in the background"),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "people avatar prewarm failed"),
             }
             tokio::select! {
                 _ = state.shutdown_token.cancelled() => return,
@@ -198,6 +204,59 @@ async fn preview_prewarm_pass(
             Err(err) => {
                 tracing::debug!(asset_id = %id, error = ?err, "preview prewarm skipped asset");
                 failed.insert(id);
+            }
+        }
+    }
+    Ok(built)
+}
+
+/// People shown on the People page by default (unnamed groups smaller than this sit behind
+/// "Show small groups") get their avatar made ahead of time.
+const AVATAR_PREWARM_MIN_FACES: u64 = 3;
+const AVATAR_PREWARM_COUNT: usize = 3_000;
+
+/// Builds missing avatar crops for the people on the People page, largest first, so the page
+/// never waits on decoding originals from a slow disk.
+async fn face_cover_prewarm_pass(
+    state: &Arc<AppState>,
+    failed: &mut HashSet<String>,
+) -> anyhow::Result<usize> {
+    let default_paths = state.default_paths.clone();
+    let (people, settings) = state
+        .db
+        .read(move |conn| {
+            let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
+            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
+            Ok((people, settings))
+        })
+        .await?;
+    let faces_dir = PathBuf::from(&settings.cache_dir).join("faces");
+    let mut covers: Vec<(u64, String)> = people
+        .into_iter()
+        .filter(|p| p.name.is_some() || p.face_count >= AVATAR_PREWARM_MIN_FACES)
+        .filter_map(|p| Some((p.face_count, p.cover_face_id?)))
+        .collect();
+    covers.sort_by(|a, b| b.0.cmp(&a.0));
+    covers.truncate(AVATAR_PREWARM_COUNT);
+    let mut built = 0usize;
+    for (_, face_id) in covers {
+        if state.shutdown_token.is_cancelled() || should_pause(state) {
+            break;
+        }
+        if failed.contains(&face_id) {
+            continue;
+        }
+        let cached = faces_dir
+            .join(&face_id[..face_id.len().min(2)])
+            .join(format!("{face_id}.webp"));
+        if cached.is_file() {
+            continue;
+        }
+        match crate::routes::people::face_thumb_bytes(state, RbacScope::AdminAll, &face_id).await {
+            Ok(_) => built += 1,
+            Err(err) => {
+                tracing::debug!(face_id = %face_id, error = ?err, "avatar prewarm skipped face");
+                failed.insert(face_id);
             }
         }
     }

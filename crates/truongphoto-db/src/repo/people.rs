@@ -699,7 +699,10 @@ pub fn count_shared_photos_between_people(
         "SELECT f1.person_id, f2.person_id, COUNT(DISTINCT f1.asset_id)
          FROM faces f1
          JOIN faces f2 ON f2.asset_id = f1.asset_id AND f2.person_id > f1.person_id
+         JOIN assets a ON a.id = f1.asset_id
          WHERE f1.person_id IS NOT NULL
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
          GROUP BY f1.person_id, f2.person_id",
     )?;
     let rows = stmt.query_map([], |row| {

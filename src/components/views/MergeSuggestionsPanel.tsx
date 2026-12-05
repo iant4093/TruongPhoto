@@ -9,6 +9,8 @@ import { type MatchResult, PersonMatchCard } from './PeopleView';
 
 /** Cards shown at first; more are added with "Show more". */
 const PAGE_SIZE = 12;
+/** The server returns at most this many pairs at a time (more may be waiting). */
+const SERVER_PAGE = 400;
 
 export interface MatchGroup {
   keep: PersonSummary;
@@ -45,6 +47,8 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [round, setRound] = useState(0);
+  const [wasFull, setWasFull] = useState(false);
 
   // Loaded once per visit: answering a card removes it in place instead of reloading, so the
   // rest of the list doesn't jump around while you work through it.
@@ -52,7 +56,10 @@ export const MergeSuggestionsPanel: React.FC = () => {
     let cancelled = false;
     getMergeSuggestions()
       .then((res) => {
-        if (!cancelled) setItems(Array.isArray(res?.items) ? res.items : []);
+        if (cancelled) return;
+        const list = Array.isArray(res?.items) ? res.items : [];
+        setItems(list);
+        setWasFull(list.length >= SERVER_PAGE);
       })
       .catch(() => {
         if (!cancelled) setItems([]);
@@ -63,7 +70,16 @@ export const MergeSuggestionsPanel: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [round]);
+
+  // Everything shown has been answered but the server held more back: fetch the next batch.
+  useEffect(() => {
+    if (!loading && wasFull && items.length === 0) {
+      setWasFull(false);
+      setLoading(true);
+      setRound((r) => r + 1);
+    }
+  }, [items.length, loading, wasFull]);
 
   const groups = useMemo(
     () => groupSuggestions(items).filter((g) => !hidden.has(g.keep.id)),

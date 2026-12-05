@@ -27,6 +27,44 @@ const CW_SEED: u64 = 0x5452_554f_4e47_3230;
 /// A new person is only created from at least this many similar good-quality faces; pairs of
 /// look-alike shots were the main source of duplicate two-face "people".
 const MIN_NEW_PERSON_FACES: usize = 3;
+/// While photos are being analysed, people are re-checked for automatic merges at most this
+/// often (the check compares every pair of people and briefly uses all cores).
+const AUTO_MERGE_MIN_INTERVAL: Duration = Duration::from_secs(300);
+
+/// When the last automatic people merge ran, and whether new groups have appeared since.
+static AUTO_MERGE_STATE: parking_lot::Mutex<(Option<std::time::Instant>, bool)> =
+    parking_lot::Mutex::new((None, false));
+
+/// Runs the automatic people merge if new groups appeared and it hasn't run recently (or
+/// `force` is set and new groups are waiting).
+pub(crate) async fn maybe_auto_merge_people(
+    state: &Arc<AppState>,
+    new_groups: bool,
+    force: bool,
+) -> u64 {
+    let due = {
+        let mut guard = AUTO_MERGE_STATE.lock();
+        guard.1 |= new_groups;
+        let recent = guard
+            .0
+            .is_some_and(|at| at.elapsed() < AUTO_MERGE_MIN_INTERVAL);
+        let due = guard.1 && (force || !recent);
+        if due {
+            *guard = (Some(std::time::Instant::now()), false);
+        }
+        due
+    };
+    if !due {
+        return 0;
+    }
+    crate::routes::insights::auto_merge_people(state)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = ?err, "automatic people merge failed");
+            0
+        })
+}
+
 /// Delay before the once-per-start people merge, so it doesn't slow down opening the app.
 const STARTUP_PEOPLE_MERGE_DELAY: Duration = Duration::from_secs(20);
 const STAGE2_FALLBACK_POLL: Duration = Duration::from_secs(15);
@@ -1262,17 +1300,9 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
         .await?;
 
     // New groups often turn out to be another angle of someone already known. Only new groups
-    // can create new duplicates, so the all-pairs check is skipped when none were made.
-    let people_merged = if clusters_created > 0 {
-        crate::routes::insights::auto_merge_people(state)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(error = ?err, "automatic people merge failed");
-                0
-            })
-    } else {
-        0
-    };
+    // can create new duplicates, so the all-pairs check is skipped when none were made, and
+    // while analysis is running it is spread out (the worker forces it when a pass finishes).
+    let people_merged = maybe_auto_merge_people(state, clusters_created > 0, false).await;
 
     Ok(ClusterFacesResponse {
         clusters_created,
@@ -1355,6 +1385,8 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
             if processed_since_cluster > 0 && !worker_state.shutdown_token.is_cancelled() {
                 let _guard = worker_state.ai.worker_lock.lock().await;
                 let _ = run_face_clustering(&worker_state).await;
+                // The pass is over: merge any groups that waited for the interval.
+                maybe_auto_merge_people(&worker_state, false, true).await;
             }
         }
     });

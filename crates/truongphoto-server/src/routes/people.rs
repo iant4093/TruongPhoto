@@ -185,8 +185,28 @@ pub async fn get_face_thumb(
     State(state): State<Arc<AppState>>,
     AxumPath(face_id): AxumPath<String>,
 ) -> Result<Response, AppError> {
-    let scope = rbac.scope;
-    let fid = face_id.clone();
+    let bytes = face_thumb_bytes(&state, rbac.scope, &face_id).await?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "image/webp")
+        .header(CACHE_CONTROL, "private, max-age=86400")
+        .body(Body::from(bytes))
+        .map_err(|e| AppError::internal(format!("Failed to build face thumb response: {e}")))
+}
+
+/// A face crop is only taken from the cached viewer preview when the padded face spans at least
+/// this many preview pixels (the crop is 160 px); smaller faces use the original.
+const FACE_CROP_MIN_SOURCE_PX: f64 = 120.0;
+
+/// The cached face crop of `face_id` visible within `scope`, generating it first if needed.
+/// Crops come from the cached 2048 px viewer preview when it is sharp enough, so most avatars
+/// never wait on decoding a full-size original from a slow disk.
+pub(crate) async fn face_thumb_bytes(
+    state: &AppState,
+    scope: truongphoto_core::RbacScope,
+    face_id: &str,
+) -> Result<Vec<u8>, AppError> {
+    let fid = face_id.to_string();
     let default_paths = state.default_paths.clone();
 
     let (src_opt, settings) = state
@@ -200,57 +220,66 @@ pub async fn get_face_thumb(
 
     let src = src_opt.ok_or_else(|| AppError::not_found("Face not found."))?;
     let p0 = &face_id[..face_id.len().min(2)];
-    let cache_path = PathBuf::from(&settings.cache_dir)
+    let cache_dir = PathBuf::from(&settings.cache_dir);
+    let cache_path = cache_dir
         .join("faces")
         .join(p0)
         .join(format!("{face_id}.webp"));
 
-    let bytes = if cache_path.is_file() {
-        tokio::fs::read(&cache_path)
+    if cache_path.is_file() {
+        return tokio::fs::read(&cache_path)
             .await
-            .map_err(|e| AppError::internal(format!("Failed to read cached face thumb: {e}")))?
-    } else {
-        let lock_key = format!("face_thumb:{face_id}");
-        let _guard = state.cache_mgr.singleflight_lock(&lock_key).await;
+            .map_err(|e| AppError::internal(format!("Failed to read cached face thumb: {e}")));
+    }
+    let lock_key = format!("face_thumb:{face_id}");
+    let _guard = state.cache_mgr.singleflight_lock(&lock_key).await;
+    if cache_path.is_file() {
+        return tokio::fs::read(&cache_path)
+            .await
+            .map_err(|e| AppError::internal(format!("Failed to read cached face thumb: {e}")));
+    }
 
-        if cache_path.is_file() {
-            tokio::fs::read(&cache_path)
-                .await
-                .map_err(|e| AppError::internal(format!("Failed to read cached face thumb: {e}")))?
-        } else {
-            let img_path = crate::ingest::cache_mgr::safe_join_no_symlinks(
-                Path::new(&src.folder_root_path),
-                &src.primary_rel_path,
-            )
-            .ok_or_else(|| AppError::not_found("Invalid media file path."))?;
-            if !img_path.is_file() {
-                return Err(AppError::not_found("Media file does not exist on disk."));
+    let preview_path = cache_dir
+        .join("previews")
+        .join(crate::routes::media::asset_prefix(&src.asset_id))
+        .join(format!("{}.webp", src.asset_id));
+    let img_path = crate::ingest::cache_mgr::safe_join_no_symlinks(
+        Path::new(&src.folder_root_path),
+        &src.primary_rel_path,
+    )
+    .ok_or_else(|| AppError::not_found("Invalid media file path."))?;
+
+    let bbox = (src.bbox_x, src.bbox_y, src.bbox_w, src.bbox_h);
+    let dest_clone = cache_path.clone();
+    let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
+    tokio::task::spawn_blocking(move || {
+        let from_preview = preview_path
+            .is_file()
+            .then(|| decode_image_to_srgb(&preview_path).ok())
+            .flatten()
+            .filter(|rgb| {
+                let side = bbox.2.max(0.0) * f64::from(rgb.width());
+                let side = side.max(bbox.3.max(0.0) * f64::from(rgb.height())) * 1.7;
+                side >= FACE_CROP_MIN_SOURCE_PX
+            });
+        let rgb = match from_preview {
+            Some(rgb) => rgb,
+            None => {
+                if !img_path.is_file() {
+                    return Err(AppError::not_found("Media file does not exist on disk."));
+                }
+                decode_image_to_srgb(&img_path)
+                    .map_err(|e| AppError::internal(format!("Failed to decode face source: {e}")))?
             }
-
-            let bbox = (src.bbox_x, src.bbox_y, src.bbox_w, src.bbox_h);
-            let dest_clone = cache_path.clone();
-            let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
-            tokio::task::spawn_blocking(move || {
-                let rgb = decode_image_to_srgb(&img_path).map_err(|e| {
-                    AppError::internal(format!("Failed to decode face source: {e}"))
-                })?;
-                let webp = crop_face_thumbnail_webp(&rgb, bbox)
-                    .map_err(|e| AppError::internal(format!("Failed to crop face thumb: {e}")))?;
-                atomic_write_bytes_sync(&dest_clone, &webp)
-                    .map_err(|e| AppError::internal(format!("Failed to cache face thumb: {e}")))?;
-                Ok::<Vec<u8>, AppError>(webp)
-            })
-            .await
-            .map_err(|e| AppError::internal(format!("Face thumbnail worker panicked: {e}")))??
-        }
-    };
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "image/webp")
-        .header(CACHE_CONTROL, "private, max-age=86400")
-        .body(Body::from(bytes))
-        .map_err(|e| AppError::internal(format!("Failed to build face thumb response: {e}")))
+        };
+        let webp = crop_face_thumbnail_webp(&rgb, bbox)
+            .map_err(|e| AppError::internal(format!("Failed to crop face thumb: {e}")))?;
+        atomic_write_bytes_sync(&dest_clone, &webp)
+            .map_err(|e| AppError::internal(format!("Failed to cache face thumb: {e}")))?;
+        Ok::<Vec<u8>, AppError>(webp)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Face thumbnail worker panicked: {e}")))?
 }
 
 /// `PATCH /api/people/{id}` (RequireAdmin).
@@ -348,7 +377,9 @@ pub async fn cluster_people(
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<ClusterFacesResponse>), AppError> {
     let _worker_guard = state.ai.worker_lock.lock().await;
-    let res = run_face_clustering(&state).await?;
+    let mut res = run_face_clustering(&state).await?;
+    // Asked for by hand: merge waiting groups now rather than on the background schedule.
+    res.people_merged += crate::ai::worker::maybe_auto_merge_people(&state, false, true).await;
     Ok((StatusCode::ACCEPTED, Json(res)))
 }
 

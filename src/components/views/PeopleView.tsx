@@ -113,7 +113,9 @@ export const PersonMatchCard: React.FC<{
         person = res.person;
         notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${keep.name || 'this person'}`);
       }
-      await Promise.all(dismissed.map((id) => dismissMergeSuggestion(keep.id, id)));
+      // "Not the same" answers only stop repeat suggestions: a failed one must not keep the
+      // card (and its already-merged groups) on screen.
+      await Promise.allSettled(dismissed.map((id) => dismissMergeSuggestion(keep.id, id)));
       onDone({ merged, dismissed, person });
     } catch (err) {
       notifyError(err, 'Could not save your answer');

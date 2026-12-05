@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Focus, Trash2 } from 'lucide-react';
 import { getBlurryPhotos, keepBlurryPhotos, mediaThumbUrl, trashAssets } from '../../lib/api';
 import { formatDateTime, plural } from '../../lib/format';
@@ -12,6 +12,7 @@ export const BlurryPanel: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
+  const libraryRevision = useAppStore((s) => s.libraryRevision);
   const canMutate = user?.role === 'admin' || user?.role === 'contributor';
   const [items, setItems] = useState<BlurryPhoto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -34,6 +35,24 @@ export const BlurryPanel: React.FC = () => {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Photos trashed or kept elsewhere drop out; the list isn't re-sorted or extended.
+  const seenRevision = useRef(libraryRevision);
+  useEffect(() => {
+    if (seenRevision.current === libraryRevision) return;
+    seenRevision.current = libraryRevision;
+    let cancelled = false;
+    getBlurryPhotos()
+      .then((res) => {
+        if (cancelled || !Array.isArray(res?.items)) return;
+        const still = new Set(res.items.map((i) => i.asset.id));
+        setItems((prev) => prev.filter((i) => still.has(i.asset.id)));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [libraryRevision]);
 
   const ids = items.map((i) => i.asset.id);
   const chosen = ids.filter((id) => selected.has(id));

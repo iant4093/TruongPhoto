@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, RefreshCw, Trash2 } from 'lucide-react';
 import { dismissDuplicates, getDuplicates, mediaThumbUrl, trashAssets } from '../../lib/api';
 import { formatDateTime, plural } from '../../lib/format';
@@ -48,6 +48,7 @@ const DuplicateGroupsPanel: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
+  const libraryRevision = useAppStore((s) => s.libraryRevision);
   const canMutate = user?.role === 'admin' || user?.role === 'contributor';
 
   const [groups, setGroups] = useState<DuplicateGroup[]>([]);
@@ -78,6 +79,36 @@ const DuplicateGroupsPanel: React.FC = () => {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Changes made elsewhere (for example Move to Trash in the photo viewer) only remove photos
+  // and groups that are gone; nothing is re-sorted or added until Refresh.
+  const seenRevision = useRef(libraryRevision);
+  useEffect(() => {
+    if (seenRevision.current === libraryRevision) return;
+    seenRevision.current = libraryRevision;
+    let cancelled = false;
+    getDuplicates()
+      .then((res) => {
+        if (cancelled) return;
+        const still = new Set(res.groups.flatMap((g) => g.items.map((a) => a.id)));
+        setGroups((prev) =>
+          prev
+            .map((g) => {
+              const keep = g.items.map((a, i) => [a, i] as const).filter(([a]) => still.has(a.id));
+              return {
+                ...g,
+                items: keep.map(([a]) => a),
+                sharpness: g.sharpness ? keep.map(([, i]) => g.sharpness?.[i] ?? null) : g.sharpness,
+              };
+            })
+            .filter((g) => g.items.length > 1),
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [libraryRevision]);
 
   const bestIds = useMemo(() => {
     const map = new Map<string, string | undefined>();
