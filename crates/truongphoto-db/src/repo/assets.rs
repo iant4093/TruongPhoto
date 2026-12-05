@@ -771,7 +771,7 @@ pub fn list_timeline_layout(
             COALESCE(v.duration_ms, a.duration_ms),
             o.title,
             a.stack_group_id,
-            a.updated_at_ms,
+            a.thumb_rel_path,
             a.avg_rgb
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
@@ -809,7 +809,7 @@ pub fn list_timeline_layout(
         let duration: Option<i64> = row.get(7)?;
         let title: Option<String> = row.get(8)?;
         let group_id: Option<String> = row.get(9)?;
-        let updated_at_ms: i64 = row.get(10)?;
+        let thumb_rel_path: Option<String> = row.get(10)?;
         let avg_rgb: Option<i64> = row.get(11)?;
         let (stack_count, has_edited, has_raw) = group_id
             .as_deref()
@@ -823,7 +823,10 @@ pub fn list_timeline_layout(
         out.flags
             .push(u8::from(favorite) | (u8::from(has_edited) << 1) | (u8::from(has_raw) << 2));
         out.stack_counts.push(stack_count);
-        out.thumb_versions.push(updated_at_ms.div_euclid(1000));
+        // Changes only when the thumbnail file itself is replaced (a new file name), not on
+        // every favourite, tag or AI pass, so phones keep their cached thumbnails.
+        out.thumb_versions
+            .push(thumb_version(thumb_rel_path.as_deref().unwrap_or("")));
         out.placeholder_colors
             .push(avg_rgb.and_then(|c| u32::try_from(c).ok()));
         if let Some(ms) = duration.filter(|_| kind == AssetKind::Video) {
@@ -836,6 +839,17 @@ pub fn list_timeline_layout(
     out.total_count = out.ids.len() as u64;
     out.ids_fingerprint = ids_fingerprint(&out.ids);
     Ok(out)
+}
+
+/// A short number identifying a thumbnail file (FNV-1a of its path, kept below 2^53 so it
+/// survives JavaScript numbers).
+fn thumb_version(rel_path: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in rel_path.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash & ((1u64 << 53) - 1)) as i64
 }
 
 /// FNV-1a fingerprint of an ordered id list, so separately loaded per-tile data can be checked

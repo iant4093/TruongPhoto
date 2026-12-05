@@ -205,7 +205,12 @@ export const App: React.FC = () => {
   const toggleInspector = useAppStore((s) => s.toggleInspector);
   const setUploadModalOpen = useAppStore((s) => s.setUploadModalOpen);
 
-  const canUpload = user?.role === 'admin' || user?.role === 'contributor';
+  const uploadFolders = useAppStore((s) => s.folders);
+  // Contributors upload into the shared uploads folder only once an admin has given them it
+  // (their folder list then includes it); admins can always upload.
+  const canUpload =
+    user?.role === 'admin' ||
+    (user?.role === 'contributor' && uploadFolders.some((f) => f.is_managed_uploads));
   const showSearchOmnibar = searchActive || MEDIA_GRID_TABS.has(activeNav);
   const showUploadControl = canUpload && (searchActive || UPLOAD_TABS.has(activeNav));
   const hideWorkspaceHeader = !searchActive && activeNav === 'chat';

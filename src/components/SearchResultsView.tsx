@@ -104,6 +104,9 @@ const SearchHitCard: React.FC<{
   );
 };
 
+/** Results per page for a search (matches the server's default page). */
+const SEARCH_PAGE_SIZE = 60;
+
 export const SearchResultsView: React.FC = () => {
   const searchQuery = useAppStore((s) => s.searchQuery);
   const searchResponse = useAppStore((s) => s.searchResponse);
@@ -125,14 +128,18 @@ export const SearchResultsView: React.FC = () => {
     if (useAppStore.getState().searchSimilarTo) return;
     // Re-run for everything already loaded, so "Load more" pages aren't lost when a favourite
     // or scan refreshes the results.
-    const { searchResponse: loadedRes, searchRequest } = useAppStore.getState();
-    const loaded = loadedRes?.items.length ?? 0;
-    const pageSize = searchRequest.limit ?? 60;
-    void runSearch({ offset: 0, limit: Math.min(Math.max(pageSize, loaded), 500) })
+    const loaded = useAppStore.getState().searchResponse?.items.length ?? 0;
+    const refreshLimit = Math.min(Math.max(SEARCH_PAGE_SIZE, loaded), 500);
+    void runSearch({ offset: 0, limit: refreshLimit })
       .catch(() => {})
       .finally(() => {
-        // Back to the normal page size, so later searches and "Load more" stay small.
-        useAppStore.setState((st) => ({ searchRequest: { ...st.searchRequest, limit: pageSize } }));
+        // Back to the normal page size (unless a newer search already set its own), so later
+        // searches and "Load more" stay small.
+        useAppStore.setState((st) =>
+          st.searchRequest.limit === refreshLimit
+            ? { searchRequest: { ...st.searchRequest, limit: SEARCH_PAGE_SIZE } }
+            : {},
+        );
       });
   }, [libraryRevision, runSearch]);
 

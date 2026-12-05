@@ -35,6 +35,14 @@ fn resolve_binary(env_key: &str, name: &str) -> Option<PathBuf> {
     } else {
         name.to_string()
     };
+    // The installer ships ffmpeg in its own folder (`<app>\ffmpeg\` on Windows,
+    // `Contents/Resources/ffmpeg/` on macOS): look there first, like the rest of the video code.
+    for dir in truongphoto_core::process::bundled_resource_dirs("ffmpeg") {
+        let bundled = dir.join(&bin_name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let mut bundled = vec![dir.join(&bin_name), dir.join("resources").join(&bin_name)];

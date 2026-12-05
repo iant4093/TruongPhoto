@@ -150,6 +150,14 @@ pub async fn setup_initialize(
                     "initial_folder_path must refer to an existing directory.",
                 ));
             }
+            let library = truongphoto_core::process::comparable_path(path);
+            let uploads =
+                truongphoto_core::process::comparable_path(Path::new(&managed_uploads_dir));
+            if library.starts_with(&uploads) || uploads.starts_with(&library) {
+                return Err(AppError::validation(
+                    "The uploads folder can't be inside or around your photo folder. Choose separate folders.",
+                ));
+            }
             let derived_name = req
                 .initial_folder_name
                 .as_deref()

@@ -163,8 +163,17 @@ async fn run_folder_debounce_loop(
                                 .paths
                                 .iter()
                                 .all(|p| should_ignore_watch_path(&root_path, p));
+                        // Only removals/renames of photos, videos or folders can need a rescan;
+                        // other apps' temporary files (catalog journals and the like) must not
+                        // queue a full walk of the library each time.
+                        let removal_matters = event.paths.is_empty()
+                            || event.paths.iter().any(|p| {
+                                truongphoto_media::classify::classify_path(p).is_some()
+                                    || p.extension().is_none()
+                            });
                         if event.need_rescan()
                             || (!all_ignored
+                                && removal_matters
                                 && matches!(
                                     event.kind,
                                     EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))

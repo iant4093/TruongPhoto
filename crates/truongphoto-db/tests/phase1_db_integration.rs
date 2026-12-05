@@ -669,7 +669,8 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
         assert_eq!(viewer_detail.permission, AlbumPermission::View);
         assert_eq!(viewer_detail.assets.len(), 1);
         assert_eq!(viewer_detail.assets[0].id, a1);
-        assert!(viewer_detail.album.cover_asset_id.is_none()); // a2 is in f2!
+        // a2 (the chosen cover) is in f2, hidden from the viewer: they get the photo they can see.
+        assert_eq!(viewer_detail.album.cover_asset_id.as_deref(), Some(a1.as_str()));
 
         // Contributor with contribute permission cannot add an asset from restricted f2
         let added_restricted = repo::albums::add_album_assets(

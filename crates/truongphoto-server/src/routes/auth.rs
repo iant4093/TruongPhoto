@@ -208,8 +208,13 @@ pub async fn login(
     if let Err(retry_after_secs) = state.rate_limiter.check_scoped(&user_scope, &peer.rate_key) {
         return Err(AppError::rate_limited(retry_after_secs));
     }
-    if let Err(retry_after_secs) = state.rate_limiter.check_account(&target_user_id) {
-        return Err(AppError::rate_limited(retry_after_secs));
+    // The account-wide lock stops guessing from other devices; it never applies at this
+    // computer itself, so nobody on the network can lock the owner out of their own desktop.
+    let account_limited = !peer.is_direct_loopback;
+    if account_limited {
+        if let Err(retry_after_secs) = state.rate_limiter.check_account(&target_user_id) {
+            return Err(AppError::rate_limited(retry_after_secs));
+        }
     }
 
     let gate_key = state.gate_key_snapshot();
@@ -285,7 +290,11 @@ pub async fn login(
         let r2 = state
             .rate_limiter
             .record_failure_scoped(&user_scope, &peer.rate_key);
-        let r3 = state.rate_limiter.record_account_failure(&user.id);
+        let r3 = if account_limited {
+            state.rate_limiter.record_account_failure(&user.id)
+        } else {
+            None
+        };
         tracing::warn!(user_id = %user.id, peer = %peer.ip_string(), "wrong profile PIN");
         if let Some(retry_after_secs) = r1.max(r2).max(r3) {
             return Err(AppError::rate_limited(retry_after_secs));

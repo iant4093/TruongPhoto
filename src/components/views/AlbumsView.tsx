@@ -421,8 +421,7 @@ export const AlbumsView: React.FC = () => {
                   .join(' · ')
               }
               actions={
-                canManage ? (
-                  <>
+                <>
                     {detail.assets.length > 0 && (
                       <button
                         type="button"
@@ -453,6 +452,8 @@ export const AlbumsView: React.FC = () => {
                         <span>Export</span>
                       </button>
                     )}
+                  {canManage ? (
+                    <>
                     <button type="button" className="button" onClick={() => void handleOpenShareModal()}>
                       <Share2 size={14} />
                       <span>Share</span>
@@ -469,10 +470,11 @@ export const AlbumsView: React.FC = () => {
                       <Trash2 size={14} />
                       <span>Delete Album</span>
                     </button>
-                  </>
-                ) : (
-                  <Badge>{detail.permission}</Badge>
-                )
+                    </>
+                  ) : (
+                    <Badge>{detail.permission}</Badge>
+                  )}
+                </>
               }
             />
 

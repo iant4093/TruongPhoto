@@ -734,23 +734,40 @@ export const updateAlbum = async (id: string, req: UpdateAlbumRequest): Promise<
 export const deleteAlbum = (id: string): Promise<void> =>
   request<void>(`/api/albums/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
-export const addAlbumAssets = (
-  id: string,
-  assetIds: string[],
-): Promise<{ added_count: number }> =>
-  request<{ added_count: number }>(`/api/albums/${encodeURIComponent(id)}/assets`, {
-    method: 'POST',
-    body: JSON.stringify({ asset_ids: assetIds }),
-  });
+/** The server takes at most this many photos per album add/remove request. */
+const ALBUM_BATCH = 2000;
 
-export const removeAlbumAssets = (
+/** Adds photos to an album, in batches (selecting a whole year can be tens of thousands). */
+export const addAlbumAssets = async (
   id: string,
   assetIds: string[],
-): Promise<{ removed_count: number }> =>
-  request<{ removed_count: number }>(`/api/albums/${encodeURIComponent(id)}/assets`, {
-    method: 'DELETE',
-    body: JSON.stringify({ asset_ids: assetIds }),
-  });
+): Promise<{ added_count: number }> => {
+  let added = 0;
+  for (let i = 0; i < assetIds.length; i += ALBUM_BATCH) {
+    const res = await request<{ added_count: number }>(
+      `/api/albums/${encodeURIComponent(id)}/assets`,
+      { method: 'POST', body: JSON.stringify({ asset_ids: assetIds.slice(i, i + ALBUM_BATCH) }) },
+    );
+    added += res.added_count;
+  }
+  return { added_count: added };
+};
+
+/** Removes photos from an album, in batches. */
+export const removeAlbumAssets = async (
+  id: string,
+  assetIds: string[],
+): Promise<{ removed_count: number }> => {
+  let removed = 0;
+  for (let i = 0; i < assetIds.length; i += ALBUM_BATCH) {
+    const res = await request<{ removed_count: number }>(
+      `/api/albums/${encodeURIComponent(id)}/assets`,
+      { method: 'DELETE', body: JSON.stringify({ asset_ids: assetIds.slice(i, i + ALBUM_BATCH) }) },
+    );
+    removed += res.removed_count;
+  }
+  return { removed_count: removed };
+};
 
 export const replaceAlbumShares = async (
   id: string,

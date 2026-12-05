@@ -345,7 +345,10 @@ export const SettingsView: React.FC = () => {
     const ok = await confirmAction(
       `Remove "${folder.name}" from TruongPhoto?`,
       'Remove Folder',
-      'This removes the folder from the library database without deleting any files on disk.',
+      `Your files on disk aren't touched, but everything TruongPhoto knows about the ${plural(
+        folder.asset_count ?? 0,
+        'photo',
+      )} in this folder is removed for good: favourites, album contents, people, tags and edits. Adding the folder back later starts these photos fresh. If the drive is only unplugged, keep the folder; it comes back when the drive is reconnected.`,
     );
     if (!ok) return;
     try {
@@ -464,7 +467,7 @@ export const SettingsView: React.FC = () => {
     const ok = await confirmAction(
       `Delete user "${target.display_name}"?`,
       'Delete User',
-      `@${target.username} will immediately lose access to TruongPhoto.`,
+      `@${target.username} loses access, and their albums (including ones shared with others), share links, smart albums and chats are deleted for good. Photos stay in the library. To only stop them signing in, disable the user instead.`,
     );
     if (!ok) return;
     try {

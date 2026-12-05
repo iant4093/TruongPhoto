@@ -248,6 +248,29 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A path in a form that can be compared with other paths for "inside or around" checks, even
+/// when it doesn't exist yet: the nearest existing folder is resolved (symlinks, `..`, letter
+/// case on Windows) and the rest is appended, and the Windows extended-length prefix that
+/// resolving adds is removed, so resolved and not-yet-existing paths compare equal.
+pub fn comparable_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let resolved = loop {
+        if let Ok(c) = std::fs::canonicalize(&existing) {
+            break c;
+        }
+        match existing.file_name().map(|n| n.to_os_string()) {
+            Some(name) if existing.pop() => missing.push(name),
+            _ => break path.to_path_buf(),
+        }
+    };
+    let mut out = std::path::PathBuf::from(strip_windows_verbatim(&resolved.to_string_lossy()));
+    for part in missing.into_iter().rev() {
+        out.push(part);
+    }
+    out
+}
+
 fn strip_windows_verbatim(path: &str) -> String {
     if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         let candidate = format!(r"\\{unc}");

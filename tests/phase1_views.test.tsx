@@ -329,7 +329,13 @@ describe('AssetInspector RBAC', () => {
 
 describe('App Upload button RBAC', () => {
   it('hides Upload button for viewer and shows it for contributor and admin', async () => {
-    const setupFetchForUser = (user: UserPublic) => {
+    const uploadsFolder: FolderView = {
+      ...sampleFolder,
+      id: 'f-uploads',
+      name: 'Managed Uploads',
+      is_managed_uploads: true,
+    };
+    const setupFetchForUser = (user: UserPublic, folders: FolderView[] = [sampleFolder]) => {
       const authStatus: AuthStatusResponse = {
         initialized: true,
         authenticated: true,
@@ -350,7 +356,7 @@ describe('App Upload button RBAC', () => {
             });
           }
           if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
-          if (url === '/api/folders') return jsonResponse({ items: [sampleFolder] });
+          if (url === '/api/folders') return jsonResponse({ items: folders });
           if (url === '/api/admin/users') return jsonResponse({ items: [] });
           if (url === '/api/admin/settings') {
             return jsonResponse({
@@ -386,8 +392,16 @@ describe('App Upload button RBAC', () => {
     viewerRender.unmount();
     useAppStore.getState().resetForTest();
 
-    // Contributor: Upload button MUST be visible
+    // Contributor without the uploads folder: no Upload (uploads would be refused)
     setupFetchForUser(sampleContributor);
+    const noAccessRender = render(<App />);
+    await screen.findByText('Sign Out');
+    expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+    noAccessRender.unmount();
+    useAppStore.getState().resetForTest();
+
+    // Contributor given the uploads folder: Upload button MUST be visible
+    setupFetchForUser(sampleContributor, [sampleFolder, uploadsFolder]);
     const contribRender = render(<App />);
     expect(await screen.findByRole('button', { name: 'Upload' })).toBeTruthy();
     contribRender.unmount();

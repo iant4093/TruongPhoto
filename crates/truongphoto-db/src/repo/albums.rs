@@ -20,6 +20,7 @@ pub fn list_albums(
     let mut params: Vec<Value> = vec![Value::Text(user_id.to_string())];
     let cover_clause = rbac_sql::folder_clause("ca", scope, &mut params);
     let count_clause = rbac_sql::folder_clause("a", scope, &mut params);
+    let fallback_clause = rbac_sql::folder_clause("fa", scope, &mut params);
 
     let sql = format!(
         "SELECT
@@ -36,7 +37,19 @@ pub fn list_albums(
                       AND ca.is_hidden = 0
                       AND {cover_clause}
                 ) THEN al.cover_asset_id
-                ELSE NULL
+                -- No usable chosen cover (none, trashed, hidden or outside this person's
+                -- folders): show the album's first photo they can see.
+                ELSE (
+                    SELECT fa.id
+                    FROM album_assets faa
+                    JOIN assets fa ON fa.id = faa.asset_id
+                    WHERE faa.album_id = al.id
+                      AND fa.deleted_at_ms IS NULL
+                      AND fa.is_hidden = 0
+                      AND {fallback_clause}
+                    ORDER BY faa.position ASC, faa.added_at_ms ASC
+                    LIMIT 1
+                )
             END AS effective_cover_asset_id,
             al.sort_order,
             (
@@ -274,6 +287,7 @@ pub fn get_album_detail(
 
     let mut summary_params: Vec<Value> = vec![Value::Text(album_id.to_string())];
     let cover_clause = rbac_sql::folder_clause("ca", scope, &mut summary_params);
+    let fallback_clause = rbac_sql::folder_clause("fa", scope, &mut summary_params);
     let summary_sql = format!(
         "SELECT
             al.id,
@@ -289,7 +303,19 @@ pub fn get_album_detail(
                       AND ca.is_hidden = 0
                       AND {cover_clause}
                 ) THEN al.cover_asset_id
-                ELSE NULL
+                -- No usable chosen cover (none, trashed, hidden or outside this person's
+                -- folders): show the album's first photo they can see.
+                ELSE (
+                    SELECT fa.id
+                    FROM album_assets faa
+                    JOIN assets fa ON fa.id = faa.asset_id
+                    WHERE faa.album_id = al.id
+                      AND fa.deleted_at_ms IS NULL
+                      AND fa.is_hidden = 0
+                      AND {fallback_clause}
+                    ORDER BY faa.position ASC, faa.added_at_ms ASC
+                    LIMIT 1
+                )
             END AS effective_cover_asset_id,
             al.sort_order,
             al.created_at_ms,

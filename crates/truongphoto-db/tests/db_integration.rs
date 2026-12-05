@@ -722,7 +722,9 @@ async fn repos_crud_and_rbac_smoke() {
     assert_eq!(v_trash.0[0].id, "a3");
     assert_eq!(v_albums.len(), 1);
     assert_eq!(v_albums[0].asset_count, 1);
-    assert!(v_albums[0].cover_asset_id.is_none()); // 'a2' is in f2, hidden from viewer!
+    // The chosen cover 'a2' is in f2, hidden from the viewer: they see the album's first photo
+    // they *can* see instead (never the hidden one).
+    assert_eq!(v_albums[0].cover_asset_id.as_deref(), Some("a1"));
 
     db.shutdown().await.expect("shutdown");
 }

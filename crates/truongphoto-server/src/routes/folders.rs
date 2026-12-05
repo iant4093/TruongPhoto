@@ -107,7 +107,7 @@ pub async fn create_folder(
         .db
         .read(|conn| repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll))
         .await?;
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| truongphoto_core::process::comparable_path(p);
     let new_root = canon(path_obj);
     if let Some(other) = existing.iter().find(|f| {
         let other = canon(Path::new(&f.root_path));
@@ -383,14 +383,20 @@ pub(crate) async fn library_folder_overlapping(
         .db
         .read(|conn| repo::folders::list_folders(conn, &RbacScope::AdminAll))
         .await?;
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let wanted = canon(path);
-    Ok(folders
-        .iter()
-        .filter(|f| !f.is_managed_uploads)
-        .find(|f| {
-            let root = canon(Path::new(&f.root_path));
-            root.starts_with(&wanted) || wanted.starts_with(&root)
-        })
-        .map(|f| f.name.clone()))
+    let wanted = path.to_path_buf();
+    // Resolving paths can touch slow or offline drives: keep it off the request threads.
+    tokio::task::spawn_blocking(move || {
+        let canon = |p: &Path| truongphoto_core::process::comparable_path(p);
+        let wanted = canon(&wanted);
+        folders
+            .iter()
+            .filter(|f| !f.is_managed_uploads)
+            .find(|f| {
+                let root = canon(Path::new(&f.root_path));
+                root.starts_with(&wanted) || wanted.starts_with(&root)
+            })
+            .map(|f| f.name.clone())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Folder check failed: {e}")))
 }

@@ -913,6 +913,27 @@ pub fn touch_unchanged_file(
         .optional()?)
 }
 
+/// The asset whose file at `rel_path` still has this size and content fingerprint (only its
+/// modified time changed), if any. A read-only check, so new files cost no extra write.
+pub fn find_unchanged_file(
+    conn: &Connection,
+    folder_id: &str,
+    rel_path: &str,
+    file_size: u64,
+    partial_blake3: &str,
+) -> DbResult<Option<String>> {
+    let size = i64::try_from(file_size).unwrap_or(i64::MAX);
+    Ok(conn
+        .query_row(
+            "SELECT asset_id FROM asset_files
+             WHERE folder_id = ?1 AND rel_path = ?2 AND file_size = ?3
+               AND partial_blake3 = ?4 AND is_missing = 0",
+            params![folder_id, rel_path, size, partial_blake3],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> DbResult<String> {
     let ext = data.extension.trim().to_ascii_lowercase();
     let cid = non_empty_cid(data.content_identifier.as_deref());

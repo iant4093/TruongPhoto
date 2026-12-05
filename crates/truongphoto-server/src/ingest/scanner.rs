@@ -307,10 +307,15 @@ async fn run_folder_scan(
 
     let root_path = PathBuf::from(&folder.root_path);
     let existing_for_walk = existing_index.clone();
-    let (candidates, seen_rel_paths, walk_had_errors) =
-        tokio::task::spawn_blocking(move || walk_folder_candidates(&root_path, &existing_for_walk))
-            .await?;
+    let skip_dirs = app_owned_dirs_inside(state, &root_path).await;
+    let (candidates, seen_rel_paths, walk_had_errors) = tokio::task::spawn_blocking(move || {
+        walk_folder_candidates(&root_path, &existing_for_walk, &skip_dirs)
+    })
+    .await?;
 
+    // Whether this scan changed anything; an unchanged rescan stays quiet so open apps and phones
+    // don't reload the whole library for nothing.
+    let mut library_changed = !candidates.is_empty();
     // Pass 1: mark disappeared paths missing ONLY if root walk had zero I/O errors.
     if !walk_had_errors {
         let missing_ids: Vec<String> = existing_index
@@ -318,7 +323,23 @@ async fn run_folder_scan(
             .filter(|e| !e.is_missing && !seen_rel_paths.contains(&e.rel_path))
             .map(|e| e.file_id.clone())
             .collect();
-        if !missing_ids.is_empty() {
+        let present = existing_index.values().filter(|e| !e.is_missing).count();
+        // A drive with no volume id (network shares, some external drives) can't be told apart
+        // from an empty folder left at the same path. If most of such a folder vanished in one
+        // go, don't treat it as deleted: that would drop favourites, albums and faces.
+        let suspicious_mass_loss = folder.volume_uuid.is_none()
+            && missing_ids.len() > 100
+            && missing_ids.len() * 2 > present;
+        if suspicious_mass_loss {
+            tracing::warn!(
+                folder = %folder.root_path,
+                missing = missing_ids.len(),
+                present,
+                "most of a folder without a volume id disappeared; not marking files missing"
+            );
+        }
+        if !missing_ids.is_empty() && !suspicious_mass_loss {
+            library_changed = true;
             let now_ms = Utc::now().timestamp_millis();
             state
                 .db
@@ -417,7 +438,7 @@ async fn run_folder_scan(
     let now_ms = Utc::now().timestamp_millis();
     let default_paths_cleanup = state.default_paths.clone();
     let faces_idx = Arc::clone(state.ai.faces_index());
-    let (cleanup_artifacts, cleanup_thumbs_dir, cleanup_cache_dir) = state
+    let (cleanup_artifacts, cleanup_thumbs_dir, cleanup_cache_dir, removed_assets) = state
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -453,9 +474,11 @@ async fn run_folder_scan(
                 artifacts,
                 PathBuf::from(settings.thumbnails_dir),
                 PathBuf::from(settings.cache_dir),
+                !doomed_assets.is_empty(),
             ))
         })
         .await?;
+    library_changed |= removed_assets;
 
     crate::ingest::trash_gc::reap_cleanup_artifacts(
         Arc::clone(&state.ai),
@@ -473,18 +496,51 @@ async fn run_folder_scan(
         total: Some(total),
         message: None,
     });
-    let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
-        folder_id: folder.id,
-        action: "scanned".to_string(),
-    });
+    if library_changed {
+        let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+            folder_id: folder.id,
+            action: "scanned".to_string(),
+        });
+    }
     state.ai.notify_work();
 
     Ok(())
 }
 
+/// The app's own folders (data, thumbnails, cache, backups, maps) that sit inside `root`, as
+/// paths relative to it. A library folder placed around them (for example a whole drive) must
+/// never import the app's thumbnails as photos, which would make more thumbnails, and so on.
+async fn app_owned_dirs_inside(state: &AppState, root: &Path) -> Vec<PathBuf> {
+    let default_paths = state.default_paths.clone();
+    let settings = state
+        .db
+        .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
+        .await;
+    let mut dirs = vec![state.default_paths.data_dir.clone()];
+    if let Ok(s) = settings {
+        dirs.extend(
+            [
+                s.thumbnails_dir,
+                s.cache_dir,
+                s.backup_dir,
+                s.map_pmtiles_dir,
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+    }
+    let canon = |p: &Path| truongphoto_core::process::comparable_path(p);
+    let root = canon(root);
+    dirs.iter()
+        .filter_map(|d| canon(d).strip_prefix(&root).ok().map(Path::to_path_buf))
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .collect()
+}
+
 fn walk_folder_candidates(
     root_path: &Path,
     existing_index: &HashMap<String, repo::ingest::ExistingFileEntry>,
+    skip_dirs: &[PathBuf],
 ) -> (Vec<CandidateFile>, HashSet<String>, bool) {
     let mut candidates = Vec::new();
     let mut seen_rel_paths = HashSet::new();
@@ -500,7 +556,15 @@ fn walk_folder_candidates(
             let Some(name) = entry.file_name().to_str() else {
                 return false;
             };
-            !is_ignored_entry(name)
+            if is_ignored_entry(name) {
+                return false;
+            }
+            !(entry.file_type().is_dir()
+                && !skip_dirs.is_empty()
+                && entry
+                    .path()
+                    .strip_prefix(root_path)
+                    .is_ok_and(|rel| skip_dirs.iter().any(|d| d == rel)))
         });
 
     for item in walker {
@@ -657,14 +721,24 @@ async fn process_candidate_file(
             partial_blake3.clone(),
         );
         let (size, mtime) = (cand.file_size, cand.mtime_ms);
-        if let Some(asset_id) = state
+        // Read first: new files (the whole first import) cost no extra write.
+        let (fid_r, rel_r, hash_r) = (fid.clone(), rel.clone(), hash.clone());
+        let unchanged = state
             .db
-            .write_bookkeeping(move |conn| {
-                repo::ingest::touch_unchanged_file(conn, &fid, &rel, size, &hash, mtime)
+            .read(move |conn| {
+                repo::ingest::find_unchanged_file(conn, &fid_r, &rel_r, size, &hash_r)
             })
-            .await?
-        {
-            return Ok(Some(asset_id));
+            .await?;
+        if unchanged.is_some() {
+            if let Some(asset_id) = state
+                .db
+                .write_bookkeeping(move |conn| {
+                    repo::ingest::touch_unchanged_file(conn, &fid, &rel, size, &hash, mtime)
+                })
+                .await?
+            {
+                return Ok(Some(asset_id));
+            }
         }
     }
 

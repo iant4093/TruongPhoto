@@ -446,7 +446,20 @@ pub async fn update_settings(
             }
         }
     }
-    if let Some(dir) = patch.managed_uploads_dir.as_deref() {
+    // Only when it actually changes: the settings page sends every storage path on each save.
+    let current_uploads_dir = {
+        let default_paths = state.default_paths.clone();
+        state
+            .db
+            .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
+            .await?
+            .managed_uploads_dir
+    };
+    if let Some(dir) = patch
+        .managed_uploads_dir
+        .as_deref()
+        .filter(|dir| *dir != current_uploads_dir)
+    {
         if let Some(name) =
             crate::routes::folders::library_folder_overlapping(&state, std::path::Path::new(dir))
                 .await?

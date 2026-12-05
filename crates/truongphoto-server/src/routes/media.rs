@@ -628,9 +628,19 @@ pub(crate) async fn ensure_preview(
         if dest_path.is_file() {
             state.cache_mgr.touch_throttled(&cache_key).await;
         } else {
-            let src_file = select_preview_source_file(&summary, &files)
-                .ok_or_else(|| AppError::not_found("No physical media file available."))?;
-            let src_path = resolve_asset_file_path(&folder, src_file)?;
+            // A smaller (phone) preview is cut from the full viewer preview when that is already
+            // cached on the app drive: ~50 ms instead of decoding the original from a slow disk.
+            let full_preview = cache_dir
+                .join("previews")
+                .join(p0)
+                .join(format!("{asset_id}.webp"));
+            let src_path = if edge < PREVIEW_EDGE && full_preview.is_file() {
+                full_preview
+            } else {
+                let src_file = select_preview_source_file(&summary, &files)
+                    .ok_or_else(|| AppError::not_found("No physical media file available."))?;
+                resolve_asset_file_path(&folder, src_file)?
+            };
             let dest_clone = dest_path.clone();
 
             let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;

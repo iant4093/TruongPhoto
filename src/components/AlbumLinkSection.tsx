@@ -182,6 +182,11 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
               </select>
             </label>
           )}
+          {expiresAt !== null && expiresAt <= Date.now() && (
+            <div className="error-banner" role="status">
+              This link has expired, so it no longer opens. Pick a new time below to turn it back on.
+            </div>
+          )}
           <div className="row" style={{ gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
             <label className="row" style={{ gap: 6 }}>
               <span className="workspace-label">Link works</span>
@@ -200,7 +205,8 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
                 <option value="never">until you stop it</option>
                 {expiresAt !== null && (
                   <option value="custom">
-                    until {new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+                    {expiresAt <= Date.now() ? 'expired on ' : 'until '}
+                    {new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
                   </option>
                 )}
                 <option value="1">for 1 day</option>

@@ -72,7 +72,9 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   const [rating, setRating] = useState<number>(0);
   const [geoCity, setGeoCity] = useState('');
   const [geoCountry, setGeoCountry] = useState('');
-  const [savingOverrides, setSavingOverrides] = useState(false);
+  // The photo a save is running for (busy state belongs to that photo, not the panel).
+  const [savingOverridesFor, setSavingOverridesFor] = useState<string | null>(null);
+  const savingOverrides = savingOverridesFor === assetId;
 
   // Tag state
   const [tagInput, setTagInput] = useState('');
@@ -80,7 +82,8 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   useEffect(() => {
     setTagInput('');
   }, [assetId]);
-  const [tagBusy, setTagBusy] = useState(false);
+  const [tagBusyFor, setTagBusyFor] = useState<string | null>(null);
+  const tagBusy = tagBusyFor === assetId;
 
   const syncFormFromDetail = useCallback((next: AssetDetail) => {
     setTitle(next.overrides?.title ?? next.summary.title ?? '');
@@ -174,7 +177,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
       captureAtMs = null;
     }
 
-    setSavingOverrides(true);
+    setSavingOverridesFor(targetAssetId);
     try {
       const updated = await updateAssetOverrides(targetAssetId, {
         title: title.trim() || null,
@@ -195,7 +198,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
       notifyError(err, 'Could not save overrides');
     } finally {
       // Always clear: moving to the next photo mid-save must not leave the panel stuck.
-      setSavingOverrides(false);
+      setSavingOverridesFor((cur) => (cur === targetAssetId ? null : cur));
     }
   };
 
@@ -204,7 +207,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     const cleaned = tagInput.trim();
     if (!canEdit || !cleaned || !activeDetail) return;
     const targetAssetId = assetId;
-    setTagBusy(true);
+    setTagBusyFor(targetAssetId);
     try {
       const nextTags = await addAssetTag(targetAssetId, cleaned);
       if (activeAssetIdRef.current === targetAssetId) {
@@ -221,14 +224,14 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
       notifyError(err, 'Could not add tag');
     } finally {
       // Always clear: moving to the next photo mid-save must not leave the panel stuck.
-      setTagBusy(false);
+      setTagBusyFor((cur) => (cur === targetAssetId ? null : cur));
     }
   };
 
   const handleRemoveTag = async (tag: string) => {
     if (!canEdit || !activeDetail) return;
     const targetAssetId = assetId;
-    setTagBusy(true);
+    setTagBusyFor(targetAssetId);
     try {
       const nextTags = await removeAssetTag(targetAssetId, tag);
       if (activeAssetIdRef.current === targetAssetId) {
@@ -244,7 +247,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
       notifyError(err, 'Could not remove tag');
     } finally {
       // Always clear: moving to the next photo mid-save must not leave the panel stuck.
-      setTagBusy(false);
+      setTagBusyFor((cur) => (cur === targetAssetId ? null : cur));
     }
   };
 

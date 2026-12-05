@@ -72,6 +72,16 @@ pub fn is_ignored_entry(name: &str) -> bool {
     ) || lower.ends_with(".tmp")
         || lower.ends_with(".part")
         || lower.ends_with(".crdownload")
+        // Other apps' libraries (bundles on a Mac): their originals, edits and previews would
+        // import as thousands of duplicates, and macOS blocks reading them anyway.
+        || lower.ends_with(".photoslibrary")
+        || lower.ends_with(".photolibrary")
+        || lower.ends_with(".migratedphotolibrary")
+        || lower.ends_with(".aplibrary")
+        || lower.ends_with(".imovielibrary")
+        || lower.ends_with(".fcpbundle")
+        || lower.ends_with(".lrdata")
+        || lower == "photo booth library"
 }
 
 /// Returns `true` if the extension represents a supported camera RAW format.

@@ -580,7 +580,7 @@ async fn overlapping_folder_ids(db: &DbHandle) -> Option<HashSet<String>> {
         .read(|conn| repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll))
         .await
         .ok()?;
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| truongphoto_core::process::comparable_path(p);
     let roots: Vec<(String, PathBuf)> = folders
         .iter()
         .map(|f| (f.id.clone(), canon(Path::new(&f.root_path))))
@@ -618,15 +618,27 @@ fn delete_physical_file(path: &Path) -> std::io::Result<bool> {
 
     let attempts = if cfg!(windows) { 4 } else { 1 };
     let mut last_err: Option<std::io::Error> = None;
+    // On a Mac, move to the Trash through the file manager directly: the default asks Finder
+    // via scripting, which needs an extra permission prompt and plays a sound for every file.
+    #[cfg(target_os = "macos")]
+    let trash_ctx = {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = trash::TrashContext::new();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx
+    };
+    #[cfg(not(target_os = "macos"))]
+    let trash_ctx = trash::TrashContext::new();
+
     for attempt in 0..attempts {
-        match trash::delete(&trash_target) {
+        match trash_ctx.delete(&trash_target) {
             Ok(()) => return Ok(true),
             Err(e) => {
                 if !path.exists() {
                     return Ok(false);
                 }
                 last_err = Some(std::io::Error::other(format!(
-                    "could not move to the system Recycle Bin: {e}"
+                    "couldn't be moved to the Recycle Bin (network shares and some USB drives                      don't have one), so it was kept: {e}"
                 )));
                 if attempt + 1 < attempts {
                     std::thread::sleep(Duration::from_millis(80 * (attempt as u64 + 1)));
