@@ -134,14 +134,12 @@ impl DbHandle {
     where
         F: FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()> + Send + 'static,
     {
-        let generation = Arc::clone(&self.write_generation);
-        self.writer
-            .write_batched(move |tx| {
-                let result = f(tx);
-                generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                result
-            })
-            .await
+        // Bumped after the shared batch transaction has committed: bumping inside the batch
+        // would let a reader cache pre-commit data under the new generation.
+        let result = self.writer.write_batched(f).await;
+        self.write_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        result
     }
 
     /// Executes a read-only closure on a pooled `PRAGMA query_only = ON` connection.

@@ -237,6 +237,7 @@ pub async fn purge_assets_inner(
         .await?;
 
     let mut report = PurgeReport::default();
+    let overlapping = overlapping_folder_ids(db).await;
 
     for candidate in candidates {
         if candidate.is_offline {
@@ -335,7 +336,10 @@ pub async fn purge_assets_inner(
 
         // A folder that contains (or sits inside) another library folder means the same
         // physical file can belong to two assets: never delete from disk there.
-        if folder_overlaps_another(db, &candidate.folder_id, &root_path).await {
+        if overlapping
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&candidate.folder_id))
+        {
             report.partial_errors.push(format!(
                 "Kept the files of asset {} on disk because its folder overlaps another library folder",
                 candidate.asset_id
@@ -559,26 +563,37 @@ fn file_matches_record(meta: &std::fs::Metadata, size: u64, mtime_ms: i64) -> bo
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_millis()).ok());
-    meta.len() == size && disk_mtime.is_none_or(|m| (m - mtime_ms).abs() <= 2_000)
+    // FAT/exFAT store local time, so a daylight-saving change can shift a file's time by
+    // exactly an hour or two without it changing.
+    let same_time = |m: i64| {
+        let diff = (m - mtime_ms).abs();
+        let off_hour = diff % 3_600_000;
+        diff <= 2_000 || (diff <= 7_202_000 && (off_hour <= 2_000 || 3_600_000 - off_hour <= 2_000))
+    };
+    meta.len() == size && disk_mtime.is_none_or(same_time)
 }
 
-/// Whether `folder_id`'s root contains, or is inside, another library folder.
-async fn folder_overlaps_another(db: &DbHandle, folder_id: &str, root: &Path) -> bool {
-    let folders = match db
+/// Library folders whose root contains, or sits inside, another library folder. `None` when the
+/// folders can't be read (callers then keep files on disk).
+async fn overlapping_folder_ids(db: &DbHandle) -> Option<HashSet<String>> {
+    let folders = db
         .read(|conn| repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll))
         .await
-    {
-        Ok(f) => f,
-        // Can't tell: err on the side of keeping files.
-        Err(_) => return true,
-    };
+        .ok()?;
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let mine = canon(root);
-    folders
+    let roots: Vec<(String, PathBuf)> = folders
         .iter()
-        .filter(|f| f.id != folder_id)
-        .map(|f| canon(Path::new(&f.root_path)))
-        .any(|other| other.starts_with(&mine) || mine.starts_with(&other))
+        .map(|f| (f.id.clone(), canon(Path::new(&f.root_path))))
+        .collect();
+    let mut out = HashSet::new();
+    for (id, root) in &roots {
+        if roots.iter().any(|(other_id, other)| {
+            other_id != id && (other.starts_with(root) || root.starts_with(other))
+        }) {
+            out.insert(id.clone());
+        }
+    }
+    Some(out)
 }
 
 /// Moves `path` to the system Recycle Bin / Trash. Never deletes permanently: if the system

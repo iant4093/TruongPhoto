@@ -128,7 +128,12 @@ export const SearchResultsView: React.FC = () => {
     const { searchResponse: loadedRes, searchRequest } = useAppStore.getState();
     const loaded = loadedRes?.items.length ?? 0;
     const pageSize = searchRequest.limit ?? 60;
-    void runSearch({ offset: 0, limit: Math.min(Math.max(pageSize, loaded), 500) }).catch(() => {});
+    void runSearch({ offset: 0, limit: Math.min(Math.max(pageSize, loaded), 500) })
+      .catch(() => {})
+      .finally(() => {
+        // Back to the normal page size, so later searches and "Load more" stay small.
+        useAppStore.setState((st) => ({ searchRequest: { ...st.searchRequest, limit: pageSize } }));
+      });
   }, [libraryRevision, runSearch]);
 
   const hits = searchResponse?.items ?? [];
