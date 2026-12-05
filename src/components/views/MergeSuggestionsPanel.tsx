@@ -1,11 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Users } from 'lucide-react';
-import { getMergeSuggestions } from '../../lib/api';
-import { plural } from '../../lib/format';
-import { useAppStore } from '../../store/useAppStore';
-import type { PersonMergeSuggestion, PersonSummary } from '../../types/api';
-import { EmptyState } from '../ui';
-import { type MatchResult, PersonMatchCard } from './PeopleView';
+import React, { useEffect, useMemo, useState } from "react";
+import { GitMerge, Users } from "lucide-react";
+import { getMergeSuggestions, mergePeople } from "../../lib/api";
+import {
+  confirmAction,
+  notifyError,
+  notifySuccess,
+} from "../../store/feedback";
+import { plural } from "../../lib/format";
+import { useAppStore } from "../../store/useAppStore";
+import type { PersonMergeSuggestion, PersonSummary } from "../../types/api";
+import { EmptyState } from "../ui";
+import { defaultTicked, type MatchResult, PersonMatchCard } from "./PeopleView";
 
 /** Cards shown at first; more are added with "Show more". */
 const PAGE_SIZE = 12;
@@ -32,12 +37,11 @@ export function groupSuggestions(items: PersonMergeSuggestion[]): MatchGroup[] {
     group.candidates.push(s);
     groups.set(s.keep.id, group);
   }
-  return [...groups.values()]
-    .sort(
-      (a, b) =>
-        Number(Boolean(b.keep.name)) - Number(Boolean(a.keep.name)) ||
-        b.keep.face_count - a.keep.face_count,
-    );
+  return [...groups.values()].sort(
+    (a, b) =>
+      Number(Boolean(b.keep.name)) - Number(Boolean(a.keep.name)) ||
+      b.keep.face_count - a.keep.face_count,
+  );
 }
 
 /** "Same person?": one card per person with every group that may be them. */
@@ -49,6 +53,13 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [round, setRound] = useState(0);
   const [wasFull, setWasFull] = useState(false);
+  // Ticks changed by hand, per card (cards not in here use the likely matches).
+  const [tickEdits, setTickEdits] = useState<Map<string, Set<string>>>(
+    new Map(),
+  );
+  const [bulk, setBulk] = useState<{ done: number; total: number } | null>(
+    null,
+  );
 
   // Loaded once per visit: answering a card removes it in place instead of reloading, so the
   // rest of the list doesn't jump around while you work through it.
@@ -102,6 +113,66 @@ export const MergeSuggestionsPanel: React.FC = () => {
     if (result.merged.length > 0) bumpLibraryRevision();
   };
 
+  const tickedFor = (g: (typeof groups)[number]) =>
+    tickEdits.get(g.keep.id) ?? defaultTicked(g.candidates);
+  const plannedMerges = groups
+    .map((g) => ({
+      keep: g.keep,
+      ids: g.candidates
+        .map((c) => c.merge.id)
+        .filter((id) => tickedFor(g).has(id)),
+    }))
+    .filter((m) => m.ids.length > 0);
+  const plannedCount = plannedMerges.reduce((n, m) => n + m.ids.length, 0);
+
+  /** Merges every ticked group in every card; unticked ones stay to be checked. */
+  const mergeAllTicked = async () => {
+    if (plannedCount === 0) return;
+    const ok = await confirmAction(
+      `Merge ${plural(plannedCount, "group")} into ${plural(plannedMerges.length, "person", "people")}?`,
+      "Merge all",
+      "Every ticked group joins its person. Unticked groups stay here to check. Nothing is deleted.",
+    );
+    if (!ok) return;
+    setBulk({ done: 0, total: plannedMerges.length });
+    const gone = new Set<string>();
+    let faces = 0;
+    let failed = 0;
+    for (const [i, m] of plannedMerges.entries()) {
+      // A person merged away earlier in this run can't take more groups.
+      const ids = m.ids.filter((id) => !gone.has(id));
+      if (ids.length > 0 && !gone.has(m.keep.id)) {
+        try {
+          const res = await mergePeople({
+            source_person_ids: ids,
+            target_person_id: m.keep.id,
+          });
+          faces += res.merged_faces;
+          ids.forEach((id) => gone.add(id));
+        } catch {
+          failed += 1;
+        }
+      }
+      setBulk({ done: i + 1, total: plannedMerges.length });
+    }
+    setItems((prev) =>
+      prev.filter((s) => !gone.has(s.keep.id) && !gone.has(s.merge.id)),
+    );
+    setTickEdits(new Map());
+    setBulk(null);
+    if (gone.size > 0) {
+      notifySuccess(
+        `Merged ${plural(gone.size, "group")} (${plural(faces, "face")})`,
+      );
+      bumpLibraryRevision();
+    }
+    if (failed > 0)
+      notifyError(
+        new Error(`${failed} could not be merged`),
+        "Some merges failed",
+      );
+  };
+
   if (loading) {
     return (
       <div className="view-loading" role="status">
@@ -125,19 +196,40 @@ export const MergeSuggestionsPanel: React.FC = () => {
         <div>
           <strong>Same person?</strong>
           <span className="merge-suggestions-sub">
-            {plural(groups.length, 'person', 'people')} may also appear under other groups. Likely
-            matches are ticked; unticked groups won&apos;t be suggested again. Nothing is deleted.
+            {plural(groups.length, "person", "people")} may also appear under
+            other groups. Likely matches are ticked; unticked groups won&apos;t
+            be suggested again. Nothing is deleted.
           </span>
         </div>
+        {plannedCount > 0 && (
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={bulk !== null}
+            onClick={() => void mergeAllTicked()}
+          >
+            <GitMerge size={13} />
+            <span>
+              {bulk
+                ? `Merging… ${bulk.done}/${bulk.total}`
+                : `Merge all ticked (${plannedCount})`}
+            </span>
+          </button>
+        )}
       </div>
       <div className="match-card-list">
         {groups.slice(0, visibleCount).map((g) => (
           <PersonMatchCard
-            key={`${g.keep.id}:${g.candidates.map((c) => c.merge.id).join(',')}`}
+            key={`${g.keep.id}:${g.candidates.map((c) => c.merge.id).join(",")}`}
             keep={g.keep}
             candidates={g.candidates}
             onDone={(result) => handleDone(g.keep.id, result)}
             onLater={() => setHidden((prev) => new Set(prev).add(g.keep.id))}
+            ticked={tickedFor(g)}
+            onTickedChange={(next) =>
+              setTickEdits((prev) => new Map(prev).set(g.keep.id, next))
+            }
+            disabled={bulk !== null}
           />
         ))}
       </div>

@@ -23,8 +23,9 @@ use truongphoto_db::repo;
 /// People whose average faces are at least this similar may be suggested as the same person.
 const MERGE_SUGGESTION_MIN_SIMILARITY: f32 = 0.5;
 /// Below this share of the smaller group's faces pointing at the other person, a pair is only
-/// suggested when the average faces are very alike.
-const SUGGESTION_MIN_CONFIDENCE: f32 = 0.3;
+/// suggested when the average faces are very alike (most of its faces belong to someone else,
+/// so asking would mostly be noise).
+const SUGGESTION_MIN_CONFIDENCE: f32 = 0.5;
 const SUGGESTION_ALWAYS_SIMILARITY: f32 = 0.65;
 /// Two unnamed groups are only worth asking about when one has at least this many faces.
 const SUGGESTION_MIN_FACES: u64 = 5;
@@ -38,8 +39,17 @@ pub(crate) const AUTO_MERGE_MIN_SIMILARITY: f32 = 0.75;
 /// for similarity alone at this level).
 const AUTO_MERGE_AGREEMENT_SIMILARITY: f32 = 0.6;
 const AUTO_MERGE_MIN_AGREEMENT: f32 = 0.6;
-/// Every pair inside an automatically merged group must be at least this alike.
+/// Small groups (a few photos of someone) merge into the person most of their faces are closest
+/// to at a lower similarity: a wrong merge moves only a few faces, and asking about each of them
+/// is what makes reviewing tiring.
+const AUTO_MERGE_SMALL_GROUP_FACES: u64 = 10;
+const AUTO_MERGE_SMALL_MIN_AGREEMENT: f32 = 0.5;
+/// Every pair inside an automatically merged group must be at least this alike (a small group
+/// joining is judged by the person its faces point to, so it only has to be compatible with the
+/// group's other members: never in the same photo, no "not the same" answer, no second name).
 const AUTO_MERGE_GROUP_MIN_SIMILARITY: f32 = 0.55;
+/// Merging changes average faces, which can make further matches clear: repeat up to this often.
+const AUTO_MERGE_MAX_ROUNDS: usize = 4;
 
 /// Faces sampled per person to see which other person each face is closest to.
 const AGREEMENT_SAMPLE_FACES: usize = 24;
@@ -275,6 +285,25 @@ pub async fn list_merge_suggestions(
 /// Merges people who are clearly the same person (see [`plan_auto_merges`]). Returns how many
 /// people were merged away.
 pub(crate) async fn auto_merge_people(state: &Arc<AppState>) -> Result<u64, AppError> {
+    let mut total = 0u64;
+    for _ in 0..AUTO_MERGE_MAX_ROUNDS {
+        let merged = auto_merge_round(state).await?;
+        total += merged;
+        if merged == 0 {
+            break;
+        }
+    }
+    if total > 0 {
+        tracing::info!(
+            merged = total,
+            "merged people who are clearly the same person"
+        );
+    }
+    Ok(total)
+}
+
+/// One pass of [`plan_auto_merges`] over the current people. Returns how many were merged away.
+async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
     let graph = PeopleGraph::load(state).await?;
     let faces = Arc::clone(state.ai.faces_index());
     let plan: Vec<(String, Vec<String>)> = tokio::task::spawn_blocking(move || {
@@ -304,42 +333,65 @@ pub(crate) async fn auto_merge_people(state: &Arc<AppState>) -> Result<u64, AppE
             Ok(merged)
         })
         .await?;
-    if merged > 0 {
-        tracing::info!(merged, "merged people who are clearly the same person");
-    }
     Ok(merged)
 }
 
-/// Plans automatic merges with complete linkage. Groups grow along clear matches (average faces
-/// at least [`AUTO_MERGE_MIN_SIMILARITY`] alike, or at least [`AUTO_MERGE_AGREEMENT_SIMILARITY`]
-/// with [`AUTO_MERGE_MIN_AGREEMENT`] of the smaller group's faces closest to the other), and only
-/// while *every* pair in the group is at least [`AUTO_MERGE_GROUP_MIN_SIMILARITY`] alike, never
-/// appears together in a photo, wasn't answered "not the same", and has at most one name.
+/// Plans automatic merges with complete linkage. Groups grow along clear matches: average faces
+/// at least [`AUTO_MERGE_MIN_SIMILARITY`] alike; or at least [`AUTO_MERGE_AGREEMENT_SIMILARITY`]
+/// with [`AUTO_MERGE_MIN_AGREEMENT`] of the smaller group's faces closest to the other; or a
+/// group of at most [`AUTO_MERGE_SMALL_GROUP_FACES`] faces, at least
+/// [`MERGE_SUGGESTION_MIN_SIMILARITY`] alike, with [`AUTO_MERGE_SMALL_MIN_AGREEMENT`] of its faces
+/// closest to the other. Groups only join while *every* pair is alike enough, never appears
+/// together in a photo, wasn't answered "not the same", and holds at most one name.
 /// Returns `(target, sources)` per group.
 fn plan_auto_merges(
     graph: &PeopleGraph,
     agreement: &mut dyn FnMut(usize, usize) -> f32,
 ) -> Vec<(String, Vec<String>)> {
-    let compatible = |a: usize, b: usize| {
-        graph.may_be_same(a, b)
-            && graph.shared_photos(a, b) == 0
-            && graph.sim(a, b) >= AUTO_MERGE_GROUP_MIN_SIMILARITY
+    let compatible = |a: usize, b: usize, min_sim: f32| {
+        graph.may_be_same(a, b) && graph.shared_photos(a, b) == 0 && graph.sim(a, b) >= min_sim
     };
+    let faces =
+        |group: &[usize]| -> u64 { group.iter().map(|&m| graph.people[m].face_count).sum() };
     let mut group_of: Vec<usize> = (0..graph.people.len()).collect();
     let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (i, j, sim) in graph.similar_pairs(AUTO_MERGE_AGREEMENT_SIMILARITY) {
+    for (i, j, sim) in graph.similar_pairs(MERGE_SUGGESTION_MIN_SIMILARITY) {
         let (gi, gj) = (group_of[i], group_of[j]);
-        if gi == gj || !compatible(i, j) {
-            continue;
-        }
-        if sim < AUTO_MERGE_MIN_SIMILARITY && agreement(i, j) < AUTO_MERGE_MIN_AGREEMENT {
+        if gi == gj || !compatible(i, j, MERGE_SUGGESTION_MIN_SIMILARITY) {
             continue;
         }
         let left = members.get(&gi).cloned().unwrap_or_else(|| vec![i]);
         let right = members.get(&gj).cloned().unwrap_or_else(|| vec![j]);
+        let small = faces(&left).min(faces(&right)) <= AUTO_MERGE_SMALL_GROUP_FACES;
+        let clear = sim >= AUTO_MERGE_MIN_SIMILARITY || {
+            let agree = agreement(i, j);
+            (sim >= AUTO_MERGE_AGREEMENT_SIMILARITY && agree >= AUTO_MERGE_MIN_AGREEMENT)
+                || (small && agree >= AUTO_MERGE_SMALL_MIN_AGREEMENT)
+        };
+        if !clear {
+            continue;
+        }
+        // A small group is judged by the person its faces point to, but only when that is the
+        // other side's main (largest) person: a link through another small group is a chain.
+        let main_of = |group: &[usize]| {
+            group
+                .iter()
+                .copied()
+                .max_by_key(|&m| graph.people[m].face_count)
+        };
+        let points_at_main = if faces(&left) <= faces(&right) {
+            main_of(&right) == Some(j)
+        } else {
+            main_of(&left) == Some(i)
+        };
+        let group_min = if small && points_at_main {
+            f32::NEG_INFINITY
+        } else {
+            AUTO_MERGE_GROUP_MIN_SIMILARITY
+        };
         if !left
             .iter()
-            .all(|&a| right.iter().all(|&b| compatible(a, b)))
+            .all(|&a| right.iter().all(|&b| compatible(a, b, group_min)))
         {
             continue;
         }
@@ -532,6 +584,18 @@ mod auto_merge_tests {
         ]);
         assert!(plan_auto_merges(&g, &mut |_, _| 0.3).is_empty());
         assert_eq!(ids(&plan_auto_merges(&g, &mut |_, _| 0.8)), [["a", "b"]]);
+
+        // A small group merges at lower similarity when its faces agree; a large one doesn't.
+        let g = graph(vec![
+            (person("e", None, 40), at(0.0)),
+            (person("f", None, 3), at(58.0)),
+        ]);
+        assert_eq!(ids(&plan_auto_merges(&g, &mut |_, _| 0.7)), [["e", "f"]]);
+        let g = graph(vec![
+            (person("e", None, 40), at(0.0)),
+            (person("f", None, 30), at(58.0)),
+        ]);
+        assert!(plan_auto_merges(&g, &mut |_, _| 0.7).is_empty());
 
         // Seen together in a photo: two people, however alike.
         let mut g = graph(vec![

@@ -69,6 +69,13 @@ interface PersonDetailProps {
 /** Look-alikes at least this confident (share of their faces closest to the person) start ticked. */
 const PRESELECT_CONFIDENCE = 0.5;
 
+/** The look-alikes ticked before anyone changes them. */
+export function defaultTicked(candidates: PersonMergeSuggestion[]): Set<string> {
+  return new Set(
+    candidates.filter((c) => (c.confidence ?? 0) >= PRESELECT_CONFIDENCE).map((c) => c.merge.id),
+  );
+}
+
 export interface MatchResult {
   merged: string[];
   dismissed: string[];
@@ -84,23 +91,24 @@ export const PersonMatchCard: React.FC<{
   candidates: PersonMergeSuggestion[];
   onDone: (result: MatchResult) => void;
   onLater?: () => void;
-}> = ({ keep, candidates, onDone, onLater }) => {
-  const [selected, setSelected] = useState<Set<string>>(
-    () =>
-      new Set(
-        candidates.filter((c) => (c.confidence ?? 0) >= PRESELECT_CONFIDENCE).map((c) => c.merge.id),
-      ),
-  );
-  const [busy, setBusy] = useState(false);
+  /** Ticked groups, when the parent keeps them (for "merge all"); otherwise kept here. */
+  ticked?: Set<string>;
+  onTickedChange?: (next: Set<string>) => void;
+  disabled?: boolean;
+}> = ({ keep, candidates, onDone, onLater, ticked, onTickedChange, disabled = false }) => {
+  const [ownTicked, setOwnTicked] = useState<Set<string>>(() => defaultTicked(candidates));
+  const selected = ticked ?? ownTicked;
+  const [ownBusy, setBusy] = useState(false);
+  const busy = ownBusy || disabled;
   const name = keep.name || 'this person';
 
-  const toggle = (id: string) =>
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const toggle = (id: string) => {
+    const next = new Set(selected);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    if (onTickedChange) onTickedChange(next);
+    else setOwnTicked(next);
+  };
 
   const submit = async () => {
     const merged = candidates.map((c) => c.merge.id).filter((id) => selected.has(id));
