@@ -9,7 +9,21 @@ const STORE = 'timeline-layouts';
 /** Bump when the cached shape changes so old entries are ignored. */
 const VERSION = 1;
 
+/** One shared connection (opening a new one per call left them all open). */
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openDb(): Promise<IDBDatabase | null> {
+  dbPromise ??= openDbOnce().then((db) => {
+    if (!db) dbPromise = null;
+    else db.onclose = () => {
+      dbPromise = null;
+    };
+    return db;
+  });
+  return dbPromise;
+}
+
+function openDbOnce(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
     try {

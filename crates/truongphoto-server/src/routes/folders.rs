@@ -101,6 +101,24 @@ pub async fn create_folder(
         ));
     }
 
+    // A folder inside (or containing) another library folder would give the same files two
+    // assets: one could be trashed and emptied while the other is kept.
+    let existing = state
+        .db
+        .read(|conn| repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll))
+        .await?;
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let new_root = canon(path_obj);
+    if let Some(other) = existing.iter().find(|f| {
+        let other = canon(Path::new(&f.root_path));
+        other.starts_with(&new_root) || new_root.starts_with(&other)
+    }) {
+        return Err(AppError::validation(format!(
+            "This folder overlaps \"{}\", which is already in your library. Choose a folder that is neither inside nor around it.",
+            other.name
+        )));
+    }
+
     let vol = resolve_volume_identity(path_obj);
     let folder_id = Uuid::new_v4().to_string();
     let actor_id = auth.user.id.clone();

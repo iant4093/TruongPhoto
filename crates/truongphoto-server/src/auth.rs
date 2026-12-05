@@ -60,6 +60,19 @@ pub fn verify_pin_blocking(pin: &str, stored_phc: &str) -> bool {
         .is_ok()
 }
 
+/// At most this many PIN checks run at once (each Argon2 check uses ~19 MiB).
+static PIN_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Waits for a PIN-check slot. Handlers take it *before* consulting the rate limiter and hold
+/// it until the failure is recorded, so a burst of parallel guesses can't all pass the limiter
+/// before the first failure counts, and a flood can't exhaust memory.
+pub async fn pin_check_permit() -> tokio::sync::SemaphorePermit<'static> {
+    PIN_CHECKS
+        .acquire()
+        .await
+        .expect("the PIN check semaphore is never closed")
+}
+
 /// Hashes a PIN off the Tokio worker threads via `spawn_blocking`.
 pub async fn hash_pin(pin: String) -> Result<String, AppError> {
     tokio::task::spawn_blocking(move || hash_pin_blocking(&pin))

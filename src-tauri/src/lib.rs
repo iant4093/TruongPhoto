@@ -426,7 +426,18 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(navigation_guard_plugin())
-        .setup(setup_app)
+        // Tauri runs setup later and turns an error into a panic (an instant, silent exit in
+        // release builds), so report it here, stop anything already started, and exit.
+        .setup(|app| {
+            if let Err(err) = setup_app(app) {
+                report_fatal_startup_error(&err.to_string());
+                if let Some(coord) = app.try_state::<ShutdownCoordinator>() {
+                    coord.shutdown_blocking();
+                }
+                std::process::exit(1);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_desktop_bootstrap,
             commands::get_power_state,

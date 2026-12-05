@@ -70,6 +70,12 @@ impl DbWriter {
                     Err(DbError::TaskJoin("db write closure panicked".to_string()))
                 }
             };
+            // A panic or early return inside a savepoint leaves it open; every later write on
+            // this single connection would then sit in that transaction and never commit.
+            if !conn.is_autocommit() {
+                error!("db write left a transaction open; rolling it back");
+                let _ = conn.execute_batch("ROLLBACK");
+            }
             let _ = reply_tx.send(outcome);
         }));
 

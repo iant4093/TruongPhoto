@@ -26,6 +26,7 @@ import {
 } from '../lib/api';
 import { exportJobFinished } from '../lib/exportJobs';
 import { clearCachedLayouts } from '../lib/layoutCache';
+import { useSlideshow } from '../components/Slideshow';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
 import { useFeedback } from './feedback';
 import type {
@@ -233,6 +234,8 @@ const initialDataState = {
 };
 
 let wsClient: WsClient | null = null;
+/** Set when the live connection drops, so the next `connected` catches up on what was missed. */
+let wsMissedEvents = false;
 let searchSeq = 0;
 let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
@@ -902,9 +905,13 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch {
         // Ignore network errors during sign-out cleanup
       }
+      clearAiBusy();
+      liveLibraryCounts.cancel();
+      liveAiQueue.cancel();
       abortActiveChatRequest();
       get().disconnectWs();
       void clearCachedLayouts();
+      useSlideshow.getState().stop();
       useFeedback.getState().clearAll();
       searchSeq += 1;
       chatSeq += 1;
@@ -945,6 +952,7 @@ export const useAppStore = create<AppState>((set, get) => {
           get().applyWsEvent(event);
         },
         onConnectionChange: (connected) => {
+          if (!connected && get().wsConnected) wsMissedEvents = true;
           set({ wsConnected: connected });
         },
       });
@@ -962,12 +970,14 @@ export const useAppStore = create<AppState>((set, get) => {
     applyWsEvent: (event) => {
       switch (event.type) {
         case 'connected': {
-          const wasConnected = get().wsConnected;
           set({ wsConnected: true });
-          // When recovering after sleep/disconnect, refresh system info & folders so power/drive state isn't stale
-          if (!wasConnected && get().authenticated && get().systemInfo !== null) {
+          // Back after sleep or a dropped connection: changes made meanwhile (trash, merges,
+          // scans) sent no events here, so refresh status and reload the open page.
+          if (wsMissedEvents && get().authenticated && get().systemInfo !== null) {
+            wsMissedEvents = false;
             void get().refreshSystemInfo().catch(() => {});
             void get().refreshFolders().catch(() => {});
+            set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
           }
           break;
         }
@@ -1143,6 +1153,10 @@ export const useAppStore = create<AppState>((set, get) => {
       liveAiQueue.cancel();
       abortActiveChatRequest();
       get().disconnectWs();
+      // An expired session is a sign-out too: don't leave this user's timeline cached on the
+      // device or a slideshow waiting to resume for whoever signs in next.
+      void clearCachedLayouts();
+      useSlideshow.getState().stop();
       useFeedback.getState().clearAll();
       searchSeq += 1;
       chatSeq += 1;

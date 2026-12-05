@@ -895,17 +895,27 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
     let now = now_ms();
 
     // Idempotent update if `(folder_id, rel_path)` already exists in `asset_files`.
-    let existing: Option<(String, String, String)> = conn
+    let existing: Option<(String, String, String, Option<String>)> = conn
         .query_row(
-            "SELECT id, asset_id, file_role
+            "SELECT id, asset_id, file_role, partial_blake3
                  FROM asset_files
                  WHERE folder_id = ?1 AND rel_path = ?2",
             params![data.folder_id, data.rel_path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    if let Some((existing_file_id, existing_asset_id, existing_role)) = existing {
+    if let Some((existing_file_id, existing_asset_id, existing_role, old_hash)) = existing {
+        // New content at the path of a photo in Trash (for example a new photo saved under the
+        // same name): bring the asset back rather than leave the new file hidden in Trash,
+        // where emptying Trash would delete it.
+        if old_hash.as_deref() != Some(data.partial_blake3.as_str()) {
+            conn.execute(
+                "UPDATE assets SET deleted_at_ms = NULL, deleted_by = NULL, updated_at_ms = ?1
+                 WHERE id = ?2 AND deleted_at_ms IS NOT NULL",
+                params![now, existing_asset_id],
+            )?;
+        }
         let size_i64 = i64::try_from(data.file_size).unwrap_or(i64::MAX);
         let emb_off = data
             .embedded_video_offset

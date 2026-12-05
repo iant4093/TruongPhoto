@@ -252,7 +252,7 @@ async fn run_model_download(
                 let now_ms = Utc::now().timestamp_millis();
                 tokio::spawn(async move {
                     let _ = db_clone
-                        .write(move |conn| {
+                        .write_bookkeeping(move |conn| {
                             repo::ai::update_ai_model_download_progress(
                                 conn, &id_str, downloaded, total, now_ms,
                             )

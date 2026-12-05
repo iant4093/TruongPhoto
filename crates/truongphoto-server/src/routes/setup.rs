@@ -94,7 +94,7 @@ pub async fn setup_initialize(
         ));
     }
 
-    if !peer.is_direct_loopback {
+    if !peer.is_direct_loopback || !host_is_local(&headers) {
         return Err(AppError::forbidden(
             "Initial setup is only allowed from a direct localhost connection.",
         ));
@@ -296,4 +296,33 @@ pub async fn setup_initialize(
             session_expires_at_ms,
         }),
     ))
+}
+
+/// Whether the request's `Host` names this computer. A web page that re-points its own domain
+/// at 127.0.0.1 (DNS rebinding) reaches the server as a loopback connection, but keeps its own
+/// host name, so first-run setup also requires a local host name.
+fn host_is_local(headers: &HeaderMap) -> bool {
+    // Browsers always send Host; a request without one can't come from a rebound web page.
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return true;
+    };
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) {
+                name
+            } else {
+                host
+            }
+        })
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "tauri.localhost"
+    ) || name.ends_with(".localhost")
 }

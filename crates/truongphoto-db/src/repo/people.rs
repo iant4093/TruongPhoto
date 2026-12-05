@@ -493,9 +493,11 @@ pub fn reassign_face_returning_old(
             }
         }
 
+        // Taken off a person by hand ("not this person"): marked 'manual' so automatic face
+        // matching leaves it alone instead of putting it straight back.
         conn.execute(
             "UPDATE faces
-             SET person_id = NULL, assigned_by = 'unassigned', updated_at_ms = ?1
+             SET person_id = NULL, assigned_by = 'manual', updated_at_ms = ?1
              WHERE id = ?2",
             params![now_ms, face_id],
         )?;

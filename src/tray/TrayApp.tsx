@@ -6,6 +6,7 @@ import {
   ApiClientError,
   WsClient,
   desktopBootstrap,
+  getAuthStatus,
   getAiModelsDashboard,
   getSystemInfo,
   pauseAiIndexing,
@@ -143,8 +144,18 @@ export const TrayApp: React.FC = () => {
         const info = await getDesktopBootstrap();
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setBootstrapInfo(info);
-        await desktopBootstrap(info.desktop_bootstrap_token);
+        // Reuse the window's session: signing in again would add a new admin session on every
+        // open, switch a PIN-restricted profile back to the admin, and get past the PIN lock.
+        const status = await getAuthStatus();
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        if (!status.authenticated) {
+          if (status.desktop_pin_lock) {
+            setError('Unlock TruongPhoto in the main window to see its status here.');
+            return;
+          }
+          await desktopBootstrap(info.desktop_bootstrap_token);
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        }
       }
       const [sys, ai] = await Promise.all([
         getSystemInfo(),

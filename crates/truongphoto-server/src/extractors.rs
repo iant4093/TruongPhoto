@@ -100,8 +100,11 @@ where
             let db = app_state.db.clone();
             let sid = session.id.clone();
             tokio::spawn(async move {
+                // Bookkeeping: doesn't change the library, so cached results stay valid.
                 let _ = db
-                    .write(move |conn| repo::sessions::touch_session(conn, &sid, now_ms))
+                    .write_bookkeeping(move |conn| {
+                        repo::sessions::touch_session(conn, &sid, now_ms)
+                    })
                     .await;
             });
         }

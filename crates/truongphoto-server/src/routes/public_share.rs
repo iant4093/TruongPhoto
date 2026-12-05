@@ -28,6 +28,11 @@ async fn ensure_can_share(
     rbac: &RbacContext,
     album_id: &str,
 ) -> Result<(), AppError> {
+    if !rbac.auth.user.role.can_contribute() {
+        return Err(AppError::forbidden(
+            "Only contributors and administrators can share albums by link.",
+        ));
+    }
     let aid = album_id.to_string();
     let user_id = rbac.auth.user.id.clone();
     let role = rbac.auth.user.role;

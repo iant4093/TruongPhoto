@@ -1066,6 +1066,13 @@ pub fn set_stack_cover(
              WHERE id = ?2 AND stack_group_id = ?3",
             params![now, asset_id, group_id],
         )?;
+        // Choosing a cover makes the whole stack a manual one: automatic re-stacking skips
+        // manual members, so leaving the others automatic would split the stack apart.
+        conn.execute(
+            "UPDATE assets SET stack_manual = 1, updated_at_ms = ?1
+             WHERE stack_group_id = ?2 AND stack_manual = 0",
+            params![now, group_id],
+        )?;
         Ok(())
     })
 }

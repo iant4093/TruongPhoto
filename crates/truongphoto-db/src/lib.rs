@@ -82,11 +82,6 @@ impl DbHandle {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn bump_generation(&self) {
-        self.write_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
-
     /// Returns the filesystem path to the primary SQLite database file.
     pub fn db_path(&self) -> &Path {
         self.db_path.as_path()
@@ -108,9 +103,17 @@ impl DbHandle {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
     {
-        let result = self.writer.write(f).await;
-        self.bump_generation();
-        result
+        // Bumped on the writer thread right after the write runs, so a caller that stops
+        // waiting (for example a request cancelled when the browser tab closes) still
+        // invalidates results cached against the old data.
+        let generation = Arc::clone(&self.write_generation);
+        self.writer
+            .write(move |conn| {
+                let result = f(conn);
+                generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                result
+            })
+            .await
     }
 
     /// Like [`DbHandle::write`] for bookkeeping that never changes library content (cache
@@ -131,9 +134,14 @@ impl DbHandle {
     where
         F: FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()> + Send + 'static,
     {
-        let result = self.writer.write_batched(f).await;
-        self.bump_generation();
-        result
+        let generation = Arc::clone(&self.write_generation);
+        self.writer
+            .write_batched(move |tx| {
+                let result = f(tx);
+                generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                result
+            })
+            .await
     }
 
     /// Executes a read-only closure on a pooled `PRAGMA query_only = ON` connection.

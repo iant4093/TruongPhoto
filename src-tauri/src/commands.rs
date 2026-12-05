@@ -110,9 +110,13 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
     use tauri_plugin_updater::UpdaterExt;
 
     let exit_handle = app.clone();
+    // Set once the embedded server and database have been stopped for the installer.
+    let stopped_for_install = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped_flag = std::sync::Arc::clone(&stopped_for_install);
     let updater = app
         .updater_builder()
         .on_before_exit(move || {
+            stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(coord) = exit_handle.try_state::<crate::ShutdownCoordinator>() {
                 coord.shutdown_blocking();
             }
@@ -172,7 +176,14 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
             },
         )
         .await
-        .map_err(|e| format!("Failed to install update: {e}"))?;
+        .map_err(|e| {
+            // The server and database were already stopped for the installer (which then failed
+            // to start, e.g. blocked by antivirus): restart rather than stay open, unusable.
+            if stopped_for_install.load(std::sync::atomic::Ordering::SeqCst) {
+                app.restart();
+            }
+            format!("Failed to install update: {e}")
+        })?;
 
     if let Some(coord) = app.try_state::<crate::ShutdownCoordinator>() {
         coord.shutdown().await;

@@ -123,7 +123,12 @@ export const SearchResultsView: React.FC = () => {
     initialRevisionRef.current = libraryRevision;
     // "Similar photos" results are not a text query and cannot be re-run here.
     if (useAppStore.getState().searchSimilarTo) return;
-    void runSearch({ offset: 0 }).catch(() => {});
+    // Re-run for everything already loaded, so "Load more" pages aren't lost when a favourite
+    // or scan refreshes the results.
+    const { searchResponse: loadedRes, searchRequest } = useAppStore.getState();
+    const loaded = loadedRes?.items.length ?? 0;
+    const pageSize = searchRequest.limit ?? 60;
+    void runSearch({ offset: 0, limit: Math.min(Math.max(pageSize, loaded), 500) }).catch(() => {});
   }, [libraryRevision, runSearch]);
 
   const hits = searchResponse?.items ?? [];

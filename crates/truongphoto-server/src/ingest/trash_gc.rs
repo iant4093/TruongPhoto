@@ -333,11 +333,22 @@ pub async fn purge_assets_inner(
             }
         }
 
-        let mut files_to_delete: Vec<PathBuf> = Vec::with_capacity(candidate.files.len());
+        // A folder that contains (or sits inside) another library folder means the same
+        // physical file can belong to two assets: never delete from disk there.
+        if folder_overlaps_another(db, &candidate.folder_id, &root_path).await {
+            report.partial_errors.push(format!(
+                "Kept the files of asset {} on disk because its folder overlaps another library folder",
+                candidate.asset_id
+            ));
+            continue;
+        }
+
+        let mut files_to_delete: Vec<(PathBuf, u64, i64)> =
+            Vec::with_capacity(candidate.files.len());
         let mut symlink_blocked = false;
         for f in &candidate.files {
             if let Some(safe) = safe_join_no_symlinks(&root_path, &f.rel_path) {
-                files_to_delete.push(safe);
+                files_to_delete.push((safe, f.file_size, f.mtime_ms));
             } else {
                 symlink_blocked = true;
                 report.partial_errors.push(format!(
@@ -355,7 +366,24 @@ pub async fn purge_assets_inner(
                 let mut deleted = 0u64;
                 let mut errs = Vec::new();
                 let mut disk_fail = false;
-                for path in files_to_delete {
+                // Only delete exactly what was trashed: a file replaced or edited since (for
+                // example a new photo saved under the same name) is kept, with the asset left
+                // in Trash for the user to look at.
+                for (path, size, mtime_ms) in &files_to_delete {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        if !file_matches_record(&meta, *size, *mtime_ms) {
+                            disk_fail = true;
+                            errs.push(format!(
+                                "Kept {} because it changed after it was moved to Trash",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                if disk_fail {
+                    return (deleted, errs, disk_fail);
+                }
+                for (path, _, _) in files_to_delete {
                     if !path.exists() {
                         continue;
                     }
@@ -523,6 +551,38 @@ pub fn spawn_trash_gc_task(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
     })
 }
 
+/// Whether the file on disk still is the one recorded (same size and modified time; FAT and
+/// network drives round times to 2 s).
+fn file_matches_record(meta: &std::fs::Metadata, size: u64, mtime_ms: i64) -> bool {
+    let disk_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok());
+    meta.len() == size && disk_mtime.is_none_or(|m| (m - mtime_ms).abs() <= 2_000)
+}
+
+/// Whether `folder_id`'s root contains, or is inside, another library folder.
+async fn folder_overlaps_another(db: &DbHandle, folder_id: &str, root: &Path) -> bool {
+    let folders = match db
+        .read(|conn| repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll))
+        .await
+    {
+        Ok(f) => f,
+        // Can't tell: err on the side of keeping files.
+        Err(_) => return true,
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mine = canon(root);
+    folders
+        .iter()
+        .filter(|f| f.id != folder_id)
+        .map(|f| canon(Path::new(&f.root_path)))
+        .any(|other| other.starts_with(&mine) || mine.starts_with(&other))
+}
+
+/// Moves `path` to the system Recycle Bin / Trash. Never deletes permanently: if the system
+/// trash can't take the file, it stays where it is and the error is reported.
 fn delete_physical_file(path: &Path) -> std::io::Result<bool> {
     // On Windows, strip \\?\ prefix for short paths so shell Recycle Bin (trash::delete) works.
     #[cfg(windows)]
@@ -544,19 +604,20 @@ fn delete_physical_file(path: &Path) -> std::io::Result<bool> {
     let attempts = if cfg!(windows) { 4 } else { 1 };
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..attempts {
-        if trash::delete(&trash_target).is_ok() {
-            return Ok(true);
-        }
-        match std::fs::remove_file(path) {
+        match trash::delete(&trash_target) {
             Ok(()) => return Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => {
-                last_err = Some(e);
+                if !path.exists() {
+                    return Ok(false);
+                }
+                last_err = Some(std::io::Error::other(format!(
+                    "could not move to the system Recycle Bin: {e}"
+                )));
                 if attempt + 1 < attempts {
                     std::thread::sleep(Duration::from_millis(80 * (attempt as u64 + 1)));
                 }
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("failed to delete file")))
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("failed to move file to Recycle Bin")))
 }

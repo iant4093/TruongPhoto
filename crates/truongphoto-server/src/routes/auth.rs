@@ -134,6 +134,7 @@ pub async fn server_pin(
     jar: CookieJar,
     ApiJson(req): ApiJson<ServerPinRequest>,
 ) -> Result<(CookieJar, Json<ServerPinResponse>), AppError> {
+    let _pin_slot = crate::auth::pin_check_permit().await;
     if let Err(retry_after_secs) = state
         .rate_limiter
         .check_scoped("server_pin", &peer.rate_key)
@@ -200,6 +201,7 @@ pub async fn login(
         return Err(AppError::validation("Invalid PIN length."));
     }
     let user_scope = format!("login_user:{target_user_id}");
+    let _pin_slot = crate::auth::pin_check_permit().await;
     if let Err(retry_after_secs) = state.rate_limiter.check_scoped("login", &peer.rate_key) {
         return Err(AppError::rate_limited(retry_after_secs));
     }

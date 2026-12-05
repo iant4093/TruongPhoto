@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, CalendarHeart, FolderOutput, MapPin, Play } from 'lucide-react';
 import { faceThumbUrl, getRangeAssets, getTrips, getYearInReview, mediaThumbUrl } from '../../lib/api';
 import { plural } from '../../lib/format';
@@ -157,16 +157,22 @@ export const MemoriesView: React.FC = () => {
   const [openTrip, setOpenTrip] = useState<TripSummary | null>(null);
   const [showAllTrips, setShowAllTrips] = useState(false);
 
+  // Only the latest request may update the page (switching years quickly must never show one
+  // year's review under another).
+  const loadSeqRef = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setError(null);
     try {
       const [r, t] = await Promise.all([getYearInReview(year), getTrips()]);
+      if (seq !== loadSeqRef.current) return;
       setReview(r);
       setTrips(Array.isArray(t?.trips) ? t.trips : []);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [year]);
 

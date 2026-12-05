@@ -108,7 +108,9 @@ pub async fn start_export(
         ));
     }
     let peer = &rbac.auth.peer;
-    if !peer.peer_ip.is_loopback() || peer.is_proxied_tailscale {
+    // The same rule as the desktop sign-in: a direct connection from this computer, never one
+    // relayed by Tailscale Serve or another proxy.
+    if !peer.is_direct_loopback {
         return Err(AppError::forbidden(
             "Export to a folder is only available in the desktop app on this computer.",
         ));

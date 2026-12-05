@@ -530,17 +530,19 @@ fn walk_folder_candidates(
             }
         };
 
+        let Some(rel_path) = compute_rel_path(root_path, entry.path()) else {
+            continue;
+        };
+        // Seen even when empty: a file caught mid-copy (0 bytes for a moment) must not be
+        // treated as deleted, which would drop the photo's favourites, albums and faces.
+        seen_rel_paths.insert(rel_path.clone());
+
         let file_size = meta.len();
         if file_size == 0 {
             continue;
         }
 
         let mtime_ms = system_time_to_ms(meta.modified().ok());
-        let Some(rel_path) = compute_rel_path(root_path, entry.path()) else {
-            continue;
-        };
-
-        seen_rel_paths.insert(rel_path.clone());
 
         if let Some(ex) = existing_index.get(&rel_path) {
             if !ex.is_missing && ex.file_size == file_size && ex.mtime_ms == mtime_ms {

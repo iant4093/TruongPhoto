@@ -875,6 +875,8 @@ fn build_zero_hit_relaxation_suggestions(
     out
 }
 
+const MAX_CHAT_MESSAGE_CHARS: usize = 2_000;
+
 /// `POST /api/chat/sessions/{id}/messages` (AuthSession + RbacContext; multi-turn RBAC-enforced hybrid search + optional Tier 3 VLM reranker).
 pub async fn send_message(
     rbac: RbacContext,
@@ -887,6 +889,13 @@ pub async fn send_message(
         return Err(AppError::validation(
             "Chat message content cannot be empty.",
         ));
+    }
+    // Questions are short; a cap keeps one message from tying up the keyword parser and
+    // every later prompt it is replayed into.
+    if content.chars().count() > MAX_CHAT_MESSAGE_CHARS {
+        return Err(AppError::validation(format!(
+            "Messages can be at most {MAX_CHAT_MESSAGE_CHARS} characters."
+        )));
     }
 
     let started = Instant::now();

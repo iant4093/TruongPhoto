@@ -739,6 +739,7 @@ pub fn list_unassigned_faces_with_quality(
          JOIN assets a ON a.id = f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id = f.id
          WHERE f.person_id IS NULL
+           AND f.assigned_by != 'manual'
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
            AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
@@ -762,6 +763,7 @@ pub fn list_unassigned_faces_with_vectors(conn: &Connection) -> DbResult<Vec<(St
          JOIN assets a ON a.id = f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id = f.id
          WHERE f.person_id IS NULL
+           AND f.assigned_by != 'manual'
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
            AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL

@@ -852,6 +852,23 @@ pub struct PublicAlbum {
 /// SQL condition for a link that is still valid at `?2` (epoch ms).
 const LINK_NOT_EXPIRED: &str = "(l.expires_at_ms IS NULL OR l.expires_at_ms > ?2)";
 
+/// The link's creator is still an active administrator or contributor (a disabled, deleted or
+/// demoted creator's links stop working).
+const LINK_OWNER_ACTIVE: &str = "EXISTS (
+    SELECT 1 FROM users u
+    WHERE u.id = l.created_by AND u.disabled_at_ms IS NULL AND u.role IN ('admin', 'contributor')
+)";
+
+/// Asset `a` is in a folder the link's creator can currently see: a link never shows more than
+/// its creator could.
+const LINK_OWNER_SEES_ASSET: &str = "EXISTS (
+    SELECT 1 FROM users u
+    WHERE u.id = l.created_by
+      AND (u.role = 'admin'
+           OR EXISTS (SELECT 1 FROM user_folder_acls ufa
+                      WHERE ufa.user_id = u.id AND ufa.folder_id = a.folder_id))
+)";
+
 /// Resolves an unexpired read-only link token to its album and visible photos.
 pub fn get_public_album(
     conn: &Connection,
@@ -864,7 +881,7 @@ pub fn get_public_album(
                 "SELECT al.id, al.title, al.description, l.allow_download
                  FROM album_public_links l
                  JOIN albums al ON al.id = l.album_id
-                 WHERE l.token = ?1 AND {LINK_NOT_EXPIRED}"
+                 WHERE l.token = ?1 AND {LINK_NOT_EXPIRED} AND {LINK_OWNER_ACTIVE}"
             ),
             params![token, now_ms],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -873,17 +890,19 @@ pub fn get_public_album(
     let Some((album_id, title, description, allow_download)) = album else {
         return Ok(None);
     };
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT a.id, a.kind, a.aspect_ratio,
                 COALESCE(o.capture_at_ms, a.capture_at_ms), a.duration_ms
          FROM album_assets aa
          JOIN assets a ON a.id = aa.asset_id
+         JOIN album_public_links l ON l.album_id = aa.album_id
          LEFT JOIN user_overrides o ON o.asset_id = a.id
          WHERE aa.album_id = ?1
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
-         ORDER BY COALESCE(o.capture_at_ms, a.capture_at_ms) DESC, a.id DESC",
-    )?;
+           AND {LINK_OWNER_SEES_ASSET}
+         ORDER BY COALESCE(o.capture_at_ms, a.capture_at_ms) DESC, a.id DESC"
+    ))?;
     let items = stmt
         .query_map(params![album_id], |row| {
             Ok((
@@ -920,7 +939,8 @@ pub fn public_album_item(
                  JOIN album_assets aa ON aa.album_id = l.album_id
                  JOIN assets a ON a.id = aa.asset_id
                  WHERE l.token = ?1 AND {LINK_NOT_EXPIRED} AND aa.asset_id = ?3
-                   AND a.deleted_at_ms IS NULL AND a.is_hidden = 0"
+                   AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
+                   AND {LINK_OWNER_ACTIVE} AND {LINK_OWNER_SEES_ASSET}"
             ),
             params![token, now_ms, asset_id],
             |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, String>(1)?)),
