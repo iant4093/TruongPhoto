@@ -1102,7 +1102,10 @@ export const useAppStore = create<AppState>((set, get) => {
           // job (the heartbeat would clear it every 5 s and the next batch re-add it), so track it
           // as a steady "analyzing" flag; the AI queue counters show the real progress.
           if (event.job_id === 0) {
-            if (event.status === 'running') markAiBusy();
+            // Model downloads share job 0 but aren't photo analysis.
+            if (event.status === 'running' && !event.kind.startsWith('model_download')) {
+              markAiBusy();
+            }
             liveAiQueue.schedule();
             break;
           }

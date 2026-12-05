@@ -293,6 +293,30 @@ async fn resolve_upload_target_folder(
         return Ok(folder);
     }
 
+    let folder = ensure_managed_uploads_folder(state, managed_uploads_dir).await?;
+    // Managed Uploads holds everyone's uploads, so uploading never grants access to it: a
+    // contributor needs an administrator to have given them that folder already.
+    if !role.is_admin() {
+        let (uid, fid) = (user_id.to_string(), folder.id.clone());
+        let allowed = state
+            .db
+            .read(move |conn| repo::users::get_allowed_folder_ids(conn, &uid))
+            .await?;
+        if !allowed.iter().any(|id| id == &fid) {
+            return Err(AppError::forbidden(
+                "Ask an administrator to give you access to the Managed Uploads folder, or upload into a folder you can see.",
+            ));
+        }
+    }
+    Ok(folder)
+}
+
+/// The shared Managed Uploads folder, created (and watched) if it doesn't exist yet. Also run
+/// at startup, so an administrator can give contributors access before anyone has uploaded.
+pub(crate) async fn ensure_managed_uploads_folder(
+    state: &Arc<AppState>,
+    managed_uploads_dir: &str,
+) -> Result<FolderRecord, AppError> {
     let normalized_managed_dir =
         truongphoto_core::process::normalize_folder_path(managed_uploads_dir);
     let root_path = PathBuf::from(&normalized_managed_dir);
@@ -300,7 +324,7 @@ async fn resolve_upload_target_folder(
         crate::routes::folders::library_folder_overlapping(state, &root_path).await?
     {
         return Err(AppError::validation(format!(
-            "The uploads folder is set inside or around your library folder \"{name}\". Choose a separate uploads folder in Settings."
+            "The uploads folder contains your library folder \"{name}\". Choose a separate uploads folder in Settings."
         )));
     }
     tokio::fs::create_dir_all(&root_path)
@@ -313,8 +337,6 @@ async fn resolve_upload_target_folder(
         .map_err(|e| AppError::internal(format!("Volume lookup panicked: {e}")))?;
 
     let root_str = truongphoto_core::process::normalize_folder_path(&normalized_managed_dir);
-    let uid = user_id.to_string();
-
     let folder = state
         .db
         .write(move |conn| {
@@ -324,27 +346,9 @@ async fn resolve_upload_target_folder(
                 vol.volume_uuid.as_deref(),
                 vol.volume_label.as_deref(),
             )?;
-            // Managed Uploads holds everyone's uploads, so uploading never grants access to it:
-            // a contributor needs an administrator to have given them that folder already.
-            if !role.is_admin() {
-                let allowed = repo::users::get_allowed_folder_ids(conn, &uid)?;
-                if !allowed.iter().any(|id| id == &folder.id) {
-                    return Err(truongphoto_db::DbError::InvalidArgument(
-                        "__FORBIDDEN__".to_string(),
-                    ));
-                }
-            }
             Ok(folder)
         })
-        .await
-        .map_err(|e| match e {
-            truongphoto_db::DbError::InvalidArgument(ref m) if m == "__FORBIDDEN__" => {
-                AppError::forbidden(
-                    "Ask an administrator to give you access to the Managed Uploads folder, or upload into a folder you can see.",
-                )
-            }
-            other => AppError::from(other),
-        })?;
+        .await?;
 
     state
         .watcher

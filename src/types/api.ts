@@ -717,6 +717,8 @@ export interface UpdateOverridesRequest {
   geo_country?: string | null;
   geo_country_code?: string | null;
   rating?: number | null;
+  /** Fields to clear back to the photo's own value (a `null` above alone means "leave as is"). */
+  clear?: string[];
 }
 
 export type TagSource = 'ai' | 'user';

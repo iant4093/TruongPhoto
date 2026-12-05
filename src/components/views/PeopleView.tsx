@@ -309,7 +309,8 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
     if (!isAdmin) return;
     setSavingMeta(true);
     try {
-      const updated = await updatePerson(person.id, { name: nameInput.trim() || null });
+      // An empty name clears it (null would mean "leave unchanged").
+      const updated = await updatePerson(person.id, { name: nameInput.trim() });
       onPersonUpdated(updated);
       notifySuccess('Updated person name');
     } catch (err) {
@@ -702,7 +703,7 @@ export const PeopleView: React.FC = () => {
     if (!isAdmin) return;
     setSavingRename(true);
     try {
-      const updated = await updatePerson(personId, { name: renameText.trim() || null });
+      const updated = await updatePerson(personId, { name: renameText.trim() });
       handlePersonUpdated(updated);
       setRenamingId(null);
       notifySuccess('Renamed person');

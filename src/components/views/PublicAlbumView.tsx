@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, Play, X } from 'lucide-react';
 import {
   getPublicAlbum,
@@ -37,6 +37,24 @@ export const PublicAlbumView: React.FC<{ token: string }> = ({ token }) => {
       setOpenIndex((i) => (i === null || count === 0 ? i : (i + delta + count) % count)),
     [count],
   );
+
+  // Focus moves into the viewer when it opens and back to the photo's tile when it closes.
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const lastOpenedRef = useRef<number | null>(null);
+  const isOpen = openIndex !== null;
+  useEffect(() => {
+    if (isOpen) {
+      closeRef.current?.focus();
+    } else if (lastOpenedRef.current !== null) {
+      const tiles = document.querySelectorAll<HTMLButtonElement>('.public-album-tile');
+      tiles[lastOpenedRef.current]?.focus();
+    }
+  }, [isOpen]);
+  useEffect(() => {
+    if (openIndex !== null) lastOpenedRef.current = openIndex;
+  }, [openIndex]);
+  // Swipe left/right between photos on phones.
+  const touchStartX = useRef<number | null>(null);
 
   useEffect(() => {
     if (openIndex === null) return;
@@ -103,6 +121,16 @@ export const PublicAlbumView: React.FC<{ token: string }> = ({ token }) => {
           aria-modal="true"
           aria-label="Photo"
           onClick={() => setOpenIndex(null)}
+          onTouchStart={(e) => {
+            touchStartX.current = e.touches.length === 1 ? e.touches[0].clientX : null;
+          }}
+          onTouchEnd={(e) => {
+            const start = touchStartX.current;
+            touchStartX.current = null;
+            if (start === null || count < 2) return;
+            const dx = e.changedTouches[0].clientX - start;
+            if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1);
+          }}
         >
           {open.kind === 'video' && videoFailed === open.id ? (
             <div
@@ -146,6 +174,7 @@ export const PublicAlbumView: React.FC<{ token: string }> = ({ token }) => {
             </a>
           )}
           <button
+            ref={closeRef}
             type="button"
             className="icon-button"
             style={{ top: 16, right: 16 }}

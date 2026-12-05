@@ -280,7 +280,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
                             }
                         }
                     }
-                    Err(RecvError::Lagged(_)) => continue,
+                    // This client fell behind (slow phone link) and missed events: close the
+                    // socket so it reconnects and reloads, rather than silently showing stale
+                    // photos and folders.
+                    Err(RecvError::Lagged(_)) => break,
                     Err(RecvError::Closed) => break,
                 }
             }

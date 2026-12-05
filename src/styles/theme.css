@@ -4716,8 +4716,11 @@ input[type="search"]::-webkit-search-decoration {
   min-width: 0;
 }
 .public-album {
-  min-height: 100vh;
-  padding: 24px clamp(12px, 4vw, 40px) 40px;
+  /* The app shell locks page scrolling; the shared-album page scrolls itself. */
+  height: 100%;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 24px clamp(12px, 4vw, 40px) calc(40px + env(safe-area-inset-bottom));
   background: var(--surface-main);
   color: var(--text-primary);
 }
@@ -4768,6 +4771,11 @@ input[type="search"]::-webkit-search-decoration {
 .public-album-viewer .icon-button {
   position: absolute;
   color: #fff;
+  /* Easy to hit with a thumb. */
+  width: 44px;
+  height: 44px;
+  background: rgba(0, 0, 0, 0.35);
+  border-radius: 50%;
 }
 
 /* ---- Slideshow ---- */
@@ -5015,3 +5023,39 @@ input[type="search"]::-webkit-search-decoration {
   opacity: 0.55;
   transition: opacity 120ms ease;
 }
+
+/* Touch screens have no hover: the corner Favorite/Select buttons stay hidden (and untappable,
+   so a tap on a tile's corner opens the photo) unless already active. Long-press selects. */
+@media (hover: none) {
+  .tile-fav-btn:not(.is-favorite) {
+    display: none;
+  }
+  .justified-timeline:not(.has-selection) .tile-select-btn:not(.is-selected) {
+    display: none;
+  }
+}
+
+/* Clean up tabs: scroll sideways on narrow phones instead of squashing the labels. */
+.cleanup-tabs,
+[role='tablist'][aria-label='Clean up'] {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+[role='tablist'][aria-label='Clean up'] > * {
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-height: 36px;
+}
+
+/* Same person? cards fit a phone screen. */
+.match-card-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
+}
+
+/* Keep the last row of photos reachable above the selection bar on phones. */
+@media (max-width: 767px) {
+  .content-viewport:has(.bulk-action-bar) {
+    padding-bottom: calc(140px + env(safe-area-inset-bottom));
+  }
+}
+

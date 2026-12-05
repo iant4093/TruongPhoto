@@ -185,38 +185,63 @@ pub(crate) fn reap_stale_temp_files(uploads_dir: &Path, cache_dir: &Path) {
         }
     }
 
-    let hls_root = cache_dir.join("hls");
-    if let Ok(shards) = std::fs::read_dir(&hls_root) {
-        for shard in shards.flatten() {
-            let shard_path = shard.path();
-            if !shard_path.is_dir() {
+    // Leftovers from interrupted video work: HLS build folders (`.{id}.tmp.{pid}.{nonce}`),
+    // moved-aside old outputs (`.hls.old.*`) next to `hls/{shard}/{id}`, and Live Photo proxy
+    // temp files (`.live-tmp-*.mp4`) inside `live/{shard}/{id}/`.
+    let reap = |dir: &Path| {
+        let Ok(items) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for item in items.flatten() {
+            let name = item.file_name();
+            if !is_cache_temp_name(&name.to_string_lossy()) {
                 continue;
             }
-            if let Ok(items) = std::fs::read_dir(&shard_path) {
-                for item in items.flatten() {
-                    let name = item.file_name();
-                    let name_str = name.to_string_lossy();
-                    if name_str.contains(".tmp-") || name_str.starts_with(".tmp-") {
-                        if let Ok(meta) = item.metadata() {
-                            let age = meta
-                                .modified()
-                                .ok()
-                                .and_then(|m| now.duration_since(m).ok())
-                                .unwrap_or_default();
-                            if age >= STALE_HLS_TMP_AGE {
-                                let p = item.path();
-                                if p.is_dir() {
-                                    let _ = std::fs::remove_dir_all(&p);
-                                } else {
-                                    let _ = std::fs::remove_file(&p);
-                                }
-                            }
-                        }
-                    }
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .unwrap_or_default();
+            if age >= STALE_HLS_TMP_AGE {
+                let p = item.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
                 }
             }
         }
+    };
+    let subdirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|it| {
+                it.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for shard in subdirs(&cache_dir.join("hls")) {
+        reap(&shard);
     }
+    for shard in subdirs(&cache_dir.join("live")) {
+        for entry in subdirs(&shard) {
+            reap(&entry);
+        }
+    }
+}
+
+/// Hidden temporary names written by the cache (atomic writes, HLS builds, Live Photo proxies).
+fn is_cache_temp_name(name: &str) -> bool {
+    name.starts_with('.')
+        && (name.contains(".tmp-")
+            || name.contains(".tmp.")
+            || name.starts_with(".hls.old.")
+            || name.starts_with(".live-tmp-"))
 }
 
 /// Permanently purges soft-deleted assets (all trashed assets if `asset_ids` is `None`).
@@ -365,6 +390,16 @@ pub async fn purge_assets_inner(
             continue;
         }
 
+        // Claim the photo before touching its files: a Restore arriving while files are being
+        // moved to the Recycle Bin must not "succeed" for a photo whose files are gone.
+        let claim_id = candidate.asset_id.clone();
+        let claimed = db
+            .write_bookkeeping(move |conn| repo::assets::claim_trashed_for_purge(conn, &claim_id))
+            .await?;
+        if !claimed {
+            continue;
+        }
+
         let (deleted_count, file_errors, physical_failed) =
             tokio::task::spawn_blocking(move || {
                 let mut deleted = 0u64;
@@ -424,7 +459,19 @@ pub async fn purge_assets_inner(
 
         // If any physical file failed to delete (e.g. Windows sharing violation), keep the asset
         // in Trash so it does not silently resurrect on the next folder scan.
+        // If the drive vanished while files were being moved, "already gone" may just mean
+        // "unplugged": keep the records so the photos aren't re-imported as new later.
+        let root_check = root_path.clone();
+        let still_there = tokio::task::spawn_blocking(move || root_check.is_dir())
+            .await
+            .unwrap_or(false);
+        let physical_failed = physical_failed || !still_there;
         if physical_failed {
+            // Files stay; give the photo back to Trash so it can be restored as usual.
+            let aid = candidate.asset_id.clone();
+            let _ = db
+                .write_bookkeeping(move |conn| repo::assets::release_purge_claim(conn, &aid))
+                .await;
             continue;
         }
 
@@ -638,7 +685,7 @@ fn delete_physical_file(path: &Path) -> std::io::Result<bool> {
                     return Ok(false);
                 }
                 last_err = Some(std::io::Error::other(format!(
-                    "couldn't be moved to the Recycle Bin (network shares and some USB drives                      don't have one), so it was kept: {e}"
+                    "couldn't be moved to the Recycle Bin (network shares and some USB drives don't have one), so it was kept: {e}"
                 )));
                 if attempt + 1 < attempts {
                     std::thread::sleep(Duration::from_millis(80 * (attempt as u64 + 1)));

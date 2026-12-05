@@ -1624,7 +1624,10 @@ export const SettingsView: React.FC = () => {
               </span>
               {showAdvancedSettings ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
             </button>
-            <div className={`advanced-accordion-body ${showAdvancedSettings ? 'is-open' : ''}`}>
+            <div
+                className={`advanced-accordion-body ${showAdvancedSettings ? 'is-open' : ''}`}
+                inert={!showAdvancedSettings}
+              >
               <SectionTitle>Storage &amp; Backups</SectionTitle>
           <form className="card card-body stack" onSubmit={(e) => void handleSaveStorage(e)}>
             <label className="settings-field">

@@ -465,7 +465,7 @@ pub async fn update_settings(
                 .await?
         {
             return Err(AppError::validation(format!(
-                "The uploads folder can't be inside or around your library folder \"{name}\". Choose a separate folder."
+                "The uploads folder can't contain your library folder \"{name}\". Choose a separate folder."
             )));
         }
     }

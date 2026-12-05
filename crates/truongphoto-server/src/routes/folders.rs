@@ -111,6 +111,11 @@ pub async fn create_folder(
     let new_root = canon(path_obj);
     if let Some(other) = existing.iter().find(|f| {
         let other = canon(Path::new(&f.root_path));
+        // A library folder around the uploads folder is fine (scans skip it); anything else
+        // overlapping would give the same files two records.
+        if f.is_managed_uploads && other.starts_with(&new_root) {
+            return false;
+        }
         other.starts_with(&new_root) || new_root.starts_with(&other)
     }) {
         return Err(AppError::validation(format!(
@@ -372,9 +377,9 @@ fn normalize_folder_path(raw: &str) -> String {
     truongphoto_core::process::normalize_folder_path(raw)
 }
 
-/// The name of a photo-library folder (not Managed Uploads) that contains, or sits inside, `path`.
-/// Used so the uploads folder can never be pointed into the library, where emptying Trash for an
-/// upload could reach the user's own files.
+/// The name of a photo-library folder (not Managed Uploads) that sits inside `path` (or is it).
+/// The uploads folder must never contain library photos: they would get a second, deletable
+/// record. (Uploads *inside* a library folder are fine: library scans skip that folder.)
 pub(crate) async fn library_folder_overlapping(
     state: &AppState,
     path: &Path,
@@ -391,10 +396,7 @@ pub(crate) async fn library_folder_overlapping(
         folders
             .iter()
             .filter(|f| !f.is_managed_uploads)
-            .find(|f| {
-                let root = canon(Path::new(&f.root_path));
-                root.starts_with(&wanted) || wanted.starts_with(&root)
-            })
+            .find(|f| canon(Path::new(&f.root_path)).starts_with(&wanted))
             .map(|f| f.name.clone())
     })
     .await

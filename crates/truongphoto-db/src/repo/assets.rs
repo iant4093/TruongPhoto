@@ -1341,16 +1341,46 @@ pub fn upsert_user_overrides(
     }
 
     let existing = load_user_overrides(conn, asset_id)?.unwrap_or_default();
-    let merged_title = req.title.clone().or(existing.title);
-    let merged_description = req.description.clone().or(existing.description);
-    let merged_capture_at_ms = req.capture_at_ms.or(existing.capture_at_ms);
-    let merged_gps_lat = req.gps_lat.or(existing.gps_lat);
-    let merged_gps_lon = req.gps_lon.or(existing.gps_lon);
-    let merged_geo_city = req.geo_city.clone().or(existing.geo_city);
-    let merged_geo_admin1 = req.geo_admin1.clone().or(existing.geo_admin1);
-    let merged_geo_country = req.geo_country.clone().or(existing.geo_country);
-    let merged_geo_country_code = req.geo_country_code.clone().or(existing.geo_country_code);
-    let merged_rating = req.rating.or(existing.rating).map(i64::from);
+    let cleared = |field: &str| req.clear.iter().any(|c| c == field);
+    // A field named in `clear` goes back to the photo's own value; otherwise a sent value
+    // replaces the current override and a missing one keeps it.
+    fn pick<T>(clear: bool, sent: Option<T>, current: Option<T>) -> Option<T> {
+        if clear {
+            None
+        } else {
+            sent.or(current)
+        }
+    }
+    let merged_title = pick(cleared("title"), req.title.clone(), existing.title);
+    let merged_description = pick(
+        cleared("description"),
+        req.description.clone(),
+        existing.description,
+    );
+    let merged_capture_at_ms = pick(
+        cleared("capture_at_ms"),
+        req.capture_at_ms,
+        existing.capture_at_ms,
+    );
+    let merged_gps_lat = pick(cleared("gps"), req.gps_lat, existing.gps_lat);
+    let merged_gps_lon = pick(cleared("gps"), req.gps_lon, existing.gps_lon);
+    let merged_geo_city = pick(cleared("geo_city"), req.geo_city.clone(), existing.geo_city);
+    let merged_geo_admin1 = pick(
+        cleared("geo_admin1"),
+        req.geo_admin1.clone(),
+        existing.geo_admin1,
+    );
+    let merged_geo_country = pick(
+        cleared("geo_country"),
+        req.geo_country.clone(),
+        existing.geo_country,
+    );
+    let merged_geo_country_code = pick(
+        cleared("geo_country_code") || cleared("geo_country"),
+        req.geo_country_code.clone(),
+        existing.geo_country_code,
+    );
+    let merged_rating = pick(cleared("rating"), req.rating, existing.rating).map(i64::from);
     let ts = now_ms();
 
     with_savepoint(conn, "upsert_user_overrides", || {
@@ -1506,6 +1536,33 @@ pub fn soft_delete_assets(
 }
 
 /// Restores soft-deleted assets in `asset_ids` back to the library, scoped by `scope`.
+/// Marks a trashed asset as being purged right now (so Restore skips it). Returns `false` when it
+/// is no longer in Trash (or is already being purged).
+pub fn claim_trashed_for_purge(conn: &Connection, asset_id: &str) -> DbResult<bool> {
+    Ok(conn.execute(
+        "UPDATE assets SET purge_claim = 1
+         WHERE id = ?1 AND deleted_at_ms IS NOT NULL AND purge_claim = 0",
+        params![asset_id],
+    )? == 1)
+}
+
+/// Undoes [`claim_trashed_for_purge`] when the purge didn't happen.
+pub fn release_purge_claim(conn: &Connection, asset_id: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE assets SET purge_claim = 0 WHERE id = ?1",
+        params![asset_id],
+    )?;
+    Ok(())
+}
+
+/// Clears purge claims left by a purge interrupted by a crash or shutdown.
+pub fn clear_stale_purge_claims(conn: &Connection) -> DbResult<usize> {
+    Ok(conn.execute(
+        "UPDATE assets SET purge_claim = 0 WHERE purge_claim != 0",
+        [],
+    )?)
+}
+
 pub fn restore_assets(
     conn: &Connection,
     scope: &RbacScope,
@@ -1529,6 +1586,7 @@ pub fn restore_assets(
                  SET deleted_at_ms = NULL, deleted_by = NULL, updated_at_ms = ?1
                  WHERE id IN ({id_list})
                    AND deleted_at_ms IS NOT NULL
+                   AND purge_claim = 0
                    AND {rbac_clause}"
             );
             let affected = conn.execute(&sql, params_from_iter(params))?;

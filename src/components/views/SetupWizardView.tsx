@@ -392,7 +392,10 @@ export const SetupWizardView: React.FC = () => {
                 <span>Detected System Hardware ({formatBytes(setupStatus.hardware.total_ram_bytes)} RAM · {setupStatus.hardware.cpu_cores} cores)</span>
                 {showHardwareDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               </button>
-              <div className={`advanced-accordion-body ${showHardwareDetails ? 'is-open' : ''}`}>
+              <div
+                className={`advanced-accordion-body ${showHardwareDetails ? 'is-open' : ''}`}
+                inert={!showHardwareDetails}
+              >
                 <div className="property-field" style={{ marginTop: 8 }}>
                   <div className="property-row">
                     <span>System Memory</span>
@@ -640,7 +643,10 @@ export const SetupWizardView: React.FC = () => {
                 <span>Advanced Internal Storage Locations (Configured Automatically)</span>
                 {showAdvancedStorage ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               </button>
-              <div className={`advanced-accordion-body ${showAdvancedStorage ? 'is-open' : ''}`}>
+              <div
+                className={`advanced-accordion-body ${showAdvancedStorage ? 'is-open' : ''}`}
+                inert={!showAdvancedStorage}
+              >
                 <div className="stack" style={{ gap: 10, paddingTop: 10 }}>
                   <label className="settings-field">
                     <span>Managed Uploads Directory</span>

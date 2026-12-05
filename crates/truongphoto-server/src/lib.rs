@@ -279,7 +279,44 @@ pub async fn start_server(
             }
         }));
     }
+    // A purge interrupted by a crash or shutdown leaves its claim behind; those photos are
+    // simply still in Trash.
+    let _ = state
+        .db
+        .write_bookkeeping(|conn| repo::assets::clear_stale_purge_claims(conn))
+        .await;
     state.watcher.start_existing_folders(&state).await;
+    bg_tasks.push(ingest::scanner::spawn_offline_folder_recheck(state.clone()));
+    {
+        // Make sure the shared uploads folder exists, so an administrator can give contributors
+        // access to it before anyone has uploaded.
+        let uploads_state = state.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            let default_paths = uploads_state.default_paths.clone();
+            let Ok((ready, settings)) = uploads_state
+                .db
+                .read(move |conn| {
+                    Ok((
+                        repo::settings::is_setup_completed(conn)?,
+                        repo::settings::load_app_settings(conn, &default_paths)?,
+                    ))
+                })
+                .await
+            else {
+                return;
+            };
+            if ready {
+                if let Err(err) = routes::uploads::ensure_managed_uploads_folder(
+                    &uploads_state,
+                    &settings.managed_uploads_dir,
+                )
+                .await
+                {
+                    tracing::warn!(error = ?err, "could not prepare the uploads folder");
+                }
+            }
+        }));
+    }
     let router = build_router(state.clone());
     let serve_shutdown = shutdown_token.clone();
 

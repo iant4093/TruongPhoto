@@ -72,9 +72,14 @@ pub fn is_ignored_entry(name: &str) -> bool {
     ) || lower.ends_with(".tmp")
         || lower.ends_with(".part")
         || lower.ends_with(".crdownload")
-        // Other apps' libraries (bundles on a Mac): their originals, edits and previews would
-        // import as thousands of duplicates, and macOS blocks reading them anyway.
-        || lower.ends_with(".photoslibrary")
+}
+
+/// Whether `name` is another app's library folder (bundles on a Mac: Photos, iPhoto/Aperture,
+/// iMovie, Final Cut, Lightroom previews). Their originals, edits and previews would import as
+/// thousands of duplicates, and macOS blocks reading them anyway.
+pub fn is_other_app_library(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.ends_with(".photoslibrary")
         || lower.ends_with(".photolibrary")
         || lower.ends_with(".migratedphotolibrary")
         || lower.ends_with(".aplibrary")

@@ -261,7 +261,9 @@ pub fn comparable_path(path: &std::path::Path) -> std::path::PathBuf {
         }
         match existing.file_name().map(|n| n.to_os_string()) {
             Some(name) if existing.pop() => missing.push(name),
-            _ => break path.to_path_buf(),
+            // Nothing along the path exists (an unplugged drive or unreachable share): use it
+            // as written; the missing parts are added back below exactly once.
+            _ => break existing.clone(),
         }
     };
     let mut out = std::path::PathBuf::from(strip_windows_verbatim(&resolved.to_string_lossy()));
@@ -291,6 +293,31 @@ fn strip_windows_verbatim(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn comparable_path_keeps_paths_on_missing_drives_and_folders_intact() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join("tp-comparable-missing").join("a").join("b");
+        let got = super::comparable_path(&missing);
+        assert!(got.ends_with(
+            std::path::Path::new("tp-comparable-missing")
+                .join("a")
+                .join("b")
+        ));
+        let text = got.to_string_lossy().replace('\\', "/");
+        assert!(!text.contains("b/b"), "{text}");
+        #[cfg(windows)]
+        {
+            // A drive letter that doesn't exist resolves nothing: the path comes back unchanged.
+            let offline = std::path::Path::new(r"Q:\tp-offline\Photos");
+            assert_eq!(super::comparable_path(offline), offline);
+            // Existing folders lose the extended-length prefix, so the two forms compare equal.
+            assert!(!super::comparable_path(&dir)
+                .to_string_lossy()
+                .starts_with(r"\\?\"));
+        }
+    }
+
     use super::*;
 
     #[test]

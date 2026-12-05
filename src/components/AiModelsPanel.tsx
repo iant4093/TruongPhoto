@@ -816,7 +816,10 @@ export const AiModelsPanel: React.FC = () => {
           {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
         </button>
 
-        <div className={`advanced-accordion-body ${showAdvanced ? 'is-open' : ''}`}>
+        <div
+                className={`advanced-accordion-body ${showAdvanced ? 'is-open' : ''}`}
+                inert={!showAdvanced}
+              >
           <div className="stack" style={{ gap: 12, paddingTop: 12 }}>
             <div className="ai-hardware-banner">
               <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>

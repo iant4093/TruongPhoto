@@ -153,9 +153,11 @@ pub async fn setup_initialize(
             let library = truongphoto_core::process::comparable_path(path);
             let uploads =
                 truongphoto_core::process::comparable_path(Path::new(&managed_uploads_dir));
-            if library.starts_with(&uploads) || uploads.starts_with(&library) {
+            // Uploads inside the photo folder are fine (scans skip it); the uploads folder must
+            // not contain the photos, though.
+            if library.starts_with(&uploads) {
                 return Err(AppError::validation(
-                    "The uploads folder can't be inside or around your photo folder. Choose separate folders.",
+                    "The uploads folder can't contain your photo folder. Choose separate folders.",
                 ));
             }
             let derived_name = req

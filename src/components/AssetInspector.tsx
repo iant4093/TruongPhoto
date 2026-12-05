@@ -179,14 +179,19 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
 
     setSavingOverridesFor(targetAssetId);
     try {
-      const updated = await updateAssetOverrides(targetAssetId, {
+      const fields = {
         title: title.trim() || null,
         description: description.trim() || null,
         capture_at_ms: captureAtMs,
         rating: rating > 0 ? rating : null,
         geo_city: geoCity.trim() || null,
         geo_country: geoCountry.trim() || null,
-      });
+      };
+      // Emptied fields must be named explicitly, or the server keeps the old value.
+      const clear = Object.entries(fields)
+        .filter(([, v]) => v === null)
+        .map(([k]) => k);
+      const updated = await updateAssetOverrides(targetAssetId, { ...fields, clear });
       if (activeAssetIdRef.current === targetAssetId) {
         setDetail(updated);
         syncFormFromDetail(updated);

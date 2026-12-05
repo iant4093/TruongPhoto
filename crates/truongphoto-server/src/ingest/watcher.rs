@@ -167,10 +167,7 @@ async fn run_folder_debounce_loop(
                         // other apps' temporary files (catalog journals and the like) must not
                         // queue a full walk of the library each time.
                         let removal_matters = event.paths.is_empty()
-                            || event.paths.iter().any(|p| {
-                                truongphoto_media::classify::classify_path(p).is_some()
-                                    || p.extension().is_none()
-                            });
+                            || event.paths.iter().any(|p| !is_known_non_media_file(p));
                         if event.need_rescan()
                             || (!all_ignored
                                 && removal_matters
@@ -264,6 +261,46 @@ async fn process_debounced_paths(state: &Arc<AppState>, folder_id: &str, paths: 
     }
 }
 
+/// Files other apps create and delete all the time (databases, journals, locks, logs, temp
+/// files). Removing one can't need a rescan; anything else might be a photo, a video or a
+/// folder (folder names often contain dots, like "2019.06.15 Birthday").
+fn is_known_non_media_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "tmp"
+            | "temp"
+            | "db"
+            | "db-journal"
+            | "db-wal"
+            | "db-shm"
+            | "sqlite"
+            | "sqlite-journal"
+            | "sqlite-wal"
+            | "sqlite-shm"
+            | "wal"
+            | "shm"
+            | "journal"
+            | "lock"
+            | "lck"
+            | "log"
+            | "part"
+            | "crdownload"
+            | "partial"
+            | "download"
+            | "ini"
+            | "lrcat-journal"
+            | "lrcat-wal"
+            | "lrcat-shm"
+            | "plist"
+            | "ds_store"
+            | "bak"
+            | "swp"
+    )
+}
+
 fn should_ignore_watch_path(root: &Path, path: &Path) -> bool {
     let rel_owned: std::path::PathBuf;
     let rel = if let Ok(r) = path.strip_prefix(root) {
@@ -286,7 +323,8 @@ fn should_ignore_watch_path(root: &Path, path: &Path) -> bool {
     for comp in rel.components() {
         if let std::path::Component::Normal(s) = comp {
             if let Some(name) = s.to_str() {
-                if is_ignored_entry(name) {
+                if is_ignored_entry(name) || truongphoto_media::classify::is_other_app_library(name)
+                {
                     return true;
                 }
             }

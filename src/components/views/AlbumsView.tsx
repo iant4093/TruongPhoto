@@ -227,7 +227,8 @@ export const AlbumsView: React.FC = () => {
     try {
       const updated = await updateAlbum(detail.album.id, {
         title,
-        description: editDesc.trim() || null,
+        // An empty string clears it (null would mean "leave unchanged").
+        description: editDesc.trim(),
         sort_order: editSort,
       });
       setDetail((prev) => (prev ? { ...prev, album: updated } : prev));

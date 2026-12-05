@@ -115,7 +115,10 @@ export const ContextMenuHost: React.FC = () => {
       const store = useAppStore.getState();
       if (!store.authenticated) return;
 
-      const canUpload = store.user?.role === 'admin' || store.user?.role === 'contributor';
+      // Same rule as the header's Upload button: contributors need the uploads folder.
+      const canUpload =
+        store.user?.role === 'admin' ||
+        (store.user?.role === 'contributor' && store.folders.some((f) => f.is_managed_uploads));
       const defaultItems: ContextMenuEntry[] = [
         {
           id: 'ctx-ask-ai',

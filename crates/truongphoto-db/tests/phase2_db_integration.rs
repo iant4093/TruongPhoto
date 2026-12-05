@@ -128,6 +128,7 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (12, "0012_album_public_links".to_string()),
             (13, "0013_cleanup_smart_albums_links".to_string()),
             (14, "0014_stack_covers".to_string()),
+            (15, "0015_purge_claim".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

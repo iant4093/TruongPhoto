@@ -168,6 +168,49 @@ async fn mark_job_cancelled(state: &AppState, job_id: i64) -> anyhow::Result<()>
     Ok(())
 }
 
+/// How often folders marked offline are checked for their drive coming back.
+const OFFLINE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Brings offline folders back by themselves: every minute, any folder whose drive is back (the
+/// folder exists and its volume matches) is marked online, watched again and rescanned, so
+/// photos work again without anyone pressing "Check & Scan".
+pub fn spawn_offline_folder_recheck(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = state.shutdown_token.cancelled() => return,
+                _ = tokio::time::sleep(OFFLINE_RECHECK_INTERVAL) => {}
+            }
+            let Ok(offline) = state
+                .db
+                .read(|conn| {
+                    let views =
+                        repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll)?;
+                    let mut records = Vec::new();
+                    for view in views.into_iter().filter(|f| f.is_offline) {
+                        if let Some(record) = repo::folders::get_folder_by_id(conn, &view.id)? {
+                            records.push(record);
+                        }
+                    }
+                    Ok(records)
+                })
+                .await
+            else {
+                continue;
+            };
+            for folder in offline {
+                if matches!(verify_volume_online(&state, &folder).await, Ok(true)) {
+                    tracing::info!(folder = %folder.root_path, "library folder is back online");
+                    let _ = state
+                        .scanner
+                        .enqueue_folder_scan(&state, folder.id.clone())
+                        .await;
+                }
+            }
+        }
+    })
+}
+
 /// Checks if a watched folder directory and volume UUID are online; updates DB and broadcasts events on transitions.
 async fn verify_volume_online(
     state: &Arc<AppState>,
@@ -325,11 +368,12 @@ async fn run_folder_scan(
             .collect();
         let present = existing_index.values().filter(|e| !e.is_missing).count();
         // A drive with no volume id (network shares, some external drives) can't be told apart
-        // from an empty folder left at the same path. If most of such a folder vanished in one
-        // go, don't treat it as deleted: that would drop favourites, albums and faces.
-        let suspicious_mass_loss = folder.volume_uuid.is_none()
-            && missing_ids.len() > 100
-            && missing_ids.len() * 2 > present;
+        // from an empty folder left at the same path after an unclean unmount. If a scan of such
+        // a folder sees *nothing at all* where there used to be photos, don't treat them as
+        // deleted: that would drop favourites, albums and faces. (Moves and partial deletions
+        // still go through normally: files are seen elsewhere in the folder then.)
+        let suspicious_mass_loss =
+            folder.volume_uuid.is_none() && present > 20 && seen_rel_paths.is_empty();
         if suspicious_mass_loss {
             tracing::warn!(
                 folder = %folder.root_path,
@@ -524,6 +568,8 @@ async fn app_owned_dirs_inside(state: &AppState, root: &Path) -> Vec<PathBuf> {
                 s.cache_dir,
                 s.backup_dir,
                 s.map_pmtiles_dir,
+                // Uploads have their own folder record; never import them a second time.
+                s.managed_uploads_dir,
             ]
             .into_iter()
             .map(PathBuf::from),
@@ -558,6 +604,18 @@ fn walk_folder_candidates(
             };
             if is_ignored_entry(name) {
                 return false;
+            }
+            // Another app's library: skipped, unless photos from it were already imported
+            // (skipping those would mark them missing and drop their albums and faces).
+            if entry.file_type().is_dir() && truongphoto_media::classify::is_other_app_library(name)
+            {
+                let Some(rel) = compute_rel_path(root_path, entry.path()) else {
+                    return false;
+                };
+                let prefix = format!("{rel}/");
+                if !existing_index.keys().any(|k| k.starts_with(&prefix)) {
+                    return false;
+                }
             }
             !(entry.file_type().is_dir()
                 && !skip_dirs.is_empty()

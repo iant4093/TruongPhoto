@@ -48,7 +48,10 @@ export const TimelineView: React.FC = () => {
   const setUploadModalOpen = useAppStore((s) => s.setUploadModalOpen);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
 
-  const canUpload = user?.role === 'admin' || user?.role === 'contributor';
+  // Same rule as the header's Upload button: contributors need the uploads folder.
+  const canUpload =
+    user?.role === 'admin' ||
+    (user?.role === 'contributor' && folders.some((f) => f.is_managed_uploads));
 
   // Folder / nested subfolder / stack-collapse filter state
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);

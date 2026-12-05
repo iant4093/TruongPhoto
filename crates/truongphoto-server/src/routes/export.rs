@@ -73,10 +73,18 @@ fn copy_without_overwriting(
     name: &str,
     taken: &mut HashSet<String>,
 ) -> std::io::Result<PathBuf> {
+    // Copy under a hidden temporary name first, so an export cut short (app closed, drive
+    // unplugged) never leaves a truncated photo that looks complete.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp-export-{}-{seq}", std::process::id()));
+    if let Err(err) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     for _ in 0..1000 {
         let target = unique_destination(dir, name, taken);
-        // Reserve the name atomically, then let the system copy fill it (fast, and it keeps
-        // the original's dates).
+        // Reserve the name atomically, then move the finished copy onto it.
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -84,14 +92,19 @@ fn copy_without_overwriting(
         {
             Ok(file) => drop(file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
         }
-        if let Err(err) = std::fs::copy(src, &target) {
+        if let Err(err) = std::fs::rename(&tmp, &target) {
             let _ = std::fs::remove_file(&target);
+            let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
         return Ok(target);
     }
+    let _ = std::fs::remove_file(&tmp);
     Err(std::io::Error::other("no free file name"))
 }
 

@@ -634,18 +634,21 @@ pub(crate) async fn ensure_preview(
                 .join("previews")
                 .join(p0)
                 .join(format!("{asset_id}.webp"));
-            let src_path = if edge < PREVIEW_EDGE && full_preview.is_file() {
-                full_preview
-            } else {
-                let src_file = select_preview_source_file(&summary, &files)
-                    .ok_or_else(|| AppError::not_found("No physical media file available."))?;
-                resolve_asset_file_path(&folder, src_file)?
-            };
+            let src_file = select_preview_source_file(&summary, &files)
+                .ok_or_else(|| AppError::not_found("No physical media file available."))?;
+            let original = resolve_asset_file_path(&folder, src_file)?;
+            let from_cache =
+                (edge < PREVIEW_EDGE && full_preview.is_file()).then_some(full_preview);
             let dest_clone = dest_path.clone();
 
             let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
             let size_bytes = tokio::task::spawn_blocking(move || {
-                generate_preview_webp(&src_path, &dest_clone, edge)
+                // If the cached preview was evicted in the meantime, use the original.
+                match from_cache {
+                    Some(cached) => generate_preview_webp(&cached, &dest_clone, edge)
+                        .or_else(|_| generate_preview_webp(&original, &dest_clone, edge)),
+                    None => generate_preview_webp(&original, &dest_clone, edge),
+                }
             })
             .await
             .map_err(|e| AppError::internal(format!("Preview worker panicked: {e}")))?

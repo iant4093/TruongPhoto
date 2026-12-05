@@ -907,6 +907,9 @@ pub struct UpdateOverridesRequest {
     pub geo_country: Option<String>,
     pub geo_country_code: Option<String>,
     pub rating: Option<u8>,
+    /// Fields to remove (back to the photo's own value), e.g. `["title", "rating"]`. A missing
+    /// or `null` field above means "leave as is", so clearing needs to be said explicitly.
+    pub clear: Vec<String>,
 }
 
 /// Origin of a media tag (`media_tags.source`).
