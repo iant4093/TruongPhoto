@@ -177,7 +177,7 @@ export const TimelineView: React.FC = () => {
         known.size > 0 &&
         fresh.every((a) => {
           const k = known.get(a.id);
-          return k !== undefined && k.v === a.thumb_v;
+          return k !== undefined && k.hash !== null && k.v === a.thumb_v;
         });
       const withKnown = fresh.map((a) =>
         a.placeholder_hash ? a : { ...a, placeholder_hash: known.get(a.id)?.hash ?? null },

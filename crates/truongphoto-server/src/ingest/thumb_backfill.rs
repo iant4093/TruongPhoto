@@ -178,7 +178,10 @@ async fn preview_prewarm_pass(
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let mut built = 0usize;
     for id in ids {
-        if state.shutdown_token.is_cancelled() || should_pause(state) {
+        if state.shutdown_token.is_cancelled()
+            || should_pause(state)
+            || crate::ai::worker::is_analysing()
+        {
             break;
         }
         if failed.contains(&id) {
@@ -240,7 +243,10 @@ async fn face_cover_prewarm_pass(
     covers.truncate(AVATAR_PREWARM_COUNT);
     let mut built = 0usize;
     for (_, face_id) in covers {
-        if state.shutdown_token.is_cancelled() || should_pause(state) {
+        if state.shutdown_token.is_cancelled()
+            || should_pause(state)
+            || crate::ai::worker::is_analysing()
+        {
             break;
         }
         if failed.contains(&face_id) {

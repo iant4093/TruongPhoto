@@ -135,20 +135,27 @@ export const MergeSuggestionsPanel: React.FC = () => {
     );
     if (!ok) return;
     setBulk({ done: 0, total: plannedMerges.length });
-    const gone = new Set<string>();
+    // Who each merged-away person now belongs to, so groups ticked under a person that was
+    // itself merged earlier in this run follow it to its new home.
+    const joinedInto = new Map<string, string>();
+    const home = (id: string): string => {
+      let at = id;
+      while (joinedInto.has(at)) at = joinedInto.get(at)!;
+      return at;
+    };
     let faces = 0;
     let failed = 0;
     for (const [i, m] of plannedMerges.entries()) {
-      // A person merged away earlier in this run can't take more groups.
-      const ids = m.ids.filter((id) => !gone.has(id));
-      if (ids.length > 0 && !gone.has(m.keep.id)) {
+      const target = home(m.keep.id);
+      const ids = m.ids.filter((id) => !joinedInto.has(id) && id !== target);
+      if (ids.length > 0) {
         try {
           const res = await mergePeople({
             source_person_ids: ids,
-            target_person_id: m.keep.id,
+            target_person_id: target,
           });
           faces += res.merged_faces;
-          ids.forEach((id) => gone.add(id));
+          ids.forEach((id) => joinedInto.set(id, target));
         } catch {
           failed += 1;
         }
@@ -156,13 +163,15 @@ export const MergeSuggestionsPanel: React.FC = () => {
       setBulk({ done: i + 1, total: plannedMerges.length });
     }
     setItems((prev) =>
-      prev.filter((s) => !gone.has(s.keep.id) && !gone.has(s.merge.id)),
+      prev.filter(
+        (s) => !joinedInto.has(s.keep.id) && !joinedInto.has(s.merge.id),
+      ),
     );
     setTickEdits(new Map());
     setBulk(null);
-    if (gone.size > 0) {
+    if (joinedInto.size > 0) {
       notifySuccess(
-        `Merged ${plural(gone.size, "group")} (${plural(faces, "face")})`,
+        `Merged ${plural(joinedInto.size, "group")} (${plural(faces, "face")})`,
       );
       bumpLibraryRevision();
     }

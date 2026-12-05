@@ -362,6 +362,11 @@ pub async fn reassign_face(
             if let Some(ref new_pid) = res.person_id {
                 if old_person_id.as_deref() != Some(new_pid.as_str()) {
                     let _ = recompute_person_centroid(conn, &faces_idx, new_pid, now_ms);
+                    // Moving a face between people says they are different: automatic merging
+                    // must never fold them back together.
+                    if let Some(ref old_pid) = old_person_id {
+                        repo::insights::dismiss_person_merge(conn, old_pid, new_pid, now_ms)?;
+                    }
                 }
             }
             Ok(res)

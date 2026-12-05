@@ -65,6 +65,15 @@ pub(crate) async fn maybe_auto_merge_people(
         })
 }
 
+/// Set while the background worker is analysing photos, so optional disk-heavy work (preview
+/// and avatar preparation) can wait instead of competing for a spinning disk.
+static ANALYSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether photos are being analysed right now.
+pub(crate) fn is_analysing() -> bool {
+    ANALYSING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Delay before the once-per-start people merge, so it doesn't slow down opening the app.
 const STARTUP_PEOPLE_MERGE_DELAY: Duration = Duration::from_secs(20);
 const STAGE2_FALLBACK_POLL: Duration = Duration::from_secs(15);
@@ -1358,6 +1367,7 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                 match process_stage2_batch(&worker_state, batch_size).await {
                     Ok(0) => break,
                     Ok(n) => {
+                        ANALYSING.store(true, std::sync::atomic::Ordering::Relaxed);
                         processed_since_cluster += n;
                         if processed_since_cluster >= 48 {
                             let _guard = worker_state.ai.worker_lock.lock().await;
@@ -1382,6 +1392,7 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                     }
                 }
             }
+            ANALYSING.store(false, std::sync::atomic::Ordering::Relaxed);
             if processed_since_cluster > 0 && !worker_state.shutdown_token.is_cancelled() {
                 let _guard = worker_state.ai.worker_lock.lock().await;
                 let _ = run_face_clustering(&worker_state).await;
