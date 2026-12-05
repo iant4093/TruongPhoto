@@ -457,7 +457,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 const MIN_PERSON_FACES = 3;
 
 /** The people list as last shown, so coming back to People draws instantly while it refreshes. */
-let lastPeople: { key: string; items: PersonSummary[] } | null = null;
+let lastPeople: { key: string; revision: number; items: PersonSummary[] } | null = null;
 
 export const PeopleView: React.FC = () => {
   const user = useAppStore((s) => s.user);
@@ -466,8 +466,13 @@ export const PeopleView: React.FC = () => {
   const libraryRevision = useAppStore((s) => s.libraryRevision);
   const isAdmin = user?.role === 'admin';
 
+  // Only reused while nothing in the library changed since (a merge or trash elsewhere would
+  // otherwise show stale groups that then reshuffle).
   const [remembered] = useState(() =>
-    lastPeople?.key === `${user?.id ?? ''}|false` ? lastPeople : null,
+    lastPeople?.key === `${user?.id ?? ''}|false` &&
+    lastPeople.revision === useAppStore.getState().libraryRevision
+      ? lastPeople
+      : null,
   );
   const [items, setItems] = useState<PersonSummary[]>(() => remembered?.items ?? []);
   const [loading, setLoading] = useState(() => !remembered);
@@ -506,7 +511,11 @@ export const PeopleView: React.FC = () => {
         if (seq !== listSeqRef.current) return;
         hasLoadedOnceRef.current = true;
         setItems(res.items);
-        lastPeople = { key: `${user?.id ?? ''}|${String(isAdmin && includeHidden)}`, items: res.items };
+        lastPeople = {
+          key: `${user?.id ?? ''}|${String(isAdmin && includeHidden)}`,
+          revision: useAppStore.getState().libraryRevision,
+          items: res.items,
+        };
       } catch (err) {
         if (seq !== listSeqRef.current) return;
         setError(errorMessage(err));

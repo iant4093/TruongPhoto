@@ -30,6 +30,8 @@ import { EmptyState, ViewHeader } from '../ui';
 /** The timeline as last shown, so coming back to it draws instantly instead of "Loading…". */
 let lastTimeline: {
   key: string;
+  /** Library revision it was current for: anything changed since means it isn't shown. */
+  revision: number;
   items: AssetSummary[];
   total: number;
   placeholders: Map<string, { hash: string | null; v?: number }>;
@@ -66,7 +68,8 @@ export const TimelineView: React.FC = () => {
   // from the last visit while it refreshes.
   const [remembered] = useState(() => {
     const key = timelineCacheKey(userId, { collapse_stacks: true });
-    return lastTimeline?.key === key ? lastTimeline : null;
+    const revision = useAppStore.getState().libraryRevision;
+    return lastTimeline?.key === key && lastTimeline.revision === revision ? lastTimeline : null;
   });
   const [items, setItems] = useState<AssetSummary[]>(() => remembered?.items ?? []);
   const [totalCount, setTotalCount] = useState(() => remembered?.total ?? 0);
@@ -260,11 +263,12 @@ export const TimelineView: React.FC = () => {
     if (loading || error) return;
     lastTimeline = {
       key: viewKey,
+      revision: libraryRevision,
       items,
       total: totalCount,
       placeholders: knownPlaceholdersRef.current,
     };
-  }, [error, items, loading, totalCount, viewKey]);
+  }, [error, items, libraryRevision, loading, totalCount, viewKey]);
 
   const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
     setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
