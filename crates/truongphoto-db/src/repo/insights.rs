@@ -146,11 +146,27 @@ pub fn group_duplicates(
         }
         !dismissed.contains(&ordered_pair(&a.id, &b.id))
     };
-    let union = |parent: &mut Vec<usize>, a: usize, b: usize| {
+    // Members of each group by root, so two groups never join when any photo in one was
+    // answered "not a duplicate" of a photo in the other (a third photo looking like both must
+    // not bring a dismissed group back).
+    let mut members_of: Vec<Vec<usize>> = (0..candidates.len()).map(|i| vec![i]).collect();
+    let union = |parent: &mut Vec<usize>, members_of: &mut Vec<Vec<usize>>, a: usize, b: usize| {
         let (ra, rb) = (find(parent, a), find(parent, b));
-        if ra != rb {
-            parent[ra] = rb;
+        if ra == rb {
+            return;
         }
+        if !dismissed.is_empty()
+            && members_of[ra].iter().any(|&x| {
+                members_of[rb].iter().any(|&y| {
+                    dismissed.contains(&ordered_pair(&candidates[x].id, &candidates[y].id))
+                })
+            })
+        {
+            return;
+        }
+        parent[ra] = rb;
+        let moved = std::mem::take(&mut members_of[ra]);
+        members_of[rb].extend(moved);
     };
 
     // Identical fingerprints: confirmed by AI at any time, otherwise taken within a day.
@@ -170,7 +186,7 @@ pub fn group_duplicates(
                     }
                 };
                 if linkable(ca, cb) && same_photo {
-                    union(&mut parent, a, b);
+                    union(&mut parent, &mut members_of, a, b);
                 }
             }
         }
@@ -192,7 +208,7 @@ pub fn group_duplicates(
                 && cb.capture_at_ms - ca.capture_at_ms <= VISUAL_MATCH_WINDOW_MS
                 && similarity(a, b).is_some_and(|s| s >= VISUAL_MATCH_MIN_SIMILARITY);
             if near || visual {
-                union(&mut parent, a, b);
+                union(&mut parent, &mut members_of, a, b);
             }
         }
     }

@@ -59,9 +59,23 @@ impl HybridVectorIndex {
         let tombstone_path = dir.join(format!("{name}.tombstones.roar"));
 
         let flat = Arc::new(FlatVectorStore::open(&flat_path, dim)?);
-        let tombstones = load_tombstones(&tombstone_path)?;
+        // The tombstone list and HNSW base are derived data. If either was damaged (for example
+        // by a power cut mid-write), carry on without it rather than fail to start: search falls
+        // back to the exact scan, and which photos may be returned always comes from the database.
+        let tombstones = load_tombstones(&tombstone_path).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "vector tombstones unreadable; starting with none");
+            RoaringBitmap::new()
+        });
         let base = if base_path.is_file() {
-            Some(open_base_view(&base_path)?)
+            match open_base_view(&base_path) {
+                Ok(view) => Some(view),
+                Err(err) => {
+                    tracing::warn!(error = %err, path = %base_path.display(),
+                        "vector base index unreadable; it will be rebuilt");
+                    let _ = std::fs::remove_file(&base_path);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -258,6 +272,12 @@ impl HybridVectorIndex {
         rebuilt
             .save(tmp_str)
             .map_err(|e| AiError::VectorIndex(format!("save tmp base index: {e}")))?;
+        // On disk before the rename, so a power cut can't leave an empty file in its place.
+        // (Windows needs write access to flush a file.)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)?
+            .sync_all()?;
 
         let new_delta = create_rw_index(self.dim, 1024)?;
 
@@ -460,6 +480,7 @@ fn persist_tombstones(path: &Path, tombstones: &RoaringBitmap) -> Result<(), AiE
         })?;
         use std::io::Write;
         writer.flush()?;
+        writer.get_ref().sync_all()?;
     }
     if let Err(e) = truongphoto_core::process::rename_with_windows_retry(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);

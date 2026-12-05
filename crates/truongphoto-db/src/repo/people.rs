@@ -76,7 +76,7 @@ fn row_to_person_summary(row: &Row<'_>) -> rusqlite::Result<PersonSummary> {
     })
 }
 
-fn get_person_admin_unfiltered(
+pub fn get_person_admin_unfiltered(
     conn: &Connection,
     person_id: &str,
 ) -> DbResult<Option<PersonSummary>> {
@@ -356,6 +356,12 @@ pub fn merge_people(
     let merged_faces = with_savepoint(conn, "merge_people", || {
         let mut total_moved = 0u64;
         if !clean_sources.is_empty() {
+            carry_over_person_details(conn, &clean_sources, target_id)?;
+            for sid in &clean_sources {
+                rekey_merge_dismissals(conn, sid, target_id)?;
+            }
+        }
+        if !clean_sources.is_empty() {
             for chunk in clean_sources.chunks(400) {
                 let mut move_params: Vec<Value> =
                     vec![Value::Text(target_id.to_string()), Value::Integer(now_ms)];
@@ -401,6 +407,80 @@ pub fn merge_people(
         return Ok(None);
     };
     Ok(Some((summary, merged_faces)))
+}
+
+/// Keeps what the user set on merged-away people: an unnamed target takes the name of the
+/// largest named source (so merging "Ann" into an unnamed group never loses "Ann"), and the
+/// target stays pinned if any source was pinned.
+fn carry_over_person_details(
+    conn: &Connection,
+    source_ids: &[String],
+    target_id: &str,
+) -> DbResult<()> {
+    let target_named: bool = conn.query_row(
+        "SELECT name IS NOT NULL AND TRIM(name) != '' FROM people WHERE id = ?1",
+        params![target_id],
+        |row| row.get(0),
+    )?;
+    let mut best: Option<(String, i64)> = None;
+    let mut any_pinned = false;
+    for sid in source_ids {
+        let row: Option<(Option<String>, i64, i64)> = conn
+            .query_row(
+                "SELECT p.name, p.is_pinned,
+                        (SELECT COUNT(*) FROM faces f WHERE f.person_id = p.id)
+                 FROM people p WHERE p.id = ?1",
+                params![sid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((name, pinned, faces)) = row else {
+            continue;
+        };
+        any_pinned |= pinned != 0;
+        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+            if best.as_ref().is_none_or(|(_, f)| faces > *f) {
+                best = Some((name, faces));
+            }
+        }
+    }
+    if !target_named {
+        if let Some((name, _)) = best {
+            conn.execute(
+                "UPDATE people SET name = ?1 WHERE id = ?2",
+                params![name, target_id],
+            )?;
+        }
+    }
+    if any_pinned {
+        conn.execute(
+            "UPDATE people SET is_pinned = 1 WHERE id = ?1",
+            params![target_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Moves "not the same person" answers about `source_id` onto `target_id`, so an answer still
+/// holds after the person it was about is merged into someone else.
+fn rekey_merge_dismissals(conn: &Connection, source_id: &str, target_id: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO person_merge_dismissals (person_a, person_b, created_at_ms)
+         SELECT CASE WHEN other < ?2 THEN other ELSE ?2 END,
+                CASE WHEN other < ?2 THEN ?2 ELSE other END,
+                created_at_ms
+         FROM (SELECT CASE WHEN person_a = ?1 THEN person_b ELSE person_a END AS other,
+                      created_at_ms
+               FROM person_merge_dismissals
+               WHERE person_a = ?1 OR person_b = ?1)
+         WHERE other != ?2",
+        params![source_id, target_id],
+    )?;
+    conn.execute(
+        "DELETE FROM person_merge_dismissals WHERE person_a = ?1 OR person_b = ?1",
+        params![source_id],
+    )?;
+    Ok(())
 }
 
 /// Reassigns `face_id` to an existing person (`target_person_id`), a newly created person

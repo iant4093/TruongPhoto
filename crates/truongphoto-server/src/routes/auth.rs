@@ -208,6 +208,9 @@ pub async fn login(
     if let Err(retry_after_secs) = state.rate_limiter.check_scoped(&user_scope, &peer.rate_key) {
         return Err(AppError::rate_limited(retry_after_secs));
     }
+    if let Err(retry_after_secs) = state.rate_limiter.check_account(&target_user_id) {
+        return Err(AppError::rate_limited(retry_after_secs));
+    }
 
     let gate_key = state.gate_key_snapshot();
     let has_valid_gate = jar
@@ -282,7 +285,9 @@ pub async fn login(
         let r2 = state
             .rate_limiter
             .record_failure_scoped(&user_scope, &peer.rate_key);
-        if let Some(retry_after_secs) = r1.max(r2) {
+        let r3 = state.rate_limiter.record_account_failure(&user.id);
+        tracing::warn!(user_id = %user.id, peer = %peer.ip_string(), "wrong profile PIN");
+        if let Some(retry_after_secs) = r1.max(r2).max(r3) {
             return Err(AppError::rate_limited(retry_after_secs));
         }
         return Err(AppError::unauthorized("Invalid profile or PIN."));
@@ -294,6 +299,7 @@ pub async fn login(
     state
         .rate_limiter
         .record_success_scoped(&user_scope, &peer.rate_key);
+    state.rate_limiter.record_account_success(&user.id);
 
     let raw_token = generate_random_token()?;
     let token_hash = hash_session_token(&raw_token);

@@ -30,6 +30,7 @@ import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
 import { openContextMenu } from '../ContextMenu';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { Badge, EmptyState, ViewHeader } from '../ui';
@@ -119,6 +120,7 @@ export const PersonMatchCard: React.FC<{
       if (merged.length > 0) {
         const res = await mergePeople({ source_person_ids: merged, target_person_id: keep.id });
         person = res.person;
+        useAppStore.getState().bumpLibraryRevision();
         notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${keep.name || 'this person'}`);
       }
       // "Not the same" answers only stop repeat suggestions: a failed one must not keep the
@@ -541,14 +543,20 @@ export const PeopleView: React.FC = () => {
     const onDown = (e: Event) => {
       if (e.target instanceof Node && !menuRef.current?.contains(e.target)) setMenuOpen(false);
     };
+    // Escape layers: with the menu open over merge mode, Escape closes only the menu.
+    const layer = pushEscapeLayer();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
+      if (e.key === 'Escape' && isTopEscapeLayer(layer)) {
+        e.preventDefault();
+        setMenuOpen(false);
+      }
     };
     document.addEventListener('pointerdown', onDown);
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('pointerdown', onDown);
       document.removeEventListener('keydown', onKey);
+      popEscapeLayer(layer);
     };
   }, [menuOpen]);
   const loadSuggestions = useCallback(async () => {
@@ -572,8 +580,9 @@ export const PeopleView: React.FC = () => {
 
   useEffect(() => {
     if (!mergeMode) return;
+    const layer = pushEscapeLayer();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
         event.stopPropagation();
         setMergeMode(false);
@@ -582,7 +591,10 @@ export const PeopleView: React.FC = () => {
       }
     };
     document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      popEscapeLayer(layer);
+    };
   }, [mergeMode]);
 
   const selectedPersonFromList = selectedPersonId
@@ -653,6 +665,8 @@ export const PeopleView: React.FC = () => {
         target_person_id: targetId,
       });
       notifySuccess(`Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`);
+      // Other views (Same person?, people pages, counts) must drop the merged-away groups.
+      useAppStore.getState().bumpLibraryRevision();
       setMergeMode(false);
       setMergeSelectedIds([]);
       setMergeTargetId('');

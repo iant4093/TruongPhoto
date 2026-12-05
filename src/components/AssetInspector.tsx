@@ -76,6 +76,10 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
 
   // Tag state
   const [tagInput, setTagInput] = useState('');
+  // A half-typed tag belongs to the photo it was typed on.
+  useEffect(() => {
+    setTagInput('');
+  }, [assetId]);
   const [tagBusy, setTagBusy] = useState(false);
 
   const syncFormFromDetail = useCallback((next: AssetDetail) => {
@@ -190,9 +194,8 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     } catch (err) {
       notifyError(err, 'Could not save overrides');
     } finally {
-      if (activeAssetIdRef.current === targetAssetId) {
-        setSavingOverrides(false);
-      }
+      // Always clear: moving to the next photo mid-save must not leave the panel stuck.
+      setSavingOverrides(false);
     }
   };
 
@@ -217,9 +220,8 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     } catch (err) {
       notifyError(err, 'Could not add tag');
     } finally {
-      if (activeAssetIdRef.current === targetAssetId) {
-        setTagBusy(false);
-      }
+      // Always clear: moving to the next photo mid-save must not leave the panel stuck.
+      setTagBusy(false);
     }
   };
 
@@ -241,9 +243,8 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     } catch (err) {
       notifyError(err, 'Could not remove tag');
     } finally {
-      if (activeAssetIdRef.current === targetAssetId) {
-        setTagBusy(false);
-      }
+      // Always clear: moving to the next photo mid-save must not leave the panel stuck.
+      setTagBusy(false);
     }
   };
 

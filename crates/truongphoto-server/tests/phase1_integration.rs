@@ -1091,6 +1091,67 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     mp_body.extend_from_slice(&upload_jpeg);
     mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
+    // A contributor without access to the shared Managed Uploads folder can't upload into it
+    // (uploading must never grant access to everyone else's uploads).
+    let (s, _, _) = app
+        .send(TestHarness::req_multipart(
+            "/api/uploads",
+            &[&contrib_cookie],
+            boundary,
+            mp_body.clone(),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // The admin's first upload creates Managed Uploads; the admin then grants it to the contributor.
+    let admin_jpeg = make_test_jpeg_bytes(120, 80);
+    let mut admin_body = Vec::new();
+    admin_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"seed.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    admin_body.extend_from_slice(&admin_jpeg);
+    admin_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let (s, _, admin_up) = app
+        .send(TestHarness::req_multipart(
+            "/api/uploads",
+            &[&admin_cookie],
+            boundary,
+            admin_body,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "admin upload failed: {admin_up}");
+    let (s, _, folders_body) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/folders",
+            &[&admin_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let managed_id = folders_body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["is_managed_uploads"] == true)
+        .and_then(|f| f["id"].as_str())
+        .expect("managed uploads folder")
+        .to_string();
+    let (s, _, _) = app
+        .send(TestHarness::req_json(
+            Method::PATCH,
+            &format!("/api/admin/users/{contrib_id}"),
+            &[&admin_cookie],
+            &[],
+            Some(json!({ "allowed_folder_ids": [&folder_ro_id, &folder_rw_id, &managed_id] })),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
     let (s, _, up_body) = app
         .send(TestHarness::req_multipart(
             "/api/uploads",

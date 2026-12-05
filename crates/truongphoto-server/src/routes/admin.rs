@@ -446,6 +446,16 @@ pub async fn update_settings(
             }
         }
     }
+    if let Some(dir) = patch.managed_uploads_dir.as_deref() {
+        if let Some(name) =
+            crate::routes::folders::library_folder_overlapping(&state, std::path::Path::new(dir))
+                .await?
+        {
+            return Err(AppError::validation(format!(
+                "The uploads folder can't be inside or around your library folder \"{name}\". Choose a separate folder."
+            )));
+        }
+    }
 
     let default_paths = state.default_paths.clone();
     let actor_id = auth.user.id.clone();
@@ -457,8 +467,18 @@ pub async fn update_settings(
         .write(move |conn| {
             let tx = conn.transaction()?;
             let mut settings = repo::settings::load_app_settings(&tx, &default_paths)?;
+            let was_pin_locked = settings.desktop_pin_lock;
             settings.apply_partial(patch);
             repo::settings::save_app_settings(&tx, &settings)?;
+            // Turning the desktop PIN lock on must lock the desktop now: end the desktop app's
+            // automatic sign-ins so the next open asks for a PIN.
+            if !was_pin_locked && settings.desktop_pin_lock {
+                repo::sessions::revoke_sessions_by_client_kind(
+                    &tx,
+                    "tauri_desktop",
+                    Utc::now().timestamp_millis(),
+                )?;
+            }
             repo::settings::insert_audit_log(
                 &tx,
                 &repo::settings::NewAuditLog {

@@ -648,6 +648,26 @@ async fn process_candidate_file(
     let partial_blake3 =
         tokio::task::spawn_blocking(move || partial_blake3_path(&abs_for_hash)).await??;
 
+    // Same bytes, new date only: record the date and skip the decode (on a hard drive a full
+    // re-decode of every photo after a clock change would take hours).
+    {
+        let (fid, rel, hash) = (
+            folder.id.clone(),
+            cand.rel_path.clone(),
+            partial_blake3.clone(),
+        );
+        let (size, mtime) = (cand.file_size, cand.mtime_ms);
+        if let Some(asset_id) = state
+            .db
+            .write_bookkeeping(move |conn| {
+                repo::ingest::touch_unchanged_file(conn, &fid, &rel, size, &hash, mtime)
+            })
+            .await?
+        {
+            return Ok(Some(asset_id));
+        }
+    }
+
     // Move/rename re-linking check against missing asset_files within the same folder.
     let blake_lookup = partial_blake3.clone();
     let folder_lookup = folder.id.clone();

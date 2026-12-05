@@ -139,16 +139,83 @@ struct ScopedBucketKey {
     key: RateKey,
 }
 
-/// Per-peer, per-stage exponential backoff rate limiter for PIN authentication endpoints.
+/// Wrong profile PINs allowed per account (from any device) before it starts locking.
+const ACCOUNT_FREE_FAILURES: u32 = 10;
+/// Longest single account lock.
+const ACCOUNT_MAX_LOCK: Duration = Duration::from_secs(6 * 60 * 60);
+/// An account's failure count only resets after this long with no wrong PIN.
+const ACCOUNT_FAILURE_MEMORY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Wrong-PIN history of one account, across every device.
+struct AccountGuard {
+    failures: u32,
+    last_failure: Instant,
+    locked_until: Option<Instant>,
+}
+
+/// Per-peer, per-stage exponential backoff rate limiter for PIN authentication endpoints, plus a
+/// per-account limit so guessing a 4-digit profile PIN from several devices (or by waiting out
+/// the per-device window) stays impractical.
 pub struct AuthRateLimiter {
     buckets: Mutex<HashMap<ScopedBucketKey, Bucket>>,
+    accounts: Mutex<HashMap<String, AccountGuard>>,
 }
 
 impl AuthRateLimiter {
     pub fn new() -> Self {
         Self {
             buckets: Mutex::new(HashMap::new()),
+            accounts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether `account` is locked after too many wrong PINs; `Err(seconds)` while locked.
+    pub fn check_account(&self, account: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut accounts = self.accounts.lock();
+        let Some(guard) = accounts.get(account) else {
+            return Ok(());
+        };
+        if now.duration_since(guard.last_failure) >= ACCOUNT_FAILURE_MEMORY {
+            accounts.remove(account);
+            return Ok(());
+        }
+        match guard.locked_until {
+            Some(until) if until > now => Err(until.duration_since(now).as_secs().max(1)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Records a wrong PIN for `account`. After [`ACCOUNT_FREE_FAILURES`], each further one locks
+    /// the account for a doubling time (1 minute, 2, 4, ... up to 6 hours).
+    pub fn record_account_failure(&self, account: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut accounts = self.accounts.lock();
+        if accounts.len() >= MAX_BUCKETS && !accounts.contains_key(account) {
+            accounts.retain(|_, g| now.duration_since(g.last_failure) < ACCOUNT_FAILURE_MEMORY);
+        }
+        let guard = accounts.entry(account.to_string()).or_insert(AccountGuard {
+            failures: 0,
+            last_failure: now,
+            locked_until: None,
+        });
+        if now.duration_since(guard.last_failure) >= ACCOUNT_FAILURE_MEMORY {
+            guard.failures = 0;
+        }
+        guard.failures = guard.failures.saturating_add(1);
+        guard.last_failure = now;
+        if guard.failures <= ACCOUNT_FREE_FAILURES {
+            return None;
+        }
+        let k = (guard.failures - ACCOUNT_FREE_FAILURES - 1).min(20);
+        let lock = Duration::from_secs(60u64.saturating_mul(1u64 << k)).min(ACCOUNT_MAX_LOCK);
+        guard.locked_until = Some(now + lock);
+        Some(lock.as_secs())
+    }
+
+    /// Clears `account`'s wrong-PIN history after a correct PIN.
+    pub fn record_account_success(&self, account: &str) {
+        self.accounts.lock().remove(account);
     }
 
     /// Checks whether `key` is currently locked out in the default scope.

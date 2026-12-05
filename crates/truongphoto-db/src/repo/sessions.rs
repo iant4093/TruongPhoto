@@ -141,6 +141,21 @@ pub fn revoke_sessions_for_user(conn: &Connection, user_id: &str, now_ms: i64) -
     Ok(affected)
 }
 
+/// Revokes every active session of `client_kind` (for example `"tauri_desktop"`).
+pub fn revoke_sessions_by_client_kind(
+    conn: &Connection,
+    client_kind: &str,
+    now_ms: i64,
+) -> DbResult<usize> {
+    let affected = conn.execute(
+        "UPDATE sessions
+         SET revoked_at_ms = ?2
+         WHERE client_kind = ?1 AND revoked_at_ms IS NULL",
+        params![client_kind, now_ms],
+    )?;
+    Ok(affected)
+}
+
 /// Revokes all active sessions belonging to `user_id` except `keep_session_id`.
 pub fn revoke_other_sessions_for_user(
     conn: &Connection,

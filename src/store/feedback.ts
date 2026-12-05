@@ -68,7 +68,13 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
 
 export const useFeedbackStore = useFeedback;
 
-const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const errorText = (err: unknown): string => {
+  // fetch() failing outright ("Failed to fetch" / Safari's "Load failed") means no connection.
+  if (err instanceof TypeError && /fetch|load failed|network/i.test(err.message)) {
+    return "Can't reach TruongPhoto. Check the connection and try again.";
+  }
+  return err instanceof Error ? err.message : String(err);
+};
 
 /** Thrown when the user declines a confirmation; callers' error toasts ignore it. */
 export class CancelledError extends Error {

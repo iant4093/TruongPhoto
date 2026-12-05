@@ -888,6 +888,31 @@ pub fn reconcile_ingested_file(conn: &Connection, data: &IngestedFileData) -> Db
     })
 }
 
+/// When a file's modified time changed but its size and content fingerprint did not (a drive
+/// re-dating files after a daylight-saving change, a copy tool touching dates), records the new
+/// time and returns its asset id, so nothing is decoded again. `None` when the file is new or
+/// really changed.
+pub fn touch_unchanged_file(
+    conn: &Connection,
+    folder_id: &str,
+    rel_path: &str,
+    file_size: u64,
+    partial_blake3: &str,
+    mtime_ms: i64,
+) -> DbResult<Option<String>> {
+    let size = i64::try_from(file_size).unwrap_or(i64::MAX);
+    Ok(conn
+        .query_row(
+            "UPDATE asset_files SET mtime_ms = ?5
+             WHERE folder_id = ?1 AND rel_path = ?2 AND file_size = ?3
+               AND partial_blake3 = ?4 AND is_missing = 0
+             RETURNING asset_id",
+            params![folder_id, rel_path, size, partial_blake3, mtime_ms],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> DbResult<String> {
     let ext = data.extension.trim().to_ascii_lowercase();
     let cid = non_empty_cid(data.content_identifier.as_deref());

@@ -128,10 +128,16 @@ export const MergeSuggestionsPanel: React.FC = () => {
   /** Merges every ticked group in every card; unticked ones stay to be checked. */
   const mergeAllTicked = async () => {
     if (plannedCount === 0) return;
+    const shownKeeps = new Set(groups.slice(0, visibleCount).map((g) => g.keep.id));
+    const unseen = plannedMerges.filter((m) => !shownKeeps.has(m.keep.id)).length;
     const ok = await confirmAction(
       `Merge ${plural(plannedCount, "group")} into ${plural(plannedMerges.length, "person", "people")}?`,
       "Merge all",
-      "Every ticked group joins its person. Unticked groups stay here to check. Nothing is deleted.",
+      `Every ticked group joins its person${
+        unseen > 0
+          ? `, including ${plural(unseen, "card")} further down you haven't scrolled to yet`
+          : ""
+      }. Unticked groups stay here to check. Nothing is deleted.`,
     );
     if (!ok) return;
     setBulk({ done: 0, total: plannedMerges.length });

@@ -89,6 +89,7 @@ export const AlbumsView: React.FC = () => {
   const [shareOpen, setShareOpen] = useState(false);
   const [shareableUsers, setShareableUsers] = useState<ShareableUser[]>([]);
   const [shareLoading, setShareLoading] = useState(false);
+  const [shareLoaded, setShareLoaded] = useState(false);
   const [shareMap, setShareMap] = useState<Record<string, AlbumSharePermission | 'none'>>({});
   const [savingShares, setSavingShares] = useState(false);
   const [failedCovers, setFailedCovers] = useState<Set<string>>(() => new Set());
@@ -262,6 +263,10 @@ export const AlbumsView: React.FC = () => {
     if (!detail) return;
     const targetDetail = detail;
     const seq = ++shareSeqRef.current;
+    // Start empty: until this album's people load, Save must not send another album's list
+    // (or an empty one, which would remove every share).
+    setShareMap({});
+    setShareLoaded(false);
     setShareOpen(true);
     setShareLoading(true);
     try {
@@ -275,6 +280,7 @@ export const AlbumsView: React.FC = () => {
         nextMap[u.id] = existing ? existing.permission : 'none';
       }
       setShareMap(nextMap);
+      setShareLoaded(true);
     } catch (err) {
       if (seq !== shareSeqRef.current) return;
       notifyError(err, 'Could not load shareable users');
@@ -287,7 +293,7 @@ export const AlbumsView: React.FC = () => {
 
   const handleSaveShares = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || !shareLoaded) return;
     setSavingShares(true);
     const payload: AlbumShareInput[] = Object.entries(shareMap)
       .filter((entry): entry is [string, AlbumSharePermission] => entry[1] !== 'none')
@@ -655,7 +661,11 @@ export const AlbumsView: React.FC = () => {
                 <button type="button" className="button" onClick={() => setShareOpen(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="button button-primary" disabled={savingShares}>
+                <button
+                  type="submit"
+                  className="button button-primary"
+                  disabled={savingShares || shareLoading || !shareLoaded}
+                >
                   {savingShares ? 'Saving…' : 'Save Shares'}
                 </button>
               </div>

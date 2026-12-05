@@ -955,8 +955,22 @@ export const Lightbox: React.FC = () => {
         setActionsOpen(false);
       }
     };
+    // Escape closes just the menu (its own layer above the viewer's).
+    const layer = pushEscapeLayer();
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
+        event.preventDefault();
+        event.stopPropagation();
+        setActionsOpen(false);
+      }
+    };
     document.addEventListener('pointerdown', onDown);
-    return () => document.removeEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onEscape);
+      popEscapeLayer(layer);
+    };
   }, [actionsOpen]);
   useEffect(() => {
     setActionsOpen(false);

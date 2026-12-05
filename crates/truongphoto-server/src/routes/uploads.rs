@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use truongphoto_core::{FolderRecord, RbacScope, UploadItemError, UploadResponse};
-use truongphoto_db::{repo, rusqlite::params};
+use truongphoto_db::repo;
 use truongphoto_media::{
     classify::{classify_extension, is_ignored_entry, normalized_extension},
     volume::resolve_volume_identity,
@@ -296,6 +296,13 @@ async fn resolve_upload_target_folder(
     let normalized_managed_dir =
         truongphoto_core::process::normalize_folder_path(managed_uploads_dir);
     let root_path = PathBuf::from(&normalized_managed_dir);
+    if let Some(name) =
+        crate::routes::folders::library_folder_overlapping(state, &root_path).await?
+    {
+        return Err(AppError::validation(format!(
+            "The uploads folder is set inside or around your library folder \"{name}\". Choose a separate uploads folder in Settings."
+        )));
+    }
     tokio::fs::create_dir_all(&root_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to create managed uploads dir: {e}")))?;
@@ -307,7 +314,6 @@ async fn resolve_upload_target_folder(
 
     let root_str = truongphoto_core::process::normalize_folder_path(&normalized_managed_dir);
     let uid = user_id.to_string();
-    let now_ms = Utc::now().timestamp_millis();
 
     let folder = state
         .db
@@ -318,13 +324,15 @@ async fn resolve_upload_target_folder(
                 vol.volume_uuid.as_deref(),
                 vol.volume_label.as_deref(),
             )?;
-            // Contributors uploading without an explicit folder_id always target the shared Managed Uploads folder.
+            // Managed Uploads holds everyone's uploads, so uploading never grants access to it:
+            // a contributor needs an administrator to have given them that folder already.
             if !role.is_admin() {
-                conn.execute(
-                    "INSERT OR IGNORE INTO user_folder_acls (user_id, folder_id, granted_at_ms)
-                     VALUES (?1, ?2, ?3)",
-                    params![uid, folder.id, now_ms],
-                )?;
+                let allowed = repo::users::get_allowed_folder_ids(conn, &uid)?;
+                if !allowed.iter().any(|id| id == &folder.id) {
+                    return Err(truongphoto_db::DbError::InvalidArgument(
+                        "__FORBIDDEN__".to_string(),
+                    ));
+                }
             }
             Ok(folder)
         })
@@ -332,7 +340,7 @@ async fn resolve_upload_target_folder(
         .map_err(|e| match e {
             truongphoto_db::DbError::InvalidArgument(ref m) if m == "__FORBIDDEN__" => {
                 AppError::forbidden(
-                    "You do not have permission to upload into the managed uploads folder.",
+                    "Ask an administrator to give you access to the Managed Uploads folder, or upload into a folder you can see.",
                 )
             }
             other => AppError::from(other),
@@ -461,11 +469,24 @@ fn finalize_staging_file_no_overwrite(
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
-                // Fallback for filesystems where hard links are unsupported (e.g., exFAT/SMB).
-                if !candidate.exists() {
-                    std::fs::rename(staging_path, &candidate)?;
-                    return Ok(candidate);
+                // Fallback for filesystems where hard links are unsupported (e.g., exFAT/SMB):
+                // reserve the name atomically, then copy, so a second upload with the same name
+                // can never replace a file that is already there.
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => drop(file),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
                 }
+                if let Err(e) = std::fs::copy(staging_path, &candidate) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                let _ = std::fs::remove_file(staging_path);
+                return Ok(candidate);
             }
         }
     }

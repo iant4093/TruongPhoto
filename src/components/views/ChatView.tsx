@@ -594,6 +594,8 @@ export const ChatView: React.FC = () => {
   };
 
   const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Enter that confirms an input-method word (e.g. Vietnamese or Japanese typing) isn't a send.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       void submitPrompt(promptInput);

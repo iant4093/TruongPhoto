@@ -314,7 +314,18 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  const [diskDeleteBusy, setDiskDeleteBusy] = useState<string | null>(null);
   const handleToggleDiskDelete = async (folder: FolderView, next: boolean) => {
+    if (diskDeleteBusy) return;
+    if (next) {
+      const ok = await confirmAction(
+        `Let TruongPhoto delete files in "${folder.name}"?`,
+        'Allow deleting files',
+        'When Trash is emptied (by you, or automatically after 30 days), the original files from this folder are moved to the Recycle Bin. With this off, only the library entries are removed and your files stay where they are.',
+      );
+      if (!ok) return;
+    }
+    setDiskDeleteBusy(folder.id);
     try {
       await updateFolder(folder.id, { allow_disk_delete: next });
       await refreshFolders();
@@ -325,6 +336,8 @@ export const SettingsView: React.FC = () => {
       );
     } catch (err) {
       notifyError(err, 'Could not update folder');
+    } finally {
+      setDiskDeleteBusy(null);
     }
   };
 
@@ -868,6 +881,7 @@ export const SettingsView: React.FC = () => {
                           className="toggle-switch"
                           type="checkbox"
                           checked={folder.allow_disk_delete}
+                          disabled={diskDeleteBusy === folder.id}
                           aria-label={`Allow Disk Deletion for ${folder.name}`}
                           onChange={(e) => void handleToggleDiskDelete(folder, e.target.checked)}
                         />

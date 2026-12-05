@@ -371,3 +371,26 @@ pub async fn scan_all_folders(
 fn normalize_folder_path(raw: &str) -> String {
     truongphoto_core::process::normalize_folder_path(raw)
 }
+
+/// The name of a photo-library folder (not Managed Uploads) that contains, or sits inside, `path`.
+/// Used so the uploads folder can never be pointed into the library, where emptying Trash for an
+/// upload could reach the user's own files.
+pub(crate) async fn library_folder_overlapping(
+    state: &AppState,
+    path: &Path,
+) -> Result<Option<String>, AppError> {
+    let folders = state
+        .db
+        .read(|conn| repo::folders::list_folders(conn, &RbacScope::AdminAll))
+        .await?;
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let wanted = canon(path);
+    Ok(folders
+        .iter()
+        .filter(|f| !f.is_managed_uploads)
+        .find(|f| {
+            let root = canon(Path::new(&f.root_path));
+            root.starts_with(&wanted) || wanted.starts_with(&root)
+        })
+        .map(|f| f.name.clone()))
+}

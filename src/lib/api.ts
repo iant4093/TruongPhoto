@@ -175,7 +175,10 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
           if ('details' in parsed.error) details = parsed.error.details ?? null;
         }
       } catch {
-        message = text;
+        // Not our JSON (for example a proxy's HTML error page): show short plain text only.
+        const plain = text.trim();
+        message =
+          plain.length <= 200 && !plain.startsWith('<') ? plain : `${response.status} ${response.statusText}`.trim();
       }
     }
 

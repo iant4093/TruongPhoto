@@ -308,7 +308,7 @@ async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
     let faces = Arc::clone(state.ai.faces_index());
     let plan: Vec<(String, Vec<String>)> = tokio::task::spawn_blocking(move || {
         let mut agreement = Agreement::new(&graph, &faces);
-        plan_auto_merges(&graph, &mut |a, b| agreement.between(a, b))
+        plan_auto_merges(&graph, &mut |from, to| agreement.towards(from, to))
     })
     .await
     .map_err(|e| AppError::internal(format!("People merge worker panicked: {e}")))?;
@@ -322,7 +322,13 @@ async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
         .db
         .write(move |conn| {
             let mut merged = 0u64;
+            // The plan was made from a snapshot a few seconds old: skip any group the user has
+            // changed since (renamed so two names now differ, said "not the same", or merged).
+            let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
             for (target, sources) in &plan {
+                if !group_still_mergeable(conn, &dismissed, target, sources)? {
+                    continue;
+                }
                 if repo::people::merge_people(conn, sources, target, now_ms)?.is_some() {
                     crate::routes::people::recompute_person_centroid(
                         conn, &faces_idx, target, now_ms,
@@ -336,6 +342,42 @@ async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
     Ok(merged)
 }
 
+/// Whether every member of a planned merge still exists, holds at most one name between them,
+/// and has no "not the same" answer with another member.
+fn group_still_mergeable(
+    conn: &truongphoto_db::rusqlite::Connection,
+    dismissed: &HashSet<(String, String)>,
+    target: &str,
+    sources: &[String],
+) -> Result<bool, truongphoto_db::DbError> {
+    let members: Vec<&str> = std::iter::once(target)
+        .chain(sources.iter().map(String::as_str))
+        .collect();
+    let mut names: HashSet<String> = HashSet::new();
+    for id in &members {
+        let Some(person) = repo::people::get_person_admin_unfiltered(conn, id)? else {
+            return Ok(false);
+        };
+        if person.is_hidden {
+            return Ok(false);
+        }
+        if let Some(name) = person.name.filter(|n| !n.trim().is_empty()) {
+            names.insert(name);
+        }
+    }
+    if names.len() > 1 {
+        return Ok(false);
+    }
+    for (k, a) in members.iter().enumerate() {
+        for b in &members[k + 1..] {
+            if repo::insights::is_dismissed_pair(dismissed, a, b) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Plans automatic merges with complete linkage. Groups grow along clear matches: average faces
 /// at least [`AUTO_MERGE_MIN_SIMILARITY`] alike; or at least [`AUTO_MERGE_AGREEMENT_SIMILARITY`]
 /// with [`AUTO_MERGE_MIN_AGREEMENT`] of the smaller group's faces closest to the other; or a
@@ -346,6 +388,7 @@ async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
 /// Returns `(target, sources)` per group.
 fn plan_auto_merges(
     graph: &PeopleGraph,
+    // Share of `from`'s faces closest to `to`.
     agreement: &mut dyn FnMut(usize, usize) -> f32,
 ) -> Vec<(String, Vec<String>)> {
     let compatible = |a: usize, b: usize, min_sim: f32| {
@@ -363,8 +406,21 @@ fn plan_auto_merges(
         let left = members.get(&gi).cloned().unwrap_or_else(|| vec![i]);
         let right = members.get(&gj).cloned().unwrap_or_else(|| vec![j]);
         let small = faces(&left).min(faces(&right)) <= AUTO_MERGE_SMALL_GROUP_FACES;
+        // Agreement is measured from the side that would join: for a small group, its member in
+        // this pair; otherwise the person with fewer faces.
+        let (from, to) = if small {
+            if faces(&left) <= faces(&right) {
+                (i, j)
+            } else {
+                (j, i)
+            }
+        } else if graph.people[i].face_count <= graph.people[j].face_count {
+            (i, j)
+        } else {
+            (j, i)
+        };
         let clear = sim >= AUTO_MERGE_MIN_SIMILARITY || {
-            let agree = agreement(i, j);
+            let agree = agreement(from, to);
             (sim >= AUTO_MERGE_AGREEMENT_SIMILARITY && agree >= AUTO_MERGE_MIN_AGREEMENT)
                 || (small && agree >= AUTO_MERGE_SMALL_MIN_AGREEMENT)
         };
