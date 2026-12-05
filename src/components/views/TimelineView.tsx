@@ -27,6 +27,17 @@ import { JustifiedTimeline } from '../JustifiedTimeline';
 import { OnThisDay } from '../OnThisDay';
 import { EmptyState, ViewHeader } from '../ui';
 
+/** The timeline as last shown, so coming back to it draws instantly instead of "Loading…". */
+let lastTimeline: {
+  key: string;
+  items: AssetSummary[];
+  total: number;
+  placeholders: Map<string, { hash: string | null; v?: number }>;
+} | null = null;
+
+const timelineCacheKey = (userId: string | null, params: object) =>
+  `${userId ?? 'anon'}|${JSON.stringify(params)}`;
+
 export const TimelineView: React.FC = () => {
   const folders = useAppStore((s) => s.folders);
   const user = useAppStore((s) => s.user);
@@ -51,16 +62,24 @@ export const TimelineView: React.FC = () => {
   const [expandedSubpaths, setExpandedSubpaths] = useState<Record<string, boolean>>({});
   const [loadingSubfoldersFor, setLoadingSubfoldersFor] = useState<string | null>(null);
 
-  const [items, setItems] = useState<AssetSummary[]>([]);
-  const [totalCount, setTotalCount] = useState(0);
-  const [loading, setLoading] = useState(true);
+  // Filters start at their defaults on every visit, so the default view can be shown at once
+  // from the last visit while it refreshes.
+  const [remembered] = useState(() => {
+    const key = timelineCacheKey(userId, { collapse_stacks: true });
+    return lastTimeline?.key === key ? lastTimeline : null;
+  });
+  const [items, setItems] = useState<AssetSummary[]>(() => remembered?.items ?? []);
+  const [totalCount, setTotalCount] = useState(() => remembered?.total ?? 0);
+  const [loading, setLoading] = useState(() => !remembered);
   const [error, setError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
-  const hasLoadedOnceRef = useRef(false);
+  const hasLoadedOnceRef = useRef(Boolean(remembered));
   // Blurred placeholders already received, by tile id and thumbnail version: a refresh that
   // only changed favourites or removed photos needs no new placeholders.
-  const knownPlaceholdersRef = useRef(new Map<string, { hash: string | null; v?: number }>());
+  const knownPlaceholdersRef = useRef(
+    remembered?.placeholders ?? new Map<string, { hash: string | null; v?: number }>(),
+  );
   const pickerRef = useRef<HTMLDivElement | null>(null);
 
   const selectedFolder = useMemo(
@@ -156,7 +175,7 @@ export const TimelineView: React.FC = () => {
       collapse_stacks: collapseStacks,
       favorite: favoritesOnly ? true : undefined,
     };
-    const cacheKey = `${userId ?? 'anon'}|${JSON.stringify(params)}`;
+    const cacheKey = timelineCacheKey(userId, params);
     // Draw the last known layout straight away on first open, then refresh it from the server.
     if (!hasLoadedOnceRef.current) {
       void readCachedLayout(cacheKey).then((cached) => {
@@ -229,6 +248,23 @@ export const TimelineView: React.FC = () => {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial, libraryRevision]);
+
+  // Remember what is on screen for the next visit.
+  const viewKey = timelineCacheKey(userId, {
+    folder_id: selectedFolderId ?? undefined,
+    path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
+    collapse_stacks: collapseStacks,
+    favorite: favoritesOnly ? true : undefined,
+  });
+  useEffect(() => {
+    if (loading || error) return;
+    lastTimeline = {
+      key: viewKey,
+      items,
+      total: totalCount,
+      placeholders: knownPlaceholdersRef.current,
+    };
+  }, [error, items, loading, totalCount, viewKey]);
 
   const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
     setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));

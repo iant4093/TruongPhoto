@@ -456,6 +456,9 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 /** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
 const MIN_PERSON_FACES = 3;
 
+/** The people list as last shown, so coming back to People draws instantly while it refreshes. */
+let lastPeople: { key: string; items: PersonSummary[] } | null = null;
+
 export const PeopleView: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const searchQuery = useAppStore((s) => s.searchQuery);
@@ -463,8 +466,11 @@ export const PeopleView: React.FC = () => {
   const libraryRevision = useAppStore((s) => s.libraryRevision);
   const isAdmin = user?.role === 'admin';
 
-  const [items, setItems] = useState<PersonSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [remembered] = useState(() =>
+    lastPeople?.key === `${user?.id ?? ''}|false` ? lastPeople : null,
+  );
+  const [items, setItems] = useState<PersonSummary[]>(() => remembered?.items ?? []);
+  const [loading, setLoading] = useState(() => !remembered);
   const [error, setError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [showSmallGroups, setShowSmallGroups] = useState(false);
@@ -486,7 +492,7 @@ export const PeopleView: React.FC = () => {
   // Admin clustering state
   const [clustering, setClustering] = useState(false);
   const listSeqRef = useRef(0);
-  const hasLoadedOnceRef = useRef(false);
+  const hasLoadedOnceRef = useRef(Boolean(remembered));
 
   const load = useCallback(
     async (includeHidden = showHidden) => {
@@ -500,6 +506,7 @@ export const PeopleView: React.FC = () => {
         if (seq !== listSeqRef.current) return;
         hasLoadedOnceRef.current = true;
         setItems(res.items);
+        lastPeople = { key: `${user?.id ?? ''}|${String(isAdmin && includeHidden)}`, items: res.items };
       } catch (err) {
         if (seq !== listSeqRef.current) return;
         setError(errorMessage(err));
@@ -509,7 +516,7 @@ export const PeopleView: React.FC = () => {
         }
       }
     },
-    [isAdmin, showHidden],
+    [isAdmin, showHidden, user?.id],
   );
 
   useEffect(() => {
@@ -724,6 +731,25 @@ export const PeopleView: React.FC = () => {
         actions={
           isAdmin ? (
             <>
+              {/* In the header (not above the grid) so it can appear after the people load
+                  without pushing the grid down. */}
+              {!mergeMode && !query && suggestions.length > 0 && (
+                <button
+                  type="button"
+                  className="button"
+                  title="Some people may also appear under another group"
+                  onClick={() => {
+                    useCleanupTab.getState().setTab('people');
+                    setActiveNav('duplicates');
+                  }}
+                >
+                  <Users size={14} />
+                  <span>
+                    {plural(new Set(suggestions.map((s) => s.keep.id)).size, 'match', 'matches')} to
+                    check
+                  </span>
+                </button>
+              )}
               <div className="people-menu-wrap" ref={menuRef}>
                 <button
                   type="button"
@@ -853,23 +879,6 @@ export const PeopleView: React.FC = () => {
         </div>
       )}
 
-      {isAdmin && !mergeMode && !query && suggestions.length > 0 && (
-        <button
-          type="button"
-          className="people-suggest-link"
-          onClick={() => {
-            useCleanupTab.getState().setTab('people');
-            setActiveNav('duplicates');
-          }}
-        >
-          <Users size={14} />
-          <span>
-            {plural(new Set(suggestions.map((s) => s.keep.id)).size, 'person', 'people')} may
-            also appear under another group
-          </span>
-          <span className="people-suggest-link-cta">Review</span>
-        </button>
-      )}
 
       {loading ? (
         <div className="view-loading" role="status">

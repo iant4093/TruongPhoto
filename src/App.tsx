@@ -52,6 +52,19 @@ const TrashView = lazyPage(() =>
   import('./components/views/TrashView').then((m) => ({ default: m.TrashView })),
 );
 
+/** Pages fetched in the background once the app is idle, so opening them never flashes
+ * "Loading…". (The map stays on demand: it is large and hidden for most libraries.) */
+const PRELOADED_PAGES = [
+  PeopleView,
+  AlbumsView,
+  MemoriesView,
+  DuplicatesView,
+  ChatView,
+  SettingsView,
+  TrashView,
+  FavoritesView,
+];
+
 const nativeMacTitlebar =
   typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
@@ -148,6 +161,32 @@ export const App: React.FC = () => {
   const bootstrapError = useAppStore((s) => s.bootstrapError);
   const initialized = useAppStore((s) => s.initialized);
   const authenticated = useAppStore((s) => s.authenticated);
+
+  // Once signed in and idle, fetch the other pages' code one by one in the background.
+  useEffect(() => {
+    if (!authenticated) return;
+    const saveData =
+      typeof navigator !== 'undefined' &&
+      (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData;
+    if (saveData) return;
+    let cancelled = false;
+    const run = async () => {
+      for (const page of PRELOADED_PAGES) {
+        if (cancelled) return;
+        await page.preload();
+      }
+    };
+    const idle = (cb: () => void) =>
+      typeof window.requestIdleCallback === 'function'
+        ? window.requestIdleCallback(cb, { timeout: 4000 })
+        : window.setTimeout(cb, 1500);
+    const handle = idle(() => void run());
+    return () => {
+      cancelled = true;
+      if (typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(handle);
+      else window.clearTimeout(handle);
+    };
+  }, [authenticated]);
   const user = useAppStore((s) => s.user);
   const activeNav = useAppStore((s) => s.activeNav);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);

@@ -602,7 +602,7 @@ describe('PeopleView RBAC & Interactions', () => {
     useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
     // The People page only links to the suggestions; they are answered under Clean up.
     const people = render(<PeopleView />);
-    await screen.findByText(/1 person may/);
+    await screen.findByText(/1 match to check/);
     people.unmount();
 
     const view = render(<MergeSuggestionsPanel />);

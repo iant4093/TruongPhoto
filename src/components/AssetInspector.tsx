@@ -247,7 +247,14 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     }
   };
 
-  if (loading && !activeDetail) {
+  // While the next photo's details load, keep the previous ones on screen (dimmed, not
+  // interactive) instead of collapsing the panel to a loading line and back.
+  // (Also on the very first render for a new photo, before its load has even started.)
+  const stale = !activeDetail && !error && detail ? detail : null;
+  const shown = activeDetail ?? stale;
+  const shownTags = activeDetail ? activeTags : (stale?.tags ?? []).filter((t) => t.state === 'active');
+
+  if (loading && !shown) {
     return (
       <div className="asset-inspector">
         <div className="view-loading" role="status">
@@ -257,7 +264,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     );
   }
 
-  if (!activeDetail) {
+  if (!shown) {
     return (
       <div className="asset-inspector">
         <div className="error-banner" role="alert">
@@ -267,7 +274,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     );
   }
 
-  const { summary, photo_meta, video_meta, files, histogram } = activeDetail;
+  const { summary, photo_meta, video_meta, files, histogram } = shown;
   const primaryFile = files.find((f) => f.file_role === 'primary') ?? files[0];
   const cameraMake = photo_meta?.camera_make?.trim() ?? '';
   const cameraModel = (photo_meta?.camera_model ?? summary.camera_model)?.trim() ?? '';
@@ -280,8 +287,8 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   const shutterLabel = formatShutterSpeed(photo_meta?.shutter_speed_sec ?? null);
   const locationLabel =
     [
-      activeDetail.overrides?.geo_city ?? photo_meta?.geo_city ?? video_meta?.geo_city ?? summary.geo_city,
-      activeDetail.overrides?.geo_country ??
+      shown.overrides?.geo_city ?? photo_meta?.geo_city ?? video_meta?.geo_city ?? summary.geo_city,
+      shown.overrides?.geo_country ??
         photo_meta?.geo_country ??
         video_meta?.geo_country ??
         summary.geo_country,
@@ -290,7 +297,11 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
       .join(', ') || '—';
 
   return (
-    <div className="asset-inspector">
+    <div
+      className={`asset-inspector${stale ? ' is-stale' : ''}`}
+      aria-busy={stale ? true : undefined}
+      inert={stale ? true : undefined}
+    >
       <div className="stack" style={{ gap: 6 }}>
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <strong style={{ fontSize: 14, overflowWrap: 'anywhere' }}>
@@ -482,14 +493,14 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
       </form>
 
       <div className="stack" style={{ gap: 8 }}>
-        <div className="workspace-label">Tags ({activeTags.length})</div>
+        <div className="workspace-label">Tags ({shownTags.length})</div>
         <div className="tag-chip-list">
-          {activeTags.length === 0 ? (
+          {shownTags.length === 0 ? (
             <span className="view-subtitle" style={{ marginTop: 0 }}>
               No tags assigned.
             </span>
           ) : (
-            activeTags.map((t) => (
+            shownTags.map((t) => (
               <span key={t.tag} className="tag-chip">
                 <span>{t.tag}</span>
                 {t.source === 'ai' && (

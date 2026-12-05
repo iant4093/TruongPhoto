@@ -70,8 +70,9 @@ export function formatDateTime(timestampMs: number): string {
   });
 }
 
+/** "1 photo", "37,546 photos" (with thousands separators, like the rest of the app). */
 export const plural = (count: number, one: string, many = `${one}s`): string =>
-  `${count} ${count === 1 ? one : many}`;
+  `${count.toLocaleString()} ${count === 1 ? one : many}`;
 
 /** Passes through standard URLs or resolves local paths safely in Tauri when available. */
 export function toAssetUrl(pathOrUrl: string | null | undefined): string | null {
