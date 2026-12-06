@@ -141,6 +141,11 @@ pub async fn server_pin(
     {
         return Err(AppError::rate_limited(retry_after_secs));
     }
+    if !peer.is_direct_loopback {
+        if let Err(retry_after_secs) = state.rate_limiter.check_server_pin_global() {
+            return Err(AppError::rate_limited(retry_after_secs));
+        }
+    }
 
     let (initialized, server_pin_hash) = state
         .db
@@ -166,6 +171,9 @@ pub async fn server_pin(
 
     let valid = verify_pin(req.server_pin, stored_hash).await?;
     if !valid {
+        if !peer.is_direct_loopback {
+            state.rate_limiter.record_server_pin_global_failure();
+        }
         if let Some(retry_after_secs) = state
             .rate_limiter
             .record_failure_scoped("server_pin", &peer.rate_key)
@@ -247,6 +255,11 @@ pub async fn login(
         {
             return Err(AppError::rate_limited(retry_after_secs));
         }
+        if !peer.is_direct_loopback {
+            if let Err(retry_after_secs) = state.rate_limiter.check_server_pin_global() {
+                return Err(AppError::rate_limited(retry_after_secs));
+            }
+        }
         let Some(inline_server_pin) = req.server_pin else {
             return Err(AppError::unauthorized(
                 "Server PIN verification is required before profile login.",
@@ -256,6 +269,9 @@ pub async fn login(
             return Err(AppError::internal("Server PIN hash is missing."));
         };
         if !verify_pin(inline_server_pin, stored_server_hash.clone()).await? {
+            if !peer.is_direct_loopback {
+                state.rate_limiter.record_server_pin_global_failure();
+            }
             if let Some(retry_after_secs) = state
                 .rate_limiter
                 .record_failure_scoped("server_pin", &peer.rate_key)

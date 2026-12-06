@@ -20,23 +20,19 @@ const MAX_EXPORT_ASSETS: usize = 20_000;
 /// next export to the same folder.
 const EXPORT_TMP_PREFIX: &str = ".tp-export-";
 
-/// Removes copies an earlier export left half-done (app closed or crashed mid-copy).
+/// Removes copies an earlier run of the app left half-done (closed or crashed mid-copy). Temp
+/// names carry the process id, so copies still in progress in this run are never touched.
 fn remove_stale_export_temps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let ours = format!("{EXPORT_TMP_PREFIX}{}-", std::process::id());
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(EXPORT_TMP_PREFIX) && name.ends_with(".tmp") {
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|m| m < hour_ago);
-            if old {
-                let _ = std::fs::remove_file(entry.path());
-            }
+        if name.starts_with(EXPORT_TMP_PREFIX) && name.ends_with(".tmp") && !name.starts_with(&ours)
+        {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }

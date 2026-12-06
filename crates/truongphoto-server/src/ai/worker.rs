@@ -716,6 +716,25 @@ async fn process_staging_tier_batch(
     Ok(processed)
 }
 
+/// When the vision model was last found missing. Until it's back (checked again after a while,
+/// or as soon as a new photo gets a vision embedding), photos already analysed for faces and
+/// text aren't picked again just for lacking one: that re-ran the same batch over and over.
+static VISION_MISSING_SINCE: parking_lot::Mutex<Option<std::time::Instant>> =
+    parking_lot::Mutex::new(None);
+const VISION_RECHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn vision_presumed_available() -> bool {
+    let mut since = VISION_MISSING_SINCE.lock();
+    match *since {
+        Some(at) if at.elapsed() < VISION_RECHECK => false,
+        Some(_) => {
+            *since = None;
+            true
+        }
+        None => true,
+    }
+}
+
 async fn process_active_stage2_batch(
     state: &Arc<AppState>,
     active_tier: AiTier,
@@ -729,10 +748,12 @@ async fn process_active_stage2_batch(
         .saturating_add(backed_off_count)
         .saturating_mul(2)
         .clamp(32, 4096);
+    let include_missing_vision = vision_presumed_available();
     let (raw_asset_ids, raw_centroids, queue_stats) = state
         .db
         .read(move |conn| {
-            let ids = repo::ai::list_assets_needing_stage2(conn, fetch_limit)?;
+            let ids =
+                repo::ai::list_assets_needing_stage2(conn, fetch_limit, include_missing_vision)?;
             let cents = repo::ai::list_person_centroids(conn)?;
             let stats = repo::ai::count_ai_queue_stats(conn, active_tier, None)?;
             Ok((ids, cents, stats))
@@ -945,6 +966,11 @@ async fn process_active_stage2_batch(
         // don't spin re-decoding the same batch every 15s (installing a Vision model later resets
         // or triggers staging re-index).
         let mark_stage2 = data.vision_ok || data.faces_engine_ok || data.ocr_engine_ok;
+        if data.vision_ok {
+            *VISION_MISSING_SINCE.lock() = None;
+        } else {
+            *VISION_MISSING_SINCE.lock() = Some(std::time::Instant::now());
+        }
         let vision_reused = data.vision_reused;
         let min_vision_vid = u32::try_from(vision_idx.flat_count()).unwrap_or(u32::MAX);
         let min_face_vid = u32::try_from(faces_idx.flat_count()).unwrap_or(u32::MAX);

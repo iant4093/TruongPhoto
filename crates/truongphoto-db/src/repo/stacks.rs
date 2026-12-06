@@ -1044,6 +1044,23 @@ pub fn set_stack_cover(
         if !exists {
             return Err(DbError::NotFound("Stack member not found.".to_string()));
         }
+        // The change applies to the whole stack: refuse it if some of its photos are in
+        // folders the caller can't see.
+        if let RbacScope::RestrictedFolders(_) = scope {
+            let mut params: Vec<Value> = vec![Value::Text(group_id.to_string())];
+            let rbac_clause = rbac_sql::folder_clause("a", scope, &mut params);
+            let outside: i64 = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM assets a
+                     WHERE a.stack_group_id = ?1 AND NOT ({rbac_clause})"
+                ),
+                params_from_iter(params),
+                |row| row.get(0),
+            )?;
+            if outside > 0 {
+                return Err(DbError::NotFound("Stack member not found.".to_string()));
+            }
+        }
 
         let now = now_ms();
         // Reset any previous manual cover in the same group back to its natural role rank.
@@ -1345,4 +1362,43 @@ pub fn apply_backfill_and_reconcile(
         }
         reconcile_all_stacks(conn)
     })
+}
+
+/// `asset_ids` plus every other visible, not-trashed photo stacked with them (in `scope`).
+pub fn with_stack_members(
+    conn: &Connection,
+    scope: &RbacScope,
+    asset_ids: &[String],
+) -> DbResult<Vec<String>> {
+    let mut out: Vec<String> = asset_ids.to_vec();
+    let mut seen: std::collections::HashSet<String> = asset_ids.iter().cloned().collect();
+    for chunk in asset_ids.chunks(500) {
+        let mut params: Vec<Value> = Vec::with_capacity(chunk.len());
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            params.push(Value::Text(id.clone()));
+            placeholders.push(format!("?{}", params.len()));
+        }
+        let rbac_clause = rbac_sql::folder_clause("m", scope, &mut params);
+        let sql = format!(
+            "SELECT m.id FROM assets m
+             WHERE m.stack_group_id IN (
+                     SELECT s.stack_group_id FROM assets s
+                     WHERE s.id IN ({}) AND s.stack_group_id IS NOT NULL
+                 )
+               AND m.deleted_at_ms IS NULL
+               AND m.is_hidden = 0
+               AND {rbac_clause}",
+            placeholders.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |row| row.get::<_, String>(0))?;
+        for id in rows {
+            let id = id?;
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+    }
+    Ok(out)
 }

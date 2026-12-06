@@ -265,3 +265,14 @@ pub fn cancel_stale_inflight_jobs(conn: &Connection, now_ms: i64) -> DbResult<us
     )?;
     Ok(affected)
 }
+
+/// Deletes finished jobs older than 30 days, so the table doesn't grow forever.
+pub fn prune_old_jobs(conn: &Connection, now_ms: i64) -> DbResult<usize> {
+    const KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+    Ok(conn.execute(
+        "DELETE FROM jobs
+         WHERE status IN ('completed', 'failed', 'cancelled')
+           AND updated_at_ms < ?1",
+        params![now_ms - KEEP_MS],
+    )?)
+}

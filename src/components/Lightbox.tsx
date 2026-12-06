@@ -572,19 +572,22 @@ export const Lightbox: React.FC = () => {
   }, [activeDetail, bumpLibraryRevision, canMutate, displayedAssetId]);
 
   const handleMoveToTrash = useCallback(async () => {
-    if (!canMutate || !displayedAssetId || trashing) return;
+    // Wait for this photo's own details: the previous photo's stack must never decide what
+    // is shown next.
+    if (!canMutate || !displayedAssetId || trashing || !activeDetail) return;
     const trashedId = displayedAssetId;
+    const ownStack = activeDetail.stack_members ?? [];
     setTrashing(true);
     try {
       await trashAssets([trashedId]);
       detailCache.delete(trashedId);
-      for (const m of stackMembers) {
+      for (const m of ownStack) {
         detailCache.delete(m.asset_id);
       }
       bumpLibraryRevision();
       notifySuccess('Moved item to Trash');
       // If user trashed one version of a multi-version stack, switch to another surviving version.
-      const remainingSibling = stackMembers.find((m) => m.asset_id !== trashedId);
+      const remainingSibling = ownStack.find((m) => m.asset_id !== trashedId);
       if (remainingSibling) {
         switchStackVersion(remainingSibling.asset_id);
       } else if (lightboxAssetId) {
@@ -596,12 +599,12 @@ export const Lightbox: React.FC = () => {
       setTrashing(false);
     }
   }, [
+    activeDetail,
     bumpLibraryRevision,
     canMutate,
     displayedAssetId,
     lightboxAssetId,
     removeLightboxAsset,
-    stackMembers,
     switchStackVersion,
     trashing,
   ]);

@@ -571,6 +571,7 @@ export const TimelineView: React.FC = () => {
       ) : items.length > 0 ? (
         <JustifiedTimeline
           assets={items}
+          stacksCollapsed={collapseStacks}
           showScrollDate
           onAssetUpdated={handleAssetUpdated}
           onAssetsTrashed={handleAssetsTrashed}

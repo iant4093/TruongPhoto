@@ -339,6 +339,18 @@ pub(crate) async fn ensure_managed_uploads_folder(
     tokio::fs::create_dir_all(&root_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to create managed uploads dir: {e}")))?;
+    // Mark a folder the app starts out with as its own, so it can be chosen again later.
+    let marker_dir = root_path.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if !crate::routes::folders::dir_has_files(&marker_dir) {
+            let _ = std::fs::write(
+                marker_dir.join(crate::routes::folders::UPLOADS_MARKER),
+                b"Folder used by TruongPhoto for uploads.
+",
+            );
+        }
+    })
+    .await;
 
     let root_clone = root_path.clone();
     let vol = tokio::task::spawn_blocking(move || resolve_volume_identity(&root_clone))

@@ -72,6 +72,7 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
         if (cancelled) return;
         setItems(res.items);
         setTruncated(Boolean(res.truncated));
+        setError(null);
       })
       .catch((err) => {
         if (!cancelled) setError(errorMessage(err));

@@ -263,7 +263,10 @@ async fn vision_embeddings_dual_tier_isolation_and_cutover() {
         // Reset stage to 1 marks assets needing Stage 2.
         let reset = repo::ai::reset_all_assets_ai_stage_to_1(conn, 400)?;
         assert_eq!(reset, 2);
-        assert_eq!(repo::ai::list_assets_needing_stage2(conn, 10)?.len(), 2);
+        assert_eq!(
+            repo::ai::list_assets_needing_stage2(conn, 10, true)?.len(),
+            2
+        );
         Ok(())
     })
     .await

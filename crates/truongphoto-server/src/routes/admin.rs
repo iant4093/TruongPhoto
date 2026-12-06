@@ -455,30 +455,77 @@ pub async fn update_settings(
             .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
             .await?
     };
-    for (label, new, old) in [
+    let uploads_changed = patch
+        .managed_uploads_dir
+        .as_deref()
+        .is_some_and(|dir| dir != current.managed_uploads_dir);
+    for (label, new, old, is_uploads) in [
         (
             "uploads folder",
             &patch.managed_uploads_dir,
             &current.managed_uploads_dir,
+            true,
         ),
         (
             "thumbnails folder",
             &patch.thumbnails_dir,
             &current.thumbnails_dir,
+            false,
         ),
-        ("cache folder", &patch.cache_dir, &current.cache_dir),
-        ("backup folder", &patch.backup_dir, &current.backup_dir),
+        ("cache folder", &patch.cache_dir, &current.cache_dir, false),
+        (
+            "backup folder",
+            &patch.backup_dir,
+            &current.backup_dir,
+            false,
+        ),
     ] {
         let Some(dir) = new.as_deref().filter(|dir| *dir != old) else {
             continue;
         };
-        if let Some(name) =
-            crate::routes::folders::library_folder_overlapping(&state, std::path::Path::new(dir))
-                .await?
+        if let Some(problem) = crate::routes::folders::storage_dir_problem_now(
+            &state,
+            label,
+            std::path::Path::new(dir),
+            is_uploads,
+        )
+        .await?
         {
-            return Err(AppError::validation(format!(
-                "The {label} can't contain your library folder \"{name}\". Choose a separate folder."
-            )));
+            return Err(AppError::validation(problem));
+        }
+    }
+    // The uploads folder is watched and imported: the other storage folders may not be (or be
+    // inside) it, or thumbnails would be imported as photos.
+    let storage_changed = [
+        (&patch.managed_uploads_dir, &current.managed_uploads_dir),
+        (&patch.thumbnails_dir, &current.thumbnails_dir),
+        (&patch.cache_dir, &current.cache_dir),
+        (&patch.backup_dir, &current.backup_dir),
+    ]
+    .iter()
+    .any(|(new, old)| new.as_deref().is_some_and(|dir| dir != old.as_str()));
+    if storage_changed {
+        let pick = |new: &Option<String>, old: &String| new.clone().unwrap_or_else(|| old.clone());
+        let canon = |s: &str| truongphoto_core::process::comparable_path(std::path::Path::new(s));
+        let uploads = canon(&pick(
+            &patch.managed_uploads_dir,
+            &current.managed_uploads_dir,
+        ));
+        for (label, new, old) in [
+            (
+                "thumbnails folder",
+                &patch.thumbnails_dir,
+                &current.thumbnails_dir,
+            ),
+            ("cache folder", &patch.cache_dir, &current.cache_dir),
+            ("backup folder", &patch.backup_dir, &current.backup_dir),
+        ] {
+            let other = canon(&pick(new, old));
+            if other.starts_with(&uploads) || uploads.starts_with(&other) {
+                return Err(AppError::validation(format!(
+                    "The {label} and the uploads folder must be separate folders."
+                )));
+            }
         }
     }
 
@@ -529,6 +576,18 @@ pub async fn update_settings(
             mdns.reconfigure(hostname, enabled);
         })
         .await;
+    }
+
+    // Set up the new uploads folder now, so uploads go there straight away.
+    if uploads_changed {
+        if let Err(err) = crate::routes::uploads::ensure_managed_uploads_folder(
+            &state,
+            &updated.managed_uploads_dir,
+        )
+        .await
+        {
+            tracing::warn!(error = ?err, "could not set up the new uploads folder");
+        }
     }
 
     let _ = state.ws_tx.send(WsServerEvent::SettingsChanged {

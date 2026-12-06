@@ -372,12 +372,17 @@ pub async fn purge_assets_inner(
             continue;
         }
 
-        let mut files_to_delete: Vec<(PathBuf, u64, i64)> =
+        let mut files_to_delete: Vec<(PathBuf, u64, i64, String)> =
             Vec::with_capacity(candidate.files.len());
         let mut symlink_blocked = false;
-        for f in &candidate.files {
+        // Only files recorded in this folder and last seen present: anything else is left alone.
+        for f in candidate
+            .files
+            .iter()
+            .filter(|f| f.folder_id == candidate.folder_id && !f.is_missing)
+        {
             if let Some(safe) = safe_join_no_symlinks(&root_path, &f.rel_path) {
-                files_to_delete.push((safe, f.file_size, f.mtime_ms));
+                files_to_delete.push((safe, f.file_size, f.mtime_ms, f.partial_blake3.clone()));
             } else {
                 symlink_blocked = true;
                 report.partial_errors.push(format!(
@@ -408,9 +413,14 @@ pub async fn purge_assets_inner(
                 // Only delete exactly what was trashed: a file replaced or edited since (for
                 // example a new photo saved under the same name) is kept, with the asset left
                 // in Trash for the user to look at.
-                for (path, size, mtime_ms) in &files_to_delete {
+                for (path, size, mtime_ms, hash) in &files_to_delete {
                     if let Ok(meta) = std::fs::metadata(path) {
-                        if !file_matches_record(&meta, *size, *mtime_ms) {
+                        let same_content = || {
+                            hash.is_empty()
+                                || truongphoto_core::fingerprint::partial_blake3_path(path)
+                                    .is_ok_and(|h| h == *hash)
+                        };
+                        if !file_matches_record(&meta, *size, *mtime_ms) || !same_content() {
                             disk_fail = true;
                             errs.push(format!(
                                 "Kept {} because it changed after it was moved to Trash",
@@ -422,7 +432,7 @@ pub async fn purge_assets_inner(
                 if disk_fail {
                     return (deleted, errs, disk_fail);
                 }
-                for (path, _, _) in files_to_delete {
+                for (path, _, _, _) in files_to_delete {
                     if !path.exists() {
                         continue;
                     }
@@ -474,8 +484,12 @@ pub async fn purge_assets_inner(
                     .write_bookkeeping(move |conn| repo::assets::release_purge_claim(conn, &aid))
                     .await;
             } else {
-                // Some files already went to the Recycle Bin: keep it claimed so Restore can't
-                // bring back a photo with missing files.
+                // Some files already went to the Recycle Bin: mark it so Restore can't bring
+                // back a photo with missing files, while a later Empty Trash can finish it.
+                let aid = candidate.asset_id.clone();
+                let _ = db
+                    .write_bookkeeping(move |conn| repo::assets::mark_purge_partial(conn, &aid))
+                    .await;
                 report.partial_errors.push(format!(
                     "Photo {} was only partly moved to the Recycle Bin; it stays in Trash",
                     candidate.asset_id
@@ -626,7 +640,7 @@ fn file_matches_record(meta: &std::fs::Metadata, size: u64, mtime_ms: i64) -> bo
         let off_hour = diff % 3_600_000;
         diff <= 2_000 || (diff <= 7_202_000 && (off_hour <= 2_000 || 3_600_000 - off_hour <= 2_000))
     };
-    meta.len() == size && disk_mtime.is_none_or(same_time)
+    meta.len() == size && disk_mtime.is_some_and(same_time)
 }
 
 /// Library folders whose root contains, or sits inside, another library folder. `None` when the

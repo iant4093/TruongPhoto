@@ -111,6 +111,15 @@ pub struct AssetIdsRequest {
     pub asset_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TrashAssetsRequest {
+    pub asset_ids: Vec<String>,
+    /// Also trash every other version stacked with these photos (a timeline tile stands for
+    /// the whole stack). The viewer trashes single versions.
+    #[serde(default)]
+    pub whole_stacks: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct TrashedCountResponse {
     pub trashed_count: usize,
@@ -172,12 +181,8 @@ pub async fn list_asset_layout(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(params): Query<AssetsQueryParams>,
 ) -> Result<axum::response::Response, AppError> {
-    let etag = super::etag::library_etag(
-        &state,
-        &rbac.auth.user.id,
-        "layout",
-        raw_query.as_deref().unwrap_or(""),
-    );
+    let etag =
+        super::etag::library_etag(&state, &rbac, "layout", raw_query.as_deref().unwrap_or(""));
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }
@@ -209,7 +214,7 @@ pub async fn list_asset_layout_placeholders(
 ) -> Result<axum::response::Response, AppError> {
     let etag = super::etag::library_etag(
         &state,
-        &rbac.auth.user.id,
+        &rbac,
         "placeholders",
         raw_query.as_deref().unwrap_or(""),
     );
@@ -410,7 +415,7 @@ pub async fn remove_tag(
 pub async fn trash_assets(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
-    ApiJson(req): ApiJson<AssetIdsRequest>,
+    ApiJson(req): ApiJson<TrashAssetsRequest>,
 ) -> Result<Json<TrashedCountResponse>, AppError> {
     ensure_contributor(&rbac)?;
     if req.asset_ids.len() > 2_000 {
@@ -424,7 +429,12 @@ pub async fn trash_assets(
     let trashed_count = state
         .db
         .write(move |conn| {
-            repo::assets::soft_delete_assets(conn, &scope, &actor_id, &req.asset_ids, now_ms)
+            let ids = if req.whole_stacks {
+                repo::stacks::with_stack_members(conn, &scope, &req.asset_ids)?
+            } else {
+                req.asset_ids
+            };
+            repo::assets::soft_delete_assets(conn, &scope, &actor_id, &ids, now_ms)
         })
         .await?;
 
@@ -485,9 +495,12 @@ pub async fn purge_trash(
 
     // Run to completion even if the browser goes away mid-way (closed tab, phone asleep): a
     // purge stopped between moving files and updating records would leave photos half-gone.
+    // The audit entry is written in the same task, so it's kept even then.
     let purge_state = Arc::clone(&state);
+    let actor_id = auth.user.id;
+    let ip_addr = Some(auth.peer.ip_string());
     let report = tokio::spawn(async move {
-        purge_assets_inner(
+        let report = purge_assets_inner(
             &purge_state.db,
             Path::new(&settings.thumbnails_dir),
             Path::new(&settings.cache_dir),
@@ -495,31 +508,29 @@ pub async fn purge_trash(
             Some(&purge_state.ai),
             target_ids.as_deref(),
         )
-        .await
+        .await?;
+        let detail_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+        let _ = purge_state
+            .db
+            .write(move |conn| {
+                repo::settings::insert_audit_log(
+                    conn,
+                    &repo::settings::NewAuditLog {
+                        actor_user_id: Some(&actor_id),
+                        action: "trash.purge",
+                        target_type: Some("trash"),
+                        target_id: None,
+                        detail_json: &detail_json,
+                        ip_addr: ip_addr.as_deref(),
+                    },
+                )?;
+                Ok(())
+            })
+            .await;
+        Ok::<_, AppError>(report)
     })
     .await
     .map_err(|e| AppError::internal(format!("Trash purge stopped: {e}")))??;
-
-    let actor_id = auth.user.id;
-    let ip_addr = Some(auth.peer.ip_string());
-    let detail_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
-    let _ = state
-        .db
-        .write(move |conn| {
-            repo::settings::insert_audit_log(
-                conn,
-                &repo::settings::NewAuditLog {
-                    actor_user_id: Some(&actor_id),
-                    action: "trash.purge",
-                    target_type: Some("trash"),
-                    target_id: None,
-                    detail_json: &detail_json,
-                    ip_addr: ip_addr.as_deref(),
-                },
-            )?;
-            Ok(())
-        })
-        .await;
 
     Ok(Json(report))
 }

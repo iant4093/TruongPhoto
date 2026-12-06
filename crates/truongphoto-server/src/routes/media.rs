@@ -81,6 +81,18 @@ pub(crate) fn resolve_asset_file_path(
     Ok(full)
 }
 
+/// [`resolve_asset_file_path`] off the request threads: a sleeping external drive or a slow
+/// network share can take seconds to answer, which would hold up every other request.
+pub(crate) async fn resolve_asset_file_path_async(
+    folder: &FolderRecord,
+    file: &AssetFileView,
+) -> Result<PathBuf, AppError> {
+    let (folder, file) = (folder.clone(), file.clone());
+    tokio::task::spawn_blocking(move || resolve_asset_file_path(&folder, &file))
+        .await
+        .map_err(|e| AppError::internal(format!("File lookup failed: {e}")))?
+}
+
 fn select_preview_source_file<'a>(
     summary: &AssetSummary,
     files: &'a [AssetFileView],
@@ -371,7 +383,7 @@ pub(crate) async fn generate_missing_thumb(
 
     let src_file = select_preview_source_file(summary, files)
         .ok_or_else(|| AppError::not_found("No physical media file available."))?;
-    let src_path = resolve_asset_file_path(folder, src_file)?;
+    let src_path = resolve_asset_file_path_async(folder, src_file).await?;
 
     let (p0, p1) = asset_prefix_two(asset_id);
     let rel_path = format!("{p0}/{p1}/{asset_id}.webp");
@@ -636,7 +648,7 @@ pub(crate) async fn ensure_preview(
                 .join(format!("{asset_id}.webp"));
             let src_file = select_preview_source_file(&summary, &files)
                 .ok_or_else(|| AppError::not_found("No physical media file available."))?;
-            let original = resolve_asset_file_path(&folder, src_file)?;
+            let original = resolve_asset_file_path_async(&folder, src_file).await?;
             let from_cache =
                 (edge < PREVIEW_EDGE && full_preview.is_file()).then_some(full_preview);
             let dest_clone = dest_path.clone();
@@ -779,7 +791,7 @@ pub(crate) async fn original_response(
             })
             .ok_or_else(|| AppError::not_found("No RAW file available for asset."))?;
 
-        let src_path = resolve_asset_file_path(&folder, raw_file)?;
+        let src_path = resolve_asset_file_path_async(&folder, raw_file).await?;
         let cache_dir = PathBuf::from(&settings.cache_dir);
         let p0 = asset_prefix(&asset_id);
         let rel_dir = format!("raw/{p0}/{asset_id}");
@@ -888,7 +900,7 @@ pub(crate) async fn original_response(
             .ok_or_else(|| AppError::not_found("No physical media file available."))?
     };
 
-    let src_path = resolve_asset_file_path(&folder, target_file)?;
+    let src_path = resolve_asset_file_path_async(&folder, target_file).await?;
     let meta = tokio::fs::metadata(&src_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to stat original file: {e}")))?;
@@ -960,7 +972,7 @@ pub async fn get_live_video(
         .iter()
         .find(|f| f.file_role == FileRole::LiveVideo && !f.is_missing)
     {
-        let src_path = resolve_asset_file_path(&folder, live_file)?;
+        let src_path = resolve_asset_file_path_async(&folder, live_file).await?;
         if !wants_raw && !live_file.extension.eq_ignore_ascii_case("mp4") {
             let cache_dir = PathBuf::from(&settings.cache_dir);
             let p0 = asset_prefix(&asset_id);
@@ -1056,7 +1068,7 @@ pub async fn get_live_video(
 
     // 2. Apple `.livp` ZIP archive unpacked on demand into `cache_dir/live/`
     if primary.extension.eq_ignore_ascii_case("livp") {
-        let src_path = resolve_asset_file_path(&folder, primary)?;
+        let src_path = resolve_asset_file_path_async(&folder, primary).await?;
         let cache_dir = PathBuf::from(&settings.cache_dir);
         let p0 = asset_prefix(&asset_id);
         let rel_dir = format!("live/{p0}/{asset_id}");
@@ -1165,7 +1177,7 @@ pub async fn get_live_video(
         (primary.embedded_video_offset, primary.embedded_video_length)
     {
         if length > 0 {
-            let src_path = resolve_asset_file_path(&folder, primary)?;
+            let src_path = resolve_asset_file_path_async(&folder, primary).await?;
             let meta = tokio::fs::metadata(&src_path)
                 .await
                 .map_err(|e| AppError::internal(format!("Failed to stat motion photo: {e}")))?;
@@ -1242,7 +1254,7 @@ pub async fn get_hls_playlist(
         })
         .ok_or_else(|| AppError::not_found("No physical video file available."))?;
 
-    let src_path = resolve_asset_file_path(&folder, video_file)?;
+    let src_path = resolve_asset_file_path_async(&folder, video_file).await?;
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let p0 = asset_prefix(&asset_id);
     let rel_dir = format!("hls/{p0}/{asset_id}");

@@ -259,6 +259,16 @@ pub fn list_on_this_day(
     };
     let md_idx = params.len() + 1;
     params.push(Value::Text(format!("{month:02}-{day:02}")));
+    // Photos from 29 February show on the 28th in years without one.
+    let leap = |y: i32| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let md2_idx = params.len() + 1;
+    params.push(Value::Text(
+        if month == 2 && day == 28 && !leap(before_year) {
+            "02-29".to_string()
+        } else {
+            format!("{month:02}-{day:02}")
+        },
+    ));
     let year_idx = params.len() + 1;
     params.push(Value::Integer(i64::from(before_year)));
     let local_secs =
@@ -272,7 +282,7 @@ pub fn list_on_this_day(
          LEFT JOIN user_overrides o ON o.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
          WHERE {where_sql}
-           AND strftime('%m-%d', {local_secs}, 'unixepoch') = ?{md_idx}
+           AND strftime('%m-%d', {local_secs}, 'unixepoch') IN (?{md_idx}, ?{md2_idx})
            AND CAST(strftime('%Y', {local_secs}, 'unixepoch') AS INTEGER) < ?{year_idx}
          ORDER BY a.capture_at_ms DESC, a.id DESC",
         cols = crate::repo::assets::ASSET_SUMMARY_JOIN_COLUMNS,

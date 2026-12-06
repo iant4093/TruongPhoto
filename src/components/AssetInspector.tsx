@@ -108,8 +108,28 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   const [tagBusyFor, setTagBusyFor] = useState<string | null>(null);
   const tagBusy = tagBusyFor === assetId;
 
+  // What the form was last filled with, and what it holds now: newer details (the viewer may
+  // show cached ones first) refill the form only while the user hasn't changed anything.
+  const formBaseRef = React.useRef<ReturnType<typeof formValuesFromDetail> | null>(null);
+  const formNowRef = React.useRef({ title, description, captureInput, rating, geoCity, geoCountry });
+  formNowRef.current = { title, description, captureInput, rating, geoCity, geoCountry };
+  const formUntouched = () => {
+    const base = formBaseRef.current;
+    const now = formNowRef.current;
+    return (
+      base !== null &&
+      base.title === now.title &&
+      base.description === now.description &&
+      base.captureInput === now.captureInput &&
+      base.rating === now.rating &&
+      base.geoCity === now.geoCity &&
+      base.geoCountry === now.geoCountry
+    );
+  };
+
   const syncFormFromDetail = useCallback((next: AssetDetail) => {
     const v = formValuesFromDetail(next);
+    formBaseRef.current = v;
     setTitle(v.title);
     setDescription(v.description);
     setCaptureInput(v.captureInput);
@@ -125,7 +145,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
       setDetail(initialDetail);
       setLoading(false);
       setError(null);
-      if (lastSyncedAssetIdRef.current !== assetId) {
+      if (lastSyncedAssetIdRef.current !== assetId || formUntouched()) {
         lastSyncedAssetIdRef.current = assetId;
         syncFormFromDetail(initialDetail);
       }

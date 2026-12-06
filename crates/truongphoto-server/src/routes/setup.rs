@@ -147,19 +147,27 @@ pub async fn setup_initialize(
                     "initial_folder_path must refer to an existing directory.",
                 ));
             }
-            let library = truongphoto_core::process::comparable_path(path);
-            // The app's folders may sit inside the photo folder (scans skip them), but none may
-            // contain the photos: the app writes to and cleans up those folders.
-            for (label, dir) in [
-                ("uploads", &managed_uploads_dir),
-                ("thumbnails", &thumbnails_dir),
-                ("cache", &cache_dir),
-                ("backup", &backup_dir),
+            // The app's folders may sit inside the photo folder (scans skip them) if they're new
+            // or empty, but none may hold photos: the app writes to and cleans up those folders.
+            let library = [(
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| norm_path.clone()),
+                path.to_path_buf(),
+            )];
+            for (label, dir, is_uploads) in [
+                ("uploads folder", &managed_uploads_dir, true),
+                ("thumbnails folder", &thumbnails_dir, false),
+                ("cache folder", &cache_dir, false),
+                ("backup folder", &backup_dir, false),
             ] {
-                if library.starts_with(truongphoto_core::process::comparable_path(Path::new(dir))) {
-                    return Err(AppError::validation(format!(
-                        "The {label} folder can't contain your photo folder. Choose separate folders."
-                    )));
+                if let Some(problem) = crate::routes::folders::storage_dir_problem(
+                    label,
+                    Path::new(dir),
+                    is_uploads,
+                    &library,
+                ) {
+                    return Err(AppError::validation(problem));
                 }
             }
             let derived_name = req
@@ -324,27 +332,5 @@ pub async fn setup_initialize(
 /// at 127.0.0.1 (DNS rebinding) reaches the server as a loopback connection, but keeps its own
 /// host name, so first-run setup also requires a local host name.
 fn host_is_local(headers: &HeaderMap) -> bool {
-    // Browsers always send Host; a request without one can't come from a rebound web page.
-    let Some(host) = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return true;
-    };
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host.rsplit_once(':').map_or(host, |(name, port)| {
-            if port.chars().all(|c| c.is_ascii_digit()) {
-                name
-            } else {
-                host
-            }
-        })
-    };
-    let name = name.to_ascii_lowercase();
-    matches!(
-        name.as_str(),
-        "localhost" | "127.0.0.1" | "::1" | "tauri.localhost"
-    ) || name.ends_with(".localhost")
+    crate::rate_limit::host_is_local(headers)
 }

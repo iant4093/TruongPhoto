@@ -34,6 +34,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [selectedCount, setSelectedCount] = useState(0);
   const [result, setResult] = useState<UploadResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -52,8 +53,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       setResult(null);
       setError(null);
 
+      const controller = new AbortController();
+      abortRef.current = controller;
       try {
         const res = await uploadMediaFiles(files, {
+          signal: controller.signal,
           onProgress: (pct) => {
             if (mountedRef.current) setProgress(pct);
           },
@@ -74,10 +78,17 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         }
       } catch (err) {
         if (!mountedRef.current) return;
+        if (controller.signal.aborted) {
+          // Files that finished before the cancel may already be in the library.
+          setError('Upload cancelled. Files sent before you cancelled may already be in your library.');
+          bumpLibraryRevision();
+          return;
+        }
         const msg = errorMessage(err);
         setError(msg);
         notifyError(err, 'Upload failed');
       } finally {
+        abortRef.current = null;
         uploadingRef.current = false;
         if (mountedRef.current) setUploading(false);
       }
@@ -260,6 +271,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         )}
 
         <div className="confirm-actions" style={{ marginTop: 4 }}>
+          {uploading && (
+            <button type="button" className="button" onClick={() => abortRef.current?.abort()}>
+              Cancel upload
+            </button>
+          )}
           <button type="button" className="button" disabled={uploading} onClick={onClose}>
             {result ? 'Done' : 'Close'}
           </button>

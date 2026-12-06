@@ -2,6 +2,7 @@
 //! On This Day). Their content only changes when the database does, so a client that already
 //! has the current copy gets `304 Not Modified` instead of megabytes of JSON again.
 
+use crate::extractors::RbacContext;
 use crate::state::AppState;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -9,6 +10,7 @@ use axum::Json;
 use serde::Serialize;
 use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
+use truongphoto_core::RbacScope;
 
 /// Differs per server start: the write counter restarts at 0, so tags from before a restart
 /// must never match.
@@ -25,10 +27,26 @@ static BOOT_ID: LazyLock<u64> = LazyLock::new(|| {
 });
 
 /// A tag for "this user's view of `what` at the current database version". Read it BEFORE
-/// querying: a write landing mid-query then just makes the next request fetch again.
-pub(crate) fn library_etag(state: &AppState, user_id: &str, what: &str, query: &str) -> String {
+/// querying: a write landing mid-query then just makes the next request fetch again. The
+/// user's folder access is part of it, so a change of access never serves an old copy.
+pub(crate) fn library_etag(
+    state: &AppState,
+    rbac: &RbacContext,
+    what: &str,
+    query: &str,
+) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    user_id.hash(&mut h);
+    rbac.auth.user.id.hash(&mut h);
+    rbac.auth.user.role.hash(&mut h);
+    match &rbac.scope {
+        RbacScope::AdminAll => 0u8.hash(&mut h),
+        RbacScope::RestrictedFolders(ids) => {
+            let mut ids: Vec<&String> = ids.iter().collect();
+            ids.sort();
+            1u8.hash(&mut h);
+            ids.hash(&mut h);
+        }
+    }
     what.hash(&mut h);
     query.hash(&mut h);
     format!(

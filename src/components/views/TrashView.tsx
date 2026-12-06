@@ -152,7 +152,7 @@ export const TrashView: React.FC = () => {
 
     setBusy(true);
     try {
-      const report = await purgeTrashAssets({ asset_ids: ids });
+      const report = await purgeTrashAssets(ids);
       notifySuccess(
         `Purged ${report.purged_count} item(s) (${report.disk_deleted_files} disk file(s), ${report.db_only_assets} DB-only)`,
       );
@@ -167,7 +167,7 @@ export const TrashView: React.FC = () => {
   const handleEmptyTrash = async () => {
     if (!isAdmin || items.length === 0) return;
     const ok = await confirmAction(
-      `Empty Trash (${plural(totalCount, 'item')})?`,
+      `Empty Trash (${plural(items.length, 'item')})?`,
       'Empty Trash',
       describePurgeScope(items),
     );
@@ -175,7 +175,7 @@ export const TrashView: React.FC = () => {
 
     setBusy(true);
     try {
-      const report = await purgeTrashAssets({ all: true });
+      const report = await purgeTrashAssets(items.map((a) => a.id));
       notifySuccess(
         `Emptied Trash: ${report.purged_count} purged (${report.disk_deleted_files} disk file(s), ${report.db_only_assets} DB-only)`,
       );
@@ -314,7 +314,7 @@ export const TrashView: React.FC = () => {
                         if (!ok) return;
                         setBusy(true);
                         try {
-                          await purgeTrashAssets({ asset_ids: [asset.id] });
+                          await purgeTrashAssets([asset.id]);
                           notifySuccess('Permanently deleted item');
                           bumpLibraryRevision();
                         } catch (err) {

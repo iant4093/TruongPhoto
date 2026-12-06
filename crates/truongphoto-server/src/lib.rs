@@ -239,6 +239,10 @@ pub async fn start_server(
         .db
         .write(move |conn| truongphoto_db::repo::jobs::cancel_stale_inflight_jobs(conn, now_ms))
         .await;
+    let _ = state
+        .db
+        .write_bookkeeping(move |conn| truongphoto_db::repo::jobs::prune_old_jobs(conn, now_ms))
+        .await;
     {
         let default_paths = state.default_paths.clone();
         if let Ok(settings) = state

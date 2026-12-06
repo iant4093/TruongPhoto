@@ -32,6 +32,9 @@ struct CandidateFile {
 /// Coordinates incremental folder scans with per-folder concurrency guards and power-aware throttling.
 pub struct ScanCoordinator {
     folder_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Scans queued but not started yet, by folder: one waiting scan already covers any later
+    /// change, so bursts of file events don't pile up full rescans.
+    waiting: Mutex<HashMap<String, i64>>,
 }
 
 impl Default for ScanCoordinator {
@@ -44,6 +47,7 @@ impl ScanCoordinator {
     pub fn new() -> Self {
         Self {
             folder_locks: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
         }
     }
 
@@ -68,6 +72,9 @@ impl ScanCoordinator {
         if exists.is_none() {
             return Err(AppError::not_found("Watched folder not found."));
         }
+        if let Some(job_id) = self.waiting.lock().get(&folder_id) {
+            return Ok(*job_id);
+        }
 
         let payload_json = json!({ "folder_id": folder_id }).to_string();
         let now_ms = Utc::now().timestamp_millis();
@@ -90,9 +97,16 @@ impl ScanCoordinator {
         let job_id = job.id;
         let lock = self.folder_lock(&folder_id);
         let state_cloned = state.clone();
+        self.waiting.lock().insert(folder_id.clone(), job_id);
 
         tokio::spawn(async move {
             let _guard = lock.lock().await;
+            {
+                let mut waiting = state_cloned.scanner.waiting.lock();
+                if waiting.get(&folder_id) == Some(&job_id) {
+                    waiting.remove(&folder_id);
+                }
+            }
             if state_cloned.shutdown_token.is_cancelled() {
                 let _ = mark_job_cancelled(&state_cloned, job_id).await;
                 return;
@@ -174,8 +188,43 @@ const OFFLINE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// Brings offline folders back by themselves: every minute, any folder whose drive is back (the
 /// folder exists and its volume matches) is marked online, watched again and rescanned, so
 /// photos work again without anyone pressing "Check & Scan".
+///
+/// Shortly after startup every folder is checked once: a drive missing at launch is marked
+/// offline (so it comes back by itself later), and online folders are rescanned to pick up
+/// changes made while the app was closed.
 pub fn spawn_offline_folder_recheck(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        tokio::select! {
+            _ = state.shutdown_token.cancelled() => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
+        }
+        if let Ok(folders) = state
+            .db
+            .read(|conn| {
+                let views =
+                    repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll)?;
+                let mut records = Vec::new();
+                for view in views.into_iter().filter(|f| !f.is_offline) {
+                    if let Some(record) = repo::folders::get_folder_by_id(conn, &view.id)? {
+                        records.push(record);
+                    }
+                }
+                Ok(records)
+            })
+            .await
+        {
+            for folder in folders {
+                if state.shutdown_token.is_cancelled() {
+                    return;
+                }
+                if matches!(verify_volume_online(&state, &folder).await, Ok(true)) {
+                    let _ = state
+                        .scanner
+                        .enqueue_folder_scan(&state, folder.id.clone())
+                        .await;
+                }
+            }
+        }
         loop {
             tokio::select! {
                 _ = state.shutdown_token.cancelled() => return,
@@ -565,6 +614,20 @@ pub(crate) async fn app_owned_dirs_inside(state: &AppState, root: &Path) -> Vec<
         .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
         .await;
     let mut dirs = vec![state.default_paths.data_dir.clone()];
+    // Every uploads folder the app has used (the setting may have changed since): their
+    // files have their own records, so a library scan must never import them again.
+    if let Ok(folders) = state
+        .db
+        .read(|conn| repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll))
+        .await
+    {
+        dirs.extend(
+            folders
+                .into_iter()
+                .filter(|f| f.is_managed_uploads)
+                .map(|f| PathBuf::from(f.root_path)),
+        );
+    }
     if let Ok(s) = settings {
         dirs.extend(
             [
@@ -804,6 +867,22 @@ async fn process_candidate_file(
         }
     }
 
+    // A file edited or replaced in place: its photo's previews, video stream and AI results
+    // describe the old picture and are redone below.
+    let replaced_asset = {
+        let (fid, rel, hash) = (
+            folder.id.clone(),
+            cand.rel_path.clone(),
+            partial_blake3.clone(),
+        );
+        state
+            .db
+            .read(move |conn| repo::ingest::recorded_main_file(conn, &fid, &rel))
+            .await?
+            .filter(|(_, old_hash)| *old_hash != hash)
+            .map(|(asset_id, _)| asset_id)
+    };
+
     // Move/rename re-linking check against missing asset_files within the same folder.
     let blake_lookup = partial_blake3.clone();
     let folder_lookup = folder.id.clone();
@@ -970,6 +1049,26 @@ async fn process_candidate_file(
                 Ok(())
             })
             .await?;
+    }
+    if let (Some(replaced), Some(id)) = (replaced_asset, final_id.as_ref()) {
+        if replaced == *id {
+            let default_paths = state.default_paths.clone();
+            if let Ok(settings) = state
+                .db
+                .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
+                .await
+            {
+                let _ = state
+                    .cache_mgr
+                    .purge_asset_cache(id, Path::new(&settings.cache_dir))
+                    .await;
+            }
+            let (aid, now) = (id.clone(), Utc::now().timestamp_millis());
+            let _ = state
+                .db
+                .write(move |conn| repo::ingest::forget_vision_results(conn, &aid, now))
+                .await;
+        }
     }
     Ok(final_id)
 }

@@ -46,7 +46,7 @@ pub async fn on_this_day(
     }
     let etag = crate::routes::etag::library_etag(
         &state,
-        &rbac.auth.user.id,
+        &rbac,
         "on_this_day",
         raw_query.as_deref().unwrap_or(""),
     );

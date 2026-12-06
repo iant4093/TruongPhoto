@@ -1471,7 +1471,7 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     )
     .await
     .unwrap();
-    assert_eq!(sweep_report.purged_count, 1);
+    assert_eq!(sweep_report.purged_count, 1, "{sweep_report:?}");
 
     // Recent trashed item (motion_id) remains in trash and can be restored
     let (s, _, trash_after_sweep) = app

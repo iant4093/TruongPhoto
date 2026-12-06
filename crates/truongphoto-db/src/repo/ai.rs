@@ -488,7 +488,13 @@ pub fn count_ai_queue_stats(
 }
 
 /// Lists active, non-deleted, online asset IDs that still need Stage 2 indexing for the active tier.
-pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
+/// With `include_missing_vision` false (no vision model to make one), photos already analysed
+/// are not picked again just because they lack a vision embedding.
+pub fn list_assets_needing_stage2(
+    conn: &Connection,
+    limit: usize,
+    include_missing_vision: bool,
+) -> DbResult<Vec<String>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -516,10 +522,14 @@ pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<V
                      AND ve.asset_id = a.id
                )
            )
+               AND (a.ai_stage < 2 OR ?2 = 1)
          ORDER BY a.capture_at_ms DESC, a.id DESC
          LIMIT ?1",
     )?;
-    let rows = stmt.query_map(params![limit_i64], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map(
+        params![limit_i64, i64::from(include_missing_vision)],
+        |row| row.get::<_, String>(0),
+    )?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 

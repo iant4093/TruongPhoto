@@ -123,12 +123,8 @@ pub async fn list_people(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(query): Query<ListPeopleQuery>,
 ) -> Result<axum::response::Response, AppError> {
-    let etag = super::etag::library_etag(
-        &state,
-        &rbac.auth.user.id,
-        "people",
-        raw_query.as_deref().unwrap_or(""),
-    );
+    let etag =
+        super::etag::library_etag(&state, &rbac, "people", raw_query.as_deref().unwrap_or(""));
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }

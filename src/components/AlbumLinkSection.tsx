@@ -9,6 +9,7 @@ import {
 } from '../lib/api';
 import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
+import { copyToClipboard } from '../lib/tauri';
 
 /**
  * Preference for a network address guests can reach: home routers (192.168.x, except
@@ -130,11 +131,11 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
 
   const copy = async () => {
     if (!url) return;
-    try {
-      await navigator.clipboard.writeText(url);
+    // Works over plain http too, where the browser has no clipboard API.
+    if (await copyToClipboard(url)) {
       notifySuccess('Link copied');
-    } catch (err) {
-      notifyError(err, 'Could not copy the link');
+    } else {
+      notifyError(new Error('Select the link and copy it by hand.'), 'Could not copy the link');
     }
   };
 

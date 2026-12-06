@@ -110,6 +110,8 @@ export interface AppState {
   searchError: string | null;
   /** Title shown while the search results are "photos similar to" an asset (not a text query). */
   searchSimilarTo: string | null;
+  /** The photo whose similar photos are shown (so Retry can ask again). */
+  searchSimilarAssetId: string | null;
   aiDashboard: AiModelsDashboardResponse | null;
 
   // Phase 3 Conversational Search state
@@ -220,6 +222,7 @@ const initialDataState = {
   searchLoadingMore: false,
   searchError: null as string | null,
   searchSimilarTo: null as string | null,
+  searchSimilarAssetId: null as string | null,
   aiDashboard: null as AiModelsDashboardResponse | null,
   chatDrawerOpen: false,
   chatSessions: [] as ChatSessionSummary[],
@@ -313,6 +316,7 @@ const signedOutState = () => ({
   searchLoadingMore: false,
   searchError: null as string | null,
   searchSimilarTo: null as string | null,
+  searchSimilarAssetId: null as string | null,
   aiDashboard: null as AiModelsDashboardResponse | null,
   chatDrawerOpen: false,
   chatSessions: [] as ChatSessionSummary[],
@@ -498,6 +502,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const seq = ++searchSeq;
       set({
         searchSimilarTo: null,
+        searchSimilarAssetId: null,
         searchActive: true,
         searchLoading: true,
         searchLoadingMore: false,
@@ -577,6 +582,7 @@ export const useAppStore = create<AppState>((set, get) => {
         lightboxAssetIds: [],
         searchActive: true,
         searchSimilarTo: label,
+        searchSimilarAssetId: assetId,
         searchQuery: '',
         searchLoading: true,
         searchLoadingMore: false,
@@ -595,6 +601,7 @@ export const useAppStore = create<AppState>((set, get) => {
       searchSeq += 1;
       set({
         searchSimilarTo: null,
+        searchSimilarAssetId: null,
         searchActive: false,
         searchQuery: '',
         searchRequest: defaultSearchRequest(),
@@ -965,6 +972,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     disconnectWs: () => {
+      // A batched library refresh must not fire after sign-out (its 401 could sign out the
+      // next profile).
+      if (folderChangedTimer !== null) {
+        clearTimeout(folderChangedTimer);
+        folderChangedTimer = null;
+      }
       if (wsClient) {
         wsClient.disconnect();
         wsClient = null;

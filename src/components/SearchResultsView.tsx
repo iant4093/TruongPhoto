@@ -191,9 +191,14 @@ export const SearchResultsView: React.FC = () => {
             type="button"
             className="button"
             disabled={searchLoading}
-            onClick={() =>
-              void runSearch({ offset: 0 }).catch((err) => notifyError(err, 'Search failed'))
-            }
+            onClick={() => {
+              const { searchSimilarAssetId, showSimilar } = useAppStore.getState();
+              if (searchSimilarTo && searchSimilarAssetId) {
+                void showSimilar(searchSimilarAssetId, searchSimilarTo);
+                return;
+              }
+              void runSearch({ offset: 0 }).catch((err) => notifyError(err, 'Search failed'));
+            }}
           >
             Retry
           </button>

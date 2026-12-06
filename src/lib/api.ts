@@ -579,25 +579,62 @@ export const removeAssetTag = async (id: string, tag: string): Promise<MediaTagV
   return data.tags;
 };
 
-export const trashAssets = (assetIds: string[]): Promise<{ trashed_count: number }> =>
-  request<{ trashed_count: number }>('/api/assets/trash', {
-    method: 'POST',
-    body: JSON.stringify({ asset_ids: assetIds }),
-  });
+/** The server takes at most this many ids per request. */
+const MAX_IDS_PER_REQUEST = 2000;
 
-export const restoreTrashAssets = (assetIds: string[]): Promise<{ restored_count: number }> =>
-  request<{ restored_count: number }>('/api/trash/restore', {
-    method: 'POST',
-    body: JSON.stringify({ asset_ids: assetIds }),
-  });
+/** Runs `send` for `ids` in server-sized chunks, one after another. */
+async function inChunks<T>(ids: string[], send: (chunk: string[]) => Promise<T>): Promise<T[]> {
+  const results: T[] = [];
+  for (let i = 0; i < ids.length; i += MAX_IDS_PER_REQUEST) {
+    results.push(await send(ids.slice(i, i + MAX_IDS_PER_REQUEST)));
+  }
+  return results;
+}
 
-export const purgeTrashAssets = (
-  opts: { asset_ids?: string[]; all?: boolean } = {},
-): Promise<PurgeReport> =>
-  request<PurgeReport>('/api/trash/purge', {
-    method: 'POST',
-    body: JSON.stringify(opts),
-  });
+/**
+ * Moves photos to Trash. `wholeStacks`: a timeline tile stands for its whole stack (RAW + JPG
+ * and so on), so every version goes; the viewer trashes one version at a time.
+ */
+export const trashAssets = async (
+  assetIds: string[],
+  wholeStacks = false,
+): Promise<{ trashed_count: number }> => {
+  const parts = await inChunks(assetIds, (chunk) =>
+    request<{ trashed_count: number }>('/api/assets/trash', {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids: chunk, whole_stacks: wholeStacks }),
+    }),
+  );
+  return { trashed_count: parts.reduce((n, p) => n + p.trashed_count, 0) };
+};
+
+export const restoreTrashAssets = async (
+  assetIds: string[],
+): Promise<{ restored_count: number }> => {
+  const parts = await inChunks(assetIds, (chunk) =>
+    request<{ restored_count: number }>('/api/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids: chunk }),
+    }),
+  );
+  return { restored_count: parts.reduce((n, p) => n + p.restored_count, 0) };
+};
+
+/** Purges exactly the given photos from Trash (never "everything in Trash right now"). */
+export const purgeTrashAssets = async (assetIds: string[]): Promise<PurgeReport> => {
+  const parts = await inChunks(assetIds, (chunk) =>
+    request<PurgeReport>('/api/trash/purge', {
+      method: 'POST',
+      body: JSON.stringify({ asset_ids: chunk }),
+    }),
+  );
+  return {
+    purged_count: parts.reduce((n, p) => n + p.purged_count, 0),
+    disk_deleted_files: parts.reduce((n, p) => n + p.disk_deleted_files, 0),
+    db_only_assets: parts.reduce((n, p) => n + p.db_only_assets, 0),
+    partial_errors: parts.flatMap((p) => p.partial_errors),
+  };
+};
 
 function parseErrorBody(
   status: number,
@@ -631,7 +668,7 @@ function parseErrorBody(
 // Phase 1 Streaming Multipart Upload (XHR for upload.onprogress, fetch fallback for Node tests)
 export const uploadMediaFiles = async (
   files: File[],
-  opts?: { folderId?: string; onProgress?: (pct: number) => void },
+  opts?: { folderId?: string; onProgress?: (pct: number) => void; signal?: AbortSignal },
 ): Promise<UploadResponse> => {
   const formData = new FormData();
   if (opts?.folderId) {
@@ -654,6 +691,13 @@ export const uploadMediaFiles = async (
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/uploads', true);
     xhr.withCredentials = true;
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        reject(new ApiClientError(0, 'INTERNAL_ERROR', 'Upload cancelled'));
+        return;
+      }
+      opts.signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0) {
@@ -695,7 +739,7 @@ export const uploadMediaFiles = async (
     };
 
     xhr.onabort = () => {
-      reject(new ApiClientError(0, 'INTERNAL_ERROR', 'Upload aborted'));
+      reject(new ApiClientError(0, 'INTERNAL_ERROR', 'Upload cancelled'));
     };
 
     xhr.send(formData);

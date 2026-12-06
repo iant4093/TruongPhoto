@@ -406,6 +406,87 @@ fn normalize_folder_path(raw: &str) -> String {
     truongphoto_core::process::normalize_folder_path(raw)
 }
 
+/// Hidden file marking a folder the app set up for uploads (files there may be removed when Trash
+/// is emptied), so it can be chosen again later even though it isn't empty.
+pub(crate) const UPLOADS_MARKER: &str = ".truongphoto-uploads";
+
+/// Whether `dir` holds anything besides system clutter and the uploads marker.
+pub(crate) fn dir_has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            !matches!(
+                name.as_str(),
+                "desktop.ini" | "thumbs.db" | ".ds_store" | UPLOADS_MARKER
+            )
+        })
+    })
+}
+
+/// Why `dir` can't be one of the app's own storage folders (uploads, thumbnails, cache, backup),
+/// given the library folders' `(name, root)`. The app writes to and cleans up these folders, so
+/// none may contain library photos: not as a parent of a library folder, and not as an existing
+/// photo folder inside one. Uploads must also start out empty (or be one the app set up), since
+/// files there are moved to the Recycle Bin when Trash is emptied.
+pub(crate) fn storage_dir_problem(
+    label: &str,
+    dir: &Path,
+    is_uploads: bool,
+    library: &[(String, PathBuf)],
+) -> Option<String> {
+    let canon = |p: &Path| truongphoto_core::process::comparable_path(p);
+    let wanted = canon(dir);
+    if let Some((name, _)) = library
+        .iter()
+        .find(|(_, root)| canon(root).starts_with(&wanted))
+    {
+        return Some(format!(
+            "The {label} can't contain your library folder \"{name}\". Choose a separate folder."
+        ));
+    }
+    if !dir_has_files(dir) {
+        return None;
+    }
+    if let Some((name, _)) = library
+        .iter()
+        .find(|(_, root)| wanted.starts_with(canon(root)))
+    {
+        return Some(format!(
+            "The {label} is inside your library folder \"{name}\" and already has files in it. Choose a new or empty folder."
+        ));
+    }
+    if is_uploads && !dir.join(UPLOADS_MARKER).exists() {
+        return Some(format!(
+            "The {label} already has files in it. Choose a new or empty folder: files there are moved to the Recycle Bin when Trash is emptied."
+        ));
+    }
+    None
+}
+
+/// [`storage_dir_problem`] against the library folders in the database.
+pub(crate) async fn storage_dir_problem_now(
+    state: &AppState,
+    label: &str,
+    dir: &Path,
+    is_uploads: bool,
+) -> Result<Option<String>, AppError> {
+    let folders = state
+        .db
+        .read(|conn| repo::folders::list_folders(conn, &RbacScope::AdminAll))
+        .await?;
+    let library: Vec<(String, PathBuf)> = folders
+        .into_iter()
+        .filter(|f| !f.is_managed_uploads)
+        .map(|f| (f.name, PathBuf::from(f.root_path)))
+        .collect();
+    let label = label.to_string();
+    let dir = dir.to_path_buf();
+    // Resolving paths can touch slow or offline drives: keep it off the request threads.
+    tokio::task::spawn_blocking(move || storage_dir_problem(&label, &dir, is_uploads, &library))
+        .await
+        .map_err(|e| AppError::internal(format!("Folder check failed: {e}")))
+}
+
 /// The name of a photo-library folder (not Managed Uploads) that sits inside `path` (or is it).
 /// The uploads folder must never contain library photos: they would get a second, deletable
 /// record. (Uploads *inside* a library folder are fine: library scans skip that folder.)
@@ -430,4 +511,37 @@ pub(crate) async fn library_folder_overlapping(
     })
     .await
     .map_err(|e| AppError::internal(format!("Folder check failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{storage_dir_problem, UPLOADS_MARKER};
+    use std::path::PathBuf;
+
+    #[test]
+    fn storage_folders_never_hold_library_photos() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let library = root.path().join("All Photos");
+        let phone = library.join("Phone Backup");
+        std::fs::create_dir_all(&phone).unwrap();
+        std::fs::write(phone.join("IMG_1.JPG"), b"x").unwrap();
+        let libs: Vec<(String, PathBuf)> = vec![("All Photos".into(), library.clone())];
+
+        // Containing the library, or an existing photo folder inside it: refused.
+        assert!(storage_dir_problem("cache folder", root.path(), false, &libs).is_some());
+        assert!(storage_dir_problem("uploads folder", &phone, true, &libs).is_some());
+        assert!(storage_dir_problem("cache folder", &phone, false, &libs).is_some());
+        // A new or empty folder inside the library is fine (scans skip it).
+        let fresh = library.join(".truongphoto");
+        assert!(storage_dir_problem("uploads folder", &fresh, true, &libs).is_none());
+
+        // Uploads elsewhere must start out empty, unless the app set the folder up itself.
+        let other = root.path().join("Old Stuff");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("doc.pdf"), b"x").unwrap();
+        assert!(storage_dir_problem("uploads folder", &other, true, &libs).is_some());
+        assert!(storage_dir_problem("backup folder", &other, false, &libs).is_none());
+        std::fs::write(other.join(UPLOADS_MARKER), b"").unwrap();
+        assert!(storage_dir_problem("uploads folder", &other, true, &libs).is_none());
+    }
 }

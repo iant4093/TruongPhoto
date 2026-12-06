@@ -122,6 +122,8 @@ function getTilePill(asset: AssetSummary): string | null {
 
 export interface JustifiedTimelineProps {
   assets: AssetSummary[];
+  /** Tiles stand for whole stacks (default); false when versions are shown one by one. */
+  stacksCollapsed?: boolean;
   hasMore?: boolean;
   loadingMore?: boolean;
   loadMoreError?: boolean;
@@ -143,6 +145,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   onAssetsTrashed,
   extraBulkActions,
   showScrollDate = false,
+  stacksCollapsed = true,
 }) => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
@@ -496,7 +499,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     setBulkBusy(true);
     const ids = Array.from(selectedIds);
     try {
-      const res = await trashAssets(ids);
+      const res = await trashAssets(ids, stacksCollapsed);
       onAssetsTrashed?.(ids);
       bumpLibraryRevision();
       notifySuccess(`Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`);
@@ -719,7 +722,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                           danger: true,
                           onSelect: async () => {
                             try {
-                              await trashAssets([asset.id]);
+                              await trashAssets([asset.id], stacksCollapsed);
                               onAssetsTrashed?.([asset.id]);
                               bumpLibraryRevision();
                               notifySuccess('Moved item to Trash');

@@ -1541,12 +1541,22 @@ pub fn soft_delete_assets(
 pub fn claim_trashed_for_purge(conn: &Connection, asset_id: &str) -> DbResult<bool> {
     Ok(conn.execute(
         "UPDATE assets SET purge_claim = 1
-         WHERE id = ?1 AND deleted_at_ms IS NOT NULL AND purge_claim = 0",
+         WHERE id = ?1 AND deleted_at_ms IS NOT NULL AND purge_claim IN (0, 2)",
         params![asset_id],
     )? == 1)
 }
 
 /// Undoes [`claim_trashed_for_purge`] when the purge didn't happen.
+/// Marks a claimed photo as partly moved to the Recycle Bin: it can never be restored, but a
+/// later Empty Trash may claim it again to finish the job. Survives restarts.
+pub fn mark_purge_partial(conn: &Connection, asset_id: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE assets SET purge_claim = 2 WHERE id = ?1",
+        params![asset_id],
+    )?;
+    Ok(())
+}
+
 pub fn release_purge_claim(conn: &Connection, asset_id: &str) -> DbResult<()> {
     conn.execute(
         "UPDATE assets SET purge_claim = 0 WHERE id = ?1",
@@ -1558,7 +1568,7 @@ pub fn release_purge_claim(conn: &Connection, asset_id: &str) -> DbResult<()> {
 /// Clears purge claims left by a purge interrupted by a crash or shutdown.
 pub fn clear_stale_purge_claims(conn: &Connection) -> DbResult<usize> {
     Ok(conn.execute(
-        "UPDATE assets SET purge_claim = 0 WHERE purge_claim != 0",
+        "UPDATE assets SET purge_claim = 0 WHERE purge_claim = 1",
         [],
     )?)
 }

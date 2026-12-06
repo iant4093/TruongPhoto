@@ -934,6 +934,37 @@ pub fn find_unchanged_file(
         .optional()?)
 }
 
+/// The photo and content fingerprint currently recorded at `(folder_id, rel_path)`, for files
+/// whose role decides the photo's picture (main file or RAW).
+pub fn recorded_main_file(
+    conn: &Connection,
+    folder_id: &str,
+    rel_path: &str,
+) -> DbResult<Option<(String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT asset_id, partial_blake3 FROM asset_files
+             WHERE folder_id = ?1 AND rel_path = ?2 AND file_role IN ('primary', 'raw')",
+            params![folder_id, rel_path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Forgets what the AI worked out from a photo's old picture (its file was replaced or
+/// edited), so it is analysed again. Faces and names are kept.
+pub fn forget_vision_results(conn: &Connection, asset_id: &str, now_ms: i64) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM vision_embeddings WHERE asset_id = ?1",
+        params![asset_id],
+    )?;
+    conn.execute(
+        "UPDATE assets SET ai_stage = MIN(ai_stage, 1), updated_at_ms = ?2 WHERE id = ?1",
+        params![asset_id, now_ms],
+    )?;
+    Ok(())
+}
+
 fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> DbResult<String> {
     let ext = data.extension.trim().to_ascii_lowercase();
     let cid = non_empty_cid(data.content_identifier.as_deref());
