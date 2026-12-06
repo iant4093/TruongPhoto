@@ -30,7 +30,7 @@ pub async fn list_duplicates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DuplicatesResponse>, AppError> {
     let scope = rbac.scope;
-    let generation = state.db.write_generation();
+    let generation = state.db.any_generation();
     let memo_key = format!("{scope:?}");
     if let Some(hit) = memo_get(&DUPLICATES_MEMO, &memo_key, generation) {
         return Ok(Json(hit));

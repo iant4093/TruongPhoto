@@ -594,7 +594,7 @@ async fn process_staging_tier_batch(
             let outbox_tx = Arc::clone(&outbox);
             state
                 .db
-                .write_batched(move |tx| {
+                .write_batched_ai(move |tx| {
                     let old_ids =
                         repo::ai::list_vector_ids_for_asset(tx, staging_tier, &aid_write)?;
                     repo::ai::delete_vision_embeddings_for_asset(tx, staging_tier, &aid_write)?;
@@ -994,7 +994,7 @@ async fn process_active_stage2_batch(
 
         state
             .db
-            .write_batched(move |tx| {
+            .write_batched_ai(move |tx| {
                 let mut old_vision_ids = Vec::new();
                 let mut assigned_vision = Vec::new();
                 if data.vision_ok && !vision_reused {
@@ -1061,6 +1061,27 @@ async fn process_active_stage2_batch(
                                     None
                                 };
                                 if let Some((_, count, vec)) = centroid {
+                                    // Build on the stored average, not this batch's copy: a
+                                    // merge or a removed face may have changed it meanwhile.
+                                    let stored = tx
+                                        .query_row(
+                                            "SELECT face_count, centroid_blob FROM person_centroids
+                                             WHERE person_id = ?1",
+                                            [&pid],
+                                            |row| {
+                                                Ok((
+                                                    row.get::<_, i64>(0)?,
+                                                    row.get::<_, Vec<u8>>(1)?,
+                                                ))
+                                            },
+                                        )
+                                        .ok();
+                                    if let Some((stored_count, blob)) = stored {
+                                        if let Some(current) = decode_centroid_le(&blob) {
+                                            *vec = current;
+                                            *count = u64::try_from(stored_count).unwrap_or(*count);
+                                        }
+                                    }
                                     let updated =
                                         update_running_centroid(vec, *count, &face.embedding);
                                     *count += 1;

@@ -344,6 +344,9 @@ export const AlbumsView: React.FC = () => {
       );
       clearSelection();
       notifySuccess(`Removed ${res.removed_count} item${res.removed_count === 1 ? '' : 's'} from album`);
+      // The server may have picked a new cover, or kept photos it wouldn't remove: reload both.
+      void loadList();
+      void loadDetail(albumId);
     } catch (err) {
       notifyError(err, 'Could not remove items from album');
     }

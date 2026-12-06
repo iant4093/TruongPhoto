@@ -46,8 +46,10 @@ impl MdnsHandle {
         self.hostname.trim_end_matches('.')
     }
 
+    /// The `.local` address, only while it is actually being announced: if registering failed
+    /// (multicast blocked by a firewall or VPN), phones couldn't reach it.
     pub fn mdns_url(&self) -> Option<String> {
-        if self.enabled {
+        if self.enabled && self.active {
             Some(format!("http://{}:{}", self.hostname(), self.port))
         } else {
             None

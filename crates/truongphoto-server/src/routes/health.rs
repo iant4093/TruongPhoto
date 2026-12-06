@@ -38,6 +38,8 @@ pub struct SystemInfoResponse {
     pub stats: LibraryStats,
     pub power: PowerState,
     pub last_backup: Option<BackupSnapshotView>,
+    /// Why the last scheduled backup failed, if it did (administrators only).
+    pub backup_error: Option<String>,
     pub throttle: ThrottleStatus,
     pub tailscale_url: Option<String>,
 }
@@ -160,6 +162,13 @@ pub async fn system_info(
         },
         power,
         last_backup,
+        backup_error: if is_admin {
+            crate::backup_scheduler::LAST_SCHEDULED_BACKUP_ERROR
+                .lock()
+                .clone()
+        } else {
+            None
+        },
         throttle,
         tailscale_url,
     }))

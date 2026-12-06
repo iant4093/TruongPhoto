@@ -318,6 +318,25 @@ async fn backfill_pass(
                 failed.insert(asset_id);
                 continue;
             };
+            // Same lock as the thumbnail request: never decode a photo twice at once, and skip
+            // it if a request made the thumbnail while this waited.
+            let _guard = state
+                .cache_mgr
+                .singleflight_lock(&format!("thumb:{asset_id}"))
+                .await;
+            let aid = asset_id.clone();
+            let made_meanwhile = state
+                .db
+                .read(move |conn| {
+                    repo::assets::get_asset_with_files(conn, &RbacScope::AdminAll, &aid)
+                })
+                .await?
+                .and_then(|(s, ..)| s.thumb_rel_path)
+                .and_then(|rel| crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel))
+                .is_some_and(|p| p.is_file());
+            if made_meanwhile {
+                continue;
+            }
             match crate::routes::media::generate_missing_thumb(
                 state,
                 &asset_id,

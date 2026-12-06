@@ -186,6 +186,19 @@ function formatModePillLabel(config: MapConfigResponse | null): string {
   return 'Offline Map';
 }
 
+
+/**
+ * The longitude range in view, wrapped into -180..180. A view across the dateline (west > east
+ * after wrapping) is sent as such, so photos on both sides show; a view of the whole world or
+ * more asks for everything.
+ */
+function lngRange(west: number, east: number): { min_lng: number; max_lng: number } {
+  if (east - west >= 360) return { min_lng: -180, max_lng: 180 };
+  const min = ((((west + 180) % 360) + 360) % 360) - 180;
+  const max = min + (east - west);
+  return { min_lng: min, max_lng: max <= 180 ? max : max - 360 };
+}
+
 export const MapView: React.FC = () => {
   const openLightbox = useAppStore((s) => s.openLightbox);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
@@ -233,8 +246,7 @@ export const MapView: React.FC = () => {
             return {
               min_lat: Math.max(-85, bounds.getSouth()),
               max_lat: Math.min(85, bounds.getNorth()),
-              min_lng: Math.max(-180, bounds.getWest()),
-              max_lng: Math.min(180, bounds.getEast()),
+              ...lngRange(bounds.getWest(), bounds.getEast()),
               zoom: Math.max(0, Math.min(20, Math.round(map.getZoom()))),
             };
           })()
@@ -398,8 +410,7 @@ export const MapView: React.FC = () => {
       void getMapClusters({
         min_lat: Math.max(-85, bounds.getSouth()),
         max_lat: Math.min(85, bounds.getNorth()),
-        min_lng: Math.max(-180, bounds.getWest()),
-        max_lng: Math.min(180, bounds.getEast()),
+        ...lngRange(bounds.getWest(), bounds.getEast()),
         zoom,
       })
         .then((res) => {

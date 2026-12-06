@@ -586,7 +586,7 @@ async fn tailscale_mock_lifecycle_and_rbac() {
     let calls = runner.recorded_calls();
     assert!(calls
         .iter()
-        .any(|c| { c == &vec!["serve", "--bg", "https", "/", "http://127.0.0.1:38420",] }));
+        .any(|c| { c == &vec!["serve", "--bg", "--https=443", "http://127.0.0.1:38420",] }));
     assert!(calls
         .iter()
         .any(|c| c == &vec!["serve", "--https=443", "off"]));

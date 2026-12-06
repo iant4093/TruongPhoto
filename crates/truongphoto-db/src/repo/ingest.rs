@@ -952,17 +952,36 @@ pub fn recorded_main_file(
 }
 
 /// Forgets what the AI worked out from a photo's old picture (its file was replaced or
-/// edited), so it is analysed again. Faces and names are kept.
-pub fn forget_vision_results(conn: &Connection, asset_id: &str, now_ms: i64) -> DbResult<()> {
+/// edited), so it is analysed again: search embeddings and recognised text. Faces and names
+/// are kept. Returns the removed `(model_tier, vector_id)`s, to drop from the search indexes.
+pub fn forget_vision_results(
+    conn: &Connection,
+    asset_id: &str,
+    now_ms: i64,
+) -> DbResult<Vec<(String, u32)>> {
+    let mut stmt =
+        conn.prepare("SELECT model_tier, vector_id FROM vision_embeddings WHERE asset_id = ?1")?;
+    let removed = stmt
+        .query_map(params![asset_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter_map(|(tier, vid)| u32::try_from(vid).ok().map(|vid| (tier, vid)))
+        .collect();
     conn.execute(
         "DELETE FROM vision_embeddings WHERE asset_id = ?1",
+        params![asset_id],
+    )?;
+    conn.execute(
+        "DELETE FROM ocr_documents WHERE asset_id = ?1",
         params![asset_id],
     )?;
     conn.execute(
         "UPDATE assets SET ai_stage = MIN(ai_stage, 1), updated_at_ms = ?2 WHERE id = ?1",
         params![asset_id, now_ms],
     )?;
-    Ok(())
+    Ok(removed)
 }
 
 fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> DbResult<String> {

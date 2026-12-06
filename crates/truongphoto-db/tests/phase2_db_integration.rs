@@ -544,7 +544,7 @@ async fn people_merge_reassignment_clustering_and_cover_invariant() {
 
         // Merge p-dup into p-alice.
         let (merged_person, moved_count) =
-            repo::people::merge_people(conn, &["p-dup".to_string()], "p-alice", 2000)?
+            repo::people::merge_people(conn, &["p-dup".to_string()], "p-alice", 2000, false)?
                 .expect("merge target exists");
         assert_eq!(moved_count, 1);
         assert_eq!(merged_person.face_count, 2);

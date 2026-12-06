@@ -159,6 +159,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
           const res = await mergePeople({
             source_person_ids: ids,
             target_person_id: target,
+            respect_not_same: true,
           });
           faces += res.merged_faces;
           ids.forEach((id) => joinedInto.set(id, target));

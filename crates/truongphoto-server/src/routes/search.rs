@@ -774,6 +774,20 @@ pub(crate) async fn execute_hybrid_search(
         });
     }
 
+    // One result per stack (RAW + JPG, edits), decided before counting and paging: dropping
+    // them per page made pages come back short and "Load more" overlap and never finish.
+    let stack_of = state
+        .db
+        .read(repo::stacks::stack_groups_of_stacked_assets)
+        .await?;
+    if !stack_of.is_empty() {
+        let mut seen_groups = std::collections::HashSet::new();
+        combined.retain(|hit| match stack_of.get(&hit.asset_id) {
+            Some(group) => seen_groups.insert(group.clone()),
+            None => true,
+        });
+    }
+
     let total_count = combined.len() as i64;
     if offset >= combined.len() {
         return Ok(SearchResponse {

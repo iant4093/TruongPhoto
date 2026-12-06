@@ -27,6 +27,7 @@ const WRITER_PRAGMAS: &str = "
     PRAGMA temp_store = MEMORY;
     PRAGMA cache_size = -64000;
     PRAGMA mmap_size = 1073741824;
+    PRAGMA journal_size_limit = 67108864;
 ";
 
 /// Cloneable handle to TruongPhoto's SQLite persistence layer.
@@ -40,6 +41,8 @@ pub struct DbHandle {
     reader: ReadPool,
     /// Incremented after every write; lets callers cache derived results until data changes.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Bumped by AI results ([`DbHandle::write_batched_ai`]) instead of `write_generation`.
+    ai_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DbHandle {
@@ -72,6 +75,7 @@ impl DbHandle {
             writer,
             reader,
             write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ai_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -95,6 +99,30 @@ impl DbHandle {
         let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
         let wal_len = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
         main_len.saturating_add(wal_len)
+    }
+
+    /// Changes whenever anything changes, AI results included: for results that depend on
+    /// faces, tags or embeddings (people, duplicates, year in review).
+    pub fn any_generation(&self) -> u64 {
+        self.write_generation().wrapping_add(
+            self.ai_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    /// [`DbHandle::write_batched`] for AI results (embeddings, faces, tags, text): they don't
+    /// change the timeline, so they only invalidate results keyed on [`any_generation`] —
+    /// otherwise weeks of indexing would make every phone re-download the timeline index.
+    ///
+    /// [`any_generation`]: DbHandle::any_generation
+    pub async fn write_batched_ai<F>(&self, f: F) -> DbResult<()>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()> + Send + 'static,
+    {
+        let result = self.writer.write_batched(f).await;
+        self.ai_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        result
     }
 
     /// Executes an immediate isolated write closure on the single-writer thread.

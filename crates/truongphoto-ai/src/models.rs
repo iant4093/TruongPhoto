@@ -702,7 +702,13 @@ impl ModelDownloader {
 
             if let Err(e) = file.write_all(&chunk).await {
                 drop(file);
-                let _ = tokio::fs::remove_file(&part_path).await;
+                // Keep what was downloaded (a later try resumes from it, like after Cancel).
+                if e.kind() == std::io::ErrorKind::StorageFull {
+                    return Err(AiError::ModelDownload(
+                        "Not enough disk space. Free some space and try again; the download picks up where it stopped."
+                            .to_string(),
+                    ));
+                }
                 return Err(AiError::Io(e));
             }
             hasher.update(&chunk);

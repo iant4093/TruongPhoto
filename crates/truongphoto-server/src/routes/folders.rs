@@ -463,6 +463,19 @@ pub(crate) fn storage_dir_problem(
     None
 }
 
+/// Why one of `others` (`(label, folder)`) can't sit beside the uploads folder `uploads`: the
+/// uploads folder is watched and imported, so no other storage folder may be, contain or sit
+/// inside it.
+pub(crate) fn overlaps_uploads_dir(uploads: &str, others: &[(&str, String)]) -> Option<String> {
+    let canon = |s: &str| truongphoto_core::process::comparable_path(Path::new(s));
+    let uploads = canon(uploads);
+    others.iter().find_map(|(label, dir)| {
+        let other = canon(dir);
+        (other.starts_with(&uploads) || uploads.starts_with(&other))
+            .then(|| format!("The {label} and the uploads folder must be separate folders."))
+    })
+}
+
 /// [`storage_dir_problem`] against the library folders in the database.
 pub(crate) async fn storage_dir_problem_now(
     state: &AppState,

@@ -127,6 +127,13 @@ pub async fn auth_status(
     }))
 }
 
+/// Whether wrong server PINs from `peer` count toward (and are stopped by) the shared hourly
+/// budget: devices on the local network. This computer and Tailscale users (whose identity
+/// Tailscale vouches for, each with their own limit) are never locked out by others.
+fn counts_toward_global_pin_budget(peer: &crate::rate_limit::PeerIdentity) -> bool {
+    !peer.is_direct_loopback && !peer.is_proxied_tailscale
+}
+
 /// `POST /api/auth/server-pin` (Public, rate-limited).
 pub async fn server_pin(
     PeerIdentityExtractor(peer): PeerIdentityExtractor,
@@ -141,7 +148,7 @@ pub async fn server_pin(
     {
         return Err(AppError::rate_limited(retry_after_secs));
     }
-    if !peer.is_direct_loopback {
+    if counts_toward_global_pin_budget(&peer) {
         if let Err(retry_after_secs) = state.rate_limiter.check_server_pin_global() {
             return Err(AppError::rate_limited(retry_after_secs));
         }
@@ -171,7 +178,7 @@ pub async fn server_pin(
 
     let valid = verify_pin(req.server_pin, stored_hash).await?;
     if !valid {
-        if !peer.is_direct_loopback {
+        if counts_toward_global_pin_budget(&peer) {
             state.rate_limiter.record_server_pin_global_failure();
         }
         if let Some(retry_after_secs) = state
@@ -255,7 +262,7 @@ pub async fn login(
         {
             return Err(AppError::rate_limited(retry_after_secs));
         }
-        if !peer.is_direct_loopback {
+        if counts_toward_global_pin_budget(&peer) {
             if let Err(retry_after_secs) = state.rate_limiter.check_server_pin_global() {
                 return Err(AppError::rate_limited(retry_after_secs));
             }
@@ -269,7 +276,7 @@ pub async fn login(
             return Err(AppError::internal("Server PIN hash is missing."));
         };
         if !verify_pin(inline_server_pin, stored_server_hash.clone()).await? {
-            if !peer.is_direct_loopback {
+            if counts_toward_global_pin_budget(&peer) {
                 state.rate_limiter.record_server_pin_global_failure();
             }
             if let Some(retry_after_secs) = state

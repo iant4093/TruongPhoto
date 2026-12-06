@@ -514,10 +514,20 @@ export const SettingsView: React.FC = () => {
   ) => {
     try {
       await updateAdminSettings({ [key]: next });
-      await Promise.all([refreshAdminData(), refreshSystemInfo()]);
-      notifySuccess('Updated settings');
     } catch (err) {
       notifyError(err, 'Could not update settings');
+      return;
+    }
+    if (key === 'desktop_pin_lock' && next && isTauri()) {
+      // Turning the lock on ends this desktop sign-in too: the app now asks for a PIN.
+      notifySuccess('Desktop PIN lock is on. Sign in with your PIN.');
+      return;
+    }
+    try {
+      await Promise.all([refreshAdminData(), refreshSystemInfo()]);
+      notifySuccess('Updated settings');
+    } catch {
+      // Saved; the page refreshes itself on the next visit.
     }
   };
 
@@ -1731,6 +1741,18 @@ export const SettingsView: React.FC = () => {
                 {lastBackup.pruned_files === 1 ? 'file' : 'files'}.
               </div>
             )}
+
+            {systemInfo?.backup_error && (
+              <div className="error-banner" role="alert">
+                The last scheduled backup failed: {systemInfo.backup_error}
+              </div>
+            )}
+            <div className="view-subtitle" style={{ marginTop: 0 }}>
+              To restore a backup: quit TruongPhoto, move <code>library.db</code> (and any{' '}
+              <code>library.db-wal</code> / <code>library.db-shm</code>) out of the app&apos;s data
+              folder to keep them safe, then copy the backup file in and rename it to{' '}
+              <code>library.db</code>.
+            </div>
 
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
               <div className="workspace-label" style={{ marginBottom: 6 }}>

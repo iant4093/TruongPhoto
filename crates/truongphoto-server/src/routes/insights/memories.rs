@@ -49,6 +49,7 @@ pub async fn on_this_day(
         &rbac,
         "on_this_day",
         raw_query.as_deref().unwrap_or(""),
+        false,
     );
     if crate::routes::etag::is_fresh(&headers, &etag) {
         return Ok(crate::routes::etag::not_modified(&etag));
@@ -298,7 +299,8 @@ pub async fn year_in_review(
     Query(q): Query<YearQuery>,
 ) -> Result<Json<YearInReviewResponse>, AppError> {
     let scope = rbac.scope;
-    let generation = state.db.write_generation();
+    // People and tags in the review come from AI results.
+    let generation = state.db.any_generation();
     let memo_key = format!("{scope:?}|{:?}", q.year);
     if let Some(hit) = memo_get(&YEAR_MEMO, &memo_key, generation) {
         return Ok(Json(hit));

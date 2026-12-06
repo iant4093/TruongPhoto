@@ -599,6 +599,15 @@ pub fn spawn_trash_gc_task(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
                         .db
                         .write(move |conn| repo::sessions::prune_expired_sessions(conn, now_ms))
                         .await;
+                    // Keep query plans current as the library grows, and let the write-ahead
+                    // log shrink back (it is capped by `journal_size_limit`).
+                    let _ = state
+                        .db
+                        .write_bookkeeping(|conn| {
+                            conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")?;
+                            Ok(())
+                        })
+                        .await;
 
                     if let Err(err) = run_trash_retention_sweep(
                         &state.db,

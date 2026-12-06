@@ -123,8 +123,13 @@ pub async fn list_people(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(query): Query<ListPeopleQuery>,
 ) -> Result<axum::response::Response, AppError> {
-    let etag =
-        super::etag::library_etag(&state, &rbac, "people", raw_query.as_deref().unwrap_or(""));
+    let etag = super::etag::library_etag(
+        &state,
+        &rbac,
+        "people",
+        raw_query.as_deref().unwrap_or(""),
+        true,
+    );
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }
@@ -322,12 +327,18 @@ pub async fn merge_people(
     let faces_idx = Arc::clone(state.ai.faces_index());
     let target_id = req.target_person_id.clone();
     let source_ids = req.source_person_ids;
+    let respect_not_same = req.respect_not_same;
 
     let (person, merged_faces) = state
         .db
         .write(move |conn| {
-            let Some((person, merged_faces)) =
-                repo::people::merge_people(conn, &source_ids, &target_id, now_ms)?
+            let Some((person, merged_faces)) = repo::people::merge_people(
+                conn,
+                &source_ids,
+                &target_id,
+                now_ms,
+                respect_not_same,
+            )?
             else {
                 return Err(DbError::NotFound("Target person not found.".to_string()));
             };

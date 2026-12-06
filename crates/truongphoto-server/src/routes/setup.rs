@@ -147,29 +147,6 @@ pub async fn setup_initialize(
                     "initial_folder_path must refer to an existing directory.",
                 ));
             }
-            // The app's folders may sit inside the photo folder (scans skip them) if they're new
-            // or empty, but none may hold photos: the app writes to and cleans up those folders.
-            let library = [(
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| norm_path.clone()),
-                path.to_path_buf(),
-            )];
-            for (label, dir, is_uploads) in [
-                ("uploads folder", &managed_uploads_dir, true),
-                ("thumbnails folder", &thumbnails_dir, false),
-                ("cache folder", &cache_dir, false),
-                ("backup folder", &backup_dir, false),
-            ] {
-                if let Some(problem) = crate::routes::folders::storage_dir_problem(
-                    label,
-                    Path::new(dir),
-                    is_uploads,
-                    &library,
-                ) {
-                    return Err(AppError::validation(problem));
-                }
-            }
             let derived_name = req
                 .initial_folder_name
                 .as_deref()
@@ -194,6 +171,35 @@ pub async fn setup_initialize(
         }
         None => None,
     };
+    // The app's folders may sit inside the photo folder (scans skip them) if they're new or
+    // empty, but none may hold photos: the app writes to and cleans up those folders. Checked
+    // whether or not a photo folder was chosen, before anything is created on disk.
+    let library: Vec<(String, std::path::PathBuf)> = initial_folder
+        .iter()
+        .map(|(_, root, name, _, _)| (name.clone(), std::path::PathBuf::from(root)))
+        .collect();
+    for (label, dir, is_uploads) in [
+        ("uploads folder", &managed_uploads_dir, true),
+        ("thumbnails folder", &thumbnails_dir, false),
+        ("cache folder", &cache_dir, false),
+        ("backup folder", &backup_dir, false),
+    ] {
+        if let Some(problem) =
+            crate::routes::folders::storage_dir_problem(label, Path::new(dir), is_uploads, &library)
+        {
+            return Err(AppError::validation(problem));
+        }
+    }
+    if let Some(problem) = crate::routes::folders::overlaps_uploads_dir(
+        &managed_uploads_dir,
+        &[
+            ("thumbnails folder", thumbnails_dir.clone()),
+            ("cache folder", cache_dir.clone()),
+            ("backup folder", backup_dir.clone()),
+        ],
+    ) {
+        return Err(AppError::validation(problem));
+    }
     for (label, dir) in [
         ("managed_uploads_dir", &managed_uploads_dir),
         ("thumbnails_dir", &thumbnails_dir),
@@ -221,9 +227,14 @@ pub async fn setup_initialize(
     let ip_addr = Some(peer.ip_string());
 
     let mut settings = AppSettings::from_paths(&state.default_paths);
-    settings.port = state.bound_port;
+    // Keep the usual port when this start had to fall back to a random free one (port 0 was
+    // asked for): saving it would move the app, phone bookmarks and Tailscale for good.
+    if state.config.port != 0 {
+        settings.port = state.bound_port;
+    }
     settings.mdns_enabled = state.mdns.lock().is_enabled();
     settings.mdns_hostname = state.mdns.lock().hostname().to_string();
+    let settings_uploads_dir = managed_uploads_dir.clone();
     settings.managed_uploads_dir = managed_uploads_dir;
     settings.thumbnails_dir = thumbnails_dir;
     settings.cache_dir = cache_dir;
@@ -314,6 +325,12 @@ pub async fn setup_initialize(
 
     if let Some((fid, root_path)) = initial_folder_for_watch {
         state.watcher.watch_folder(&state, fid, root_path);
+    }
+    // Set up the uploads folder now, so contributors can be given access to it straight away.
+    if let Err(err) =
+        crate::routes::uploads::ensure_managed_uploads_folder(&state, &settings_uploads_dir).await
+    {
+        tracing::warn!(error = ?err, "could not set up the uploads folder after setup");
     }
 
     let jar = jar.add(build_session_cookie(&raw_token, peer.is_https));

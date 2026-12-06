@@ -22,6 +22,17 @@ use truongphoto_core::{
 };
 use truongphoto_db::{repo, DbError};
 
+/// Camera/lens lists and library summary given to the chat, per access scope: rebuilt at most
+/// every few minutes instead of on every message.
+type ChatLibraryInfo = (
+    (Vec<String>, Vec<String>),
+    truongphoto_db::repo::search::LibraryChatSummary,
+);
+static CHAT_LIBRARY_MEMO: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, ChatLibraryInfo)>>,
+> = std::sync::LazyLock::new(Default::default);
+const CHAT_LIBRARY_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 const DEFAULT_CHAT_LIMIT: usize = 60;
 const MAX_CHAT_LIMIT: usize = 500;
 const MAX_VLM_RERANK_CANDIDATES: usize = 10;
@@ -931,8 +942,28 @@ pub async fn send_message(
                 .map(|m| (m.role, m.content.clone()))
                 .collect();
             let people = repo::people::list_people(conn, &scope)?;
-            let (cameras, lenses) = repo::search::list_distinct_gear(conn, &scope)?;
-            let library_summary = repo::search::load_library_chat_summary(conn, &scope)?;
+            // Counting the whole library takes seconds on a big one: reuse a recent count.
+            let memo_key = format!("{scope:?}");
+            let cached = CHAT_LIBRARY_MEMO
+                .lock()
+                .get(&memo_key)
+                .filter(|(at, _)| at.elapsed() < CHAT_LIBRARY_MEMO_TTL)
+                .map(|(_, v)| v.clone());
+            let ((cameras, lenses), library_summary) = match cached {
+                Some(v) => v,
+                None => {
+                    let fresh = (
+                        repo::search::list_distinct_gear(conn, &scope)?,
+                        repo::search::load_library_chat_summary(conn, &scope)?,
+                    );
+                    let mut memo = CHAT_LIBRARY_MEMO.lock();
+                    if memo.len() > 32 {
+                        memo.clear();
+                    }
+                    memo.insert(memo_key, (std::time::Instant::now(), fresh.clone()));
+                    fresh
+                }
+            };
             let ai_state = repo::ai::get_ai_index_state(conn)?;
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
             Ok((

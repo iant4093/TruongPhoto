@@ -907,7 +907,17 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     completeSetup: async (req) => {
-      await initializeSetup(req);
+      try {
+        await initializeSetup(req);
+      } catch (err) {
+        // An earlier attempt already finished setup (only loading the session afterwards
+        // failed): carry on with the normal start instead of a dead end.
+        if (err instanceof ApiClientError && err.code === 'ALREADY_INITIALIZED') {
+          await get().bootstrap();
+          return;
+        }
+        throw err;
+      }
       await loadAuthenticatedSession();
     },
 

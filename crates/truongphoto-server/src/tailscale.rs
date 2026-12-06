@@ -341,7 +341,8 @@ impl TailscaleManager {
         let target = format!("http://127.0.0.1:{bound_port}");
         let output = self
             .runner
-            .run(&cli_path, &["serve", "--bg", "https", "/", &target])
+            // Current CLI syntax (Tailscale 1.52+): HTTPS on 443, proxied to this server.
+            .run(&cli_path, &["serve", "--bg", "--https=443", &target])
             .await
             .map_err(|e| {
                 self.set_last_error(Some(e.clone()));
@@ -357,7 +358,8 @@ impl TailscaleManager {
         Ok(self.get_status(bound_port).await)
     }
 
-    /// Disables Tailscale Serve (`tailscale serve --https=443 off`, falling back to `tailscale serve reset`).
+    /// Disables Tailscale Serve for this app only (`tailscale serve --https=443 off`). Never
+    /// `tailscale serve reset`, which would also remove the user's other Serve and Funnel rules.
     pub async fn disable(&self, bound_port: u16) -> Result<TailscaleStatus, AppError> {
         let Some(cli_path) = self.runner.discover_cli() else {
             return Err(AppError::conflict(
@@ -375,18 +377,7 @@ impl TailscaleManager {
             })?;
 
         if !first.success {
-            let fallback = self
-                .runner
-                .run(&cli_path, &["serve", "reset"])
-                .await
-                .map_err(|e| {
-                    self.set_last_error(Some(e.clone()));
-                    AppError::internal(e)
-                })?;
-
-            if !fallback.success {
-                return Err(self.map_command_failure("disable Tailscale Serve", &fallback));
-            }
+            return Err(self.map_command_failure("disable Tailscale Serve", &first));
         }
 
         self.set_last_error(None);

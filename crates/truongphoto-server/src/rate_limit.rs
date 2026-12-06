@@ -96,6 +96,21 @@ fn host_is_tailscale_or_local(headers: &HeaderMap) -> bool {
         || name.ends_with(".beta.tailscale.net")
 }
 
+/// The address a lockout bucket is kept for. IPv6 devices pick from a whole /64 of addresses,
+/// so all of them count as one device.
+fn rate_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) if !v6.is_loopback() && v6.to_ipv4_mapped().is_none() => {
+            let seg = v6.segments();
+            IpAddr::V6(std::net::Ipv6Addr::new(
+                seg[0], seg[1], seg[2], seg[3], 0, 0, 0, 0,
+            ))
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 impl PeerIdentity {
     /// Resolves peer identity from socket peer IP, request headers, and URI scheme.
     ///
@@ -112,7 +127,7 @@ impl PeerIdentity {
         if !peer_ip.is_loopback() {
             return Self {
                 peer_ip,
-                rate_key: RateKey::DirectIp(peer_ip),
+                rate_key: RateKey::DirectIp(rate_ip(peer_ip)),
                 is_proxied_tailscale: false,
                 is_direct_loopback: false,
                 is_https,
@@ -159,7 +174,7 @@ impl PeerIdentity {
                 .and_then(|raw| raw.rsplit(',').next())
                 .map(str::trim)
                 .and_then(|last| last.parse::<IpAddr>().ok())
-                .map(RateKey::ForwardedIp)
+                .map(|ip| RateKey::ForwardedIp(rate_ip(ip)))
                 .unwrap_or(RateKey::DirectIp(peer_ip));
 
             return Self {
@@ -316,12 +331,13 @@ impl AuthRateLimiter {
     }
 
     /// Clears `account`'s wrong-PIN history after a correct PIN.
-    /// A right PIN ends a lock early, but keeps the count of wrong ones (it fades after
-    /// [`ACCOUNT_FAILURE_MEMORY`]): otherwise every real sign-in would hand someone guessing
-    /// a fresh set of free tries.
+    /// A right PIN forgives most earlier mistakes, but not all: a full reset would hand someone
+    /// guessing a fresh set of free tries after every real sign-in. The rest fades after
+    /// [`ACCOUNT_FAILURE_MEMORY`].
     pub fn record_account_success(&self, account: &str) {
         if let Some(guard) = self.accounts.lock().get_mut(account) {
             guard.locked_until = None;
+            guard.failures = guard.failures.min(ACCOUNT_FREE_FAILURES / 2);
         }
     }
 

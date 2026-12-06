@@ -115,6 +115,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           xhrSetup: (xhr) => {
             xhr.withCredentials = true;
           },
+          // The first play of a long video waits while the server converts it (minutes for
+          // a 4K clip without a hardware encoder): keep waiting instead of giving up after 20 s.
+          manifestLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: Infinity,
+              maxLoadTimeMs: 20 * 60 * 1000,
+              timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+              errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+            },
+          },
         });
         hls = player;
         if (targetTimestampSec !== null) {

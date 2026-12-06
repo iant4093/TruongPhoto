@@ -901,20 +901,35 @@ pub fn get_public_album(
     token: &str,
     now_ms: i64,
 ) -> DbResult<Option<PublicAlbum>> {
-    let album: Option<(String, String, Option<String>, i64)> = conn
+    let album: Option<(String, String, Option<String>, i64, String)> = conn
         .query_row(
             &format!(
-                "SELECT al.id, al.title, al.description, l.allow_download
+                "SELECT al.id, al.title, al.description, l.allow_download, al.sort_order
                  FROM album_public_links l
                  JOIN albums al ON al.id = l.album_id
                  WHERE l.token = ?1 AND {LINK_NOT_EXPIRED} AND {LINK_OWNER_ACTIVE}"
             ),
             params![token, now_ms],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((album_id, title, description, allow_download)) = album else {
+    let Some((album_id, title, description, allow_download, sort_order)) = album else {
         return Ok(None);
+    };
+    // The same order the album's owner sees.
+    let order_by = match sort_order.as_str() {
+        "capture_asc" => "COALESCE(o.capture_at_ms, a.capture_at_ms) ASC, a.id ASC",
+        "added_desc" => "aa.added_at_ms DESC, a.id DESC",
+        "custom" => "aa.position ASC, aa.added_at_ms ASC, a.id ASC",
+        _ => "COALESCE(o.capture_at_ms, a.capture_at_ms) DESC, a.id DESC",
     };
     let mut stmt = conn.prepare(&format!(
         "SELECT a.id, a.kind, a.aspect_ratio,
@@ -927,7 +942,7 @@ pub fn get_public_album(
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
            AND {LINK_OWNER_SEES_ASSET}
-         ORDER BY COALESCE(o.capture_at_ms, a.capture_at_ms) DESC, a.id DESC"
+         ORDER BY {order_by}"
     ))?;
     let items = stmt
         .query_map(params![album_id], |row| {

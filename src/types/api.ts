@@ -277,6 +277,8 @@ export interface SystemInfoResponse {
   stats: LibraryStats;
   power: PowerState;
   last_backup?: BackupSnapshotView | null;
+  /** Why the last scheduled backup failed (administrators only). */
+  backup_error?: string | null;
   throttle?: ThrottleStatus;
   tailscale_url?: string | null;
 }
@@ -935,6 +937,8 @@ export interface PersonMergeSuggestionsResponse {
 export interface MergePeopleRequest {
   source_person_ids: string[];
   target_person_id: string;
+  /** Skip anyone answered "not the same" as the target or another source ("Merge all"). */
+  respect_not_same?: boolean;
 }
 
 export interface MergePeopleResponse {

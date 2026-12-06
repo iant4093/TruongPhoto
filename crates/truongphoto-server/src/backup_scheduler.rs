@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::task::JoinHandle;
+
+/// Why the last scheduled backup failed (cleared by the next one that works), shown in Settings
+/// so backups don't stop unnoticed (for example on an unplugged backup drive).
+pub static LAST_SCHEDULED_BACKUP_ERROR: parking_lot::Mutex<Option<String>> =
+    parking_lot::Mutex::new(None);
 use tokio_util::sync::CancellationToken;
 use truongphoto_core::BackupSnapshotView;
 use truongphoto_db::repo;
@@ -138,6 +143,7 @@ pub fn spawn_backup_scheduler(
                     }
                     match run_scheduled_backup_check(&state).await {
                         Ok(Some(snapshot)) => {
+                            *LAST_SCHEDULED_BACKUP_ERROR.lock() = None;
                             tracing::info!(
                                 filename = %snapshot.filename,
                                 size_bytes = snapshot.size_bytes,
@@ -146,6 +152,7 @@ pub fn spawn_backup_scheduler(
                         }
                         Ok(None) => {}
                         Err(err) => {
+                            *LAST_SCHEDULED_BACKUP_ERROR.lock() = Some(err.message.clone());
                             tracing::warn!(error = ?err, "scheduled rolling SQLite backup failed");
                         }
                     }

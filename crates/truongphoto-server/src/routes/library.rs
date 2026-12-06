@@ -181,8 +181,13 @@ pub async fn list_asset_layout(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(params): Query<AssetsQueryParams>,
 ) -> Result<axum::response::Response, AppError> {
-    let etag =
-        super::etag::library_etag(&state, &rbac, "layout", raw_query.as_deref().unwrap_or(""));
+    let etag = super::etag::library_etag(
+        &state,
+        &rbac,
+        "layout",
+        raw_query.as_deref().unwrap_or(""),
+        false,
+    );
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }
@@ -217,6 +222,7 @@ pub async fn list_asset_layout_placeholders(
         &rbac,
         "placeholders",
         raw_query.as_deref().unwrap_or(""),
+        false,
     );
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));

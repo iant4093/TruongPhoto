@@ -231,7 +231,7 @@ pub async fn list_merge_suggestions(
     RequireAdmin(_auth): RequireAdmin,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
-    let generation = state.db.write_generation();
+    let generation = state.db.any_generation();
     if let Some(hit) = memo_get(&SUGGESTIONS_MEMO, "admin", generation) {
         return Ok(Json(hit));
     }
@@ -329,7 +329,7 @@ async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
                 if !group_still_mergeable(conn, &dismissed, target, sources)? {
                     continue;
                 }
-                if repo::people::merge_people(conn, sources, target, now_ms)?.is_some() {
+                if repo::people::merge_people(conn, sources, target, now_ms, true)?.is_some() {
                     crate::routes::people::recompute_person_centroid(
                         conn, &faces_idx, target, now_ms,
                     )?;

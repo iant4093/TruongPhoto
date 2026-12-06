@@ -333,6 +333,7 @@ pub fn merge_people(
     source_ids: &[String],
     target_id: &str,
     now_ms: i64,
+    respect_not_same: bool,
 ) -> DbResult<Option<(PersonSummary, u64)>> {
     let target_exists: Option<i64> = conn
         .query_row(
@@ -345,10 +346,37 @@ pub fn merge_people(
         return Ok(None);
     }
 
-    let mut clean_sources = Vec::new();
+    // With `respect_not_same`, never merge people the user said are different ("not the
+    // same"), with the target or with each other: following chains of suggestions ("Merge
+    // all") could otherwise join them, and the merge would drop that answer.
+    let said_different = |a: &str, b: &str| -> DbResult<bool> {
+        if !respect_not_same {
+            return Ok(false);
+        }
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM person_merge_dismissals WHERE person_a = ?1 AND person_b = ?2",
+                params![lo, hi],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    };
+    let mut clean_sources: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     for sid in source_ids {
-        if sid != target_id && seen.insert(sid.as_str()) {
+        if sid == target_id || !seen.insert(sid.as_str()) || said_different(sid, target_id)? {
+            continue;
+        }
+        let mut clash = false;
+        for kept in &clean_sources {
+            if said_different(sid, kept)? {
+                clash = true;
+                break;
+            }
+        }
+        if !clash {
             clean_sources.push(sid.clone());
         }
     }
@@ -360,6 +388,7 @@ pub fn merge_people(
             for sid in &clean_sources {
                 rekey_merge_dismissals(conn, sid, target_id)?;
             }
+            repoint_smart_albums(conn, &clean_sources, target_id)?;
         }
         if !clean_sources.is_empty() {
             for chunk in clean_sources.chunks(400) {
@@ -407,6 +436,51 @@ pub fn merge_people(
         return Ok(None);
     };
     Ok(Some((summary, merged_faces)))
+}
+
+/// Saved searches (smart albums) that name a merged-away person name the kept one instead, so
+/// they don't quietly match nothing (or stop excluding someone) after a merge.
+fn repoint_smart_albums(conn: &Connection, source_ids: &[String], target_id: &str) -> DbResult<()> {
+    let sources: HashSet<&str> = source_ids.iter().map(String::as_str).collect();
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, request_json FROM smart_albums")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (id, json) in rows {
+        let Ok(mut req) = serde_json::from_str::<serde_json::Value>(&json) else {
+            continue;
+        };
+        let mut changed = false;
+        for key in ["person_ids", "exclude_person_ids"] {
+            let Some(list) = req.get_mut(key).and_then(|v| v.as_array_mut()) else {
+                continue;
+            };
+            if !list
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| sources.contains(s)))
+            {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            let next: Vec<serde_json::Value> = list
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| if sources.contains(s) { target_id } else { s })
+                .filter(|s| seen.insert(s.to_string()))
+                .map(|s| serde_json::Value::String(s.to_string()))
+                .collect();
+            *list = next;
+            changed = true;
+        }
+        if changed {
+            conn.execute(
+                "UPDATE smart_albums SET request_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&req)?, id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Keeps what the user set on merged-away people: an unnamed target takes the name of the

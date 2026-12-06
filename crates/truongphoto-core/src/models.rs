@@ -1540,6 +1540,10 @@ pub struct DismissPersonMergeRequest {
 pub struct MergePeopleRequest {
     pub source_person_ids: Vec<String>,
     pub target_person_id: String,
+    /// Leave out anyone the user said is "not the same" as the target or another source
+    /// ("Merge all" following chains of suggestions). An explicit merge leaves it off.
+    #[serde(default)]
+    pub respect_not_same: bool,
 }
 
 /// Response returned by `POST /api/people/merge`.

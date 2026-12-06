@@ -858,7 +858,14 @@ async fn full_rbac_matrix_and_people_folder_isolation() {
             None,
         ))
         .await;
-    assert_eq!(admin_folders["items"].as_array().unwrap().len(), 2);
+    // The two library folders (setup also adds the Managed Uploads folder).
+    let library_folders = admin_folders["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["is_managed_uploads"] != true)
+        .count();
+    assert_eq!(library_folders, 2);
 
     let (_, _, admin_people) = app
         .send(TestHarness::req_json(

@@ -496,37 +496,28 @@ pub async fn update_settings(
     }
     // The uploads folder is watched and imported: the other storage folders may not be (or be
     // inside) it, or thumbnails would be imported as photos.
-    let storage_changed = [
-        (&patch.managed_uploads_dir, &current.managed_uploads_dir),
-        (&patch.thumbnails_dir, &current.thumbnails_dir),
-        (&patch.cache_dir, &current.cache_dir),
-        (&patch.backup_dir, &current.backup_dir),
+    // The uploads folder is watched and imported: the other storage folders may not be (or be
+    // inside) it, or thumbnails would be imported as photos. Only pairs where something changed
+    // are checked, so an older layout never blocks unrelated saves.
+    let pick = |new: &Option<String>, old: &String| new.clone().unwrap_or_else(|| old.clone());
+    let others: Vec<(&str, String)> = [
+        (
+            "thumbnails folder",
+            &patch.thumbnails_dir,
+            &current.thumbnails_dir,
+        ),
+        ("cache folder", &patch.cache_dir, &current.cache_dir),
+        ("backup folder", &patch.backup_dir, &current.backup_dir),
     ]
-    .iter()
-    .any(|(new, old)| new.as_deref().is_some_and(|dir| dir != old.as_str()));
-    if storage_changed {
-        let pick = |new: &Option<String>, old: &String| new.clone().unwrap_or_else(|| old.clone());
-        let canon = |s: &str| truongphoto_core::process::comparable_path(std::path::Path::new(s));
-        let uploads = canon(&pick(
-            &patch.managed_uploads_dir,
-            &current.managed_uploads_dir,
-        ));
-        for (label, new, old) in [
-            (
-                "thumbnails folder",
-                &patch.thumbnails_dir,
-                &current.thumbnails_dir,
-            ),
-            ("cache folder", &patch.cache_dir, &current.cache_dir),
-            ("backup folder", &patch.backup_dir, &current.backup_dir),
-        ] {
-            let other = canon(&pick(new, old));
-            if other.starts_with(&uploads) || uploads.starts_with(&other) {
-                return Err(AppError::validation(format!(
-                    "The {label} and the uploads folder must be separate folders."
-                )));
-            }
-        }
+    .into_iter()
+    .filter(|(_, new, old)| uploads_changed || new.as_deref().is_some_and(|d| d != old.as_str()))
+    .map(|(label, new, old)| (label, pick(new, old)))
+    .collect();
+    if let Some(problem) = crate::routes::folders::overlaps_uploads_dir(
+        &pick(&patch.managed_uploads_dir, &current.managed_uploads_dir),
+        &others,
+    ) {
+        return Err(AppError::validation(problem));
     }
 
     let default_paths = state.default_paths.clone();

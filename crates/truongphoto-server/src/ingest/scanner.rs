@@ -35,6 +35,9 @@ pub struct ScanCoordinator {
     /// Scans queued but not started yet, by folder: one waiting scan already covers any later
     /// change, so bursts of file events don't pile up full rescans.
     waiting: Mutex<HashMap<String, i64>>,
+    /// One folder scan at a time: scans are disk-bound, and several at once (all folders at
+    /// startup, or "Scan all") would only make each other slower.
+    one_at_a_time: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for ScanCoordinator {
@@ -48,6 +51,7 @@ impl ScanCoordinator {
         Self {
             folder_locks: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
+            one_at_a_time: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -99,8 +103,10 @@ impl ScanCoordinator {
         let state_cloned = state.clone();
         self.waiting.lock().insert(folder_id.clone(), job_id);
 
+        let one_at_a_time = Arc::clone(&self.one_at_a_time);
         tokio::spawn(async move {
             let _guard = lock.lock().await;
+            let _turn = one_at_a_time.acquire_owned().await;
             {
                 let mut waiting = state_cloned.scanner.waiting.lock();
                 if waiting.get(&folder_id) == Some(&job_id) {
@@ -196,7 +202,8 @@ pub fn spawn_offline_folder_recheck(state: Arc<AppState>) -> tokio::task::JoinHa
     tokio::spawn(async move {
         tokio::select! {
             _ = state.shutdown_token.cancelled() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {}
+            // Late enough for network drives that connect a little after sign-in.
+            _ = tokio::time::sleep(std::time::Duration::from_secs(90)) => {}
         }
         if let Ok(folders) = state
             .db
@@ -1064,10 +1071,22 @@ async fn process_candidate_file(
                     .await;
             }
             let (aid, now) = (id.clone(), Utc::now().timestamp_millis());
-            let _ = state
+            if let Ok(removed) = state
                 .db
                 .write(move |conn| repo::ingest::forget_vision_results(conn, &aid, now))
-                .await;
+                .await
+            {
+                // Drop the old picture's vectors from the in-memory search indexes too.
+                for (tier, vid) in removed {
+                    if let Ok(index) = tier
+                        .parse::<truongphoto_core::AiTier>()
+                        .map_err(|_| ())
+                        .and_then(|t| state.ai.vision_index(t).map_err(|_| ()))
+                    {
+                        let _ = index.mark_deleted(vid);
+                    }
+                }
+            }
         }
     }
     Ok(final_id)

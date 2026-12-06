@@ -1425,6 +1425,9 @@ pub fn upsert_user_overrides(
                      (SELECT o.capture_at_ms FROM user_overrides o WHERE o.asset_id = assets.id),
                      (SELECT p.taken_at_ms FROM deterministic_photo_meta p WHERE p.asset_id = assets.id),
                      (SELECT v.taken_at_ms FROM deterministic_video_meta v WHERE v.asset_id = assets.id),
+                     -- No camera date: the file's own time, as at import (the column itself
+                     -- may still hold an edited date being reset).
+                     (SELECT af.mtime_ms FROM asset_files af WHERE af.id = assets.primary_file_id),
                      assets.capture_at_ms
                  ),
                  updated_at_ms = ?1
@@ -1538,9 +1541,12 @@ pub fn soft_delete_assets(
 /// Restores soft-deleted assets in `asset_ids` back to the library, scoped by `scope`.
 /// Marks a trashed asset as being purged right now (so Restore skips it). Returns `false` when it
 /// is no longer in Trash (or is already being purged).
+///
+/// `purge_claim`: 0 = in Trash, 1 = being purged, 2 = partly purged (never restorable),
+/// 3 = a partly purged photo being purged again (goes back to 2, never to 0).
 pub fn claim_trashed_for_purge(conn: &Connection, asset_id: &str) -> DbResult<bool> {
     Ok(conn.execute(
-        "UPDATE assets SET purge_claim = 1
+        "UPDATE assets SET purge_claim = CASE purge_claim WHEN 2 THEN 3 ELSE 1 END
          WHERE id = ?1 AND deleted_at_ms IS NOT NULL AND purge_claim IN (0, 2)",
         params![asset_id],
     )? == 1)
@@ -1559,7 +1565,7 @@ pub fn mark_purge_partial(conn: &Connection, asset_id: &str) -> DbResult<()> {
 
 pub fn release_purge_claim(conn: &Connection, asset_id: &str) -> DbResult<()> {
     conn.execute(
-        "UPDATE assets SET purge_claim = 0 WHERE id = ?1",
+        "UPDATE assets SET purge_claim = CASE purge_claim WHEN 3 THEN 2 ELSE 0 END WHERE id = ?1",
         params![asset_id],
     )?;
     Ok(())
@@ -1568,7 +1574,8 @@ pub fn release_purge_claim(conn: &Connection, asset_id: &str) -> DbResult<()> {
 /// Clears purge claims left by a purge interrupted by a crash or shutdown.
 pub fn clear_stale_purge_claims(conn: &Connection) -> DbResult<usize> {
     Ok(conn.execute(
-        "UPDATE assets SET purge_claim = 0 WHERE purge_claim = 1",
+        "UPDATE assets SET purge_claim = CASE purge_claim WHEN 3 THEN 2 ELSE 0 END
+         WHERE purge_claim IN (1, 3)",
         [],
     )?)
 }

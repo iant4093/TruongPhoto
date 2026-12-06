@@ -1402,3 +1402,16 @@ pub fn with_stack_members(
     }
     Ok(out)
 }
+
+/// Stack group of every stacked photo (`asset_id -> stack_group_id`), so lists that page by
+/// photo can show each stack once.
+pub fn stack_groups_of_stacked_assets(conn: &Connection) -> DbResult<HashMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, stack_group_id FROM assets
+         WHERE stack_group_id IS NOT NULL AND deleted_at_ms IS NULL",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+}

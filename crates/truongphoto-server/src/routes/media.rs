@@ -597,7 +597,7 @@ pub struct PreviewQuery {
 /// Path of the cached preview of `asset_id` with long edge `edge` ([`PREVIEW_EDGE`] or
 /// [`PHONE_PREVIEW_EDGE`]), generating it first if needed.
 pub(crate) async fn ensure_preview(
-    state: &AppState,
+    state: &Arc<AppState>,
     scope: RbacScope,
     include_trashed: bool,
     asset_id: &str,
@@ -635,57 +635,80 @@ pub(crate) async fn ensure_preview(
 
     if dest_path.is_file() {
         state.cache_mgr.touch_throttled(&cache_key).await;
-    } else {
-        let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
-        if dest_path.is_file() {
-            state.cache_mgr.touch_throttled(&cache_key).await;
-        } else {
-            // A smaller (phone) preview is cut from the full viewer preview when that is already
-            // cached on the app drive: ~50 ms instead of decoding the original from a slow disk.
-            let full_preview = cache_dir
-                .join("previews")
-                .join(p0)
-                .join(format!("{asset_id}.webp"));
-            let src_file = select_preview_source_file(&summary, &files)
-                .ok_or_else(|| AppError::not_found("No physical media file available."))?;
-            let original = resolve_asset_file_path_async(&folder, src_file).await?;
-            let from_cache =
-                (edge < PREVIEW_EDGE && full_preview.is_file()).then_some(full_preview);
-            let dest_clone = dest_path.clone();
-
-            let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
-            let size_bytes = tokio::task::spawn_blocking(move || {
-                // If the cached preview was evicted in the meantime, use the original.
-                match from_cache {
-                    Some(cached) => generate_preview_webp(&cached, &dest_clone, edge)
-                        .or_else(|_| generate_preview_webp(&original, &dest_clone, edge)),
-                    None => generate_preview_webp(&original, &dest_clone, edge),
-                }
-            })
-            .await
-            .map_err(|e| AppError::internal(format!("Preview worker panicked: {e}")))?
-            .map_err(|e| AppError::internal(format!("Failed to generate preview: {e}")))?;
-
-            let now_ms = Utc::now().timestamp_millis();
-            state
-                .cache_mgr
-                .record_and_evict(
-                    LruCacheEntry {
-                        cache_key,
-                        asset_id: Some(asset_id.clone()),
-                        kind: CacheEntryKind::Preview2048,
-                        rel_path,
-                        size_bytes,
-                        last_accessed_ms: now_ms,
-                        created_at_ms: now_ms,
-                    },
-                    &cache_dir,
-                    settings.cache_limit_gb,
-                )
-                .await
-                .map_err(|e| AppError::internal(format!("Failed to record cache entry: {e}")))?;
-        }
+        return Ok(dest_path);
     }
+    // A file that couldn't be turned into a preview isn't decoded again on every open.
+    let failure_key = cache_key.clone();
+    if state.cache_mgr.thumb_failed_recently(&failure_key) {
+        return Err(AppError::not_found(
+            "A preview of this photo couldn't be made. Try again in a few minutes.",
+        ));
+    }
+    // A smaller (phone) preview is cut from the full viewer preview when that is already
+    // cached on the app drive: ~50 ms instead of decoding the original from a slow disk.
+    let full_preview = cache_dir
+        .join("previews")
+        .join(p0)
+        .join(format!("{asset_id}.webp"));
+    let src_file = select_preview_source_file(&summary, &files)
+        .ok_or_else(|| AppError::not_found("No physical media file available."))?;
+    let original = resolve_asset_file_path_async(&folder, src_file).await?;
+
+    // Made in a task of its own: when the viewer moves on and drops the request, the preview is
+    // still finished and recorded in the cache (never an untracked file), and the next request
+    // waits for it instead of decoding the same photo again.
+    let st = Arc::clone(state);
+    let dest_clone = dest_path.clone();
+    tokio::spawn(async move {
+        let _guard = st.cache_mgr.singleflight_lock(&cache_key).await;
+        if dest_clone.is_file() {
+            st.cache_mgr.touch_throttled(&cache_key).await;
+            return Ok(());
+        }
+        let from_cache = (edge < PREVIEW_EDGE && full_preview.is_file()).then_some(full_preview);
+        let out = dest_clone.clone();
+        let _decode_permit = st.cache_mgr.acquire_image_decode_permit().await;
+        let size_bytes = match tokio::task::spawn_blocking(move || {
+            // If the cached preview was evicted in the meantime, use the original.
+            match from_cache {
+                Some(cached) => generate_preview_webp(&cached, &out, edge)
+                    .or_else(|_| generate_preview_webp(&original, &out, edge)),
+                None => generate_preview_webp(&original, &out, edge),
+            }
+        })
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                st.cache_mgr.record_thumb_failure(&failure_key);
+                return Err(AppError::internal(format!(
+                    "Failed to generate preview: {e}"
+                )));
+            }
+            Err(e) => return Err(AppError::internal(format!("Preview worker panicked: {e}"))),
+        };
+
+        let now_ms = Utc::now().timestamp_millis();
+        st.cache_mgr
+            .record_and_evict(
+                LruCacheEntry {
+                    cache_key,
+                    asset_id: Some(asset_id),
+                    kind: CacheEntryKind::Preview2048,
+                    rel_path,
+                    size_bytes,
+                    last_accessed_ms: now_ms,
+                    created_at_ms: now_ms,
+                },
+                &cache_dir,
+                settings.cache_limit_gb,
+            )
+            .await
+            .map_err(|e| AppError::internal(format!("Failed to record cache entry: {e}")))?;
+        Ok::<(), AppError>(())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Preview task stopped: {e}")))??;
 
     Ok(dest_path)
 }
@@ -1094,6 +1117,8 @@ pub async fn get_live_video(
                 let vid_out = video_cache_path.clone();
                 let mp4_out = mp4_cache_path.clone();
                 let mime_out = mime_cache_path.clone();
+                // Same limit on ffmpeg runs as every other video conversion.
+                let _transcode_permit = state.cache_mgr.acquire_hls_transcode_permit().await;
                 let (bytes_len, mime) = tokio::task::spawn_blocking(move || {
                     let entries = inspect_livp(&src_path)?;
                     let v_entry = entries.video_entry.ok_or_else(|| {
@@ -1265,12 +1290,20 @@ pub async fn get_hls_playlist(
     if playlist_path.is_file() {
         state.cache_mgr.touch_throttled(&cache_key).await;
     } else {
-        let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
-        if playlist_path.is_file() {
-            state.cache_mgr.touch_throttled(&cache_key).await;
-        } else {
-            let _hls_permit = state.cache_mgr.acquire_hls_transcode_permit().await;
-            let is_hdr = video_meta.as_ref().is_some_and(|vm| vm.is_hdr);
+        // Converted in a task of its own: if the player gives up waiting (long videos take
+        // minutes), the conversion still finishes and is recorded, and its retry waits for this
+        // one instead of starting a second ffmpeg on the same video.
+        let st = Arc::clone(&state);
+        let playlist = playlist_path.clone();
+        let is_hdr = video_meta.as_ref().is_some_and(|vm| vm.is_hdr);
+        let aid = asset_id.clone();
+        tokio::spawn(async move {
+            let _guard = st.cache_mgr.singleflight_lock(&cache_key).await;
+            if playlist.is_file() {
+                st.cache_mgr.touch_throttled(&cache_key).await;
+                return Ok(());
+            }
+            let _hls_permit = st.cache_mgr.acquire_hls_transcode_permit().await;
             let hls_out = hls_dir.clone();
             let total_bytes =
                 tokio::task::spawn_blocking(move || transcode_to_hls(&src_path, &hls_out, is_hdr))
@@ -1279,12 +1312,11 @@ pub async fn get_hls_playlist(
                     .map_err(|e| AppError::internal(format!("HLS transcode failed: {e}")))?;
 
             let now_ms = Utc::now().timestamp_millis();
-            state
-                .cache_mgr
+            st.cache_mgr
                 .record_and_evict(
                     LruCacheEntry {
                         cache_key,
-                        asset_id: Some(asset_id.clone()),
+                        asset_id: Some(aid),
                         kind: CacheEntryKind::HlsProxy,
                         rel_path: rel_dir,
                         size_bytes: total_bytes,
@@ -1296,7 +1328,10 @@ pub async fn get_hls_playlist(
                 )
                 .await
                 .map_err(|e| AppError::internal(format!("Failed to record HLS cache: {e}")))?;
-        }
+            Ok::<(), AppError>(())
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("HLS task stopped: {e}")))??;
     }
 
     let bytes = tokio::fs::read(&playlist_path)
@@ -1314,7 +1349,7 @@ pub async fn get_hls_playlist(
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(ETAG, etag)
-            .header(CACHE_CONTROL, "private, max-age=3600")
+            .header(CACHE_CONTROL, "private, no-cache")
             .body(Body::empty())
             .map_err(|e| AppError::internal(format!("Failed to build 304 HLS response: {e}")));
     }
@@ -1323,7 +1358,8 @@ pub async fn get_hls_playlist(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
         .header(ETAG, etag)
-        .header(CACHE_CONTROL, "private, max-age=3600")
+        // Always asked again: its segments can be evicted from the cache and remade.
+        .header(CACHE_CONTROL, "private, no-cache")
         .body(Body::from(bytes))
         .map_err(|e| AppError::internal(format!("Failed to build HLS playlist response: {e}")))
 }

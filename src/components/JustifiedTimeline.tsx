@@ -122,7 +122,7 @@ function getTilePill(asset: AssetSummary): string | null {
 
 export interface JustifiedTimelineProps {
   assets: AssetSummary[];
-  /** Tiles stand for whole stacks (default); false when versions are shown one by one. */
+  /** Tiles stand for whole stacks (the main timeline), so trashing one trashes every version. */
   stacksCollapsed?: boolean;
   hasMore?: boolean;
   loadingMore?: boolean;
@@ -145,7 +145,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   onAssetsTrashed,
   extraBulkActions,
   showScrollDate = false,
-  stacksCollapsed = true,
+  stacksCollapsed = false,
 }) => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
@@ -262,10 +262,28 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     getItemKey: (index) => rows[index]?.key ?? index,
   });
 
+  // The photo at the top of the screen, and how far into its row the view is scrolled. When the
+  // list reloads (an upload, a finished scan, photos trashed above) or the width changes, the
+  // view is put back on that photo instead of keeping a pixel position that now shows
+  // something else.
+  const scrollAnchorRef = useRef<{ assetId: string; delta: number } | null>(null);
+
   // Re-measure virtual rows before paint whenever row layout or container width changes.
   useLayoutEffect(() => {
     rowVirtualizer.measure();
-  }, [rowVirtualizer, rows, containerWidth, targetRowHeight]);
+    const anchor = scrollAnchorRef.current;
+    const scroller = getScrollElement();
+    if (!anchor || !scroller || scroller.scrollTop <= 0) return;
+    const rowIndex = rows.findIndex(
+      (row) => row.type === 'row' && row.items.some((item) => item.asset.id === anchor.assetId),
+    );
+    const start = rowIndex >= 0 ? rowVirtualizer.measurementsCache[rowIndex]?.start : undefined;
+    if (start === undefined) return;
+    const target = Math.max(0, start + anchor.delta);
+    if (Math.abs(scroller.scrollTop - target) > 1) {
+      scroller.scrollTop = target;
+    }
+  }, [rowVirtualizer, rows, containerWidth, targetRowHeight, getScrollElement]);
 
   const virtualItems = rowVirtualizer.getVirtualItems();
 
@@ -288,9 +306,23 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const [scrollDate, setScrollDate] = useState<{ label: string; top: number; right: number } | null>(
     null,
   );
-  const firstVisibleIndex = virtualItems.find(
+  const firstVisibleItem = virtualItems.find(
     (item) => item.end > (rowVirtualizer.scrollOffset ?? 0) + 8,
-  )?.index;
+  );
+  const firstVisibleIndex = firstVisibleItem?.index;
+  // Recorded after each paint, so a reload's layout effect still sees the photo that was on
+  // screen before the list changed.
+  useEffect(() => {
+    const row = firstVisibleItem ? rows[firstVisibleItem.index] : undefined;
+    const first = row?.type === 'row' ? row.items[0] : undefined;
+    scrollAnchorRef.current =
+      first && firstVisibleItem
+        ? {
+            assetId: first.asset.id,
+            delta: (rowVirtualizer.scrollOffset ?? 0) - firstVisibleItem.start,
+          }
+        : null;
+  });
   useEffect(() => {
     if (!showScrollDate) return;
     const scroller = getScrollElement();

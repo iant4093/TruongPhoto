@@ -34,6 +34,7 @@ pub(crate) fn library_etag(
     rbac: &RbacContext,
     what: &str,
     query: &str,
+    uses_ai_results: bool,
 ) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     rbac.auth.user.id.hash(&mut h);
@@ -52,7 +53,11 @@ pub(crate) fn library_etag(
     format!(
         "\"{:x}-{:x}-{:x}\"",
         *BOOT_ID,
-        state.db.write_generation(),
+        if uses_ai_results {
+            state.db.any_generation()
+        } else {
+            state.db.write_generation()
+        },
         h.finish()
     )
 }

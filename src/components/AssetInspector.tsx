@@ -266,6 +266,8 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         });
         setTagInput('');
       }
+      // Search results and smart albums filtered by tag refresh too.
+      bumpLibraryRevision();
       notifySuccess(`Added tag "${cleaned}"`);
     } catch (err) {
       notifyError(err, 'Could not add tag');
@@ -289,6 +291,8 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
           return updated;
         });
       }
+      // Search results and smart albums filtered by tag refresh too.
+      bumpLibraryRevision();
       notifySuccess(`Removed tag "${tag}"`);
     } catch (err) {
       notifyError(err, 'Could not remove tag');
