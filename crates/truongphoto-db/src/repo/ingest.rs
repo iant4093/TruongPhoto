@@ -958,7 +958,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
         if old_hash.as_deref() != Some(data.partial_blake3.as_str()) {
             conn.execute(
                 "UPDATE assets SET deleted_at_ms = NULL, deleted_by = NULL, updated_at_ms = ?1
-                 WHERE id = ?2 AND deleted_at_ms IS NOT NULL",
+                 WHERE id = ?2 AND deleted_at_ms IS NOT NULL AND purge_claim = 0",
                 params![now, existing_asset_id],
             )?;
         }

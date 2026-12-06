@@ -184,6 +184,8 @@ export const AlbumsView: React.FC = () => {
 
   const handleCreateAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
+    // Enter in the title box can submit again while the first request is still running.
+    if (creating) return;
     const title = newTitle.trim();
     if (!title) {
       notifyError(new Error('Album title is required.'));
@@ -231,9 +233,12 @@ export const AlbumsView: React.FC = () => {
         description: editDesc.trim(),
         sort_order: editSort,
       });
+      const sortChanged = detail.album.sort_order !== updated.sort_order;
       setDetail((prev) => (prev ? { ...prev, album: updated } : prev));
       setItems((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
       setEditOpen(false);
+      // The photos come back in the new order only from the server.
+      if (sortChanged) void loadDetail(updated.id);
       notifySuccess(`Updated album "${updated.title}"`);
     } catch (err) {
       notifyError(err, 'Could not update album');

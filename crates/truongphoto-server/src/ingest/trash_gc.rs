@@ -452,7 +452,7 @@ pub async fn purge_assets_inner(
                 (deleted, errs, disk_fail)
             })
             .await
-            .map_err(|e| AppError::internal(format!("Trash purge worker failed: {e}")))?;
+            .unwrap_or_else(|e| (0, vec![format!("Trash purge worker failed: {e}")], true));
 
         report.partial_errors.extend(file_errors);
         report.disk_deleted_files += deleted_count;
@@ -467,11 +467,20 @@ pub async fn purge_assets_inner(
             .unwrap_or(false);
         let physical_failed = physical_failed || !still_there;
         if physical_failed {
-            // Files stay; give the photo back to Trash so it can be restored as usual.
-            let aid = candidate.asset_id.clone();
-            let _ = db
-                .write_bookkeeping(move |conn| repo::assets::release_purge_claim(conn, &aid))
-                .await;
+            if deleted_count == 0 {
+                // Nothing moved: give the photo back to Trash so it can be restored as usual.
+                let aid = candidate.asset_id.clone();
+                let _ = db
+                    .write_bookkeeping(move |conn| repo::assets::release_purge_claim(conn, &aid))
+                    .await;
+            } else {
+                // Some files already went to the Recycle Bin: keep it claimed so Restore can't
+                // bring back a photo with missing files.
+                report.partial_errors.push(format!(
+                    "Photo {} was only partly moved to the Recycle Bin; it stays in Trash",
+                    candidate.asset_id
+                ));
+            }
             continue;
         }
 
@@ -628,14 +637,27 @@ async fn overlapping_folder_ids(db: &DbHandle) -> Option<HashSet<String>> {
         .await
         .ok()?;
     let canon = |p: &Path| truongphoto_core::process::comparable_path(p);
-    let roots: Vec<(String, PathBuf)> = folders
+    let roots: Vec<(String, PathBuf, bool)> = folders
         .iter()
-        .map(|f| (f.id.clone(), canon(Path::new(&f.root_path))))
+        .map(|f| {
+            (
+                f.id.clone(),
+                canon(Path::new(&f.root_path)),
+                f.is_managed_uploads,
+            )
+        })
         .collect();
     let mut out = HashSet::new();
-    for (id, root) in &roots {
-        if roots.iter().any(|(other_id, other)| {
-            other_id != id && (other.starts_with(root) || root.starts_with(other))
+    for (id, root, managed) in &roots {
+        if roots.iter().any(|(other_id, other, other_managed)| {
+            if other_id == id {
+                return false;
+            }
+            // Managed Uploads may sit inside a library folder: scans skip it there, so each
+            // file belongs to exactly one of them and both stay safe to purge.
+            let nested_uploads = (*other_managed && other.starts_with(root) && other != root)
+                || (*managed && root.starts_with(other) && root != other);
+            !nested_uploads && (other.starts_with(root) || root.starts_with(other))
         }) {
             out.insert(id.clone());
         }

@@ -300,20 +300,8 @@ pub fn find_or_create_managed_uploads_folder(
     volume_uuid: Option<&str>,
     volume_label: Option<&str>,
 ) -> DbResult<(FolderRecord, bool)> {
-    let managed_sql = format!(
-        "SELECT {FOLDER_COLUMNS}
-         FROM folders
-         WHERE is_managed_uploads = 1
-         ORDER BY created_at_ms ASC, id ASC
-         LIMIT 1"
-    );
-    if let Some(existing) = conn
-        .query_row(&managed_sql, [], row_to_folder_record)
-        .optional()?
-    {
-        return Ok((existing, false));
-    }
-
+    // Matched by path, so changing the uploads folder setting starts using the new folder
+    // rather than whichever uploads folder was created first.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let by_path_sql = format!(
         "SELECT {FOLDER_COLUMNS}

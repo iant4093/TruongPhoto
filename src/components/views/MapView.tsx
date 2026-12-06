@@ -287,6 +287,8 @@ export const MapView: React.FC = () => {
 
   const handleSelectCluster = useCallback(async (cluster: MapCluster) => {
     setSelectedCluster(cluster);
+    // Another place's photos must not show under this place's name while it loads.
+    setStripAssets([]);
     setLoadingStrip(true);
     const seq = ++pointsSeqRef.current;
 

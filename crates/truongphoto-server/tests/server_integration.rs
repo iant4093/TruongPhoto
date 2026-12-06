@@ -346,7 +346,10 @@ async fn brute_force_rate_limiting_and_tailscale_isolation() {
                 "/api/auth/server-pin",
                 TestHarness::loopback_addr(),
                 &[],
-                &[("Tailscale-User-Login", "alice@ts.net")],
+                &[
+                    ("Tailscale-User-Login", "alice@ts.net"),
+                    ("Host", "photos.tail1234.ts.net"),
+                ],
                 Some(json!({ "server_pin": "000000" })),
             ))
             .await;
@@ -364,7 +367,10 @@ async fn brute_force_rate_limiting_and_tailscale_isolation() {
             "/api/auth/server-pin",
             TestHarness::loopback_addr(),
             &[],
-            &[("Tailscale-User-Login", "alice@ts.net")],
+            &[
+                ("Tailscale-User-Login", "alice@ts.net"),
+                ("Host", "photos.tail1234.ts.net"),
+            ],
             Some(json!({ "server_pin": "000000" })),
         ))
         .await;
@@ -384,7 +390,10 @@ async fn brute_force_rate_limiting_and_tailscale_isolation() {
             "/api/auth/server-pin",
             TestHarness::loopback_addr(),
             &[],
-            &[("Tailscale-User-Login", "bob@ts.net")],
+            &[
+                ("Tailscale-User-Login", "bob@ts.net"),
+                ("Host", "photos.tail1234.ts.net"),
+            ],
             Some(json!({ "server_pin": "123456" })),
         ))
         .await;

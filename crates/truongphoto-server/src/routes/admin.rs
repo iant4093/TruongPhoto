@@ -447,25 +447,37 @@ pub async fn update_settings(
         }
     }
     // Only when it actually changes: the settings page sends every storage path on each save.
-    let current_uploads_dir = {
+    // The app writes to and cleans up these folders, so none may contain a library folder.
+    let current = {
         let default_paths = state.default_paths.clone();
         state
             .db
             .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
             .await?
-            .managed_uploads_dir
     };
-    if let Some(dir) = patch
-        .managed_uploads_dir
-        .as_deref()
-        .filter(|dir| *dir != current_uploads_dir)
-    {
+    for (label, new, old) in [
+        (
+            "uploads folder",
+            &patch.managed_uploads_dir,
+            &current.managed_uploads_dir,
+        ),
+        (
+            "thumbnails folder",
+            &patch.thumbnails_dir,
+            &current.thumbnails_dir,
+        ),
+        ("cache folder", &patch.cache_dir, &current.cache_dir),
+        ("backup folder", &patch.backup_dir, &current.backup_dir),
+    ] {
+        let Some(dir) = new.as_deref().filter(|dir| *dir != old) else {
+            continue;
+        };
         if let Some(name) =
             crate::routes::folders::library_folder_overlapping(&state, std::path::Path::new(dir))
                 .await?
         {
             return Err(AppError::validation(format!(
-                "The uploads folder can't contain your library folder \"{name}\". Choose a separate folder."
+                "The {label} can't contain your library folder \"{name}\". Choose a separate folder."
             )));
         }
     }

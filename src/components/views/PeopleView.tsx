@@ -242,6 +242,9 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   const [loadMoreError, setLoadMoreError] = useState(false);
   const seqRef = useRef(0);
   const loadedPersonIdRef = useRef<string | null>(null);
+  // How many photos are on screen, so a refresh reloads all of them (not just the first page).
+  const loadedCountRef = useRef(0);
+  loadedCountRef.current = assets.length;
 
   const [nameInput, setNameInput] = useState(person.name ?? '');
   const [savingMeta, setSavingMeta] = useState(false);
@@ -252,14 +255,16 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 
   const loadAssets = useCallback(async () => {
     const seq = ++seqRef.current;
-    if (loadedPersonIdRef.current !== person.id) {
+    const samePerson = loadedPersonIdRef.current === person.id;
+    if (!samePerson) {
       setLoading(true);
     }
     setLoadingMore(false);
     setError(null);
     setLoadMoreError(false);
+    const limit = samePerson ? Math.min(Math.max(120, loadedCountRef.current), 500) : 120;
     try {
-      const assetsRes = await listPersonAssets(person.id, { limit: 120 });
+      const assetsRes = await listPersonAssets(person.id, { limit });
       if (seq !== seqRef.current) return;
       loadedPersonIdRef.current = person.id;
       setAssets(assetsRes.items);

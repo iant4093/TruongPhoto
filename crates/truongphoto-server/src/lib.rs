@@ -293,19 +293,28 @@ pub async fn start_server(
         let uploads_state = state.clone();
         bg_tasks.push(tokio::spawn(async move {
             let default_paths = uploads_state.default_paths.clone();
-            let Ok((ready, settings)) = uploads_state
+            let Ok((ready, settings, had_uploads_folder)) = uploads_state
                 .db
                 .read(move |conn| {
                     Ok((
                         repo::settings::is_setup_completed(conn)?,
                         repo::settings::load_app_settings(conn, &default_paths)?,
+                        repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll)?
+                            .iter()
+                            .any(|f| f.is_managed_uploads),
                     ))
                 })
                 .await
             else {
                 return;
             };
-            if ready {
+            // An uploads folder that existed before but is missing now is on a drive that isn't
+            // connected (or another drive took its letter): don't create an empty one there.
+            let dir = std::path::PathBuf::from(&settings.managed_uploads_dir);
+            let dir_present = tokio::task::spawn_blocking(move || dir.is_dir())
+                .await
+                .unwrap_or(false);
+            if ready && (dir_present || !had_uploads_folder) {
                 if let Err(err) = routes::uploads::ensure_managed_uploads_folder(
                     &uploads_state,
                     &settings.managed_uploads_dir,

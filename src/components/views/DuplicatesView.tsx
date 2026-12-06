@@ -60,17 +60,26 @@ const DuplicateGroupsPanel: React.FC = () => {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busyGroup, setBusyGroup] = useState<string | null>(null);
 
+  const [refreshing, setRefreshing] = useState(false);
+  const loadSeqRef = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setError(null);
+    setRefreshing(true);
     try {
       const res = await getDuplicates();
+      if (seq !== loadSeqRef.current) return;
       setGroups(res.groups);
       setTotalAssets(res.total_assets);
       setTotalGroups(res.total_groups ?? res.groups.length);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -202,7 +211,7 @@ const DuplicateGroupsPanel: React.FC = () => {
               : 'Burst shots and copies of the same photo show up here.'
         }
         actions={
-          <button type="button" className="button" onClick={() => void load()} disabled={loading}>
+          <button type="button" className="button" onClick={() => void load()} disabled={loading || refreshing}>
             <RefreshCw size={13} />
             <span>Refresh</span>
           </button>

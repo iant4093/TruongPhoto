@@ -62,10 +62,11 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
   const [truncated, setTruncated] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const libraryRevision = useAppStore((s) => s.libraryRevision);
 
+  // Reloaded quietly when the library changes (the first load shows "Loading photos…").
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     getRangeAssets(trip.start_ms, trip.end_ms)
       .then((res) => {
         if (cancelled) return;
@@ -81,7 +82,15 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
     return () => {
       cancelled = true;
     };
-  }, [trip.end_ms, trip.start_ms]);
+  }, [trip.end_ms, trip.start_ms, libraryRevision]);
+
+  const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
+    setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
+  }, []);
+  const handleAssetsTrashed = useCallback((assetIds: string[]) => {
+    const gone = new Set(assetIds);
+    setItems((prev) => prev.filter((a) => !gone.has(a.id)));
+  }, []);
 
   return (
     <div>
@@ -140,7 +149,11 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
           Loading photos…
         </div>
       ) : (
-        <JustifiedTimeline assets={items} />
+        <JustifiedTimeline
+          assets={items}
+          onAssetUpdated={handleAssetUpdated}
+          onAssetsTrashed={handleAssetsTrashed}
+        />
       )}
     </div>
   );

@@ -51,7 +51,9 @@ export const TrashView: React.FC = () => {
       loadedOnceRef.current = true;
       setItems(res.items);
       setTotalCount(res.total_count);
-      setSelectedIds(new Set());
+      // Keep what's still ticked: a refresh (a scan, another device) mustn't wipe a selection.
+      const still = new Set(res.items.map((a) => a.id));
+      setSelectedIds((prev) => new Set([...prev].filter((id) => still.has(id))));
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));

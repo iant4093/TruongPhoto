@@ -3,6 +3,7 @@ pub mod ai_admin;
 pub mod albums;
 pub mod auth;
 pub mod chat;
+pub(crate) mod etag;
 pub mod export;
 pub mod folders;
 pub mod health;

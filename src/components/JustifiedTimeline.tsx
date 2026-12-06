@@ -155,7 +155,8 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(960);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
-  const lastSelectedIdxRef = useRef<number | null>(null);
+  // The photo last clicked, by id: positions shift after Trash, "Load more" or a reload.
+  const lastSelectedIdRef = useRef<string | null>(null);
 
   const [albumPickerOpen, setAlbumPickerOpen] = useState(false);
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
@@ -355,7 +356,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
 
   const clearSelection = useCallback(() => {
     setSelectedIds(new Set());
-    lastSelectedIdxRef.current = null;
+    lastSelectedIdRef.current = null;
     setAlbumPickerOpen(false);
   }, []);
 
@@ -414,11 +415,15 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const toggleSelect = useCallback(
     (assetId: string, shiftKey: boolean) => {
       const idx = assetIndexById.get(assetId) ?? -1;
+      const anchor =
+        lastSelectedIdRef.current !== null
+          ? (assetIndexById.get(lastSelectedIdRef.current) ?? -1)
+          : -1;
       setSelectedIds((prev) => {
         const next = new Set(prev);
-        if (shiftKey && lastSelectedIdxRef.current !== null && idx >= 0) {
-          const start = Math.min(lastSelectedIdxRef.current, idx);
-          const end = Math.max(lastSelectedIdxRef.current, idx);
+        if (shiftKey && anchor >= 0 && idx >= 0) {
+          const start = Math.min(anchor, idx);
+          const end = Math.max(anchor, idx);
           for (let i = start; i <= end; i += 1) {
             const target = assets[i];
             if (target) next.add(target.id);
@@ -430,7 +435,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         return next;
       });
       if (idx >= 0) {
-        lastSelectedIdxRef.current = idx;
+        lastSelectedIdRef.current = assetId;
       }
     },
     [assetIndexById, assets],

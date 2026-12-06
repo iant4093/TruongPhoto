@@ -143,6 +143,16 @@ async fn run_folder_debounce_loop(
     mut rx: mpsc::UnboundedReceiver<notify::Result<Event>>,
     cancel: CancellationToken,
 ) {
+    // The app's own folders (uploads, caches) inside this library are handled elsewhere: an
+    // upload landing there must not be imported a second time under this folder.
+    let app_dirs: Vec<PathBuf> = crate::ingest::scanner::app_owned_dirs_inside(&state, &root_path)
+        .await
+        .into_iter()
+        .map(|rel| root_path.join(rel))
+        .collect();
+    let ignored = |p: &Path| {
+        app_dirs.iter().any(|d| p.starts_with(d)) || should_ignore_watch_path(&root_path, p)
+    };
     let mut pending_paths: HashSet<PathBuf> = HashSet::new();
     let mut needs_full_scan = false;
     let mut debounce_active = false;
@@ -162,7 +172,7 @@ async fn run_folder_debounce_loop(
                             && event
                                 .paths
                                 .iter()
-                                .all(|p| should_ignore_watch_path(&root_path, p));
+                                .all(|p| ignored(p));
                         // Only removals/renames of photos, videos or folders can need a rescan;
                         // other apps' temporary files (catalog journals and the like) must not
                         // queue a full walk of the library each time.
@@ -185,7 +195,7 @@ async fn run_folder_debounce_loop(
                         ) {
                             let mut added = false;
                             for p in event.paths {
-                                if !should_ignore_watch_path(&root_path, &p) {
+                                if !ignored(&p) {
                                     pending_paths.insert(p);
                                     added = true;
                                 }
@@ -237,15 +247,22 @@ async fn process_debounced_paths(state: &Arc<AppState>, folder_id: &str, paths: 
         _ => return,
     };
 
-    let mut trigger_rescan = false;
-    for path in paths {
-        if path.is_dir() || !path.exists() {
-            trigger_rescan = true;
-            continue;
+    // Checking paths can stall for seconds while a sleeping hard drive spins up.
+    let (files, trigger_rescan) = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let mut rescan = false;
+        for path in paths {
+            if path.is_dir() || !path.exists() {
+                rescan = true;
+            } else if classify_path(&path).is_some() {
+                files.push(path);
+            }
         }
-        if classify_path(&path).is_none() {
-            continue;
-        }
+        (files, rescan)
+    })
+    .await
+    .unwrap_or((Vec::new(), true));
+    for path in files {
         if let Err(err) = ingest_single_file(state, &folder, &path).await {
             tracing::warn!(
                 folder_id = %folder.id,

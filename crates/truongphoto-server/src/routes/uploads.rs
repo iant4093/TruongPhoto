@@ -270,6 +270,15 @@ async fn resolve_upload_target_folder(
             ));
         }
         let folder = folder_opt.ok_or_else(|| AppError::not_found("Target folder not found."))?;
+        // Uploads never write into library folders: those are read-only to the app.
+        if !folder.is_managed_uploads
+            || truongphoto_core::process::comparable_path(Path::new(&folder.root_path))
+                != truongphoto_core::process::comparable_path(Path::new(managed_uploads_dir))
+        {
+            return Err(AppError::forbidden(
+                "Uploads can only go into the Managed Uploads folder.",
+            ));
+        }
         if folder.is_offline {
             return Err(AppError::validation("Target folder is currently offline."));
         }

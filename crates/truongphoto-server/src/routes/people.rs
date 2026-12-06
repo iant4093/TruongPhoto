@@ -119,15 +119,29 @@ fn centroid_update(face_count: usize, embeddings_read: u64) -> CentroidUpdate {
 pub async fn list_people(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(query): Query<ListPeopleQuery>,
-) -> Result<Json<PersonListResponse>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    let etag = super::etag::library_etag(
+        &state,
+        &rbac.auth.user.id,
+        "people",
+        raw_query.as_deref().unwrap_or(""),
+    );
+    if super::etag::is_fresh(&headers, &etag) {
+        return Ok(super::etag::not_modified(&etag));
+    }
     let scope = rbac.scope;
     let include_hidden = query.include_hidden.unwrap_or(false) && rbac.auth.user.role.is_admin();
     let items = state
         .db
         .read(move |conn| repo::people::list_people_filtered(conn, &scope, include_hidden))
         .await?;
-    Ok(Json(PersonListResponse { items }))
+    Ok(super::etag::tagged_json(
+        PersonListResponse { items },
+        &etag,
+    ))
 }
 
 /// `GET /api/people/{id}` (AuthSession + RbacContext; `404` if 0 active faces in allowed folders).

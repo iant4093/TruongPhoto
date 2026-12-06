@@ -571,15 +571,10 @@ export const ChatView: React.FC = () => {
     setPromptInput('');
     try {
       await sendChatPrompt(trimmed);
-    } catch (err) {
-      const aborted =
-        (err instanceof DOMException && err.name === 'AbortError') ||
-        (err instanceof Error && err.name === 'AbortError');
+    } catch {
+      // The failure shows inline with a Retry button; no extra toast.
       if (epoch === sessionEpochRef.current) {
         setPromptInput((cur) => (cur.trim().length === 0 ? trimmed : cur));
-      }
-      if (!aborted) {
-        notifyError(err, 'Chat search failed');
       }
     } finally {
       if (epoch === sessionEpochRef.current) {

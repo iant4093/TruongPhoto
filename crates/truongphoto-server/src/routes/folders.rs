@@ -89,6 +89,13 @@ pub async fn create_folder(
             "Folder name must be 1..=128 characters.",
         ));
     }
+    if req.is_managed_uploads {
+        // The uploads folder is created by the app from the uploads setting; marking a library
+        // folder as the uploads target would let uploads write into it.
+        return Err(AppError::validation(
+            "The Managed Uploads folder is set up automatically from the uploads folder setting.",
+        ));
+    }
 
     let root_path = normalize_folder_path(&req.root_path);
     if root_path.is_empty() {
@@ -124,6 +131,24 @@ pub async fn create_folder(
         )));
     }
 
+    // Nor inside the app's own storage, which the app writes to and cleans up.
+    let default_paths = state.default_paths.clone();
+    let settings = state
+        .db
+        .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
+        .await?;
+    for dir in [
+        settings.thumbnails_dir.as_str(),
+        settings.cache_dir.as_str(),
+        settings.backup_dir.as_str(),
+    ] {
+        if !dir.is_empty() && new_root.starts_with(canon(Path::new(dir))) {
+            return Err(AppError::validation(format!(
+                "This folder is inside the app's own storage folder ({dir}). Choose a folder with your photos instead."
+            )));
+        }
+    }
+
     let vol = resolve_volume_identity(path_obj);
     let folder_id = Uuid::new_v4().to_string();
     let actor_id = auth.user.id.clone();
@@ -143,7 +168,7 @@ pub async fn create_folder(
                     root_path,
                     volume_uuid: vol.volume_uuid,
                     volume_label: vol.volume_label,
-                    is_managed_uploads: req.is_managed_uploads,
+                    is_managed_uploads: false,
                     allow_disk_delete: req.allow_disk_delete,
                 },
             )?;
@@ -184,6 +209,11 @@ pub async fn update_folder(
     AxumPath(folder_id): AxumPath<String>,
     ApiJson(req): ApiJson<UpdateFolderRequest>,
 ) -> Result<Json<FolderResponse>, AppError> {
+    if req.is_managed_uploads.is_some() {
+        return Err(AppError::validation(
+            "The Managed Uploads folder is set up automatically from the uploads folder setting.",
+        ));
+    }
     let name = match req.name {
         Some(raw) => {
             let trimmed = raw.trim().to_string();
@@ -211,7 +241,6 @@ pub async fn update_folder(
                 &repo::folders::UpdateFolder {
                     name,
                     allow_disk_delete: req.allow_disk_delete,
-                    is_managed_uploads: req.is_managed_uploads,
                     ..Default::default()
                 },
             )?;

@@ -236,6 +236,10 @@ async fn verify_volume_online(
     };
 
     if !is_dir || uuid_mismatch {
+        if folder.is_offline {
+            // Already known to be offline (the periodic recheck): nothing to tell anyone.
+            return Ok(false);
+        }
         let fid = folder.id.clone();
         let now_ms = Utc::now().timestamp_millis();
         state.watcher.unwatch_folder(&folder.id);
@@ -554,7 +558,7 @@ async fn run_folder_scan(
 /// The app's own folders (data, thumbnails, cache, backups, maps) that sit inside `root`, as
 /// paths relative to it. A library folder placed around them (for example a whole drive) must
 /// never import the app's thumbnails as photos, which would make more thumbnails, and so on.
-async fn app_owned_dirs_inside(state: &AppState, root: &Path) -> Vec<PathBuf> {
+pub(crate) async fn app_owned_dirs_inside(state: &AppState, root: &Path) -> Vec<PathBuf> {
     let default_paths = state.default_paths.clone();
     let settings = state
         .db

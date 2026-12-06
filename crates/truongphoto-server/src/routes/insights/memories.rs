@@ -37,10 +37,21 @@ pub struct OnThisDayQuery {
 pub async fn on_this_day(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(q): Query<OnThisDayQuery>,
-) -> Result<Json<OnThisDayResponse>, AppError> {
+) -> Result<axum::response::Response, AppError> {
     if !(1..=12).contains(&q.month) || !(1..=31).contains(&q.day) {
         return Err(AppError::validation("month must be 1-12 and day 1-31."));
+    }
+    let etag = crate::routes::etag::library_etag(
+        &state,
+        &rbac.auth.user.id,
+        "on_this_day",
+        raw_query.as_deref().unwrap_or(""),
+    );
+    if crate::routes::etag::is_fresh(&headers, &etag) {
+        return Ok(crate::routes::etag::not_modified(&etag));
     }
     let scope = rbac.scope;
     let (year, month, day) = (q.year, q.month, q.day);
@@ -80,7 +91,10 @@ pub async fn on_this_day(
         }
     });
 
-    Ok(Json(OnThisDayResponse { month, day, years }))
+    Ok(crate::routes::etag::tagged_json(
+        OnThisDayResponse { month, day, years },
+        &etag,
+    ))
 }
 
 const MS_PER_DAY: i64 = 86_400_000;

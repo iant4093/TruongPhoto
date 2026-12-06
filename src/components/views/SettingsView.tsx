@@ -542,6 +542,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleBackupIntervalChange = async (value: string) => {
+    const previous = backupIntervalHours;
     setBackupIntervalHours(value);
     const hours = Number.parseInt(value, 10);
     if (!Number.isFinite(hours) || hours < 0) return;
@@ -550,6 +551,8 @@ export const SettingsView: React.FC = () => {
       await refreshAdminData();
       notifySuccess('Updated backup schedule');
     } catch (err) {
+      // Show the schedule that's actually saved.
+      setBackupIntervalHours(previous);
       notifyError(err, 'Could not update backup schedule');
     }
   };

@@ -16,32 +16,40 @@ use truongphoto_core::{
 use truongphoto_db::repo;
 
 const MAX_EXPORT_ASSETS: usize = 20_000;
+/// Hidden name for a copy in progress; leftovers from an export cut short are removed by the
+/// next export to the same folder.
+const EXPORT_TMP_PREFIX: &str = ".tp-export-";
 
-/// Canonical form of `path` for containment checks (falls back to the path itself).
-fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Canonical form of a path that may not exist yet: its nearest existing ancestor is
-/// canonicalized and the missing components are appended, so the check works before anything
-/// is created on disk.
-fn canonical_for_check(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return path.to_path_buf();
-        };
-        missing.push(name.to_os_string());
-        if !existing.pop() {
-            return path.to_path_buf();
+/// Removes copies an earlier export left half-done (app closed or crashed mid-copy).
+fn remove_stale_export_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(EXPORT_TMP_PREFIX) && name.ends_with(".tmp") {
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|m| m < hour_ago);
+            if old {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
-    let mut out = canonical(&existing);
-    for part in missing.into_iter().rev() {
-        out.push(part);
-    }
-    out
+}
+
+/// Comparable form of `path` for containment checks. Works for folders that don't exist yet
+/// and for library folders on a drive that is offline (`\\?\` prefixes are removed, so both
+/// sides compare alike).
+fn canonical(path: &Path) -> PathBuf {
+    truongphoto_core::process::comparable_path(path)
+}
+
+fn canonical_for_check(path: &Path) -> PathBuf {
+    truongphoto_core::process::comparable_path(path)
 }
 
 /// A file name in `dir` that does not exist yet: `name`, `name (2)`, `name (3)`, ...
@@ -77,7 +85,10 @@ fn copy_without_overwriting(
     // unplugged) never leaves a truncated photo that looks complete.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.tmp-export-{}-{seq}", std::process::id()));
+    let tmp = dir.join(format!(
+        "{EXPORT_TMP_PREFIX}{}-{seq}.tmp",
+        std::process::id()
+    ));
     if let Err(err) = std::fs::copy(src, &tmp) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -208,6 +219,7 @@ pub async fn start_export(
                 message,
             });
         };
+        remove_stale_export_temps(&dest);
         let mut taken = HashSet::new();
         let mut failed = 0u64;
         for (i, src) in sources.iter().enumerate() {

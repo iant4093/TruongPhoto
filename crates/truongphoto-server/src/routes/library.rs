@@ -13,8 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 use truongphoto_core::{
     AssetDetail, AssetSummary, CreateStackRequest, MediaTagView, PurgeReport, SetStackCoverRequest,
-    ShareableUser, TimelineBucket, TimelineLayoutResponse, TimelinePlaceholdersResponse,
-    UpdateOverridesRequest, WsServerEvent,
+    ShareableUser, TimelineBucket, TimelinePlaceholdersResponse, UpdateOverridesRequest,
+    WsServerEvent,
 };
 use truongphoto_db::{repo, DbError};
 
@@ -168,8 +168,19 @@ pub async fn list_assets(
 pub async fn list_asset_layout(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(params): Query<AssetsQueryParams>,
-) -> Result<Json<TimelineLayoutResponse>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    let etag = super::etag::library_etag(
+        &state,
+        &rbac.auth.user.id,
+        "layout",
+        raw_query.as_deref().unwrap_or(""),
+    );
+    if super::etag::is_fresh(&headers, &etag) {
+        return Ok(super::etag::not_modified(&etag));
+    }
     let scope = rbac.scope;
     let query = repo::assets::AssetListQuery {
         folder_id: params.folder_id,
@@ -184,7 +195,7 @@ pub async fn list_asset_layout(
         .db
         .read(move |conn| repo::assets::list_timeline_layout(conn, &scope, &query))
         .await?;
-    Ok(Json(layout))
+    Ok(super::etag::tagged_json(layout, &etag))
 }
 
 /// `GET /api/assets/layout/placeholders` (Authenticated + RbacContext): blurred previews for
@@ -192,8 +203,19 @@ pub async fn list_asset_layout(
 pub async fn list_asset_layout_placeholders(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(params): Query<AssetsQueryParams>,
-) -> Result<Json<TimelinePlaceholdersResponse>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    let etag = super::etag::library_etag(
+        &state,
+        &rbac.auth.user.id,
+        "placeholders",
+        raw_query.as_deref().unwrap_or(""),
+    );
+    if super::etag::is_fresh(&headers, &etag) {
+        return Ok(super::etag::not_modified(&etag));
+    }
     let scope = rbac.scope;
     let query = repo::assets::AssetListQuery {
         folder_id: params.folder_id,
@@ -208,10 +230,13 @@ pub async fn list_asset_layout_placeholders(
         .db
         .read(move |conn| repo::assets::list_timeline_placeholders(conn, &scope, &query))
         .await?;
-    Ok(Json(TimelinePlaceholdersResponse {
-        ids_fingerprint,
-        hashes,
-    }))
+    Ok(super::etag::tagged_json(
+        TimelinePlaceholdersResponse {
+            ids_fingerprint,
+            hashes,
+        },
+        &etag,
+    ))
 }
 
 /// `GET /api/assets/buckets` (Authenticated + RbacContext).
@@ -458,15 +483,22 @@ pub async fn purge_trash(
         .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
         .await?;
 
-    let report = purge_assets_inner(
-        &state.db,
-        Path::new(&settings.thumbnails_dir),
-        Path::new(&settings.cache_dir),
-        &state.cache_mgr,
-        Some(&state.ai),
-        target_ids.as_deref(),
-    )
-    .await?;
+    // Run to completion even if the browser goes away mid-way (closed tab, phone asleep): a
+    // purge stopped between moving files and updating records would leave photos half-gone.
+    let purge_state = Arc::clone(&state);
+    let report = tokio::spawn(async move {
+        purge_assets_inner(
+            &purge_state.db,
+            Path::new(&settings.thumbnails_dir),
+            Path::new(&settings.cache_dir),
+            &purge_state.cache_mgr,
+            Some(&purge_state.ai),
+            target_ids.as_deref(),
+        )
+        .await
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Trash purge stopped: {e}")))??;
 
     let actor_id = auth.user.id;
     let ip_addr = Some(auth.peer.ip_string());

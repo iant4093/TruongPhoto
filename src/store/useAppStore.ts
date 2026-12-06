@@ -236,6 +236,7 @@ const initialDataState = {
 let wsClient: WsClient | null = null;
 /** Set when the live connection drops, so the next `connected` catches up on what was missed. */
 let wsMissedEvents = false;
+let folderChangedTimer: ReturnType<typeof setTimeout> | null = null;
 let searchSeq = 0;
 let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
@@ -1093,9 +1094,16 @@ export const useAppStore = create<AppState>((set, get) => {
           }));
           break;
         case 'folder_changed':
-          set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
-          void get().refreshFolders().catch(() => {});
-          void get().refreshSystemInfo().catch(() => {});
+          // Scans and drive changes often arrive in bursts: reload the open page once for
+          // the whole burst instead of once per message.
+          if (folderChangedTimer === null) {
+            folderChangedTimer = setTimeout(() => {
+              folderChangedTimer = null;
+              set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
+              void get().refreshFolders().catch(() => {});
+              void get().refreshSystemInfo().catch(() => {});
+            }, 1500);
+          }
           break;
         case 'job_progress':
           // Background AI analysis reports per-batch progress under job_id 0. It is not a queued

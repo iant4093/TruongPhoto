@@ -47,6 +47,29 @@ function toDatetimeLocalValue(ms: number | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+
+/** The info form's values as loaded from a photo (overrides first, then the photo's own data). */
+function formValuesFromDetail(next: AssetDetail) {
+  return {
+    title: next.overrides?.title ?? next.summary.title ?? '',
+    description: next.overrides?.description ?? '',
+    captureInput: toDatetimeLocalValue(next.overrides?.capture_at_ms ?? next.summary.capture_at_ms),
+    rating: next.overrides?.rating ?? next.summary.rating ?? 0,
+    geoCity:
+      next.overrides?.geo_city ??
+      next.photo_meta?.geo_city ??
+      next.video_meta?.geo_city ??
+      next.summary.geo_city ??
+      '',
+    geoCountry:
+      next.overrides?.geo_country ??
+      next.photo_meta?.geo_country ??
+      next.video_meta?.geo_country ??
+      next.summary.geo_country ??
+      '',
+  };
+}
+
 export const AssetInspector: React.FC<AssetInspectorProps> = ({
   assetId,
   initialDetail = null,
@@ -86,24 +109,13 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   const tagBusy = tagBusyFor === assetId;
 
   const syncFormFromDetail = useCallback((next: AssetDetail) => {
-    setTitle(next.overrides?.title ?? next.summary.title ?? '');
-    setDescription(next.overrides?.description ?? '');
-    setCaptureInput(toDatetimeLocalValue(next.overrides?.capture_at_ms ?? next.summary.capture_at_ms));
-    setRating(next.overrides?.rating ?? next.summary.rating ?? 0);
-    setGeoCity(
-      next.overrides?.geo_city ??
-        next.photo_meta?.geo_city ??
-        next.video_meta?.geo_city ??
-        next.summary.geo_city ??
-        '',
-    );
-    setGeoCountry(
-      next.overrides?.geo_country ??
-        next.photo_meta?.geo_country ??
-        next.video_meta?.geo_country ??
-        next.summary.geo_country ??
-        '',
-    );
+    const v = formValuesFromDetail(next);
+    setTitle(v.title);
+    setDescription(v.description);
+    setCaptureInput(v.captureInput);
+    setRating(v.rating);
+    setGeoCity(v.geoCity);
+    setGeoCountry(v.geoCountry);
   }, []);
 
   const lastSyncedAssetIdRef = React.useRef<string | null>(null);
@@ -165,28 +177,38 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     if (!canEdit || !activeDetail) return;
     const targetAssetId = assetId;
 
-    let captureAtMs: number | null | undefined = undefined;
-    if (captureInput.trim()) {
-      const parsed = new Date(captureInput).getTime();
-      if (Number.isNaN(parsed)) {
-        notifyError(new Error('Invalid capture date/time.'));
-        return;
+    // Only fields the user actually changed are sent: the form is pre-filled from the photo's
+    // own data (the date box drops seconds), and re-sending it would quietly turn camera
+    // values into manual overrides.
+    const base = formValuesFromDetail(activeDetail);
+    const fields: Record<string, string | number | null> = {};
+    if (captureInput !== base.captureInput) {
+      if (captureInput.trim()) {
+        const parsed = new Date(captureInput).getTime();
+        if (Number.isNaN(parsed)) {
+          notifyError(new Error('Invalid capture date/time.'));
+          return;
+        }
+        fields.capture_at_ms = parsed;
+      } else {
+        fields.capture_at_ms = null;
       }
-      captureAtMs = parsed;
-    } else if (activeDetail.overrides?.capture_at_ms !== null) {
-      captureAtMs = null;
+    }
+    const text = (key: string, value: string, before: string) => {
+      if (value.trim() !== before.trim()) fields[key] = value.trim() || null;
+    };
+    text('title', title, base.title);
+    text('description', description, base.description);
+    text('geo_city', geoCity, base.geoCity);
+    text('geo_country', geoCountry, base.geoCountry);
+    if (rating !== base.rating) fields.rating = rating > 0 ? rating : null;
+    if (Object.keys(fields).length === 0) {
+      notifySuccess('Nothing changed');
+      return;
     }
 
     setSavingOverridesFor(targetAssetId);
     try {
-      const fields = {
-        title: title.trim() || null,
-        description: description.trim() || null,
-        capture_at_ms: captureAtMs,
-        rating: rating > 0 ? rating : null,
-        geo_city: geoCity.trim() || null,
-        geo_country: geoCountry.trim() || null,
-      };
       // Emptied fields must be named explicitly, or the server keeps the old value.
       const clear = Object.entries(fields)
         .filter(([, v]) => v === null)

@@ -131,9 +131,6 @@ pub async fn setup_initialize(
         if dir.is_empty() {
             return Err(AppError::validation(format!("{label} cannot be empty.")));
         }
-        std::fs::create_dir_all(dir).map_err(|e| {
-            AppError::validation(format!("Failed to create {label} directory '{dir}': {e}"))
-        })?;
     }
 
     let initial_folder = match req
@@ -151,14 +148,19 @@ pub async fn setup_initialize(
                 ));
             }
             let library = truongphoto_core::process::comparable_path(path);
-            let uploads =
-                truongphoto_core::process::comparable_path(Path::new(&managed_uploads_dir));
-            // Uploads inside the photo folder are fine (scans skip it); the uploads folder must
-            // not contain the photos, though.
-            if library.starts_with(&uploads) {
-                return Err(AppError::validation(
-                    "The uploads folder can't contain your photo folder. Choose separate folders.",
-                ));
+            // The app's folders may sit inside the photo folder (scans skip them), but none may
+            // contain the photos: the app writes to and cleans up those folders.
+            for (label, dir) in [
+                ("uploads", &managed_uploads_dir),
+                ("thumbnails", &thumbnails_dir),
+                ("cache", &cache_dir),
+                ("backup", &backup_dir),
+            ] {
+                if library.starts_with(truongphoto_core::process::comparable_path(Path::new(dir))) {
+                    return Err(AppError::validation(format!(
+                        "The {label} folder can't contain your photo folder. Choose separate folders."
+                    )));
+                }
             }
             let derived_name = req
                 .initial_folder_name
@@ -184,6 +186,16 @@ pub async fn setup_initialize(
         }
         None => None,
     };
+    for (label, dir) in [
+        ("managed_uploads_dir", &managed_uploads_dir),
+        ("thumbnails_dir", &thumbnails_dir),
+        ("cache_dir", &cache_dir),
+        ("backup_dir", &backup_dir),
+    ] {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            AppError::validation(format!("Failed to create {label} directory '{dir}': {e}"))
+        })?;
+    }
 
     let (profile_pin_hash, server_pin_hash) =
         tokio::try_join!(hash_pin(req.admin_profile_pin), hash_pin(req.server_pin))?;

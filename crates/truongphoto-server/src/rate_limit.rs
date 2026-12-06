@@ -40,6 +40,35 @@ pub struct PeerIdentity {
     pub is_https: bool,
 }
 
+/// Whether the request's Host is a name this server is normally reached by behind a local
+/// proxy: a Tailscale name, an IP address, `localhost` or a `.local` network name.
+fn host_is_known_name(headers: &HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) {
+                name
+            } else {
+                host
+            }
+        })
+    };
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    name.parse::<IpAddr>().is_ok()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || name.ends_with(".ts.net")
+        || name.ends_with(".local")
+        || name.ends_with(".beta.tailscale.net")
+}
+
 impl PeerIdentity {
     /// Resolves peer identity from socket peer IP, request headers, and URI scheme.
     ///
@@ -54,6 +83,22 @@ impl PeerIdentity {
         let is_https = forwarded_proto_https || is_uri_https;
 
         if !peer_ip.is_loopback() {
+            return Self {
+                peer_ip,
+                rate_key: RateKey::DirectIp(peer_ip),
+                is_proxied_tailscale: false,
+                is_direct_loopback: false,
+                is_https,
+            };
+        }
+
+        // A web page that rebinds its own domain to 127.0.0.1 can send these headers too, and
+        // would get a fresh lockout bucket for every made-up value. Proxies the app is meant
+        // to sit behind (Tailscale Serve) keep a recognisable Host, so for any other name all
+        // such requests share one bucket (and never count as this computer's own app).
+        let has_proxy_headers =
+            headers.contains_key("tailscale-user-login") || headers.contains_key("x-forwarded-for");
+        if has_proxy_headers && !host_is_known_name(headers) {
             return Self {
                 peer_ip,
                 rate_key: RateKey::DirectIp(peer_ip),
@@ -368,6 +413,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("tailscale-user-login", "Alice@Example.com".parse().unwrap());
         headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        headers.insert("host", "photos.tail1234.ts.net".parse().unwrap());
 
         let ts_peer = PeerIdentity::from_request(loopback, &headers, false);
         assert_eq!(
@@ -383,6 +429,14 @@ mod tests {
         assert!(!lan_spoofed.is_proxied_tailscale);
         assert!(!lan_spoofed.is_direct_loopback);
         assert!(!lan_spoofed.is_https);
+
+        // A rebound web page (Host: its own domain) can't pick its own lockout bucket.
+        let mut rebound = headers.clone();
+        rebound.insert("host", "evil.example.com:38421".parse().unwrap());
+        let rebound = PeerIdentity::from_request(loopback, &rebound, false);
+        assert_eq!(rebound.rate_key, RateKey::DirectIp(loopback));
+        assert!(!rebound.is_proxied_tailscale);
+        assert!(!rebound.is_direct_loopback);
 
         let direct = PeerIdentity::from_request(loopback, &HeaderMap::new(), false);
         assert_eq!(direct.rate_key, RateKey::DirectIp(loopback));
