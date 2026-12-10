@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   ApiClientError,
   WsClient,
@@ -20,7 +20,7 @@ import {
   formatRelativeTime,
   formatUptime,
 } from '../src/lib/format';
-import { useAppStore } from '../src/store/useAppStore';
+import { useAppStore, watchAiDashboard } from '../src/store/useAppStore';
 import type {
   AdminUserView,
   AppSettings,
@@ -617,6 +617,9 @@ describe('live library counters', () => {
       }),
     );
     useAppStore.setState({ authenticated: true, user: sampleAdmin, systemInfo: sampleSystemInfo });
+    // The status drawer is open, so the AI queue numbers are kept live.
+    const stopWatching = watchAiDashboard();
+    onTestFinished(stopWatching);
 
     for (let processed = 25; processed <= 100; processed += 25) {
       useAppStore.getState().applyWsEvent({
@@ -650,6 +653,31 @@ describe('live library counters', () => {
     expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(4_000);
     expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(2);
+  });
+
+  it('leaves the AI queue alone while nothing shows it', async () => {
+    vi.useFakeTimers();
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        urls.push(String(input));
+        return jsonResponse({}, 404);
+      }),
+    );
+    useAppStore.setState({ authenticated: true, user: sampleAdmin, systemInfo: sampleSystemInfo });
+
+    useAppStore.getState().applyWsEvent({
+      type: 'job_progress',
+      job_id: 0,
+      kind: 'stage2_ai',
+      status: 'running',
+      processed: 1,
+      total: 100,
+      message: null,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(urls.filter((u) => u === '/api/admin/ai/models')).toHaveLength(0);
   });
 });
 

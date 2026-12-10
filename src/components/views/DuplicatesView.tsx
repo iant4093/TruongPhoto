@@ -163,6 +163,8 @@ const DuplicateGroupsPanel: React.FC = () => {
       notifySuccess(`Moved ${plural(res.trashed_count, 'photo')} to Trash`);
       removeGroup(key, group.items.map((a) => a.id));
       bumpLibraryRevision();
+      // This list already removed the group: skip the re-check the new revision would start.
+      seenRevision.current = useAppStore.getState().libraryRevision;
     } catch (err) {
       notifyError(err, 'Could not move photos to Trash');
     } finally {
