@@ -243,6 +243,7 @@ let folderChangedTimer: ReturnType<typeof setTimeout> | null = null;
 let searchSeq = 0;
 let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
+let desktopReloginInFlight = false;
 
 /** AI analysis counts as idle once no batch progress arrived for this long. */
 const AI_BUSY_IDLE_MS = 30_000;
@@ -1186,6 +1187,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     handleUnauthorized: () => {
+      // The desktop app signs this computer in by itself at start (unless the PIN lock is on):
+      // if its session was revoked or lapsed while open, sign in again the same way instead of
+      // leaving the owner on the sign-in screen. Only from a signed-in state, and once at a
+      // time, so a failing sign-in can't loop.
+      const desktopRelogin =
+        isTauri() && get().authenticated && !get().desktopPinLock && !desktopReloginInFlight;
       clearAiBusy();
       liveLibraryCounts.cancel();
       liveAiQueue.cancel();
@@ -1199,6 +1206,14 @@ export const useAppStore = create<AppState>((set, get) => {
       searchSeq += 1;
       chatSeq += 1;
       set(signedOutState());
+      if (desktopRelogin) {
+        desktopReloginInFlight = true;
+        void get()
+          .bootstrap()
+          .finally(() => {
+            desktopReloginInFlight = false;
+          });
+      }
     },
 
     resetForTest: () => {
@@ -1207,6 +1222,7 @@ export const useAppStore = create<AppState>((set, get) => {
       liveAiQueue.cancel();
       abortActiveChatRequest();
       setUnauthorizedHandler(null);
+      desktopReloginInFlight = false;
       searchSeq += 1;
       chatSeq += 1;
       if (wsClient) {

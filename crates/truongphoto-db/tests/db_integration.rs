@@ -611,7 +611,12 @@ async fn repos_crud_and_rbac_smoke() {
             },
         )?;
         assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now)?.is_some());
-        repo::sessions::touch_session(conn, &sess.id, now + 1000)?;
+        // Touching slides the expiry forward, so a session in use outlives its first deadline.
+        repo::sessions::touch_session(conn, &sess.id, now + 1000, now + 120_000)?;
+        assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now + 90_000)?.is_some());
+        // An older deadline never shortens it.
+        repo::sessions::touch_session(conn, &sess.id, now + 1500, now + 10_000)?;
+        assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now + 90_000)?.is_some());
         assert!(repo::sessions::revoke_session_by_token_hash(conn, "hash1", now + 2000)?);
         assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now + 2000)?.is_none());
         assert_eq!(repo::sessions::prune_expired_sessions(conn, now + 2000)?, 1);

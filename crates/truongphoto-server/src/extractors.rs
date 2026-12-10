@@ -1,4 +1,4 @@
-use crate::auth::{hash_session_token, SESSION_COOKIE_NAME};
+use crate::auth::{hash_session_token, SESSION_COOKIE_NAME, SESSION_TTL_SECS};
 use crate::error::AppError;
 use crate::rate_limit::PeerIdentity;
 use crate::state::AppState;
@@ -12,6 +12,29 @@ use truongphoto_core::{RbacScope, SessionRecord, UserRecord};
 use truongphoto_db::repo;
 
 const TOUCH_INTERVAL_MS: i64 = 60_000;
+
+/// Records that `session` was used and slides its expiry to a full `SESSION_TTL_SECS` from
+/// now, at most once a minute, so a profile in regular use is never signed out.
+pub(crate) fn touch_session_if_due(
+    app_state: &Arc<AppState>,
+    session: &SessionRecord,
+    now_ms: i64,
+) {
+    if now_ms.saturating_sub(session.last_seen_at_ms) <= TOUCH_INTERVAL_MS {
+        return;
+    }
+    let db = app_state.db.clone();
+    let sid = session.id.clone();
+    let expires_at_ms = now_ms + SESSION_TTL_SECS * 1000;
+    tokio::spawn(async move {
+        // Bookkeeping: doesn't change the library, so cached results stay valid.
+        let _ = db
+            .write_bookkeeping(move |conn| {
+                repo::sessions::touch_session(conn, &sid, now_ms, expires_at_ms)
+            })
+            .await;
+    });
+}
 
 /// Extracts `PeerIdentity` from `ConnectInfo<SocketAddr>` and request headers/scheme.
 ///
@@ -96,18 +119,7 @@ where
             .await?
             .ok_or_else(|| AppError::unauthorized("Session is invalid or expired."))?;
 
-        if now_ms.saturating_sub(session.last_seen_at_ms) > TOUCH_INTERVAL_MS {
-            let db = app_state.db.clone();
-            let sid = session.id.clone();
-            tokio::spawn(async move {
-                // Bookkeeping: doesn't change the library, so cached results stay valid.
-                let _ = db
-                    .write_bookkeeping(move |conn| {
-                        repo::sessions::touch_session(conn, &sid, now_ms)
-                    })
-                    .await;
-            });
-        }
+        touch_session_if_due(&app_state, &session, now_ms);
 
         Ok(Self {
             session,

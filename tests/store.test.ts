@@ -460,6 +460,51 @@ describe('useAppStore.ts', () => {
     expect(MockWebSocket.instances).toHaveLength(1);
   });
 
+  it('signs the desktop back in by itself when its session lapses while open', async () => {
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    tauriMocks.invoke.mockResolvedValue({
+      api_base_url: 'http://127.0.0.1:38420',
+      desktop_bootstrap_token: 'secret-token',
+      port: 38420,
+      mdns_url: 'http://truongphoto.local:38420',
+      version: '0.1.0',
+      platform: 'macos',
+    });
+    const authStatus: AuthStatusResponse = {
+      initialized: true,
+      authenticated: false,
+      server_gate_passed: false,
+      desktop_pin_lock: false,
+      user: null,
+      profiles: null,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/auth/status') return jsonResponse(authStatus);
+      if (url === '/api/auth/desktop-bootstrap') {
+        return jsonResponse({ user: sampleAdmin, session_expires_at_ms: 9999999999999 });
+      }
+      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
+      if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
+      if (url === '/api/admin/settings') return jsonResponse(sampleSettings);
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().authenticated).toBe(true);
+    tauriMocks.invoke.mockClear();
+
+    useAppStore.getState().handleUnauthorized();
+
+    await vi.waitFor(() => {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith('get_desktop_bootstrap', undefined);
+      expect(useAppStore.getState().authenticated).toBe(true);
+      expect(useAppStore.getState().bootstrapping).toBe(false);
+    });
+  });
+
   it('skips auto-auth in Tauri when desktop_pin_lock is true', async () => {
     (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
 
