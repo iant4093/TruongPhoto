@@ -349,6 +349,16 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
     }
   }, [loadingMore, nextCursor, person.id]);
 
+  // Stable, so the grid doesn't re-subscribe to viewer edits on every render.
+  const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
+    setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
+  }, []);
+  const handleAssetsTrashed = useCallback((trashedIds: string[]) => {
+    const removed = new Set(trashedIds);
+    setAssets((prev) => prev.filter((a) => !removed.has(a.id)));
+    setTotalCount((prev) => Math.max(0, prev - trashedIds.length));
+  }, []);
+
   const handleSaveName = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!isAdmin) return;
@@ -486,14 +496,8 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
           loadingMore={loadingMore}
           loadMoreError={loadMoreError}
           onLoadMore={handleLoadMore}
-          onAssetUpdated={(assetId, patch) =>
-            setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)))
-          }
-          onAssetsTrashed={(trashedIds) => {
-            const removed = new Set(trashedIds);
-            setAssets((prev) => prev.filter((a) => !removed.has(a.id)));
-            setTotalCount((prev) => Math.max(0, prev - trashedIds.length));
-          }}
+          onAssetUpdated={handleAssetUpdated}
+          onAssetsTrashed={handleAssetsTrashed}
         />
       ) : (
         <EmptyState
