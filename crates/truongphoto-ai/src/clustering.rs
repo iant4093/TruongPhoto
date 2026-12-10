@@ -56,6 +56,59 @@ pub fn match_face_to_centroids(
     best
 }
 
+/// A face counts as a neighbour vote for its person when at least this similar to the face
+/// being matched (the same bar the people merge uses for "this face is closest to them").
+pub const DEFAULT_NEIGHBOUR_FACE_SIMILARITY: f32 = 0.45;
+/// One neighbour this similar is enough on its own (two faces this alike are the same person).
+pub const STRONG_NEIGHBOUR_FACE_SIMILARITY: f32 = 0.60;
+/// Nearest faces looked at when voting.
+pub const NEIGHBOUR_VOTE_K: usize = 20;
+
+/// One of the nearest already-assigned faces to the face being matched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceNeighbour<'a> {
+    pub person_id: &'a str,
+    pub similarity: f32,
+    /// The neighbour is in the same photo as the face being matched.
+    pub same_photo: bool,
+}
+
+/// Nearest-faces vote: the person most of the face's close neighbours belong to.
+///
+/// Comparing with individual faces (not one average face per person) recognises another look
+/// of someone already known, such as a profile or glasses. Only neighbours at least
+/// `min_similarity` alike vote. The winner needs at least two votes (or one at
+/// [`STRONG_NEIGHBOUR_FACE_SIMILARITY`]), at least twice the votes of the runner-up, and no
+/// voting face in the same photo (one person is never twice in one photo). Returns `None` when
+/// the vote isn't clear, so the caller falls back to the average-face match.
+pub fn vote_face_neighbours<'a>(
+    neighbours: &[FaceNeighbour<'a>],
+    min_similarity: f32,
+) -> Option<&'a str> {
+    // person -> (votes, best similarity, any vote from the same photo)
+    let mut tally: HashMap<&'a str, (u32, f32, bool)> = HashMap::new();
+    for n in neighbours {
+        if n.similarity.is_nan() || n.similarity < min_similarity {
+            continue;
+        }
+        let entry = tally.entry(n.person_id).or_insert((0, f32::MIN, false));
+        entry.0 += 1;
+        entry.1 = entry.1.max(n.similarity);
+        entry.2 |= n.same_photo;
+    }
+    let mut ranked: Vec<(&'a str, (u32, f32, bool))> = tally.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1 .0
+            .cmp(&a.1 .0)
+            .then_with(|| b.1 .1.total_cmp(&a.1 .1))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let (winner, (votes, best, same_photo)) = *ranked.first()?;
+    let runner_up = ranked.get(1).map_or(0, |r| r.1 .0);
+    let enough = votes >= 2 || best >= STRONG_NEIGHBOUR_FACE_SIMILARITY;
+    (enough && votes >= runner_up.saturating_mul(2) && !same_photo).then_some(winner)
+}
+
 /// Computes the updated L2-normalized running centroid after adding `new_emb`
 /// to a centroid that currently averages `count` embeddings.
 pub fn update_running_centroid(centroid: &[f32], count: u64, new_emb: &[f32]) -> Vec<f32> {
@@ -227,4 +280,72 @@ pub fn chinese_whispers_cluster(
 
     clusters.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
     clusters
+}
+
+#[cfg(test)]
+mod vote_tests {
+    use super::*;
+
+    fn n(person_id: &str, similarity: f32) -> FaceNeighbour<'_> {
+        FaceNeighbour {
+            person_id,
+            similarity,
+            same_photo: false,
+        }
+    }
+
+    const MIN: f32 = DEFAULT_NEIGHBOUR_FACE_SIMILARITY;
+
+    #[test]
+    fn two_close_faces_of_one_person_win() {
+        let v = [n("ann", 0.5), n("ann", 0.48), n("bea", 0.3), n("cat", 0.2)];
+        assert_eq!(vote_face_neighbours(&v, MIN), Some("ann"));
+    }
+
+    #[test]
+    fn a_single_face_needs_to_be_very_alike() {
+        assert_eq!(vote_face_neighbours(&[n("ann", 0.5)], MIN), None);
+        assert_eq!(vote_face_neighbours(&[n("ann", 0.65)], MIN), Some("ann"));
+        assert_eq!(vote_face_neighbours(&[], MIN), None);
+        assert_eq!(
+            vote_face_neighbours(&[n("ann", 0.44), n("ann", 0.4)], MIN),
+            None
+        );
+    }
+
+    #[test]
+    fn needs_a_clear_majority() {
+        let split = [n("ann", 0.6), n("ann", 0.5), n("bea", 0.55), n("bea", 0.5)];
+        assert_eq!(vote_face_neighbours(&split, MIN), None);
+        let close = [
+            n("ann", 0.5),
+            n("ann", 0.5),
+            n("ann", 0.5),
+            n("bea", 0.7),
+            n("bea", 0.5),
+        ];
+        assert_eq!(vote_face_neighbours(&close, MIN), None);
+        let clear = [
+            n("ann", 0.5),
+            n("ann", 0.5),
+            n("ann", 0.5),
+            n("ann", 0.5),
+            n("bea", 0.7),
+            n("bea", 0.5),
+        ];
+        assert_eq!(vote_face_neighbours(&clear, MIN), Some("ann"));
+        // A strong single face doesn't beat one equally strong face of someone else.
+        assert_eq!(
+            vote_face_neighbours(&[n("ann", 0.7), n("bea", 0.65)], MIN),
+            None
+        );
+    }
+
+    #[test]
+    fn never_joins_someone_already_in_the_same_photo() {
+        let mut v = [n("ann", 0.7), n("ann", 0.6), n("ann", 0.55)];
+        assert_eq!(vote_face_neighbours(&v, MIN), Some("ann"));
+        v[2].same_photo = true;
+        assert_eq!(vote_face_neighbours(&v, MIN), None);
+    }
 }

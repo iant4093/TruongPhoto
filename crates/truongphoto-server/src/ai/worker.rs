@@ -3,16 +3,17 @@ use crate::ingest::cache_mgr::safe_join_no_symlinks;
 use crate::state::AppState;
 use chrono::Utc;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_ai::{
     chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, l2_normalize,
-    match_face_to_centroids, sample_video_keyframes, update_running_centroid, AiError,
-    DetectedFace, OcrResult, SampledKeyframe, DEFAULT_CW_SIM_THRESHOLD,
-    DEFAULT_FACE_MATCH_THRESHOLD, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY,
+    match_face_to_centroids, sample_video_keyframes, update_running_centroid, vote_face_neighbours,
+    AiError, DetectedFace, FaceNeighbour, HybridVectorIndex, OcrResult, SampledKeyframe,
+    DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD, DEFAULT_NEIGHBOUR_FACE_SIMILARITY,
+    MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY, NEIGHBOUR_VOTE_K,
 };
 use truongphoto_core::{
     AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole, FolderRecord,
@@ -77,9 +78,93 @@ pub(crate) fn is_analysing() -> bool {
 /// Delay before the once-per-start people merge, so it doesn't slow down opening the app.
 const STARTUP_PEOPLE_MERGE_DELAY: Duration = Duration::from_secs(20);
 const STAGE2_FALLBACK_POLL: Duration = Duration::from_secs(15);
+/// While photos are being analysed, faces are grouped into people after this many photos or
+/// this long, whichever comes first (and always when analysis finishes).
+const CLUSTERING_EVERY_PHOTOS: usize = 1000;
+const CLUSTERING_EVERY: Duration = Duration::from_secs(300);
 const ORT_EVICT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 type PersonCentroidCache = Arc<Mutex<Vec<(String, u64, Vec<f32>)>>>;
+
+/// Each face-grouping run gives the nearest-faces vote to at most this many of the newest
+/// unassigned faces (older ones were voted on when found; the rest use the average face only),
+/// so a library with many unknown faces doesn't make every run slow.
+const CLUSTERING_VOTE_MAX_FACES: usize = 2000;
+
+/// Which known person a face belongs to: the person most of its nearest assigned faces belong
+/// to (`neighbours`: `(person_id, similarity)`, closest first), else the person whose average
+/// face it matches. Never someone already in the same photo (`photo_people`). The same rule is
+/// used for new photos and when unassigned faces are matched again.
+fn match_face_to_person(
+    embedding: &[f32],
+    neighbours: &[(String, f32)],
+    centroids: &[(String, Vec<f32>)],
+    photo_people: &HashSet<String>,
+) -> Option<String> {
+    let votes: Vec<FaceNeighbour<'_>> = neighbours
+        .iter()
+        .take(NEIGHBOUR_VOTE_K)
+        .map(|(person_id, similarity)| FaceNeighbour {
+            person_id,
+            similarity: *similarity,
+            same_photo: photo_people.contains(person_id),
+        })
+        .collect();
+    if let Some(pid) = vote_face_neighbours(&votes, DEFAULT_NEIGHBOUR_FACE_SIMILARITY) {
+        return Some(pid.to_string());
+    }
+    match_face_to_centroids(embedding, centroids, DEFAULT_FACE_MATCH_THRESHOLD)
+        .map(|(pid, _)| pid)
+        .filter(|pid| !photo_people.contains(pid))
+}
+
+/// Nearest faces that belong to a person, for each of `queries`: `(person_id, similarity)`,
+/// closest first. Empty lists when the index or database can't be read (matching then falls
+/// back to average faces).
+async fn nearest_assigned_faces(
+    state: &Arc<AppState>,
+    faces_idx: &Arc<HybridVectorIndex>,
+    queries: Vec<Vec<f32>>,
+) -> Vec<Vec<(String, f32)>> {
+    let n = queries.len();
+    let idx = Arc::clone(faces_idx);
+    let hits: Vec<Vec<(u32, f32)>> = tokio::task::spawn_blocking(move || {
+        let count = u32::try_from(idx.flat_count()).unwrap_or(u32::MAX);
+        let mut all = roaring::RoaringBitmap::new();
+        all.insert_range(0..count);
+        // Unassigned faces are also returned and don't vote, so look a little further.
+        queries
+            .iter()
+            .map(|q| {
+                idx.search_hybrid(q, &all, NEIGHBOUR_VOTE_K * 2)
+                    .map(|(hits, _)| hits)
+                    .unwrap_or_default()
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| vec![Vec::new(); n]);
+
+    let mut vids: Vec<u32> = hits.iter().flatten().map(|&(vid, _)| vid).collect();
+    vids.sort_unstable();
+    vids.dedup();
+    if vids.is_empty() {
+        return vec![Vec::new(); hits.len()];
+    }
+    let owners = state
+        .db
+        .read(move |conn| repo::ai::face_owners_for_vector_ids(conn, &vids))
+        .await
+        .unwrap_or_default();
+    hits.into_iter()
+        .map(|list| {
+            list.into_iter()
+                .filter_map(|(vid, sim)| owners.get(&vid).map(|(pid, _)| (pid.clone(), sim)))
+                .take(NEIGHBOUR_VOTE_K)
+                .collect()
+        })
+        .collect()
+}
 
 fn select_ai_source_file<'a>(
     summary: &AssetSummary,
@@ -980,6 +1065,12 @@ async fn process_active_stage2_batch(
             Vec::new()
         };
         let has_faces = !data.faces.is_empty();
+        let face_neighbours = if has_faces {
+            let queries = data.faces.iter().map(|f| f.embedding.clone()).collect();
+            nearest_assigned_faces(state, &faces_idx, queries).await
+        } else {
+            Vec::new()
+        };
         let aid_write = asset_id.clone();
         let now_ms = Utc::now().timestamp_millis();
 
@@ -1033,18 +1124,23 @@ async fn process_active_stage2_batch(
                 if !data.faces.is_empty() {
                     let mut next_fvid =
                         repo::ai::allocate_next_face_vector_id(tx)?.max(min_face_vid);
-                    for (face, quality) in data.faces.into_iter().zip(data.face_qualities) {
+                    // People already given a face in this photo.
+                    let mut photo_people: HashSet<String> = HashSet::new();
+                    for (i, (face, quality)) in
+                        data.faces.into_iter().zip(data.face_qualities).enumerate()
+                    {
                         let pairs: Vec<(String, Vec<f32>)> = local_centroids
                             .iter()
                             .map(|(pid, _, vec)| (pid.clone(), vec.clone()))
                             .collect();
-                        let matched = match_face_to_centroids(
+                        let matched = match_face_to_person(
                             &face.embedding,
+                            face_neighbours.get(i).map_or(&[][..], Vec::as_slice),
                             &pairs,
-                            DEFAULT_FACE_MATCH_THRESHOLD,
+                            &photo_people,
                         );
 
-                        let (person_id, assigned_by) = if let Some((pid, _sim)) = matched {
+                        let (person_id, assigned_by) = if let Some(pid) = matched {
                             let person_still_exists = tx
                                 .query_row(
                                     "SELECT 1 FROM people WHERE id = ?1 LIMIT 1",
@@ -1091,6 +1187,7 @@ async fn process_active_stage2_batch(
                                         tx, &pid, *count, &blob, now_ms,
                                     )?;
                                 }
+                                photo_people.insert(pid.clone());
                                 (Some(pid), "auto")
                             } else {
                                 local_centroids.retain(|(id, _, _)| id != &pid);
@@ -1224,12 +1321,17 @@ async fn process_active_stage2_batch(
 /// Runs deterministic face matching against existing person centroids first, then Chinese Whispers
 /// clustering over any remaining unassigned faces in `faces_index`.
 pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesResponse, AppError> {
-    let (unassigned, existing_centroids_raw) = state
+    let (unassigned, existing_centroids_raw, owners) = state
         .db
         .read(|conn| {
             let unassigned = repo::ai::list_unassigned_faces_with_quality(conn)?;
             let centroids = repo::ai::list_person_centroids(conn)?;
-            Ok((unassigned, centroids))
+            let owners = if unassigned.is_empty() {
+                Vec::new()
+            } else {
+                repo::ai::list_assigned_face_owners(conn)?
+            };
+            Ok((unassigned, centroids, owners))
         })
         .await?;
 
@@ -1257,11 +1359,44 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             let mut vid_to_face_id = HashMap::with_capacity(unassigned.len());
             let mut vid_to_vec = HashMap::with_capacity(unassigned.len());
 
-            for (face_id, vid, quality) in unassigned {
+            // Assigned faces to vote with, and who is already in each photo.
+            let mut assigned = roaring::RoaringBitmap::new();
+            let mut owner_of: HashMap<u32, String> = HashMap::with_capacity(owners.len());
+            let mut people_in_photo: HashMap<String, HashSet<String>> = unassigned
+                .iter()
+                .map(|(_, _, _, asset_id)| (asset_id.clone(), HashSet::new()))
+                .collect();
+            for (vid, person_id, asset_id) in owners {
+                assigned.insert(vid);
+                if let Some(people) = people_in_photo.get_mut(&asset_id) {
+                    people.insert(person_id.clone());
+                }
+                owner_of.insert(vid, person_id);
+            }
+            let vote_from = unassigned.len().saturating_sub(CLUSTERING_VOTE_MAX_FACES);
+            let no_people = HashSet::new();
+
+            for (pos, (face_id, vid, quality, asset_id)) in unassigned.into_iter().enumerate() {
                 if let Some(vec) = faces_idx.flat().get_f32(vid) {
-                    if let Some((pid, _sim)) =
-                        match_face_to_centroids(&vec, &existing_centroids, DEFAULT_CW_SIM_THRESHOLD)
+                    let neighbours: Vec<(String, f32)> = if pos >= vote_from {
+                        faces_idx
+                            .search_hybrid(&vec, &assigned, NEIGHBOUR_VOTE_K)
+                            .map(|(hits, _)| hits)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|(v, sim)| owner_of.get(&v).map(|p| (p.clone(), sim)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let photo_people = people_in_photo.get(&asset_id).unwrap_or(&no_people);
+                    if let Some(pid) =
+                        match_face_to_person(&vec, &neighbours, &existing_centroids, photo_people)
                     {
+                        people_in_photo
+                            .entry(asset_id)
+                            .or_default()
+                            .insert(pid.clone());
                         matched_existing.push((face_id, pid));
                         continue;
                     }
@@ -1395,6 +1530,7 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
             }
 
             let mut processed_since_cluster = 0usize;
+            let mut last_clustering = std::time::Instant::now();
             loop {
                 if worker_state.shutdown_token.is_cancelled() {
                     break;
@@ -1416,11 +1552,16 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                     Ok(n) => {
                         ANALYSING.store(true, std::sync::atomic::Ordering::Relaxed);
                         processed_since_cluster += n;
-                        if processed_since_cluster >= 48 {
+                        // Group faces now and then while analysing (each run compares all
+                        // unassigned faces, so not after every few photos); always at the end.
+                        if processed_since_cluster >= CLUSTERING_EVERY_PHOTOS
+                            || last_clustering.elapsed() >= CLUSTERING_EVERY
+                        {
                             let _guard = worker_state.ai.worker_lock.lock().await;
                             let _ = run_face_clustering(&worker_state).await;
                             drop(_guard);
                             processed_since_cluster = 0;
+                            last_clustering = std::time::Instant::now();
                         }
                         if throttle.active && throttle.reason.as_deref() == Some("high_cpu") {
                             tokio::select! {

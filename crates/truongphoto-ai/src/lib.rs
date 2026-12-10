@@ -23,7 +23,9 @@ pub use chat::{
 };
 pub use clustering::{
     chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, match_face_to_centroids,
-    update_running_centroid, DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD,
+    update_running_centroid, vote_face_neighbours, FaceNeighbour, DEFAULT_CW_SIM_THRESHOLD,
+    DEFAULT_FACE_MATCH_THRESHOLD, DEFAULT_NEIGHBOUR_FACE_SIMILARITY, NEIGHBOUR_VOTE_K,
+    STRONG_NEIGHBOUR_FACE_SIMILARITY,
 };
 pub use faces::{
     crop_face_thumbnail_webp, DetectedFace, DeterministicTestFaceBackend, FaceBackend,
