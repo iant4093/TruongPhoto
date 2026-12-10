@@ -868,9 +868,28 @@ async fn cross_folder_move_relinks_and_recent_missing_files_survive_cleanup() {
             .expect("indexed")
             .file_id
             .clone();
-        repo::ingest::mark_files_missing(conn, &[gone_file], 5_000)?;
-        repo::ingest::cleanup_missing_files_before(conn, "f3", 5_000, 9_000)?;
+        // Two recently missing files: only the one named is removed early (a different file
+        // was saved at its path).
+        let mut other = make_still_ingest("f3", "other.jpg", "jpg", 1_700_000_100_000, None, false);
+        other.partial_blake3 = "hash-other".to_string();
+        let other_id = repo::ingest::reconcile_ingested_file(conn, &other)?;
+        let other_file = repo::ingest::list_folder_file_index(conn, "f3")?
+            .get("other.jpg")
+            .expect("indexed")
+            .file_id
+            .clone();
+        repo::ingest::mark_files_missing(conn, &[gone_file.clone(), other_file], 5_000)?;
+        repo::ingest::cleanup_missing_files_matching(
+            conn,
+            "f3",
+            i64::MAX,
+            Some(&gone_file),
+            6_000,
+        )?;
         assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &gone_id)?.is_none());
+        assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &other_id)?.is_some());
+        repo::ingest::cleanup_missing_files_before(conn, "f3", 5_000, 9_000)?;
+        assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &other_id)?.is_none());
         Ok(())
     })
     .await
@@ -899,8 +918,16 @@ async fn local_capture_offset_backfill_runs_once() {
 
         // Pretend the computer is at UTC+7.
         let naive_to_utc = |ms: i64| (ms - 7 * 3_600_000, 420);
+        // Interrupted after one chunk of one row: the next start begins again from the start,
+        // and the row already converted is not converted twice.
+        let first =
+            repo::stacks::backfill_local_capture_offsets_chunk(conn, "", 1, naive_to_utc, |_| 420)?
+                .expect("one chunk");
+        assert_eq!(first.1, 1);
+        assert!(!repo::stacks::local_capture_offsets_backfilled(conn)?);
         let n = repo::stacks::backfill_local_capture_offsets(conn, naive_to_utc, |_| 420)?;
-        assert_eq!(n, 2);
+        assert_eq!(n, 1);
+        assert!(repo::stacks::local_capture_offsets_backfilled(conn)?);
         let read = |id: &str| -> rusqlite::Result<(i64, Option<i64>)> {
             conn.query_row(
                 "SELECT capture_at_ms, capture_tz_offset_m FROM assets WHERE id = ?1",

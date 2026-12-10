@@ -594,9 +594,65 @@ async fn run_folder_scan(
 }
 
 /// How long a file stays recorded as missing before its photo is removed from the library. A
-/// photo moved into another library folder is relinked by that folder's scan within this time,
-/// keeping its favourite, albums and faces.
-pub(crate) const MISSING_FILE_GRACE_MS: i64 = 60 * 60 * 1000;
+/// photo moved into another library folder is relinked by that folder's watcher or scan within
+/// this time, keeping its favourite, albums and faces.
+pub(crate) const MISSING_FILE_GRACE_MS: i64 = 2 * 60 * 1000;
+/// After the watcher marks files missing, their folder is purged this long after the last such
+/// change (the grace period plus a margin), instead of waiting for the hourly sweep.
+const WATCHER_PURGE_DELAY: Duration = Duration::from_millis(MISSING_FILE_GRACE_MS as u64 + 30_000);
+
+/// Folders with a purge scheduled by [`schedule_missing_purge`], and when it is due.
+static MISSING_PURGE_DUE: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<String, tokio::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Removes `folder_id`'s expired missing files [`WATCHER_PURGE_DELAY`] after the latest call for
+/// that folder (one waiting task per folder). Skipped when the folder is offline then.
+pub(crate) fn schedule_missing_purge(state: &Arc<AppState>, folder_id: String) {
+    let due = tokio::time::Instant::now() + WATCHER_PURGE_DELAY;
+    if MISSING_PURGE_DUE
+        .lock()
+        .insert(folder_id.clone(), due)
+        .is_some()
+    {
+        return;
+    }
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        loop {
+            let due = {
+                let mut pending = MISSING_PURGE_DUE.lock();
+                match pending.get(&folder_id) {
+                    Some(&due) if due > tokio::time::Instant::now() => due,
+                    _ => {
+                        pending.remove(&folder_id);
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep_until(due) => {}
+                _ = state.shutdown_token.cancelled() => {
+                    MISSING_PURGE_DUE.lock().remove(&folder_id);
+                    return;
+                }
+            }
+        }
+        let folder = state
+            .db
+            .read({
+                let fid = folder_id.clone();
+                move |conn| repo::folders::get_folder_by_id(conn, &fid)
+            })
+            .await;
+        if let Ok(Some(folder)) = folder {
+            let cutoff = Utc::now()
+                .timestamp_millis()
+                .saturating_sub(MISSING_FILE_GRACE_MS);
+            purge_folder_if_online(&state, &folder, cutoff).await;
+        }
+    });
+}
 
 /// Removes `folder_id`'s files marked missing at or before `missing_before_ms`, and photos left
 /// without any file, with their thumbnails, previews and AI data. Returns whether any photo was
@@ -605,6 +661,16 @@ pub(crate) async fn purge_missing_files(
     state: &Arc<AppState>,
     folder_id: &str,
     missing_before_ms: i64,
+) -> anyhow::Result<bool> {
+    purge_missing_files_matching(state, folder_id, missing_before_ms, None).await
+}
+
+/// [`purge_missing_files`], limited to the file `only_file_id` when given.
+async fn purge_missing_files_matching(
+    state: &Arc<AppState>,
+    folder_id: &str,
+    missing_before_ms: i64,
+    only_file_id: Option<String>,
 ) -> anyhow::Result<bool> {
     let fid_cleanup = folder_id.to_string();
     let now_ms = Utc::now().timestamp_millis();
@@ -622,26 +688,30 @@ pub(crate) async fn purge_missing_files(
                      WHERE af.folder_id = ?1
                        AND af.is_missing = 1
                        AND af.updated_at_ms <= ?2
+                       AND (?3 IS NULL OR af.id = ?3)
                        AND NOT EXISTS (
                            SELECT 1 FROM asset_files af2
                            WHERE af2.asset_id = af.asset_id
                              AND NOT (af2.folder_id = ?1 AND af2.is_missing = 1
-                                      AND af2.updated_at_ms <= ?2)
+                                      AND af2.updated_at_ms <= ?2
+                                      AND (?3 IS NULL OR af2.id = ?3))
                        )",
                 )?;
                 let rows = stmt
-                    .query_map(params![&fid_cleanup, missing_before_ms], |row| {
-                        row.get::<_, String>(0)
-                    })?
+                    .query_map(
+                        params![&fid_cleanup, missing_before_ms, only_file_id.as_deref()],
+                        |row| row.get::<_, String>(0),
+                    )?
                     .collect::<Result<Vec<_>, _>>()?;
                 rows
             };
             let artifacts =
                 crate::ingest::trash_gc::collect_artifacts_for_assets(&tx, &doomed_assets)?;
-            repo::ingest::cleanup_missing_files_before(
+            repo::ingest::cleanup_missing_files_matching(
                 &tx,
                 &fid_cleanup,
                 missing_before_ms,
+                only_file_id.as_deref(),
                 now_ms,
             )?;
             for pid in &artifacts.affected_people {
@@ -701,20 +771,26 @@ pub(crate) async fn purge_stale_missing_files(state: &Arc<AppState>) {
         if state.shutdown_token.is_cancelled() {
             return;
         }
-        if !matches!(verify_volume_online(state, &folder).await, Ok(true)) {
-            continue;
+        purge_folder_if_online(state, &folder, cutoff).await;
+    }
+}
+
+/// [`purge_missing_files`] for one folder, only while it is online (an unplugged drive's photos
+/// are kept), telling the app when photos were removed.
+async fn purge_folder_if_online(state: &Arc<AppState>, folder: &FolderRecord, cutoff: i64) {
+    if folder.is_offline || !matches!(verify_volume_online(state, folder).await, Ok(true)) {
+        return;
+    }
+    match purge_missing_files(state, &folder.id, cutoff).await {
+        Ok(true) => {
+            let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+                folder_id: folder.id.clone(),
+                action: "scanned".to_string(),
+            });
         }
-        match purge_missing_files(state, &folder.id, cutoff).await {
-            Ok(true) => {
-                let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
-                    folder_id: folder.id.clone(),
-                    action: "scanned".to_string(),
-                });
-            }
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(folder_id = %folder.id, error = %err, "removing missing files failed")
-            }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(folder_id = %folder.id, error = %err, "removing missing files failed")
         }
     }
 }
@@ -1015,6 +1091,24 @@ async fn process_candidate_file(
     let abs_for_hash = cand.abs_path.clone();
     let partial_blake3 =
         tokio::task::spawn_blocking(move || partial_blake3_path(&abs_for_hash)).await??;
+
+    // A different file saved where a deleted photo was, before the deleted photo's grace period
+    // ran out, is a new photo: remove the old one now (as the end of its grace period would)
+    // so the new file doesn't inherit its favourite, albums and faces.
+    {
+        let (fid, rel) = (folder.id.clone(), cand.rel_path.clone());
+        let stale = state
+            .db
+            .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
+            .await?
+            .filter(|e| {
+                e.is_missing
+                    && (e.partial_blake3 != partial_blake3 || e.file_size != cand.file_size)
+            });
+        if let Some(stale) = stale {
+            purge_missing_files_matching(state, &folder.id, i64::MAX, Some(stale.file_id)).await?;
+        }
+    }
 
     // Same bytes, new date only: record the date and skip the decode (on a hard drive a full
     // re-decode of every photo after a clock change would take hours).

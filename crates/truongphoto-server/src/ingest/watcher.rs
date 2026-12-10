@@ -326,6 +326,9 @@ async fn process_debounced_paths(state: &Arc<AppState>, folder_id: &str, paths: 
                     folder_id: folder.id.clone(),
                     action: "scanned".to_string(),
                 });
+                // Unless the file comes back (or is moved into another library folder) within
+                // the grace period, its photo is removed then.
+                crate::ingest::scanner::schedule_missing_purge(state, folder.id.clone());
             }
             Ok((false, false)) => {}
             Err(err) => {

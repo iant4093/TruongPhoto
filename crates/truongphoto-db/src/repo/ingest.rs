@@ -1542,14 +1542,26 @@ pub fn cleanup_missing_files_before(
     missing_before_ms: i64,
     now_ms: i64,
 ) -> DbResult<usize> {
+    cleanup_missing_files_matching(conn, folder_id, missing_before_ms, None, now_ms)
+}
+
+/// [`cleanup_missing_files_before`], limited to the file `only_file_id` when given.
+pub fn cleanup_missing_files_matching(
+    conn: &Connection,
+    folder_id: &str,
+    missing_before_ms: i64,
+    only_file_id: Option<&str>,
+    now_ms: i64,
+) -> DbResult<usize> {
     with_savepoint(conn, "cleanup_missing_files", || {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT asset_id
              FROM asset_files
-             WHERE folder_id = ?1 AND is_missing = 1 AND updated_at_ms <= ?2",
+             WHERE folder_id = ?1 AND is_missing = 1 AND updated_at_ms <= ?2
+               AND (?3 IS NULL OR id = ?3)",
         )?;
         let affected_assets: Vec<String> = stmt
-            .query_map(params![folder_id, missing_before_ms], |row| {
+            .query_map(params![folder_id, missing_before_ms, only_file_id], |row| {
                 row.get::<_, String>(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1560,8 +1572,9 @@ pub fn cleanup_missing_files_before(
         }
 
         let removed = conn.execute(
-            "DELETE FROM asset_files WHERE folder_id = ?1 AND is_missing = 1 AND updated_at_ms <= ?2",
-            params![folder_id, missing_before_ms],
+            "DELETE FROM asset_files WHERE folder_id = ?1 AND is_missing = 1 AND updated_at_ms <= ?2
+               AND (?3 IS NULL OR id = ?3)",
+            params![folder_id, missing_before_ms, only_file_id],
         )?;
 
         for asset_id in affected_assets {
