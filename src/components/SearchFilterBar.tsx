@@ -45,21 +45,23 @@ function parsePositiveInt(raw: string): number | null {
 function msToDateInput(ms: number | null | undefined): string {
   if (!ms || !Number.isFinite(ms)) return '';
   const d = new Date(ms);
-  const year = d.getUTCFullYear();
-  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(d.getUTCDate()).padStart(2, '0');
+  // The date boxes are in local days, like the photo dates in the timeline.
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
 
 function parseDateStartMs(value: string): number | null {
   if (!value) return null;
-  const parsed = Date.parse(`${value}T00:00:00.000Z`);
+  // No "Z": local midnight, so a photo taken late in the evening is in its own day.
+  const parsed = new Date(`${value}T00:00:00`).getTime();
   return Number.isFinite(parsed) ? parsed : null;
 }
 
 function parseDateEndMs(value: string): number | null {
   if (!value) return null;
-  const parsed = Date.parse(`${value}T23:59:59.999Z`);
+  const parsed = new Date(`${value}T23:59:59.999`).getTime();
   return Number.isFinite(parsed) ? parsed : null;
 }
 

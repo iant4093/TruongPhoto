@@ -25,7 +25,7 @@ import { askAiLabel, searchQualityLabel } from '../lib/aiCatalog';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
 import { copyToClipboard, openExternalUrl } from '../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess } from '../store/feedback';
-import { useAppStore } from '../store/useAppStore';
+import { useAppStore, watchAiDashboard } from '../store/useAppStore';
 import { AssetInspector } from './AssetInspector';
 import { Badge } from './ui';
 
@@ -72,6 +72,21 @@ export const InspectorDrawer: React.FC<{
       void refreshAiDashboard().catch(() => {});
     }
   }, [isAdmin, open, refreshAiDashboard, refreshSystemInfo]);
+
+  // AI progress events refresh the queue numbers only while this drawer shows them.
+  useEffect(() => {
+    if (!open || !isAdmin) return;
+    const stopWatching = watchAiDashboard();
+    // Events that arrived while the window was hidden were skipped: catch up on return.
+    const onVisibilityChange = () => {
+      if (!document.hidden) void refreshAiDashboard().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      stopWatching();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [isAdmin, open, refreshAiDashboard]);
 
   useEffect(() => {
     if (!open) return;

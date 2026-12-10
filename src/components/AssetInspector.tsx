@@ -6,6 +6,7 @@ import {
   removeAssetTag,
   updateAssetOverrides,
 } from '../lib/api';
+import { publishAssetPatch } from '../lib/assetPatches';
 import { formatBytes, formatDateTime } from '../lib/format';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { errorMessage, useAppStore } from '../store/useAppStore';
@@ -239,7 +240,13 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         syncFormFromDetail(updated);
         onAssetUpdated?.(updated);
       }
-      bumpLibraryRevision();
+      if ('capture_at_ms' in fields) {
+        // A new date moves the photo in the timeline, so the grids reload.
+        bumpLibraryRevision();
+      } else {
+        const { title, rating, geo_city, geo_country } = updated.summary;
+        publishAssetPatch(targetAssetId, { title, rating, geo_city, geo_country });
+      }
       notifySuccess('Saved metadata overrides');
     } catch (err) {
       notifyError(err, 'Could not save overrides');
@@ -266,8 +273,6 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         });
         setTagInput('');
       }
-      // Search results and smart albums filtered by tag refresh too.
-      bumpLibraryRevision();
       notifySuccess(`Added tag "${cleaned}"`);
     } catch (err) {
       notifyError(err, 'Could not add tag');
@@ -291,8 +296,6 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
           return updated;
         });
       }
-      // Search results and smart albums filtered by tag refresh too.
-      bumpLibraryRevision();
       notifySuccess(`Removed tag "${tag}"`);
     } catch (err) {
       notifyError(err, 'Could not remove tag');

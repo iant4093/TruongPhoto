@@ -27,6 +27,7 @@ import {
   triggerAssetDownload,
 } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { publishAssetPatch } from '../lib/assetPatches';
 import { formatDateTime } from '../lib/format';
 import { isTauri } from '../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess, useFeedback } from '../store/feedback';
@@ -563,13 +564,14 @@ export const Lightbox: React.FC = () => {
     setDetail(optimistic);
     try {
       await setAssetFavorite(displayedAssetId, nextFav);
-      bumpLibraryRevision();
+      // Update the grid's tile in place: reloading the whole library for one star is slow.
+      publishAssetPatch(displayedAssetId, { is_favorite: nextFav });
     } catch (err) {
       setCachedDetail(displayedAssetId, activeDetail);
       setDetail((prev) => (prev && prev.summary.id === displayedAssetId ? activeDetail : prev));
       notifyError(err, 'Could not update favorite');
     }
-  }, [activeDetail, bumpLibraryRevision, canMutate, displayedAssetId]);
+  }, [activeDetail, canMutate, displayedAssetId]);
 
   const handleMoveToTrash = useCallback(async () => {
     // Wait for this photo's own details: the previous photo's stack must never decide what

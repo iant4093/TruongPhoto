@@ -66,24 +66,27 @@ interface DayGroup {
   items: Array<{ asset: AssetSummary; aspect: number }>;
 }
 
-function resolveDayBucket(captureAtMs: number): Omit<DayGroup, 'items'> {
+interface DayBucketKey {
+  dayKey: string;
+  year: number;
+  month: number;
+  /** The day's date, formatted into a label only when a new day group starts. */
+  date: Date | null;
+}
+
+function resolveDayBucket(captureAtMs: number): DayBucketKey {
   if (!Number.isFinite(captureAtMs) || captureAtMs <= 0) {
-    return { dayKey: 'unknown', label: 'Unknown Date', year: 0, month: 0 };
+    return { dayKey: 'unknown', year: 0, month: 0, date: null };
   }
   const date = new Date(captureAtMs);
   if (Number.isNaN(date.getTime())) {
-    return { dayKey: 'unknown', label: 'Unknown Date', year: 0, month: 0 };
+    return { dayKey: 'unknown', year: 0, month: 0, date: null };
   }
   const year = date.getFullYear();
   const month = date.getMonth() + 1;
   const day = date.getDate();
   const dayKey = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  return {
-    dayKey,
-    label: DATE_LABEL_FORMATTER.format(date),
-    year,
-    month,
-  };
+  return { dayKey, year, month, date };
 }
 
 /**
@@ -114,7 +117,13 @@ export function computeJustifiedRows(
     if (prev && prev.dayKey === bucket.dayKey) {
       prev.items.push({ asset, aspect });
     } else {
-      groups.push({ ...bucket, items: [{ asset, aspect }] });
+      groups.push({
+        dayKey: bucket.dayKey,
+        label: bucket.date ? DATE_LABEL_FORMATTER.format(bucket.date) : 'Unknown Date',
+        year: bucket.year,
+        month: bucket.month,
+        items: [{ asset, aspect }],
+      });
     }
   }
 

@@ -276,6 +276,21 @@ function createThrottledTask(task: () => void, intervalMs: number) {
   };
 }
 
+// Screens showing the AI queue numbers (status drawer, Settings AI panel). The queue is only
+// re-fetched on progress events while one of them is on screen and the window is visible.
+let aiDashboardWatchers = 0;
+
+/** Keeps the AI queue numbers live while the caller is mounted; returns the cleanup. */
+export function watchAiDashboard(): () => void {
+  aiDashboardWatchers += 1;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    aiDashboardWatchers = Math.max(0, aiDashboardWatchers - 1);
+  };
+}
+
 function abortActiveChatRequest(): void {
   if (chatAbortController) {
     chatAbortController.abort();
@@ -364,6 +379,8 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   const liveAiQueue = createThrottledTask(() => {
     if (!get().authenticated || get().user?.role !== 'admin') return;
+    if (aiDashboardWatchers === 0) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     void get().refreshAiDashboard().catch(() => {});
   }, LIVE_REFRESH_INTERVAL_MS);
 

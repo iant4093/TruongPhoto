@@ -73,8 +73,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     const hlsUrl = playback.hls_url;
     const canPlayNativeHls = video.canPlayType('application/vnd.apple.mpegurl') !== '';
+    // hls.js is preferred wherever it runs (Media Source Extensions, or Safari's
+    // ManagedMediaSource): it keeps waiting while the server converts a long video, where
+    // Safari's built-in player gives up. The built-in player is the fallback.
+    const mseAvailable =
+      typeof window !== 'undefined' && ('MediaSource' in window || 'ManagedMediaSource' in window);
 
-    if (canPlayNativeHls) {
+    if (canPlayNativeHls && !mseAvailable) {
       if (targetTimestampSec !== null) {
         video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
       }
@@ -93,22 +98,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       };
     }
 
-    // hls.js (~400 KB) is only needed for streamed videos in browsers without native HLS
-    // (it needs Media Source Extensions), so it loads the first time one plays.
-    const mseAvailable =
-      typeof window !== 'undefined' && ('MediaSource' in window || 'ManagedMediaSource' in window);
+    // hls.js (~400 KB) loads the first time a streamed video plays.
     if (mseAvailable) {
       let cancelled = false;
       let hls: import('hls.js').default | null = null;
+      // Without hls.js: the built-in HLS player if there is one, else the original file.
+      const playWithoutHlsJs = () => {
+        const src = canPlayNativeHls ? hlsUrl : playback.direct_url;
+        if (!src) return;
+        if (targetTimestampSec !== null) {
+          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+        }
+        video.src = src;
+        if (autoPlay) {
+          void video.play().catch(() => {});
+        }
+      };
       void import('hls.js').then(({ default: Hls }) => {
         if (cancelled) return;
         if (!Hls.isSupported()) {
-          if (playback.direct_url) {
-            video.src = playback.direct_url;
-            if (autoPlay) {
-              void video.play().catch(() => {});
-            }
-          }
+          playWithoutHlsJs();
           return;
         }
         const player = new Hls({
@@ -170,13 +179,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         });
       }).catch(() => {
-        // The streaming library could not load (offline, or files changed by an update):
-        // play the original file directly instead.
-        if (cancelled || !playback.direct_url) return;
-        video.src = playback.direct_url;
-        if (autoPlay) {
-          void video.play().catch(() => {});
-        }
+        // The streaming library could not load (offline, or files changed by an update).
+        if (cancelled) return;
+        playWithoutHlsJs();
       });
       return () => {
         cancelled = true;

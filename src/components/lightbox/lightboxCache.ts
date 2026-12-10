@@ -57,7 +57,7 @@ export function canUseNativeWebShare(): boolean {
 }
 
 const MAX_DETAIL_CACHE = 80;
-const MAX_PRELOAD_IMAGES = 24;
+const MAX_PRELOAD_IMAGES = 8;
 export const SLIDE_TRANSITION_MS = 240;
 
 export const detailCache = new Map<string, AssetDetail>();

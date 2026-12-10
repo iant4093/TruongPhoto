@@ -122,7 +122,9 @@ export const PublicAlbumView: React.FC<{ token: string }> = ({ token }) => {
           aria-label="Photo"
           onClick={() => setOpenIndex(null)}
           onTouchStart={(e) => {
-            touchStartX.current = e.touches.length === 1 ? e.touches[0].clientX : null;
+            // Dragging the video's seek bar or volume is not a swipe to the next photo.
+            const onVideo = e.target instanceof Element && e.target.closest('video') !== null;
+            touchStartX.current = e.touches.length === 1 && !onVideo ? e.touches[0].clientX : null;
           }}
           onTouchEnd={(e) => {
             const start = touchStartX.current;

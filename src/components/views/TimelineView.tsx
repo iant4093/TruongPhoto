@@ -273,9 +273,17 @@ export const TimelineView: React.FC = () => {
     };
   }, [error, items, libraryRevision, loading, totalCount, viewKey]);
 
-  const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
-    setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
-  }, []);
+  const handleAssetUpdated = useCallback(
+    (assetId: string, patch: Partial<AssetSummary>) => {
+      if (favoritesOnly && patch.is_favorite === false) {
+        setItems((prev) => prev.filter((a) => a.id !== assetId));
+        setTotalCount((prev) => Math.max(0, prev - 1));
+        return;
+      }
+      setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
+    },
+    [favoritesOnly],
+  );
 
   const handleAssetsTrashed = useCallback((assetIds: string[]) => {
     const removed = new Set(assetIds);
