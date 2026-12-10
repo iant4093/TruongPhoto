@@ -30,7 +30,9 @@ pub use faces::{
     OrtFaceBackend, MIN_SEED_FACE_QUALITY,
 };
 pub use hardware::{detect_hardware_info, recommend_tiers_for_ram};
-pub use keyframes::{sample_video_keyframes, SampledKeyframe};
+pub use keyframes::{
+    is_keyframe_timeout, sample_video_keyframes, SampledKeyframe, KEYFRAME_SCALE_FILTER,
+};
 pub use models::{
     find_model_spec, is_model_installed, model_dir, ModelDownloader, ModelFileSpec, ModelSpec,
     MODEL_MANIFEST,

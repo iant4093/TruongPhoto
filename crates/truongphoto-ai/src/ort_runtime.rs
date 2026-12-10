@@ -102,6 +102,12 @@ pub fn discover_ort_dylib() -> Option<PathBuf> {
     None
 }
 
+/// Threads per ONNX session. Vision, faces and text run at the same time, each with its own
+/// session, so each gets about half the cores (1 to 4) rather than all of them.
+fn intra_op_threads(cores: usize) -> usize {
+    (cores / 2).clamp(1, 4)
+}
+
 fn init_global_ort() -> Result<GlobalOrtState, String> {
     let env = ort::init()
         .with_name("truongphoto")
@@ -334,10 +340,11 @@ impl OrtRuntimeManager {
     ) -> Result<(Session, bool), AiError> {
         let _ = key;
         let _ = std::fs::create_dir_all(&self.coreml_cache_dir);
-        let intra_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8);
+        let intra_threads = intra_op_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+        );
 
         // 1. Try hardware-accelerated execution provider first (CoreML on macOS, DirectML on Windows).
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -347,6 +354,8 @@ impl OrtRuntimeManager {
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| AiError::Ort(e.to_string()))?
                 .with_intra_threads(intra_threads)
+                .map_err(|e| AiError::Ort(e.to_string()))?
+                .with_intra_op_spinning(false)
                 .map_err(|e| AiError::Ort(e.to_string()))?
                 .with_inter_threads(1)
                 .map_err(|e| AiError::Ort(e.to_string()))?;
@@ -424,6 +433,8 @@ impl OrtRuntimeManager {
             .map_err(|e| AiError::Ort(e.to_string()))?
             .with_intra_threads(intra_threads)
             .map_err(|e| AiError::Ort(e.to_string()))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| AiError::Ort(e.to_string()))?
             .with_inter_threads(1)
             .map_err(|e| AiError::Ort(e.to_string()))?;
 
@@ -431,5 +442,19 @@ impl OrtRuntimeManager {
             .commit_from_file(model_path)
             .map_err(|e| AiError::Ort(format!("load {}: {e}", model_path.display())))?;
         Ok((sess, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::intra_op_threads;
+
+    #[test]
+    fn sessions_use_about_half_the_cores() {
+        assert_eq!(intra_op_threads(1), 1);
+        assert_eq!(intra_op_threads(2), 1);
+        assert_eq!(intra_op_threads(4), 2);
+        assert_eq!(intra_op_threads(8), 4);
+        assert_eq!(intra_op_threads(16), 4);
     }
 }
