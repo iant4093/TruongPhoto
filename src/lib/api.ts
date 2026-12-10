@@ -315,10 +315,12 @@ export const updateAdminUser = async (
 export const deleteAdminUser = (id: string): Promise<void> =>
   request<void>(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
+// A wrong current PIN comes back as 401: that is a form error, not a lapsed session.
 export const updateServerPin = (req: UpdateServerPinRequest): Promise<void> =>
   request<void>('/api/admin/server-pin', {
     method: 'PUT',
     body: JSON.stringify(req),
+    skipUnauthorizedHandler: true,
   });
 
 export const getAdminSettings = (): Promise<AppSettings> =>
