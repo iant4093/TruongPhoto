@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { listPeople, mediaThumbUrl, triggerAssetDownload, warmupChat } from '../../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
+import { formatLocalDate } from '../../lib/format';
 import { isTauri } from '../../lib/tauri';
 import { notifyError, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
@@ -84,11 +85,6 @@ function formatTimestamp(seconds: number): string {
     return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
-}
-
-function formatUtcDate(ms: number): string {
-  if (!Number.isFinite(ms)) return '';
-  return new Date(ms).toISOString().slice(0, 10);
 }
 
 function formatShortTime(ms: number): string {
@@ -234,8 +230,8 @@ function buildFilterChips(plan: RouterPlan | null, includeSemantic = false): str
     chips.push('Exclude Favorites');
   }
   if (plan.date_from_ms != null || plan.date_to_ms != null) {
-    const from = plan.date_from_ms != null ? formatUtcDate(plan.date_from_ms) : null;
-    const to = plan.date_to_ms != null ? formatUtcDate(plan.date_to_ms) : null;
+    const from = plan.date_from_ms != null ? formatLocalDate(plan.date_from_ms) : null;
+    const to = plan.date_to_ms != null ? formatLocalDate(plan.date_to_ms) : null;
     if (from && to) {
       chips.push(`Date: ${from} → ${to}`);
     } else if (from) {

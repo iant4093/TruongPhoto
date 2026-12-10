@@ -59,6 +59,16 @@ export function formatUptime(seconds: number): string {
 }
 
 /** Formats a Unix millisecond timestamp as a readable local date & time string. */
+/** A date as YYYY-MM-DD in the local time zone (empty for an invalid time). */
+export function formatLocalDate(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${month}-${day}`;
+}
+
 export function formatDateTime(timestampMs: number): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return 'Unknown';
   return new Date(timestampMs).toLocaleString(undefined, {
