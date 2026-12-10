@@ -133,12 +133,17 @@ export const SearchResultsView: React.FC = () => {
 
   const refreshResults = React.useCallback(() => {
     // "Similar photos" results are not a text query and cannot be re-run here.
-    if (useAppStore.getState().searchSimilarTo) return;
+    const st = useAppStore.getState();
+    if (st.searchSimilarTo) return;
     // Re-run for everything already loaded, so "Load more" pages aren't lost when a favourite
     // or scan refreshes the results.
-    const loaded = useAppStore.getState().searchResponse?.items.length ?? 0;
+    const loaded = st.searchResponse?.items.length ?? 0;
     const refreshLimit = Math.min(Math.max(SEARCH_PAGE_SIZE, loaded), 500);
-    void runSearch({ offset: 0, limit: refreshLimit })
+    // The search that is showing, not text half-typed in the search box since.
+    void runSearch(
+      { offset: 0, limit: refreshLimit, query: st.searchRequest.query ?? '' },
+      { keepInput: true },
+    )
       .catch(() => {})
       .finally(() => {
         // Back to the normal page size (unless a newer search already set its own), so later

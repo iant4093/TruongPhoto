@@ -139,7 +139,8 @@ export interface AppState {
   setUploadModalOpen: (open: boolean) => void;
   bumpLibraryRevision: () => void;
 
-  runSearch: (partial?: Partial<SearchRequest>) => Promise<void>;
+  /** `keepInput`: a background refresh, which leaves the search box's text as typed. */
+  runSearch: (partial?: Partial<SearchRequest>, opts?: { keepInput?: boolean }) => Promise<void>;
   loadMoreSearch: () => Promise<void>;
   setSearchFilters: (partial: Partial<SearchRequest>) => void;
   clearSearch: () => void;
@@ -525,7 +526,7 @@ export const useAppStore = create<AppState>((set, get) => {
     setUploadModalOpen: (open) => set({ uploadModalOpen: open }),
     bumpLibraryRevision: () => set((s) => ({ libraryRevision: s.libraryRevision + 1 })),
 
-    runSearch: async (partial) => {
+    runSearch: async (partial, opts) => {
       const prev = get().searchRequest;
       const merged: SearchRequest = {
         ...prev,
@@ -547,7 +548,7 @@ export const useAppStore = create<AppState>((set, get) => {
         searchLoadingMore: false,
         searchError: null,
         searchRequest: merged,
-        searchQuery: nextQuery,
+        ...(opts?.keepInput ? {} : { searchQuery: nextQuery }),
       });
 
       try {

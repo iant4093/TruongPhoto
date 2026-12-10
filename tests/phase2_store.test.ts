@@ -168,6 +168,23 @@ describe('Phase 2 store & API helpers', () => {
     });
   });
 
+  it('a background refresh keeps text typed in the search box and re-runs the shown query', async () => {
+    const bodies: Array<{ query?: string }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse(sampleSearchResponse);
+      }),
+    );
+    await useAppStore.getState().runSearch({ query: 'sunset' });
+    useAppStore.getState().setSearchQuery('beach at nig');
+    const shown = useAppStore.getState().searchRequest.query ?? '';
+    await useAppStore.getState().runSearch({ offset: 0, query: shown }, { keepInput: true });
+    expect(bodies[bodies.length - 1].query).toBe('sunset');
+    expect(useAppStore.getState().searchQuery).toBe('beach at nig');
+  });
+
   it('tracks lightboxInitialTimestampSec across openLightbox, setLightboxAsset, and closeLightbox', () => {
     useAppStore.getState().openLightbox('asset-1', ['asset-1', 'asset-2']);
     expect(useAppStore.getState().lightboxAssetId).toBe('asset-1');
