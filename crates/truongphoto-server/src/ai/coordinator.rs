@@ -16,22 +16,32 @@ pub const DECODE_GIVE_UP_FAILURES: u32 = 3;
 const DECODE_FAILURE_MEMORY: Duration = Duration::from_secs(6 * 3600);
 const DECODE_BACKOFF_CAPACITY: usize = 4096;
 
-/// Adds a decode failure for `asset_id` at `now` and starts its backoff; returns the count.
-fn record_failure(map: &mut HashMap<String, (u32, Instant)>, asset_id: &str, now: Instant) -> u32 {
+/// Per asset: `(decode failures, failed tries, backoff until)`.
+type DecodeBackoff = HashMap<String, (u32, u32, Instant)>;
+
+/// Adds a failed try for `asset_id` at `now` and starts its backoff, which grows with each try.
+/// Only real decode failures (`counts`) count towards giving up; a file that can't be reached
+/// right now (drive offline, asleep or too slow) only backs off. Returns the decode failures.
+fn record_failure(map: &mut DecodeBackoff, asset_id: &str, now: Instant, counts: bool) -> u32 {
     if map.len() >= DECODE_BACKOFF_CAPACITY && !map.contains_key(asset_id) {
-        map.retain(|_, (_, until)| *until + DECODE_FAILURE_MEMORY > now);
+        map.retain(|_, (_, _, until)| *until + DECODE_FAILURE_MEMORY > now);
         if map.len() >= DECODE_BACKOFF_CAPACITY {
-            map.retain(|_, (_, until)| *until > now);
+            map.retain(|_, (_, _, until)| *until > now);
         }
         if map.len() >= DECODE_BACKOFF_CAPACITY {
             map.clear();
         }
     }
-    let failures = map
+    let (failures, tries) = map
         .get(asset_id)
-        .map(|(n, _)| n.saturating_add(1))
-        .unwrap_or(1);
-    let secs = match failures {
+        .map_or((0, 0), |&(failures, tries, _)| (failures, tries));
+    let failures = if counts {
+        failures.saturating_add(1)
+    } else {
+        failures
+    };
+    let tries = tries.saturating_add(1);
+    let secs = match tries {
         1 => 60,
         2 => 300,
         3 => 900,
@@ -39,7 +49,7 @@ fn record_failure(map: &mut HashMap<String, (u32, Instant)>, asset_id: &str, now
     };
     map.insert(
         asset_id.to_string(),
-        (failures, now + Duration::from_secs(secs)),
+        (failures, tries, now + Duration::from_secs(secs)),
     );
     failures
 }
@@ -63,7 +73,7 @@ pub struct AiCoordinator {
     vision_indices: RwLock<HashMap<AiTier, Arc<HybridVectorIndex>>>,
     faces_index: Arc<HybridVectorIndex>,
     downloads: Mutex<HashMap<String, CancellationToken>>,
-    decode_backoff: Mutex<HashMap<String, (u32, Instant)>>,
+    decode_backoff: Mutex<DecodeBackoff>,
     /// Last queue counters and the database generation they were computed at.
     queue_stats_memo: Mutex<QueueStatsMemo>,
     pub wake: Arc<Notify>,
@@ -184,14 +194,30 @@ impl AiCoordinator {
         self.decode_backoff
             .lock()
             .get(asset_id)
-            .is_some_and(|&(_, until)| now < until)
+            .is_some_and(|&(_, _, until)| now < until)
     }
 
     /// Records a Stage 2 decode failure with exponential backoff (60s -> 300s -> 900s -> 3600s)
     /// so corrupt files do not starve valid pending assets behind them in the queue. The count
     /// is kept after the backoff ends so repeated failures escalate; returns the new count.
     pub fn record_decode_failure(&self, asset_id: &str) -> u32 {
-        record_failure(&mut self.decode_backoff.lock(), asset_id, Instant::now())
+        record_failure(
+            &mut self.decode_backoff.lock(),
+            asset_id,
+            Instant::now(),
+            true,
+        )
+    }
+
+    /// Backs off an asset whose file can't be reached right now (drive offline, asleep or too
+    /// slow) like a decode failure, without counting towards giving up on it.
+    pub fn record_unreachable(&self, asset_id: &str) {
+        record_failure(
+            &mut self.decode_backoff.lock(),
+            asset_id,
+            Instant::now(),
+            false,
+        );
     }
 
     /// Returns the number of assets currently in active decode-failure backoff.
@@ -200,7 +226,7 @@ impl AiCoordinator {
         self.decode_backoff
             .lock()
             .values()
-            .filter(|(_, until)| *until > now)
+            .filter(|(_, _, until)| *until > now)
             .count()
     }
 
@@ -209,7 +235,7 @@ impl AiCoordinator {
         self.decode_backoff
             .lock()
             .get(asset_id)
-            .map_or(0, |&(count, _)| count)
+            .map_or(0, |&(count, _, _)| count)
     }
 
     /// Queue counters remembered for this database `generation` and tier pair, if any.
@@ -270,14 +296,34 @@ mod tests {
     fn decode_failures_escalate_after_backoff_ends() {
         let mut map = HashMap::new();
         let t0 = Instant::now();
-        assert_eq!(record_failure(&mut map, "a", t0), 1);
-        assert_eq!(map["a"].1, t0 + Duration::from_secs(60));
+        assert_eq!(record_failure(&mut map, "a", t0, true), 1);
+        assert_eq!(map["a"].2, t0 + Duration::from_secs(60));
         // Retried once the backoff is over: the earlier failure still counts.
         let t1 = t0 + Duration::from_secs(61);
-        assert_eq!(record_failure(&mut map, "a", t1), 2);
-        assert_eq!(map["a"].1, t1 + Duration::from_secs(300));
+        assert_eq!(record_failure(&mut map, "a", t1, true), 2);
+        assert_eq!(map["a"].2, t1 + Duration::from_secs(300));
         let t2 = t1 + Duration::from_secs(301);
-        assert_eq!(record_failure(&mut map, "a", t2), DECODE_GIVE_UP_FAILURES);
-        assert_eq!(map["a"].1, t2 + Duration::from_secs(900));
+        assert_eq!(
+            record_failure(&mut map, "a", t2, true),
+            DECODE_GIVE_UP_FAILURES
+        );
+        assert_eq!(map["a"].2, t2 + Duration::from_secs(900));
+    }
+
+    #[test]
+    fn unreachable_files_only_back_off() {
+        let mut map = HashMap::new();
+        let mut t = Instant::now();
+        for _ in 0..5 {
+            assert_eq!(record_failure(&mut map, "a", t, false), 0);
+            t += Duration::from_secs(4000);
+        }
+        // Still backing off (longer each time), never counted as a bad file.
+        assert_eq!(map["a"].0, 0);
+        assert_eq!(
+            map["a"].2,
+            t - Duration::from_secs(4000) + Duration::from_secs(3600)
+        );
+        assert_eq!(record_failure(&mut map, "a", t, true), 1);
     }
 }
