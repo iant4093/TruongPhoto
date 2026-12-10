@@ -92,9 +92,15 @@ pub fn spawn_load_monitor(
                 settings.cpu_throttle_percent,
             );
 
-            let prev = state.throttle_rx.borrow().clone();
-            let transition = prev.active != next.active || prev.reason != next.reason;
-            let _ = state.throttle_tx.send(next.clone());
+            let mut transition = false;
+            // Keep the latest CPU reading, but only wake listeners (the AI worker and scanner
+            // re-check their queues on every wake) when the throttle state actually changes.
+            state.throttle_tx.send_if_modified(|current| {
+                transition = current.active != next.active || current.reason != next.reason;
+                let notify = transition || current.on_battery != next.on_battery;
+                *current = next.clone();
+                notify
+            });
 
             if transition {
                 let _ = state
