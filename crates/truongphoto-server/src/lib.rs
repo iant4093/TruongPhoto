@@ -277,6 +277,26 @@ pub async fn start_server(
     {
         let backfill_state = state.clone();
         bg_tasks.push(tokio::spawn(async move {
+            // One-time: re-read zone-less capture times of older rows in the local time zone.
+            match backfill_state
+                .db
+                .write(|conn| {
+                    repo::stacks::backfill_local_capture_offsets(
+                        conn,
+                        |naive_ms| {
+                            chrono::DateTime::from_timestamp_millis(naive_ms)
+                                .map(|dt| truongphoto_media::naive_local_to_utc(dt.naive_utc()))
+                                .unwrap_or((naive_ms, 0))
+                        },
+                        truongphoto_media::local_offset_minutes_at,
+                    )
+                })
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(n, "stored local time zone for older capture times"),
+                Err(err) => tracing::warn!(error = %err, "capture time zone backfill failed"),
+            }
             if let Err(err) = ingest::scanner::backfill_exif_and_stacks(backfill_state, false).await
             {
                 tracing::warn!(error = %err, "background EXIF & stack backfill failed");
