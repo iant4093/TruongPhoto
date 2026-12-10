@@ -78,6 +78,7 @@ export const SetupWizardView: React.FC = () => {
   const [backupDir, setBackupDir] = useState(() => setupStatus?.default_paths.backup_dir ?? '');
   const [initialFolderPath, setInitialFolderPath] = useState('');
   const [initialFolderName, setInitialFolderName] = useState('');
+  const [folderNameTouched, setFolderNameTouched] = useState(false);
   const [showAdvancedStorage, setShowAdvancedStorage] = useState(false);
 
   useEffect(() => {
@@ -163,7 +164,7 @@ export const SetupWizardView: React.FC = () => {
       const picked = await pickFolderDialog('Select your photo folder');
       if (picked) {
         setInitialFolderPath(picked);
-        if (!initialFolderName.trim()) {
+        if (!folderNameTouched) {
           setInitialFolderName(basename(picked));
         }
       }
@@ -172,10 +173,16 @@ export const SetupWizardView: React.FC = () => {
     }
   };
 
-  const startInitialTasksInBackground = () => {
-    const firstFolder = useAppStore.getState().folders[0];
-    if (firstFolder) {
-      void scanFolder(firstFolder.id).catch(() => {});
+  const startInitialTasksInBackground = (addedFolderPath: string) => {
+    // Scan the photo folder just added; the uploads folder is listed first and starts empty.
+    if (addedFolderPath) {
+      const folders = useAppStore.getState().folders;
+      const addedFolder =
+        folders.find((f) => !f.is_managed_uploads && f.root_path === addedFolderPath) ??
+        folders.find((f) => !f.is_managed_uploads);
+      if (addedFolder) {
+        void scanFolder(addedFolder.id).catch(() => {});
+      }
     }
 
     if (!autoDownloadAi) return;
@@ -254,7 +261,7 @@ export const SetupWizardView: React.FC = () => {
         initial_folder_path: folderPath ? folderPath : null,
         initial_folder_name: folderPath ? folderName : null,
       });
-      startInitialTasksInBackground();
+      startInitialTasksInBackground(folderPath);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -579,8 +586,9 @@ export const SetupWizardView: React.FC = () => {
                   onChange={(e) => {
                     const nextPath = e.target.value;
                     setInitialFolderPath(nextPath);
-                    if (!initialFolderName.trim() && nextPath.trim()) {
-                      setInitialFolderName(basename(nextPath.trim()));
+                    // Follow the typed path until the nickname is edited by hand.
+                    if (!folderNameTouched) {
+                      setInitialFolderName(nextPath.trim() ? basename(nextPath.trim()) : '');
                     }
                   }}
                 />
@@ -605,7 +613,10 @@ export const SetupWizardView: React.FC = () => {
                   type="text"
                   placeholder="Pictures"
                   value={initialFolderName}
-                  onChange={(e) => setInitialFolderName(e.target.value)}
+                  onChange={(e) => {
+                    setInitialFolderName(e.target.value);
+                    setFolderNameTouched(true);
+                  }}
                 />
               </label>
             )}
