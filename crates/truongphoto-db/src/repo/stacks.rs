@@ -1371,8 +1371,17 @@ pub fn apply_backfill_and_reconcile(
 }
 
 const KEY_LOCAL_TZ_BACKFILL: &str = "capture_tz_local_backfill_v1";
+/// Rows converted per transaction by [`backfill_local_capture_offsets_chunk`], so the one-time
+/// fix of a large library doesn't hold the database writer for long.
+pub const LOCAL_TZ_BACKFILL_CHUNK: usize = 5000;
 
-/// One-time fix for rows ingested before zone-less capture times were read as local time.
+/// Whether [`backfill_local_capture_offsets_chunk`] has finished for this library.
+pub fn local_capture_offsets_backfilled(conn: &Connection) -> DbResult<bool> {
+    Ok(crate::repo::settings::get_setting::<bool>(conn, KEY_LOCAL_TZ_BACKFILL)?.unwrap_or(false))
+}
+
+/// One-time fix for rows ingested before zone-less capture times were read as local time, one
+/// chunk of up to `limit` assets with an id after `after_id` (start with `""`).
 ///
 /// * Photos whose EXIF date had no offset were stored as if the wall clock were UTC with a NULL
 ///   offset: `naive_ms_to_utc` converts that wall clock to the true instant and local offset.
@@ -1380,79 +1389,119 @@ const KEY_LOCAL_TZ_BACKFILL: &str = "capture_tz_local_backfill_v1";
 ///   instant; they only get `offset_at(instant)`. Videos whose container date carried a bare
 ///   `+00:00` get the same treatment.
 ///
-/// Runs once per library (guarded by a settings key). Returns the number of updated assets.
-pub fn backfill_local_capture_offsets(
+/// Every converted row gets an offset, so it no longer matches and is never converted twice:
+/// an interrupted run simply starts over from the beginning next time. Returns
+/// `Some((last id, updated assets))` for a chunk, or `None` once no rows remain, after marking
+/// the fix done (guarded by a settings key).
+pub fn backfill_local_capture_offsets_chunk(
     conn: &Connection,
+    after_id: &str,
+    limit: usize,
     naive_ms_to_utc: impl Fn(i64) -> (i64, i32),
     offset_at: impl Fn(i64) -> i32,
-) -> DbResult<usize> {
-    if crate::repo::settings::get_setting::<bool>(conn, KEY_LOCAL_TZ_BACKFILL)?.unwrap_or(false) {
-        return Ok(0);
+) -> DbResult<Option<(String, usize)>> {
+    if local_capture_offsets_backfilled(conn)? {
+        return Ok(None);
     }
     with_savepoint(conn, "backfill_local_capture_offsets", || {
         // (id, capture_at_ms, offset, photo taken_at_ms, photo exif_modified_at_ms, has override)
         type Row = (String, i64, Option<i64>, Option<i64>, Option<i64>, bool);
         let rows: Vec<Row> = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT a.id, a.capture_at_ms, a.capture_tz_offset_m, p.taken_at_ms,
                         p.exif_modified_at_ms, o.capture_at_ms IS NOT NULL
                  FROM assets a
                  LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
                  LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
                  LEFT JOIN user_overrides o ON o.asset_id = a.id
-                 WHERE a.capture_tz_offset_m IS NULL
-                    OR (a.capture_tz_offset_m = 0 AND v.asset_id IS NOT NULL AND p.asset_id IS NULL)",
+                 WHERE a.id > ?1
+                   AND (a.capture_tz_offset_m IS NULL
+                        OR (a.capture_tz_offset_m = 0 AND v.asset_id IS NOT NULL
+                            AND p.asset_id IS NULL))
+                 ORDER BY a.id
+                 LIMIT ?2",
             )?;
-            let mapped = stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })?;
+            let mapped = stmt.query_map(
+                params![after_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
+        let Some(last_id) = rows.last().map(|r| r.0.clone()) else {
+            crate::repo::settings::set_setting(conn, KEY_LOCAL_TZ_BACKFILL, &true)?;
+            return Ok(None);
+        };
+        let mut set_photo = conn.prepare_cached(
+            "UPDATE deterministic_photo_meta
+             SET taken_at_ms = ?1, exif_modified_at_ms = ?2
+             WHERE asset_id = ?3",
+        )?;
+        let mut set_capture = conn.prepare_cached(
+            "UPDATE assets SET capture_at_ms = ?1, capture_tz_offset_m = ?2 WHERE id = ?3",
+        )?;
+        let mut set_offset =
+            conn.prepare_cached("UPDATE assets SET capture_tz_offset_m = ?1 WHERE id = ?2")?;
         let mut updated = 0usize;
         for (id, capture_ms, old_off, photo_taken, exif_modified, has_override) in rows {
             match (old_off, photo_taken) {
                 (None, Some(taken)) => {
                     let (utc, off) = naive_ms_to_utc(taken);
                     let delta = utc - taken;
-                    conn.execute(
-                        "UPDATE deterministic_photo_meta
-                         SET taken_at_ms = ?1, exif_modified_at_ms = ?2
-                         WHERE asset_id = ?3",
-                        params![utc, exif_modified.map(|m| m.saturating_add(delta)), id],
-                    )?;
+                    set_photo.execute(params![
+                        utc,
+                        exif_modified.map(|m| m.saturating_add(delta)),
+                        id
+                    ])?;
                     let new_capture = if !has_override && capture_ms == taken {
                         utc
                     } else {
                         capture_ms
                     };
-                    conn.execute(
-                        "UPDATE assets SET capture_at_ms = ?1, capture_tz_offset_m = ?2 WHERE id = ?3",
-                        params![new_capture, i64::from(off), id],
-                    )?;
+                    set_capture.execute(params![new_capture, i64::from(off), id])?;
                 }
                 _ => {
                     let off = offset_at(capture_ms);
                     if old_off == Some(i64::from(off)) {
                         continue;
                     }
-                    conn.execute(
-                        "UPDATE assets SET capture_tz_offset_m = ?1 WHERE id = ?2",
-                        params![i64::from(off), id],
-                    )?;
+                    set_offset.execute(params![i64::from(off), id])?;
                 }
             }
             updated += 1;
         }
-        crate::repo::settings::set_setting(conn, KEY_LOCAL_TZ_BACKFILL, &true)?;
-        Ok(updated)
+        Ok(Some((last_id, updated)))
     })
+}
+
+/// Runs [`backfill_local_capture_offsets_chunk`] to the end on one connection. Returns the
+/// number of updated assets.
+pub fn backfill_local_capture_offsets(
+    conn: &Connection,
+    naive_ms_to_utc: impl Fn(i64) -> (i64, i32),
+    offset_at: impl Fn(i64) -> i32,
+) -> DbResult<usize> {
+    let mut after = String::new();
+    let mut total = 0;
+    while let Some((last, n)) = backfill_local_capture_offsets_chunk(
+        conn,
+        &after,
+        LOCAL_TZ_BACKFILL_CHUNK,
+        &naive_ms_to_utc,
+        &offset_at,
+    )? {
+        after = last;
+        total += n;
+    }
+    Ok(total)
 }
 
 /// `asset_ids` plus every other visible, not-trashed photo stacked with them (in `scope`).
