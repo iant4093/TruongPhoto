@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_ai::{
-    chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, is_keyframe_timeout,
-    l2_normalize, match_face_to_centroids, sample_video_keyframes, update_running_centroid,
-    vote_face_neighbours, AiError, DetectedFace, FaceNeighbour, HybridVectorIndex, OcrResult,
-    SampledKeyframe, DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD,
-    DEFAULT_NEIGHBOUR_FACE_SIMILARITY, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY, NEIGHBOUR_VOTE_K,
+    chinese_whispers_cluster, cosine_similarity, decode_centroid_le, encode_centroid_le,
+    is_keyframe_timeout, l2_normalize, match_face_to_centroids, sample_video_keyframes,
+    update_running_centroid, vote_face_neighbours, AiError, DetectedFace, FaceNeighbour,
+    HybridVectorIndex, OcrResult, SampledKeyframe, DEFAULT_CW_SIM_THRESHOLD,
+    DEFAULT_FACE_MATCH_THRESHOLD, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY, NEIGHBOUR_VOTE_K,
 };
 use truongphoto_core::{
     AiQueueStats, AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole,
@@ -91,26 +91,39 @@ type PersonCentroidCache = Arc<Mutex<Vec<(String, u64, Vec<f32>)>>>;
 /// so a library with many unknown faces doesn't make every run slow.
 const CLUSTERING_VOTE_MAX_FACES: usize = 2000;
 
-/// Which known person a face belongs to: the person most of its nearest assigned faces belong
-/// to (`neighbours`: `(person_id, similarity)`, closest first), else the person whose average
+/// A face near the face being matched: `(person_id, quality, similarity)`; `person_id` is
+/// `None` for an unassigned face, `quality` is `None` for faces from before quality scoring.
+type NearFace = (Option<String>, Option<f32>, f32);
+
+/// Which known person a face belongs to: the person most of its nearest faces belong to
+/// (`neighbours`, closest first; see [`vote_face_neighbours`]), else the person whose average
 /// face it matches. Never someone already in the same photo (`photo_people`). The same rule is
 /// used for new photos and when unassigned faces are matched again.
 fn match_face_to_person(
     embedding: &[f32],
-    neighbours: &[(String, f32)],
+    neighbours: &[NearFace],
     centroids: &[(String, Vec<f32>)],
     photo_people: &HashSet<String>,
 ) -> Option<String> {
     let votes: Vec<FaceNeighbour<'_>> = neighbours
         .iter()
         .take(NEIGHBOUR_VOTE_K)
-        .map(|(person_id, similarity)| FaceNeighbour {
-            person_id,
-            similarity: *similarity,
-            same_photo: photo_people.contains(person_id),
+        .map(|(person_id, quality, similarity)| {
+            FaceNeighbour::new(
+                person_id.as_deref(),
+                *quality,
+                *similarity,
+                person_id.as_ref().is_some_and(|p| photo_people.contains(p)),
+            )
         })
         .collect();
-    if let Some(pid) = vote_face_neighbours(&votes, DEFAULT_NEIGHBOUR_FACE_SIMILARITY) {
+    let centroid_similarity = |pid: &str| {
+        centroids
+            .iter()
+            .find(|(id, _)| id == pid)
+            .map(|(_, c)| cosine_similarity(embedding, c))
+    };
+    if let Some(pid) = vote_face_neighbours(&votes, centroid_similarity) {
         return Some(pid.to_string());
     }
     match_face_to_centroids(embedding, centroids, DEFAULT_FACE_MATCH_THRESHOLD)
@@ -118,21 +131,21 @@ fn match_face_to_person(
         .filter(|pid| !photo_people.contains(pid))
 }
 
-/// Nearest faces that belong to a person, for each of `queries`: `(person_id, similarity)`,
-/// closest first. Empty lists when the index or database can't be read (matching then falls
-/// back to average faces).
-async fn nearest_assigned_faces(
+/// Nearest faces for each of `queries`, closest first (assigned and unassigned: unassigned
+/// faces compete in the vote as unknown). Empty lists when the index or database can't be read
+/// (matching then falls back to average faces).
+async fn nearest_faces(
     state: &Arc<AppState>,
     faces_idx: &Arc<HybridVectorIndex>,
     queries: Vec<Vec<f32>>,
-) -> Vec<Vec<(String, f32)>> {
+) -> Vec<Vec<NearFace>> {
     let n = queries.len();
     let idx = Arc::clone(faces_idx);
     let hits: Vec<Vec<(u32, f32)>> = tokio::task::spawn_blocking(move || {
         let count = u32::try_from(idx.flat_count()).unwrap_or(u32::MAX);
         let mut all = roaring::RoaringBitmap::new();
         all.insert_range(0..count);
-        // Unassigned faces are also returned and don't vote, so look a little further.
+        // Faces on deleted or hidden photos are also returned and dropped, so look further.
         queries
             .iter()
             .map(|q| {
@@ -159,7 +172,11 @@ async fn nearest_assigned_faces(
     hits.into_iter()
         .map(|list| {
             list.into_iter()
-                .filter_map(|(vid, sim)| owners.get(&vid).map(|(pid, _)| (pid.clone(), sim)))
+                .filter_map(|(vid, sim)| {
+                    owners
+                        .get(&vid)
+                        .map(|(pid, _, quality)| (pid.clone(), *quality, sim))
+                })
                 .take(NEIGHBOUR_VOTE_K)
                 .collect()
         })
@@ -323,12 +340,39 @@ fn cached_preview_path(cache_dir: &Path, asset_id: &str) -> Option<PathBuf> {
     }
 }
 
+/// Why a photo or video couldn't be decoded for analysis.
+struct DecodeError {
+    message: String,
+    /// The file couldn't be read (or reading it timed out, as on a sleeping or slow drive): try
+    /// again later, never give up on it. Otherwise the file was read but couldn't be decoded.
+    unreachable: bool,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Whether the start of the file can be read right now.
+fn file_is_readable(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 4096];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut buf))
+        .is_ok_and(|n| n > 0)
+}
+
 fn decode_frames_for_asset(
     kind: AssetKind,
     src_path: &Path,
     preview_path: Option<&Path>,
     video_max_frames: u32,
-) -> Result<Vec<SampledKeyframe>, String> {
+) -> Result<Vec<SampledKeyframe>, DecodeError> {
+    let failed = |message: String, timed_out: bool| DecodeError {
+        message,
+        unreachable: timed_out || !file_is_readable(src_path),
+    };
     if kind == AssetKind::Video {
         let mut timed_out = false;
         match sample_video_keyframes(src_path, video_max_frames) {
@@ -350,7 +394,7 @@ fn decode_frames_for_asset(
             }
         }
         let poster = downscale_max_side(
-            decode_image_to_srgb(src_path).map_err(|e| e.to_string())?,
+            decode_image_to_srgb(src_path).map_err(|e| failed(e.to_string(), timed_out))?,
             1600,
         );
         return Ok(vec![SampledKeyframe {
@@ -365,7 +409,7 @@ fn decode_frames_for_asset(
         Some(cached) => downscale_max_side(cached, 1600),
         None => {
             decode_image_max_edge(src_path, 1600)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| failed(e.to_string(), false))?
                 .0
         }
     };
@@ -525,8 +569,13 @@ pub(crate) async fn ai_queue_stats(
 }
 
 /// Records a failed decode of `asset_id`; after a few failures (spread over about 20 minutes)
-/// the photo is given up on, so it stops counting as left to analyse.
-async fn note_decode_failure(state: &AppState, asset_id: &str) {
+/// the photo is given up on, so it stops counting as left to analyse. A file that couldn't be
+/// reached (`unreachable`) is only retried later.
+async fn note_decode_failure(state: &AppState, asset_id: &str, unreachable: bool) {
+    if unreachable {
+        state.ai.record_unreachable(asset_id);
+        return;
+    }
     if state.ai.record_decode_failure(asset_id) < super::coordinator::DECODE_GIVE_UP_FAILURES {
         return;
     }
@@ -659,7 +708,7 @@ async fn process_staging_tier_batch(
             };
             let Some(src_path) = resolve_source_path(&folder, src_file) else {
                 // The file is unreachable right now (not a bad file): back off, never give up.
-                state.ai.record_decode_failure(&asset_id);
+                state.ai.record_unreachable(&asset_id);
                 continue;
             };
 
@@ -668,7 +717,8 @@ async fn process_staging_tier_batch(
             let preview_path = cached_preview_path(cache_dir, &asset_id);
             enum StagingInferOutcome {
                 Ready(Vec<(i64, Vec<f32>)>, Vec<(String, f64)>),
-                DecodeSkipped,
+                /// Not decoded; `true` when the file couldn't be reached.
+                DecodeSkipped(bool),
                 EngineUnavailable,
             }
             let inferred = tokio::task::spawn_blocking(move || {
@@ -681,7 +731,9 @@ async fn process_staging_tier_batch(
                     Ok(f) => f,
                     Err(err) => {
                         tracing::debug!(path = %src_path.display(), error = %err, "stage2 staging decode skipped");
-                        return Ok::<_, AiError>(StagingInferOutcome::DecodeSkipped);
+                        return Ok::<_, AiError>(StagingInferOutcome::DecodeSkipped(
+                            err.unreachable,
+                        ));
                     }
                 };
                 let mut vecs = Vec::with_capacity(frames.len());
@@ -714,8 +766,8 @@ async fn process_staging_tier_batch(
                     state.ai.clear_decode_failure(&asset_id);
                     (v, tags)
                 }
-                StagingInferOutcome::DecodeSkipped => {
-                    note_decode_failure(state, &asset_id).await;
+                StagingInferOutcome::DecodeSkipped(unreachable) => {
+                    note_decode_failure(state, &asset_id, unreachable).await;
                     continue;
                 }
                 StagingInferOutcome::EngineUnavailable => {
@@ -986,7 +1038,8 @@ async fn process_active_stage2_batch(
             continue;
         };
         let Some(src_path) = resolve_source_path(&folder, src_file) else {
-            state.ai.record_decode_failure(&asset_id);
+            // The file is unreachable right now (not a bad file): back off, never give up.
+            state.ai.record_unreachable(&asset_id);
             continue;
         };
 
@@ -1003,11 +1056,11 @@ async fn process_active_stage2_batch(
                 Ok(f) => f,
                 Err(err) => {
                     tracing::debug!(path = %src_path.display(), error = %err, "stage2 decode skipped");
-                    return Ok::<_, AiError>(None);
+                    return Ok::<_, AiError>(Err(err.unreachable));
                 }
             };
             if frames.is_empty() {
-                return Ok(None);
+                return Ok(Err(false));
             }
 
             // Overlap CPU vision inference with hardware-accelerated (CoreML/DirectML) face + OCR inference.
@@ -1086,7 +1139,7 @@ async fn process_active_stage2_batch(
             let (img_w, img_h) = frames[0].image.dimensions();
             let face_qualities = faces.iter().map(|f| f.quality(img_w, img_h)).collect();
 
-            Ok(Some(InferredAssetData {
+            Ok(Ok(InferredAssetData {
                 vision_vecs,
                 vision_ok,
                 vision_reused,
@@ -1101,9 +1154,12 @@ async fn process_active_stage2_batch(
         })
         .await??;
 
-        let Some(data) = inferred else {
-            note_decode_failure(state, &asset_id).await;
-            continue;
+        let data = match inferred {
+            Ok(data) => data,
+            Err(unreachable) => {
+                note_decode_failure(state, &asset_id, unreachable).await;
+                continue;
+            }
         };
         state.ai.clear_decode_failure(&asset_id);
 
@@ -1132,7 +1188,7 @@ async fn process_active_stage2_batch(
         let has_faces = !data.faces.is_empty();
         let face_neighbours = if has_faces {
             let queries = data.faces.iter().map(|f| f.embedding.clone()).collect();
-            nearest_assigned_faces(state, &faces_idx, queries).await
+            nearest_faces(state, &faces_idx, queries).await
         } else {
             Vec::new()
         };
@@ -1424,32 +1480,39 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             let mut vid_to_face_id = HashMap::with_capacity(unassigned.len());
             let mut vid_to_vec = HashMap::with_capacity(unassigned.len());
 
-            // Assigned faces to vote with, and who is already in each photo.
-            let mut assigned = roaring::RoaringBitmap::new();
-            let mut owner_of: HashMap<u32, String> = HashMap::with_capacity(owners.len());
+            // Faces to vote with (unassigned ones compete as unknown), and who is already in
+            // each photo.
+            let mut voters: roaring::RoaringBitmap =
+                unassigned.iter().map(|&(_, vid, _, _)| vid).collect();
+            let mut owner_of: HashMap<u32, (String, Option<f32>)> =
+                HashMap::with_capacity(owners.len());
             let mut people_in_photo: HashMap<String, HashSet<String>> = unassigned
                 .iter()
                 .map(|(_, _, _, asset_id)| (asset_id.clone(), HashSet::new()))
                 .collect();
-            for (vid, person_id, asset_id) in owners {
-                assigned.insert(vid);
+            for (vid, person_id, asset_id, quality) in owners {
+                voters.insert(vid);
                 if let Some(people) = people_in_photo.get_mut(&asset_id) {
                     people.insert(person_id.clone());
                 }
-                owner_of.insert(vid, person_id);
+                owner_of.insert(vid, (person_id, quality));
             }
             let vote_from = unassigned.len().saturating_sub(CLUSTERING_VOTE_MAX_FACES);
             let no_people = HashSet::new();
 
             for (pos, (face_id, vid, quality, asset_id)) in unassigned.into_iter().enumerate() {
                 if let Some(vec) = faces_idx.flat().get_f32(vid) {
-                    let neighbours: Vec<(String, f32)> = if pos >= vote_from {
+                    let neighbours: Vec<NearFace> = if pos >= vote_from {
                         faces_idx
-                            .search_hybrid(&vec, &assigned, NEIGHBOUR_VOTE_K)
+                            .search_hybrid(&vec, &voters, NEIGHBOUR_VOTE_K + 1)
                             .map(|(hits, _)| hits)
                             .unwrap_or_default()
                             .into_iter()
-                            .filter_map(|(v, sim)| owner_of.get(&v).map(|p| (p.clone(), sim)))
+                            .filter(|&(v, _)| v != vid)
+                            .map(|(v, sim)| match owner_of.get(&v) {
+                                Some((p, quality)) => (Some(p.clone()), *quality, sim),
+                                None => (None, None, sim),
+                            })
                             .collect()
                     } else {
                         Vec::new()

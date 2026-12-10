@@ -781,11 +781,15 @@ pub fn list_unassigned_faces_with_quality(conn: &Connection) -> DbResult<Vec<Una
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// A face that belongs to a person: `(vector_id, person_id, asset_id, quality)`; `quality` is
+/// `None` for faces detected before quality scoring existed.
+pub type AssignedFaceOwner = (u32, String, String, Option<f32>);
+
 /// Faces that belong to a person, on photos that aren't deleted or hidden (the faces person
-/// matching compares with), as `(vector_id, person_id, asset_id)`.
-pub fn list_assigned_face_owners(conn: &Connection) -> DbResult<Vec<(u32, String, String)>> {
+/// matching compares with).
+pub fn list_assigned_face_owners(conn: &Connection) -> DbResult<Vec<AssignedFaceOwner>> {
     let mut stmt = conn.prepare(
-        "SELECT COALESCE(fe.vector_id, f.vector_id) AS vid, f.person_id, f.asset_id
+        "SELECT COALESCE(fe.vector_id, f.vector_id) AS vid, f.person_id, f.asset_id, f.quality
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id = f.id
@@ -800,26 +804,29 @@ pub fn list_assigned_face_owners(conn: &Connection) -> DbResult<Vec<(u32, String
         let Ok(vid) = u32::try_from(row.get::<_, i64>(0)?) else {
             continue;
         };
-        out.push((vid, row.get(1)?, row.get(2)?));
+        let quality: Option<f64> = row.get(3)?;
+        out.push((vid, row.get(1)?, row.get(2)?, quality.map(|q| q as f32)));
     }
     Ok(out)
 }
 
-/// [`list_assigned_face_owners`] for the given face vectors only: `vector_id -> (person_id,
-/// asset_id)`.
+/// The face behind a face vector: `(person_id, asset_id, quality)`; `person_id` is `None` for
+/// an unassigned face.
+pub type FaceOwner = (Option<String>, String, Option<f32>);
+
+/// The face behind each of the given face vectors, on photos that aren't deleted or hidden.
 pub fn face_owners_for_vector_ids(
     conn: &Connection,
     vector_ids: &[u32],
-) -> DbResult<HashMap<u32, (String, String)>> {
+) -> DbResult<HashMap<u32, FaceOwner>> {
     let mut out = HashMap::with_capacity(vector_ids.len());
     for chunk in vector_ids.chunks(500) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!(
-            "SELECT f.vector_id, f.person_id, f.asset_id
+            "SELECT f.vector_id, f.person_id, f.asset_id, f.quality
              FROM faces f
              JOIN assets a ON a.id = f.asset_id
              WHERE f.vector_id IN ({placeholders})
-               AND f.person_id IS NOT NULL
                AND a.deleted_at_ms IS NULL
                AND a.is_hidden = 0"
         );
@@ -829,7 +836,8 @@ pub fn face_owners_for_vector_ids(
             let Ok(vid) = u32::try_from(row.get::<_, i64>(0)?) else {
                 continue;
             };
-            out.insert(vid, (row.get(1)?, row.get(2)?));
+            let quality: Option<f64> = row.get(3)?;
+            out.insert(vid, (row.get(1)?, row.get(2)?, quality.map(|q| q as f32)));
         }
     }
     Ok(out)

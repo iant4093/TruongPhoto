@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use truongphoto_ai::{
     decode_centroid_le, l2_normalize, vote_face_neighbours, FaceNeighbour, HybridVectorIndex,
-    DEFAULT_NEIGHBOUR_FACE_SIMILARITY, NEIGHBOUR_VOTE_K,
+    NEIGHBOUR_VOTE_K,
 };
 use truongphoto_core::{
     DismissPersonMergeRequest, PersonMergeSuggestion, PersonMergeSuggestionsResponse,
@@ -57,7 +57,8 @@ const AUTO_MERGE_MAX_ROUNDS: usize = 4;
 
 /// Faces sampled per person to see which other person each face is closest to.
 const AGREEMENT_SAMPLE_FACES: usize = 24;
-/// A face only counts towards another person when at least this similar to them.
+/// A face only counts towards another person's average face when at least this similar to it
+/// (face to face, the nearest-faces vote uses its own stricter bar).
 const AGREEMENT_MIN_FACE_SIMILARITY: f32 = 0.45;
 /// People this far from a group's average face can't be any of its faces' closest match.
 const AGREEMENT_COMPETITOR_SIMILARITY: f32 = 0.35;
@@ -78,13 +79,15 @@ struct PeopleGraph {
     dismissed: HashSet<(String, String)>,
     /// All face vector ids per person, aligned with `people`.
     faces_of: Vec<RoaringBitmap>,
-    /// Person index of each face vector id.
-    owner_of: HashMap<u32, usize>,
+    /// Person index and quality of each face vector id.
+    owner_of: HashMap<u32, (usize, Option<f32>)>,
+    /// Faces not assigned to anyone (they compete in the nearest-faces vote as unknown).
+    unassigned: RoaringBitmap,
 }
 
 impl PeopleGraph {
     async fn load(state: &AppState) -> Result<Self, AppError> {
-        let (people, centroids, dismissed, samples, shared, owners) = state
+        let (people, centroids, dismissed, samples, shared, owners, unassigned) = state
             .db
             .read(|conn| {
                 Ok((
@@ -94,6 +97,7 @@ impl PeopleGraph {
                     repo::people::sample_face_vector_ids_by_person(conn, AGREEMENT_SAMPLE_FACES)?,
                     repo::people::count_shared_photos_between_people(conn)?,
                     repo::ai::list_assigned_face_owners(conn)?,
+                    repo::ai::list_unassigned_faces_with_quality(conn)?,
                 ))
             })
             .await?;
@@ -107,6 +111,7 @@ impl PeopleGraph {
             dismissed,
             faces_of: Vec::new(),
             owner_of: HashMap::new(),
+            unassigned: unassigned.iter().map(|&(_, vid, _, _)| vid).collect(),
         };
         let mut samples = samples;
         for (pid, _, blob) in centroids {
@@ -133,10 +138,10 @@ impl PeopleGraph {
         }
         let mut faces_of = vec![RoaringBitmap::new(); graph.people.len()];
         let mut owner_of = HashMap::with_capacity(owners.len());
-        for (vid, person_id, _) in owners {
+        for (vid, person_id, _, quality) in owners {
             if let Some(&i) = index.get(person_id.as_str()) {
                 faces_of[i].insert(vid);
-                owner_of.insert(vid, i);
+                owner_of.insert(vid, (i, quality));
             }
         }
         graph.faces_of = faces_of;
@@ -153,7 +158,8 @@ impl PeopleGraph {
     }
 
     /// Seen together in at most a stray photo or two (a wrongly matched face, a photo of a
-    /// photo): one shared photo, or 2% of the smaller person's faces when that is more.
+    /// photo): one shared photo, or 2% of the smaller person's faces when that is more. Only for
+    /// pairs shown to the user; automatic merges need no shared photo at all.
     fn shared_ok(&self, a: usize, b: usize) -> bool {
         let smaller = self.people[a].face_count.min(self.people[b].face_count);
         let allowed = u32::try_from(smaller / 50).unwrap_or(u32::MAX).max(1);
@@ -189,7 +195,8 @@ impl PeopleGraph {
     /// For each sampled face of person `a`, the other person it is closest to (when at least
     /// [`AGREEMENT_MIN_FACE_SIMILARITY`] alike), and also the person most of its nearest faces
     /// belong to (so a group that is another look of someone, like profiles, agrees with them
-    /// even when their average face differs). Returns `(person -> faces, faces read)`.
+    /// even when their average face differs; same vote as for new faces, with unassigned faces
+    /// competing as unknown). Returns `(person -> faces, faces read)`.
     fn closest_people(&self, a: usize, faces: &HybridVectorIndex) -> (HashMap<usize, u32>, u32) {
         let competitors: Vec<usize> = (0..self.people.len())
             .filter(|&j| j != a && self.sim(a, j) >= AGREEMENT_COMPETITOR_SIMILARITY)
@@ -198,6 +205,7 @@ impl PeopleGraph {
         for &j in &competitors {
             competitor_faces |= &self.faces_of[j];
         }
+        let voters = &competitor_faces | &self.unassigned;
         let mut counts: HashMap<usize, u32> = HashMap::new();
         let mut read = 0u32;
         for &vid in &self.samples[a] {
@@ -219,26 +227,31 @@ impl PeopleGraph {
                 continue;
             }
             let hits = faces
-                .search_hybrid(&face, &competitor_faces, NEIGHBOUR_VOTE_K)
+                .search_hybrid(&face, &voters, NEIGHBOUR_VOTE_K)
                 .map(|(hits, _)| hits)
                 .unwrap_or_default();
             let neighbours: Vec<FaceNeighbour<'_>> = hits
                 .iter()
-                .filter_map(|&(v, similarity)| {
-                    self.owner_of.get(&v).map(|&j| FaceNeighbour {
-                        person_id: self.people[j].id.as_str(),
+                .map(|&(v, similarity)| match self.owner_of.get(&v) {
+                    Some(&(j, quality)) => FaceNeighbour::new(
+                        Some(self.people[j].id.as_str()),
+                        quality,
                         similarity,
-                        same_photo: false,
-                    })
+                        false,
+                    ),
+                    None => FaceNeighbour::new(None, None, similarity, false),
                 })
                 .collect();
-            let voted = vote_face_neighbours(&neighbours, DEFAULT_NEIGHBOUR_FACE_SIMILARITY)
-                .and_then(|pid| {
-                    competitors
-                        .iter()
-                        .copied()
-                        .find(|&j| self.people[j].id == pid)
-                });
+            let competitor_of = |pid: &str| {
+                competitors
+                    .iter()
+                    .copied()
+                    .find(|&j| self.people[j].id == pid)
+            };
+            let voted = vote_face_neighbours(&neighbours, |pid| {
+                competitor_of(pid).map(|j| dot(&face, &self.centroids[j]))
+            })
+            .and_then(competitor_of);
             if let Some(j) = voted.filter(|&j| Some(j) != best) {
                 *counts.entry(j).or_insert(0) += 1;
             }
@@ -463,7 +476,7 @@ fn plan_auto_merges(
     agreement: &mut dyn FnMut(usize, usize) -> f32,
 ) -> Vec<(String, Vec<String>)> {
     let compatible = |a: usize, b: usize, min_sim: f32| {
-        graph.may_be_same(a, b) && graph.shared_ok(a, b) && graph.sim(a, b) >= min_sim
+        graph.may_be_same(a, b) && graph.shared_photos(a, b) == 0 && graph.sim(a, b) >= min_sim
     };
     let faces =
         |group: &[usize]| -> u64 { group.iter().map(|&m| graph.people[m].face_count).sum() };
@@ -659,6 +672,7 @@ mod auto_merge_tests {
             dismissed: HashSet::new(),
             faces_of: vec![RoaringBitmap::new(); n],
             owner_of: HashMap::new(),
+            unassigned: RoaringBitmap::new(),
         }
     }
 
@@ -738,17 +752,20 @@ mod auto_merge_tests {
         ]);
         assert!(plan_auto_merges(&g, &mut |_, _| 0.7).is_empty());
 
-        // Seen together in a few photos: two people, however alike.
+        // Seen together in a photo: never merged automatically, however alike (one stray
+        // shared photo still lets the pair be suggested to the user).
         let mut g = graph(vec![
             (person("c", None, 40), at(0.0)),
             (person("d", None, 30), at(3.0)),
         ]);
-        g.shared.insert((0, 1), 2);
-        assert!(plan_auto_merges(&g, &mut |_, _| 1.0).is_empty());
-        // One stray shared photo (a wrongly matched face) doesn't keep them apart.
-        g.shared.insert((0, 1), 1);
         assert_eq!(ids(&plan_auto_merges(&g, &mut |_, _| 1.0)), [["c", "d"]]);
-        // Big groups tolerate 2% of the smaller one's faces.
+        g.shared.insert((0, 1), 1);
+        assert!(g.shared_ok(0, 1));
+        assert!(plan_auto_merges(&g, &mut |_, _| 1.0).is_empty());
+        g.shared.insert((0, 1), 2);
+        assert!(!g.shared_ok(0, 1));
+        assert!(plan_auto_merges(&g, &mut |_, _| 1.0).is_empty());
+        // Suggestions for big groups tolerate 2% of the smaller one's faces.
         let mut g = graph(vec![
             (person("c", None, 900), at(0.0)),
             (person("d", None, 500), at(3.0)),

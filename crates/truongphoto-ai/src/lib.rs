@@ -22,9 +22,10 @@ pub use chat::{
     RerankResult, SidecarLlamaRouter, ROUTER_PLAN_JSON_SCHEMA,
 };
 pub use clustering::{
-    chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, match_face_to_centroids,
-    update_running_centroid, vote_face_neighbours, FaceNeighbour, DEFAULT_CW_SIM_THRESHOLD,
-    DEFAULT_FACE_MATCH_THRESHOLD, DEFAULT_NEIGHBOUR_FACE_SIMILARITY, NEIGHBOUR_VOTE_K,
+    chinese_whispers_cluster, cosine_similarity, decode_centroid_le, encode_centroid_le,
+    match_face_to_centroids, update_running_centroid, vote_face_neighbours, FaceNeighbour,
+    DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD, NEIGHBOUR_VOTE_K,
+    NEIGHBOUR_VOTE_MIN_CENTROID_SIMILARITY, NEIGHBOUR_VOTE_MIN_SIMILARITY,
     STRONG_NEIGHBOUR_FACE_SIMILARITY,
 };
 pub use faces::{
