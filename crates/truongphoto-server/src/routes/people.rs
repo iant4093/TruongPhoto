@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use truongphoto_ai::{
     crop_face_thumbnail_webp, encode_centroid_le, l2_normalize, HybridVectorIndex,
+    MIN_SEED_FACE_QUALITY,
 };
 use truongphoto_core::{
     ClusterFacesResponse, MergePeopleRequest, MergePeopleResponse, PersonSummary,
@@ -55,21 +56,28 @@ pub(crate) fn recompute_person_centroid(
     person_id: &str,
     now_ms: i64,
 ) -> Result<(), DbError> {
-    let vids = repo::people::list_face_vector_ids_for_person(conn, person_id)?;
-    let face_count = vids.len();
-    let mut count = 0u64;
-    let mut sum: Vec<f32> = Vec::new();
-    for vid in vids {
+    let faces = repo::people::list_face_vector_ids_with_quality_for_person(conn, person_id)?;
+    let face_count = faces.len();
+    // Like new photos, side profiles and blurry faces don't shape the average face (it would
+    // drift and miss later photos), unless the person has no better faces. Faces from before
+    // quality scoring count as good.
+    let (mut good, mut good_count) = (Vec::<f32>::new(), 0u64);
+    let (mut all, mut all_count) = (Vec::<f32>::new(), 0u64);
+    for (vid, quality) in faces {
         if let Some(vec) = faces_index.flat().get_f32(vid) {
-            if sum.is_empty() {
-                sum = vec![0.0; vec.len()];
+            add_to_sum(&mut all, &vec);
+            all_count += 1;
+            if quality.is_none_or(|q| q >= MIN_SEED_FACE_QUALITY) {
+                add_to_sum(&mut good, &vec);
+                good_count += 1;
             }
-            for (acc, &v) in sum.iter_mut().zip(vec.iter()) {
-                *acc += v;
-            }
-            count += 1;
         }
     }
+    let (sum, count) = if good_count > 0 {
+        (good, good_count)
+    } else {
+        (all, all_count)
+    };
 
     match centroid_update(face_count, count) {
         CentroidUpdate::Remove => {
@@ -92,6 +100,15 @@ pub(crate) fn recompute_person_centroid(
         }
     }
     Ok(())
+}
+
+fn add_to_sum(sum: &mut Vec<f32>, vec: &[f32]) {
+    if sum.is_empty() {
+        *sum = vec![0.0; vec.len()];
+    }
+    for (acc, &v) in sum.iter_mut().zip(vec) {
+        *acc += v;
+    }
 }
 
 /// What to do with a person's stored average face after recomputing it.
