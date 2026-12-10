@@ -596,4 +596,50 @@ describe('JustifiedTimeline & TimelineScrubber', () => {
     fireEvent.pointerUp(scrubber, { clientY: 100 });
     expect(onJump).toHaveBeenCalledWith(2026, 11);
   });
+
+  it('lets the viewer go past the first loaded page and patches tiles changed in the viewer', async () => {
+    useAppStore.setState({ user: sampleAdmin, initialized: true, authenticated: true });
+    const page = (ids: string[]) =>
+      ids.map((id, i) => ({
+        ...rawLiveAssetSummary,
+        id,
+        title: `Photo ${id}`,
+        capture_at_ms: rawLiveAssetSummary.capture_at_ms - i * 1000,
+      }));
+    const onLoadMore = vi.fn();
+    const onAssetUpdated = vi.fn();
+    const { rerender } = render(
+      <JustifiedTimeline
+        assets={page(['a', 'b'])}
+        hasMore
+        onLoadMore={onLoadMore}
+        onAssetUpdated={onAssetUpdated}
+      />,
+    );
+
+    // (The grid itself already asks for more: its few rows are all on screen.)
+    const callsBeforeOpening = onLoadMore.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Photo a' }));
+    expect(useAppStore.getState().lightboxAssetIds).toEqual(['a', 'b']);
+    // The viewer is near the end of the loaded page: the grid is asked for the next one.
+    expect(onLoadMore).toHaveBeenCalledTimes(callsBeforeOpening + 1);
+
+    rerender(
+      <JustifiedTimeline
+        assets={page(['a', 'b', 'c'])}
+        hasMore={false}
+        onLoadMore={onLoadMore}
+        onAssetUpdated={onAssetUpdated}
+      />,
+    );
+    expect(useAppStore.getState().lightboxAssetIds).toEqual(['a', 'b', 'c']);
+    expect(useAppStore.getState().lightboxAssetId).toBe('a');
+
+    const { publishAssetPatch } = await import('../src/lib/assetPatches');
+    publishAssetPatch('b', { is_favorite: true });
+    publishAssetPatch('not-in-grid', { is_favorite: true });
+    expect(onAssetUpdated).toHaveBeenCalledTimes(1);
+    expect(onAssetUpdated).toHaveBeenCalledWith('b', { is_favorite: true });
+    act(() => useAppStore.getState().closeLightbox());
+  });
 });
