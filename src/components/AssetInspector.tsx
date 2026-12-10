@@ -256,6 +256,15 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     }
   };
 
+  // Search results (and smart albums) filtered by tag, or by text that can match a tag, re-run.
+  const refreshTagSearch = () => {
+    const { searchActive, searchSimilarTo, searchRequest } = useAppStore.getState();
+    if (!searchActive || searchSimilarTo) return;
+    if ((searchRequest.tags?.length ?? 0) > 0 || searchRequest.query?.trim()) {
+      bumpLibraryRevision();
+    }
+  };
+
   const handleAddTag = async (event: React.FormEvent) => {
     event.preventDefault();
     const cleaned = tagInput.trim();
@@ -273,6 +282,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         });
         setTagInput('');
       }
+      refreshTagSearch();
       notifySuccess(`Added tag "${cleaned}"`);
     } catch (err) {
       notifyError(err, 'Could not add tag');
@@ -296,6 +306,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
           return updated;
         });
       }
+      refreshTagSearch();
       notifySuccess(`Removed tag "${tag}"`);
     } catch (err) {
       notifyError(err, 'Could not remove tag');

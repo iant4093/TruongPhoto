@@ -637,9 +637,12 @@ describe('JustifiedTimeline & TimelineScrubber', () => {
 
     const { publishAssetPatch } = await import('../src/lib/assetPatches');
     publishAssetPatch('b', { is_favorite: true });
-    publishAssetPatch('not-in-grid', { is_favorite: true });
+    publishAssetPatch('not-in-grid', { title: 'x' });
     expect(onAssetUpdated).toHaveBeenCalledTimes(1);
     expect(onAssetUpdated).toHaveBeenCalledWith('b', { is_favorite: true });
+    // A new favourite outside the grid is passed on (a favourites-only list adds it back).
+    publishAssetPatch('not-in-grid', { is_favorite: true });
+    expect(onAssetUpdated).toHaveBeenCalledTimes(2);
     act(() => useAppStore.getState().closeLightbox());
   });
 });

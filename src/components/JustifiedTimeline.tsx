@@ -229,13 +229,16 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
 
   const allAssetIds = useMemo(() => assets.map((a) => a.id), [assets]);
 
-  // A favourite or new title set in the viewer updates this grid's tile in place.
+  // A favourite or new title set in the viewer updates this grid's tile in place. A new
+  // favourite outside the grid is passed on too: a favourites-only list adds it back.
   const assetsRef = useRef(assets);
   assetsRef.current = assets;
   useEffect(() => {
     if (!onAssetUpdated) return;
     return subscribeAssetPatches((assetId, patch) => {
-      if (assetsRef.current.some((a) => a.id === assetId)) onAssetUpdated(assetId, patch);
+      if (patch.is_favorite === true || assetsRef.current.some((a) => a.id === assetId)) {
+        onAssetUpdated(assetId, patch);
+      }
     });
   }, [onAssetUpdated]);
 
