@@ -186,9 +186,12 @@ pub async fn start_export(
                 };
                 for file in &files {
                     let wanted = match file.file_role {
-                        FileRole::Primary | FileRole::JpegCompanion => true,
+                        // A Live Photo's clip goes with its photo (same name, `.mov`), so
+                        // Photos and other apps pair them again on import.
+                        FileRole::Primary | FileRole::JpegCompanion | FileRole::LiveVideo => true,
                         FileRole::Raw => include_raw,
-                        FileRole::LiveVideo | FileRole::MotionEmbedded => false,
+                        // Inside the primary file itself: nothing separate to copy.
+                        FileRole::MotionEmbedded => false,
                     };
                     if wanted {
                         if let Ok(path) = resolve_asset_file_path(&folder, file) {
