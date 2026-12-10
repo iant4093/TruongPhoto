@@ -396,7 +396,7 @@ pub(crate) async fn execute_hybrid_search(
                     conn,
                     &scope,
                     &q_clone,
-                    Some(&candidates.asset_ids),
+                    candidates.asset_filter(),
                     fetch_window,
                 )
             })
@@ -439,7 +439,7 @@ pub(crate) async fn execute_hybrid_search(
                     conn,
                     &scope,
                     &ocr_q_clone,
-                    Some(&cands.asset_ids),
+                    cands.asset_filter(),
                     fetch_window,
                 )?
             } else {

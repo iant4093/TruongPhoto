@@ -451,8 +451,11 @@ async fn ocr_fts_and_search_candidates_enforce_strict_rbac_and_filters() {
         .await
         .expect("filtered candidates and sql mode");
 
-    assert_eq!(admin_cands.asset_ids.len(), 3);
+    // An admin search with no filters skips the per-asset list: every visible asset counts.
+    assert!(admin_cands.unrestricted);
+    assert!(admin_cands.asset_filter().is_none());
     assert_eq!(admin_cands.vector_ids.len(), 4);
+    assert!(!viewer_cands.unrestricted);
     assert_eq!(viewer_cands.asset_ids.len(), 2);
     assert!(!viewer_cands.asset_ids.contains("b1"));
     assert_eq!(viewer_cands.vector_ids.len(), 3);
@@ -463,6 +466,51 @@ async fn ocr_fts_and_search_candidates_enforce_strict_rbac_and_filters() {
     assert_eq!(loaded_map.len(), 1);
     assert!(loaded_map.contains_key("a1"));
     assert!(!loaded_map.contains_key("b1"));
+
+    // The no-filter shortcut gives the same vector slots as the full candidate query (a profile
+    // that sees every folder), also once assets are trashed or hidden.
+    db.write(|conn| {
+        let both = RbacScope::RestrictedFolders(vec!["fA".to_string(), "fB".to_string()]);
+        let req_all = SearchRequest::default();
+        let check = |conn: &Connection| -> truongphoto_db::DbResult<()> {
+            let fast = repo::search::build_filtered_candidates(
+                conn,
+                &RbacScope::AdminAll,
+                &req_all,
+                AiTier::Tier2,
+            )?;
+            let full =
+                repo::search::build_filtered_candidates(conn, &both, &req_all, AiTier::Tier2)?;
+            assert_eq!(fast.vector_ids, full.vector_ids);
+            Ok(())
+        };
+        check(conn)?;
+        conn.execute("UPDATE assets SET deleted_at_ms = 5000 WHERE id = 'a2'", [])?;
+        conn.execute("UPDATE assets SET is_hidden = 1 WHERE id = 'b1'", [])?;
+        check(conn)?;
+        let fast = repo::search::build_filtered_candidates(
+            conn,
+            &RbacScope::AdminAll,
+            &req_all,
+            AiTier::Tier2,
+        )?;
+        assert_eq!(fast.vector_ids.iter().collect::<Vec<_>>(), vec![0]);
+        // Any filter takes the full path again.
+        let filtered = repo::search::build_filtered_candidates(
+            conn,
+            &RbacScope::AdminAll,
+            &SearchRequest {
+                favorite: Some(true),
+                ..Default::default()
+            },
+            AiTier::Tier2,
+        )?;
+        assert!(!filtered.unrestricted);
+        assert!(filtered.asset_ids.contains("a1"));
+        Ok(())
+    })
+    .await
+    .expect("no-filter candidates match the full query");
 
     db.shutdown().await.expect("shutdown");
 }
