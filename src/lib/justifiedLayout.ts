@@ -11,6 +11,8 @@ export interface LayoutHeaderRow {
 
 export interface LayoutTile {
   asset: AssetSummary;
+  /** Position of `asset` in the list the rows were computed from. */
+  index: number;
   width: number;
   height: number;
 }
@@ -63,7 +65,7 @@ interface DayGroup {
   label: string;
   year: number;
   month: number;
-  items: Array<{ asset: AssetSummary; aspect: number }>;
+  items: Array<{ asset: AssetSummary; index: number; aspect: number }>;
 }
 
 interface DayBucketKey {
@@ -110,19 +112,20 @@ export function computeJustifiedRows(
 
   // Group contiguous chronological items sharing the same calendar day.
   const groups: DayGroup[] = [];
-  for (const asset of assets) {
+  for (let index = 0; index < assets.length; index += 1) {
+    const asset = assets[index];
     const bucket = resolveDayBucket(asset.capture_at_ms);
     const aspect = resolveClampedAspectRatio(asset);
     const prev = groups[groups.length - 1];
     if (prev && prev.dayKey === bucket.dayKey) {
-      prev.items.push({ asset, aspect });
+      prev.items.push({ asset, index, aspect });
     } else {
       groups.push({
         dayKey: bucket.dayKey,
         label: bucket.date ? DATE_LABEL_FORMATTER.format(bucket.date) : 'Unknown Date',
         year: bucket.year,
         month: bucket.month,
-        items: [{ asset, aspect }],
+        items: [{ asset, index, aspect }],
       });
     }
   }
@@ -140,7 +143,7 @@ export function computeJustifiedRows(
       count: group.items.length,
     });
 
-    let pending: Array<{ asset: AssetSummary; aspect: number }> = [];
+    let pending: Array<{ asset: AssetSummary; index: number; aspect: number }> = [];
     let sumAspect = 0;
     let rowIdx = 0;
 
@@ -162,6 +165,7 @@ export function computeJustifiedRows(
           height: rowHeight,
           items: pending.map((entry) => ({
             asset: entry.asset,
+            index: entry.index,
             width: entry.aspect * rowHeight,
             height: rowHeight,
           })),
@@ -180,6 +184,7 @@ export function computeJustifiedRows(
         height: safeTargetHeight,
         items: pending.map((entry) => ({
           asset: entry.asset,
+          index: entry.index,
           width: entry.aspect * safeTargetHeight,
           height: safeTargetHeight,
         })),
@@ -193,4 +198,28 @@ export function computeJustifiedRows(
 /** Returns the inclusive local end-of-month timestamp in ms for a 1-based month (`1..=12`). */
 export function endOfMonthMs(year: number, month: number): number {
   return new Date(year, month, 0, 23, 59, 59, 999).getTime();
+}
+
+/**
+ * Whether two lists lay out the same: same photos in the same order with the same capture times
+ * and shapes. A favourite, title or placeholder change keeps the layout.
+ */
+export function sameLayoutGeometry(a: readonly AssetSummary[], b: readonly AssetSummary[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.id !== y.id ||
+      x.capture_at_ms !== y.capture_at_ms ||
+      x.aspect_ratio !== y.aspect_ratio ||
+      x.width !== y.width ||
+      x.height !== y.height
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

@@ -22,7 +22,11 @@ import {
   trashAssets,
   triggerAssetDownload,
 } from '../lib/api';
-import { computeJustifiedRows, type JustifiedRow } from '../lib/justifiedLayout';
+import {
+  computeJustifiedRows,
+  sameLayoutGeometry,
+  type JustifiedRow,
+} from '../lib/justifiedLayout';
 import { hasCachedThumbHash, thumbHashDataUrl } from '../lib/thumbhash';
 import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
 import { plural } from '../lib/format';
@@ -62,9 +66,24 @@ const SCROLL_DATE_LINGER_MS = 900;
  */
 const FLING_SPEED_PX_PER_MS = 25;
 /** Rows rendered beyond the viewport so thumbnails are already loading before they scroll in. */
-const ROW_OVERSCAN = 12;
+const ROW_OVERSCAN = 6;
 /** Thumbnails start loading this long after a fast scroll settles. */
 const FLING_SETTLE_MS = 150;
+/** Tiles remembered as having started their thumbnail before the list is trimmed to those shown. */
+const REQUESTED_THUMBS_CAP = 3000;
+
+/** "Month Year" for the floating scroll date, formatted once per month. */
+const monthLabelCache = new Map<number, string>();
+function monthLabel(year: number, month: number): string {
+  if (year <= 0 || month <= 0) return 'Unknown Date';
+  const key = year * 100 + month;
+  let label = monthLabelCache.get(key);
+  if (label === undefined) {
+    label = SCROLL_DATE_FORMATTER.format(new Date(year, month - 1, 1));
+    monthLabelCache.set(key, label);
+  }
+  return label;
+}
 
 /** CSS colour for a tile placeholder from its average thumbnail colour (`0xRRGGBB`). */
 function placeholderColor(rgb: number | null | undefined): string | undefined {
@@ -125,6 +144,113 @@ function getTilePill(asset: AssetSummary): string | null {
   }
 }
 
+/** Tile event handlers; stable across renders (they read the grid's latest state). */
+interface TileHandlers {
+  thumbSrc: (asset: AssetSummary, flinging: boolean) => string | undefined;
+  touchStart: (e: React.TouchEvent<HTMLDivElement>, asset: AssetSummary) => void;
+  touchMove: (e: React.TouchEvent<HTMLDivElement>) => void;
+  touchEnd: () => void;
+  click: (e: React.MouseEvent<HTMLDivElement>, asset: AssetSummary) => void;
+  contextMenu: (e: React.MouseEvent<HTMLDivElement>, asset: AssetSummary, isSelected: boolean) => void;
+  keyDown: (e: React.KeyboardEvent<HTMLDivElement>, asset: AssetSummary) => void;
+  toggleSelect: (e: React.MouseEvent<HTMLButtonElement>, asset: AssetSummary) => void;
+  toggleFavorite: (e: React.MouseEvent<HTMLButtonElement>, asset: AssetSummary) => void;
+}
+
+interface TimelineTileProps {
+  asset: AssetSummary;
+  width: number;
+  height: number;
+  isSelected: boolean;
+  flinging: boolean;
+  /** Tiles can be selected (select button, long press, modifier clicks). */
+  selectable: boolean;
+  canMutate: boolean;
+  handlers: TileHandlers;
+}
+
+/** One photo in the grid; re-renders only when its own props change. */
+const TimelineTile = React.memo(function TimelineTile({
+  asset,
+  width,
+  height,
+  isSelected,
+  flinging,
+  selectable,
+  canMutate,
+  handlers,
+}: TimelineTileProps) {
+  const pill = getTilePill(asset);
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      className={`timeline-tile${isSelected ? ' is-selected' : ''}`}
+      style={{
+        width,
+        height,
+        backgroundColor: placeholderColor(asset.placeholder_rgb),
+        ...placeholderImageStyle(
+          asset.placeholder_hash,
+          !flinging || hasCachedThumbHash(asset.placeholder_hash),
+        ),
+      }}
+      aria-label={asset.title || `${asset.kind} item`}
+      onTouchStart={(e) => handlers.touchStart(e, asset)}
+      onTouchMove={handlers.touchMove}
+      onTouchEnd={handlers.touchEnd}
+      onTouchCancel={handlers.touchEnd}
+      onClick={(e) => handlers.click(e, asset)}
+      onContextMenu={(e) => handlers.contextMenu(e, asset, isSelected)}
+      onKeyDown={(e) => handlers.keyDown(e, asset)}
+    >
+      <img
+        ref={releaseThumbOnUnmount}
+        src={handlers.thumbSrc(asset, flinging)}
+        // The tile itself is labelled; an empty alt keeps the browser from drawing
+        // "photo thumbnail" text while the image is still loading during fast scrolls.
+        alt=""
+        loading="lazy"
+        decoding="async"
+        draggable={false}
+        onLoad={(e) => {
+          e.currentTarget.style.opacity = '1';
+        }}
+        onError={(e) => {
+          e.currentTarget.style.opacity = '0';
+        }}
+      />
+
+      {selectable && (
+        <button
+          type="button"
+          className={`tile-select-btn${isSelected ? ' is-selected' : ''}`}
+          aria-label={isSelected ? 'Deselect item' : 'Select item'}
+          aria-pressed={isSelected}
+          onClick={(e) => handlers.toggleSelect(e, asset)}
+        >
+          {isSelected && <Check size={12} strokeWidth={2.5} />}
+        </button>
+      )}
+
+      {(canMutate || asset.is_favorite) && (
+        <button
+          type="button"
+          className={`tile-fav-btn${asset.is_favorite ? ' is-favorite' : ''}`}
+          aria-label={asset.is_favorite ? 'Unfavorite' : 'Favorite'}
+          aria-pressed={asset.is_favorite}
+          disabled={!canMutate}
+          onClick={(e) => handlers.toggleFavorite(e, asset)}
+        >
+          <Star size={13} fill={asset.is_favorite ? 'currentColor' : 'none'} />
+        </button>
+      )}
+
+      {pill && <span className="tile-pill">{pill}</span>}
+    </div>
+  );
+});
+
 export interface JustifiedTimelineProps {
   assets: AssetSummary[];
   /** Tiles stand for whole stacks (the main timeline), so trashing one trashes every version. */
@@ -134,6 +260,8 @@ export interface JustifiedTimelineProps {
   loadMoreError?: boolean;
   onLoadMore?: () => void;
   onAssetUpdated?: (assetId: string, patch: Partial<AssetSummary>) => void;
+  /** The same patch for several photos at once (bulk favourite); falls back to `onAssetUpdated`. */
+  onAssetsUpdated?: (assetIds: string[], patch: Partial<AssetSummary>) => void;
   onAssetsTrashed?: (assetIds: string[]) => void;
   extraBulkActions?: (selectedIds: string[], clearSelection: () => void) => React.ReactNode;
   /** Shows a floating "Month Year" label while the user scrolls (full-library timelines). */
@@ -147,6 +275,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   loadMoreError = false,
   onLoadMore,
   onAssetUpdated,
+  onAssetsUpdated,
   onAssetsTrashed,
   extraBulkActions,
   showScrollDate = false,
@@ -222,12 +351,36 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   // ResizeObserver contentRect.width already excludes .justified-timeline's right padding.
   const effectiveGridWidth = Math.max(240, containerWidth);
 
-  const rows: JustifiedRow[] = useMemo(
-    () => computeJustifiedRows(assets, effectiveGridWidth, targetRowHeight, ROW_GAP),
-    [assets, effectiveGridWidth, targetRowHeight],
-  );
-
-  const allAssetIds = useMemo(() => assets.map((a) => a.id), [assets]);
+  // Rows and the id list depend only on which photos are shown, their dates and shapes: a
+  // favourite or title change keeps them (tiles read the current photo by index), so it does not
+  // lay out the whole library again.
+  const geometryRef = useRef<{
+    assets: AssetSummary[];
+    width: number;
+    rowHeight: number;
+    rows: JustifiedRow[];
+    ids: string[];
+  } | null>(null);
+  const geometry = useMemo(() => {
+    const prev = geometryRef.current;
+    const sameTiles = prev !== null && sameLayoutGeometry(prev.assets, assets);
+    if (sameTiles) {
+      // Compare later lists with this one, so the old list is not kept alive.
+      prev.assets = assets;
+      if (prev.width === effectiveGridWidth && prev.rowHeight === targetRowHeight) return prev;
+    }
+    const next = {
+      assets,
+      width: effectiveGridWidth,
+      rowHeight: targetRowHeight,
+      rows: computeJustifiedRows(assets, effectiveGridWidth, targetRowHeight, ROW_GAP),
+      ids: sameTiles ? prev.ids : assets.map((a) => a.id),
+    };
+    geometryRef.current = next;
+    return next;
+  }, [assets, effectiveGridWidth, targetRowHeight]);
+  const rows = geometry.rows;
+  const allAssetIds = geometry.ids;
 
   // A favourite or new title set in the viewer updates this grid's tile in place. A new
   // favourite outside the grid is passed on too: a favourites-only list adds it back.
@@ -411,15 +564,13 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   // "Month Year" of the media at each row, so the floating scroll date can be looked up by index.
   const rowMonthLabels = useMemo(() => {
     if (!showScrollDate) return [];
+    // Each day's header and photo rows share the day's month.
     const labels: string[] = new Array(rows.length);
-    let next = '';
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
+    let current = '';
+    for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i];
-      if (row?.type === 'row') {
-        const ms = row.items[0]?.asset.capture_at_ms ?? 0;
-        next = ms > 0 ? SCROLL_DATE_FORMATTER.format(new Date(ms)) : 'Unknown Date';
-      }
-      labels[i] = next;
+      if (row?.type === 'header') current = monthLabel(row.year, row.month);
+      labels[i] = current;
     }
     return labels;
   }, [rows, showScrollDate]);
@@ -627,8 +778,12 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           }
         });
       }
-      for (const id of succeeded) {
-        onAssetUpdated?.(id, { is_favorite: true });
+      if (onAssetsUpdated) {
+        if (succeeded.length > 0) onAssetsUpdated(succeeded, { is_favorite: true });
+      } else {
+        for (const id of succeeded) {
+          onAssetUpdated?.(id, { is_favorite: true });
+        }
       }
       if (firstErr !== null) {
         notifyError(
@@ -646,14 +801,26 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     }
   };
 
+  // Take trashed photos out of this grid in place: reloading the whole library is slow. Search
+  // results, grids that cannot take them out, and stacks that keep other versions reload.
+  const takeOutTrashed = (ids: string[]) => {
+    const trashed = new Set(ids);
+    const keepsOtherVersions =
+      !stacksCollapsed &&
+      assetsRef.current.some((a) => trashed.has(a.id) && (a.stack_count ?? 1) > 1);
+    onAssetsTrashed?.(ids);
+    if (!onAssetsTrashed || keepsOtherVersions || useAppStore.getState().searchActive) {
+      bumpLibraryRevision();
+    }
+  };
+
   const handleBulkTrash = async () => {
     if (!canMutate || selectedIds.size === 0) return;
     setBulkBusy(true);
     const ids = Array.from(selectedIds);
     try {
       const res = await trashAssets(ids, stacksCollapsed);
-      onAssetsTrashed?.(ids);
-      bumpLibraryRevision();
+      takeOutTrashed(ids);
       notifySuccess(`Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`);
       clearSelection();
     } catch (err) {
@@ -726,6 +893,178 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     }
   };
 
+  // Tile handlers read the latest state through a ref, so tiles keep the same handlers and
+  // only re-render when their own photo, size or selection changes (not on every scroll).
+  const isTouchPointer = () =>
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches;
+  const tileHandlersRef = useRef<TileHandlers | null>(null);
+  tileHandlersRef.current = {
+    thumbSrc: (asset, isFlinging) => {
+      const requested = requestedThumbIdsRef.current;
+      if (isFlinging && !requested.has(asset.id)) return undefined;
+      requested.add(asset.id);
+      return mediaThumbUrl(asset.id, asset.thumb_v);
+    },
+    touchStart: (e, asset) => {
+      if (!(canMutate || Boolean(extraBulkActions)) || e.touches.length !== 1) return;
+      clearTileLongPress();
+      const touch = e.touches[0];
+      touchLongPressStartRef.current = { x: touch.clientX, y: touch.clientY };
+      touchLongPressTimerRef.current = window.setTimeout(() => {
+        touchLongPressTimerRef.current = null;
+        suppressNextClickIdRef.current = asset.id;
+        if (suppressClearTimerRef.current !== null) {
+          window.clearTimeout(suppressClearTimerRef.current);
+        }
+        suppressClearTimerRef.current = window.setTimeout(() => {
+          if (suppressNextClickIdRef.current === asset.id) {
+            suppressNextClickIdRef.current = null;
+          }
+          suppressClearTimerRef.current = null;
+        }, 700);
+        toggleSelect(asset.id, false);
+      }, 420);
+    },
+    touchMove: (e) => {
+      const start = touchLongPressStartRef.current;
+      if (!start || e.touches.length !== 1) {
+        clearTileLongPress();
+        return;
+      }
+      const touch = e.touches[0];
+      if (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
+        clearTileLongPress();
+      }
+    },
+    touchEnd: () => clearTileLongPress(),
+    click: (e, asset) => {
+      if (suppressNextClickIdRef.current === asset.id) {
+        suppressNextClickIdRef.current = null;
+        if (suppressClearTimerRef.current !== null) {
+          window.clearTimeout(suppressClearTimerRef.current);
+          suppressClearTimerRef.current = null;
+        }
+        return;
+      }
+      if (
+        (canMutate || Boolean(extraBulkActions)) &&
+        (e.metaKey || e.ctrlKey || e.shiftKey || selectedIds.size > 0)
+      ) {
+        e.preventDefault();
+        toggleSelect(asset.id, e.shiftKey);
+        return;
+      }
+      selectAsset(asset.id);
+      openViewer(asset.id);
+    },
+    contextMenu: (e, asset, isSelected) => {
+      // On coarse-pointer touch browsers (Android Chrome / mobile Safari), prevent the
+      // desktop context menu from colliding with our long-press multi-select gesture.
+      if (isTouchPointer()) {
+        e.preventDefault();
+        return;
+      }
+      openContextMenu(e, [
+        {
+          id: 'tile-open',
+          label: 'Open in Viewer',
+          icon: <Eye size={14} />,
+          onSelect: () => {
+            selectAsset(asset.id);
+            openViewer(asset.id);
+          },
+        },
+        {
+          id: 'tile-inspect',
+          label: 'Inspect Details',
+          icon: <Info size={14} />,
+          onSelect: () => {
+            selectAsset(asset.id);
+            setInspectorOpen(true);
+          },
+        },
+        ...(canMutate
+          ? [
+              {
+                id: 'tile-fav',
+                label: asset.is_favorite ? 'Remove from Favorites' : 'Add to Favorites',
+                icon: <Star size={14} />,
+                onSelect: () => handleToggleFavorite(asset),
+              },
+              {
+                id: 'tile-select',
+                label: isSelected ? 'Deselect Item' : 'Select Item',
+                icon: <Check size={14} />,
+                onSelect: () => toggleSelect(asset.id, false),
+              },
+            ]
+          : []),
+        {
+          id: 'tile-download',
+          label: 'Download Original',
+          icon: <Download size={14} />,
+          onSelect: () => {
+            triggerAssetDownload(asset.id);
+          },
+        },
+        ...(canMutate
+          ? [
+              { type: 'separator' as const, id: 'tile-sep-trash' },
+              {
+                id: 'tile-trash',
+                label: 'Move to Trash',
+                icon: <Trash2 size={14} />,
+                danger: true,
+                onSelect: async () => {
+                  try {
+                    await trashAssets([asset.id], stacksCollapsed);
+                    takeOutTrashed([asset.id]);
+                    notifySuccess('Moved item to Trash');
+                  } catch (err) {
+                    notifyError(err, 'Could not move item to Trash');
+                  }
+                },
+              },
+            ]
+          : []),
+      ]);
+    },
+    keyDown: (e, asset) => {
+      if (e.target !== e.currentTarget) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectAsset(asset.id);
+        openViewer(asset.id);
+      }
+    },
+    toggleSelect: (e, asset) => {
+      e.stopPropagation();
+      toggleSelect(asset.id, e.shiftKey);
+    },
+    toggleFavorite: (e, asset) => {
+      e.stopPropagation();
+      void handleToggleFavorite(asset);
+    },
+  };
+  const tileHandlers = useMemo<TileHandlers>(
+    () => ({
+      thumbSrc: (asset, isFlinging) => tileHandlersRef.current!.thumbSrc(asset, isFlinging),
+      touchStart: (e, asset) => tileHandlersRef.current!.touchStart(e, asset),
+      touchMove: (e) => tileHandlersRef.current!.touchMove(e),
+      touchEnd: () => tileHandlersRef.current!.touchEnd(),
+      click: (e, asset) => tileHandlersRef.current!.click(e, asset),
+      contextMenu: (e, asset, isSelected) =>
+        tileHandlersRef.current!.contextMenu(e, asset, isSelected),
+      keyDown: (e, asset) => tileHandlersRef.current!.keyDown(e, asset),
+      toggleSelect: (e, asset) => tileHandlersRef.current!.toggleSelect(e, asset),
+      toggleFavorite: (e, asset) => tileHandlersRef.current!.toggleFavorite(e, asset),
+    }),
+    [],
+  );
+  const selectable = canMutate || Boolean(extraBulkActions);
+
   const renderRow = (row: JustifiedRow) => {
     if (row.type === 'header') {
       return (
@@ -738,219 +1077,21 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
 
     return (
       <div className="timeline-row" style={{ height: row.height }}>
-        {row.items.map(({ asset, width, height }) => {
-          const isSelected = selectedIds.has(asset.id);
-          const pill = getTilePill(asset);
+        {row.items.map((item) => {
+          // Rows are kept across favourite/title changes; the current photo is in `assets`.
+          const asset = assets[item.index] ?? item.asset;
           return (
-            <div
+            <TimelineTile
               key={asset.id}
-              role="button"
-              tabIndex={0}
-              className={`timeline-tile${isSelected ? ' is-selected' : ''}`}
-              style={{
-                width,
-                height,
-                backgroundColor: placeholderColor(asset.placeholder_rgb),
-                ...placeholderImageStyle(
-                  asset.placeholder_hash,
-                  !flinging || hasCachedThumbHash(asset.placeholder_hash),
-                ),
-              }}
-              aria-label={asset.title || `${asset.kind} item`}
-              onTouchStart={(e) => {
-                if (!(canMutate || Boolean(extraBulkActions)) || e.touches.length !== 1) return;
-                clearTileLongPress();
-                const touch = e.touches[0];
-                touchLongPressStartRef.current = { x: touch.clientX, y: touch.clientY };
-                touchLongPressTimerRef.current = window.setTimeout(() => {
-                  touchLongPressTimerRef.current = null;
-                  suppressNextClickIdRef.current = asset.id;
-                  if (suppressClearTimerRef.current !== null) {
-                    window.clearTimeout(suppressClearTimerRef.current);
-                  }
-                  suppressClearTimerRef.current = window.setTimeout(() => {
-                    if (suppressNextClickIdRef.current === asset.id) {
-                      suppressNextClickIdRef.current = null;
-                    }
-                    suppressClearTimerRef.current = null;
-                  }, 700);
-                  toggleSelect(asset.id, false);
-                }, 420);
-              }}
-              onTouchMove={(e) => {
-                const start = touchLongPressStartRef.current;
-                if (!start || e.touches.length !== 1) {
-                  clearTileLongPress();
-                  return;
-                }
-                const touch = e.touches[0];
-                if (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
-                  clearTileLongPress();
-                }
-              }}
-              onTouchEnd={clearTileLongPress}
-              onTouchCancel={clearTileLongPress}
-              onClick={(e) => {
-                if (suppressNextClickIdRef.current === asset.id) {
-                  suppressNextClickIdRef.current = null;
-                  if (suppressClearTimerRef.current !== null) {
-                    window.clearTimeout(suppressClearTimerRef.current);
-                    suppressClearTimerRef.current = null;
-                  }
-                  return;
-                }
-                if (
-                  (canMutate || Boolean(extraBulkActions)) &&
-                  (e.metaKey || e.ctrlKey || e.shiftKey || selectedIds.size > 0)
-                ) {
-                  e.preventDefault();
-                  toggleSelect(asset.id, e.shiftKey);
-                  return;
-                }
-                selectAsset(asset.id);
-                openViewer(asset.id);
-              }}
-              onContextMenu={(e) => {
-                // On coarse-pointer touch browsers (Android Chrome / mobile Safari), prevent the
-                // desktop context menu from colliding with our long-press multi-select gesture.
-                if (
-                  typeof window !== 'undefined' &&
-                  typeof window.matchMedia === 'function' &&
-                  window.matchMedia('(pointer: coarse)').matches
-                ) {
-                  e.preventDefault();
-                  return;
-                }
-                openContextMenu(e, [
-                  {
-                    id: 'tile-open',
-                    label: 'Open in Viewer',
-                    icon: <Eye size={14} />,
-                    onSelect: () => {
-                      selectAsset(asset.id);
-                      openViewer(asset.id);
-                    },
-                  },
-                  {
-                    id: 'tile-inspect',
-                    label: 'Inspect Details',
-                    icon: <Info size={14} />,
-                    onSelect: () => {
-                      selectAsset(asset.id);
-                      setInspectorOpen(true);
-                    },
-                  },
-                  ...(canMutate
-                    ? [
-                        {
-                          id: 'tile-fav',
-                          label: asset.is_favorite ? 'Remove from Favorites' : 'Add to Favorites',
-                          icon: <Star size={14} />,
-                          onSelect: () => handleToggleFavorite(asset),
-                        },
-                        {
-                          id: 'tile-select',
-                          label: isSelected ? 'Deselect Item' : 'Select Item',
-                          icon: <Check size={14} />,
-                          onSelect: () => toggleSelect(asset.id, false),
-                        },
-                      ]
-                    : []),
-                  {
-                    id: 'tile-download',
-                    label: 'Download Original',
-                    icon: <Download size={14} />,
-                    onSelect: () => {
-                      triggerAssetDownload(asset.id);
-                    },
-                  },
-                  ...(canMutate
-                    ? [
-                        { type: 'separator' as const, id: 'tile-sep-trash' },
-                        {
-                          id: 'tile-trash',
-                          label: 'Move to Trash',
-                          icon: <Trash2 size={14} />,
-                          danger: true,
-                          onSelect: async () => {
-                            try {
-                              await trashAssets([asset.id], stacksCollapsed);
-                              onAssetsTrashed?.([asset.id]);
-                              bumpLibraryRevision();
-                              notifySuccess('Moved item to Trash');
-                            } catch (err) {
-                              notifyError(err, 'Could not move item to Trash');
-                            }
-                          },
-                        },
-                      ]
-                    : []),
-                ]);
-              }}
-              onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) return;
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  selectAsset(asset.id);
-                  openViewer(asset.id);
-                }
-              }}
-            >
-              <img
-                ref={releaseThumbOnUnmount}
-                src={
-                  !flinging || requestedThumbIdsRef.current.has(asset.id)
-                    ? (requestedThumbIdsRef.current.add(asset.id),
-                      mediaThumbUrl(asset.id, asset.thumb_v))
-                    : undefined
-                }
-                // The tile itself is labelled; an empty alt keeps the browser from drawing
-                // "photo thumbnail" text while the image is still loading during fast scrolls.
-                alt=""
-                loading="lazy"
-                decoding="async"
-                draggable={false}
-                onLoad={(e) => {
-                  e.currentTarget.style.opacity = '1';
-                }}
-                onError={(e) => {
-                  e.currentTarget.style.opacity = '0';
-                }}
-              />
-
-              {(canMutate || Boolean(extraBulkActions)) && (
-                <button
-                  type="button"
-                  className={`tile-select-btn${isSelected ? ' is-selected' : ''}`}
-                  aria-label={isSelected ? 'Deselect item' : 'Select item'}
-                  aria-pressed={isSelected}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleSelect(asset.id, e.shiftKey);
-                  }}
-                >
-                  {isSelected && <Check size={12} strokeWidth={2.5} />}
-                </button>
-              )}
-
-              {(canMutate || asset.is_favorite) && (
-                <button
-                  type="button"
-                  className={`tile-fav-btn${asset.is_favorite ? ' is-favorite' : ''}`}
-                  aria-label={asset.is_favorite ? 'Unfavorite' : 'Favorite'}
-                  aria-pressed={asset.is_favorite}
-                  disabled={!canMutate}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleToggleFavorite(asset);
-                  }}
-                >
-                  <Star size={13} fill={asset.is_favorite ? 'currentColor' : 'none'} />
-                </button>
-              )}
-
-              {pill && <span className="tile-pill">{pill}</span>}
-            </div>
+              asset={asset}
+              width={item.width}
+              height={item.height}
+              isSelected={selectedIds.has(asset.id)}
+              flinging={flinging}
+              selectable={selectable}
+              canMutate={canMutate}
+              handlers={tileHandlers}
+            />
           );
         })}
       </div>
@@ -959,6 +1100,25 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
 
   // Fallback for jsdom environments where scroll container clientHeight === 0
   const useFallbackRows = virtualItems.length === 0 && rows.length > 0;
+
+  // Forget tiles that scrolled away, so the list of started thumbnails does not grow with every
+  // photo ever shown. Only while not flinging: tiles on screen then all have their image.
+  useEffect(() => {
+    const requested = requestedThumbIdsRef.current;
+    if (flinging || requested.size <= REQUESTED_THUMBS_CAP) return;
+    const shownRows = useFallbackRows
+      ? rows.slice(0, 40)
+      : virtualItems.map((item) => rows[item.index]);
+    const shown = new Set<string>();
+    for (const row of shownRows) {
+      if (row?.type !== 'row') continue;
+      for (const item of row.items) {
+        const id = assets[item.index]?.id;
+        if (id !== undefined && requested.has(id)) shown.add(id);
+      }
+    }
+    requestedThumbIdsRef.current = shown;
+  });
 
   return (
     <div
