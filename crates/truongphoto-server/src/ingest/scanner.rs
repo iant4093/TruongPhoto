@@ -62,6 +62,15 @@ impl ScanCoordinator {
             .clone()
     }
 
+    /// The scan turn, taken only when no folder scan is running or queued: held, it keeps any
+    /// scan from starting until it is dropped.
+    fn try_idle_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if !self.waiting.lock().is_empty() {
+            return None;
+        }
+        self.one_at_a_time.try_acquire().ok()
+    }
+
     /// Creates a `folder_scan` job row immediately and spawns a background scan task.
     pub async fn enqueue_folder_scan(
         &self,
@@ -649,7 +658,10 @@ pub(crate) fn schedule_missing_purge(state: &Arc<AppState>, folder_id: String) {
             let cutoff = Utc::now()
                 .timestamp_millis()
                 .saturating_sub(MISSING_FILE_GRACE_MS);
-            purge_folder_if_online(&state, &folder, cutoff).await;
+            if !purge_folder_if_online(&state, &folder, cutoff).await {
+                // A scan is running or queued: check again later.
+                schedule_missing_purge(&state, folder_id);
+            }
         }
     });
 }
@@ -771,15 +783,29 @@ pub(crate) async fn purge_stale_missing_files(state: &Arc<AppState>) {
         if state.shutdown_token.is_cancelled() {
             return;
         }
-        purge_folder_if_online(state, &folder, cutoff).await;
+        // Skipped while a scan runs; the scan's own purge or the next sweep catches up.
+        let _ = purge_folder_if_online(state, &folder, cutoff).await;
     }
 }
 
 /// [`purge_missing_files`] for one folder, only while it is online (an unplugged drive's photos
-/// are kept), telling the app when photos were removed.
-async fn purge_folder_if_online(state: &Arc<AppState>, folder: &FolderRecord, cutoff: i64) {
+/// are kept), telling the app when photos were removed. Returns false when skipped because a
+/// folder scan is running or queued.
+async fn purge_folder_if_online(state: &Arc<AppState>, folder: &FolderRecord, cutoff: i64) -> bool {
+    // A scan marks moved and renamed files missing first and relinks them later on (possibly in
+    // another folder's scan): purging in between would delete photos that are only moving, with
+    // their favourite, albums and faces. So wait until no scan is running or queued, and hold
+    // this folder's lock and the scan turn while purging so no scan starts in the middle. The
+    // scan's own purge, or a later one, removes what is really gone.
+    let lock = state.scanner.folder_lock(&folder.id);
+    let Ok(_folder_guard) = lock.try_lock() else {
+        return false;
+    };
+    let Some(_turn) = state.scanner.try_idle_turn() else {
+        return false;
+    };
     if folder.is_offline || !matches!(verify_volume_online(state, folder).await, Ok(true)) {
-        return;
+        return true;
     }
     match purge_missing_files(state, &folder.id, cutoff).await {
         Ok(true) => {
@@ -793,6 +819,7 @@ async fn purge_folder_if_online(state: &Arc<AppState>, folder: &FolderRecord, cu
             tracing::warn!(folder_id = %folder.id, error = %err, "removing missing files failed")
         }
     }
+    true
 }
 
 /// The app's own folders (data, thumbnails, cache, backups, maps) that sit inside `root`, as
@@ -1539,4 +1566,25 @@ pub async fn backfill_exif_and_stacks(
     });
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod scan_turn_tests {
+    use super::ScanCoordinator;
+
+    #[test]
+    fn idle_turn_is_refused_while_a_scan_runs_or_waits() {
+        let scanner = ScanCoordinator::new();
+        {
+            let _turn = scanner.try_idle_turn().expect("idle");
+            assert!(scanner.try_idle_turn().is_none(), "held turn blocks a scan");
+        }
+        let running = scanner.one_at_a_time.try_acquire().expect("free");
+        assert!(scanner.try_idle_turn().is_none(), "a running scan");
+        drop(running);
+        scanner.waiting.lock().insert("f".to_string(), 1);
+        assert!(scanner.try_idle_turn().is_none(), "a queued scan");
+        scanner.waiting.lock().clear();
+        assert!(scanner.try_idle_turn().is_some());
+    }
 }
