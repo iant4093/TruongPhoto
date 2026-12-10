@@ -156,12 +156,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }
           }
           player.destroy();
-          if (playback.direct_url) {
-            video.src = playback.direct_url;
-            if (autoPlay) {
-              void video.play().catch(() => {});
-            }
-          }
+          hls = null;
+          playWithoutHlsJs();
         });
         player.on(Hls.Events.MANIFEST_PARSED, () => {
           if (targetTimestampSec !== null && video.readyState >= 1) {

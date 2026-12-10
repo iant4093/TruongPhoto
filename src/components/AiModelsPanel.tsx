@@ -40,7 +40,7 @@ import {
 } from '../lib/aiCatalog';
 import { formatBytes } from '../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
-import { errorMessage, useAppStore } from '../store/useAppStore';
+import { errorMessage, useAppStore, watchAiDashboard } from '../store/useAppStore';
 import type { AiModelStatus, AiModelView, AiTier, ChatTier, OcrQuality } from '../types/api';
 import { Dropdown } from './Dropdown';
 import { Badge, ToggleRow } from './ui';
@@ -149,6 +149,9 @@ export const AiModelsPanel: React.FC = () => {
       setLoading(false);
     }
   }, [aiDashboard, refreshAiDashboard]);
+
+  // AI progress events refresh the queue numbers only while a screen showing them is mounted.
+  useEffect(() => watchAiDashboard(), []);
 
   useEffect(() => {
     let active = true;

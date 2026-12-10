@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Star } from 'lucide-react';
 import { listAssets } from '../../lib/api';
+import { patchFavoritesList, type DroppedFavorite } from '../../lib/assetPatches';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary } from '../../types/api';
@@ -75,14 +76,26 @@ export const FavoritesView: React.FC = () => {
     }
   }, [loadingMore, nextCursor]);
 
-  const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
-    if (patch.is_favorite === false) {
-      setItems((prev) => prev.filter((a) => a.id !== assetId));
-      setTotalCount((prev) => Math.max(0, prev - 1));
-      return;
-    }
-    setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
-  }, []);
+  // Unfavourited photos leave the list; favouriting one again puts it back.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const droppedRef = useRef(new Map<string, DroppedFavorite>());
+  const handleAssetUpdated = useCallback(
+    (assetId: string, patch: Partial<AssetSummary>) => {
+      const result = patchFavoritesList(itemsRef.current, droppedRef.current, assetId, patch);
+      if (result === 'reload') {
+        void load();
+        return;
+      }
+      if (result.items === itemsRef.current) return;
+      itemsRef.current = result.items;
+      setItems(result.items);
+      if (result.countDelta !== 0) {
+        setTotalCount((prev) => Math.max(0, prev + result.countDelta));
+      }
+    },
+    [load],
+  );
 
   const handleAssetsTrashed = useCallback((assetIds: string[]) => {
     const removed = new Set(assetIds);

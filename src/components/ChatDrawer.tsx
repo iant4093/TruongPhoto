@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { mediaThumbUrl } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { formatLocalDate } from '../lib/format';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AssetKind, ChatTier, RouterPlan } from '../types/api';
@@ -33,15 +34,6 @@ function formatTimestamp(seconds: number): string {
     return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
-}
-
-function formatLocalDate(ms: number): string {
-  if (!Number.isFinite(ms)) return '';
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return '';
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${d.getFullYear()}-${month}-${day}`;
 }
 
 function buildFilterChips(plan: RouterPlan | null): string[] {
