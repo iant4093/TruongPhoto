@@ -139,7 +139,8 @@ export interface AppState {
   setUploadModalOpen: (open: boolean) => void;
   bumpLibraryRevision: () => void;
 
-  runSearch: (partial?: Partial<SearchRequest>) => Promise<void>;
+  /** `keepInput`: a background refresh, which leaves the search box's text as typed. */
+  runSearch: (partial?: Partial<SearchRequest>, opts?: { keepInput?: boolean }) => Promise<void>;
   loadMoreSearch: () => Promise<void>;
   setSearchFilters: (partial: Partial<SearchRequest>) => void;
   clearSearch: () => void;
@@ -243,6 +244,28 @@ let folderChangedTimer: ReturnType<typeof setTimeout> | null = null;
 let searchSeq = 0;
 let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
+let desktopReloginInFlight = false;
+
+/**
+ * Whether `user` is the account the desktop app signs in as by itself: the server picks the
+ * oldest active admin.
+ */
+function isDesktopAccount(user: UserPublic | null, adminUsers: AdminUserView[]): boolean {
+  if (!user || user.role !== 'admin') return false;
+  const primary = adminUsers
+    .filter((u) => u.role === 'admin' && u.disabled_at_ms === null)
+    .reduce<AdminUserView | null>(
+      (best, u) =>
+        !best ||
+        u.created_at_ms < best.created_at_ms ||
+        (u.created_at_ms === best.created_at_ms && u.id < best.id)
+          ? u
+          : best,
+      null,
+    );
+  // No list loaded: an admin is the best guess.
+  return primary === null || primary.id === user.id;
+}
 
 /** AI analysis counts as idle once no batch progress arrived for this long. */
 const AI_BUSY_IDLE_MS = 30_000;
@@ -272,6 +295,21 @@ function createThrottledTask(task: () => void, intervalMs: number) {
       if (timer !== null) clearTimeout(timer);
       timer = null;
     },
+  };
+}
+
+// Screens showing the AI queue numbers (status drawer, Settings AI panel). The queue is only
+// re-fetched on progress events while one of them is on screen and the window is visible.
+let aiDashboardWatchers = 0;
+
+/** Keeps the AI queue numbers live while the caller is mounted; returns the cleanup. */
+export function watchAiDashboard(): () => void {
+  aiDashboardWatchers += 1;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    aiDashboardWatchers = Math.max(0, aiDashboardWatchers - 1);
   };
 }
 
@@ -363,6 +401,8 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   const liveAiQueue = createThrottledTask(() => {
     if (!get().authenticated || get().user?.role !== 'admin') return;
+    if (aiDashboardWatchers === 0) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
     void get().refreshAiDashboard().catch(() => {});
   }, LIVE_REFRESH_INTERVAL_MS);
 
@@ -486,7 +526,7 @@ export const useAppStore = create<AppState>((set, get) => {
     setUploadModalOpen: (open) => set({ uploadModalOpen: open }),
     bumpLibraryRevision: () => set((s) => ({ libraryRevision: s.libraryRevision + 1 })),
 
-    runSearch: async (partial) => {
+    runSearch: async (partial, opts) => {
       const prev = get().searchRequest;
       const merged: SearchRequest = {
         ...prev,
@@ -508,7 +548,7 @@ export const useAppStore = create<AppState>((set, get) => {
         searchLoadingMore: false,
         searchError: null,
         searchRequest: merged,
-        searchQuery: nextQuery,
+        ...(opts?.keepInput ? {} : { searchQuery: nextQuery }),
       });
 
       try {
@@ -1186,6 +1226,18 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     handleUnauthorized: () => {
+      // Requests of the lapsed session still finishing while the desktop signs back in.
+      if (desktopReloginInFlight) return;
+      // The desktop app signs this computer in by itself at start (unless the PIN lock is on):
+      // if its session was revoked or lapsed while open, sign in again the same way instead of
+      // leaving the owner on the sign-in screen. Only from a signed-in state, only when that
+      // sign-in is the account the desktop signs in as (someone else who signed in here gets
+      // the sign-in screen), and once at a time, so a failing sign-in can't loop.
+      const desktopRelogin =
+        isTauri() &&
+        get().authenticated &&
+        !get().desktopPinLock &&
+        isDesktopAccount(get().user, get().adminUsers);
       clearAiBusy();
       liveLibraryCounts.cancel();
       liveAiQueue.cancel();
@@ -1199,6 +1251,14 @@ export const useAppStore = create<AppState>((set, get) => {
       searchSeq += 1;
       chatSeq += 1;
       set(signedOutState());
+      if (desktopRelogin) {
+        desktopReloginInFlight = true;
+        void get()
+          .bootstrap()
+          .finally(() => {
+            desktopReloginInFlight = false;
+          });
+      }
     },
 
     resetForTest: () => {
@@ -1207,6 +1267,7 @@ export const useAppStore = create<AppState>((set, get) => {
       liveAiQueue.cancel();
       abortActiveChatRequest();
       setUnauthorizedHandler(null);
+      desktopReloginInFlight = false;
       searchSeq += 1;
       chatSeq += 1;
       if (wsClient) {

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   ApiClientError,
   WsClient,
@@ -20,7 +20,7 @@ import {
   formatRelativeTime,
   formatUptime,
 } from '../src/lib/format';
-import { useAppStore } from '../src/store/useAppStore';
+import { useAppStore, watchAiDashboard } from '../src/store/useAppStore';
 import type {
   AdminUserView,
   AppSettings,
@@ -460,6 +460,63 @@ describe('useAppStore.ts', () => {
     expect(MockWebSocket.instances).toHaveLength(1);
   });
 
+  it('signs the desktop back in by itself when its session lapses while open', async () => {
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    tauriMocks.invoke.mockResolvedValue({
+      api_base_url: 'http://127.0.0.1:38420',
+      desktop_bootstrap_token: 'secret-token',
+      port: 38420,
+      mdns_url: 'http://truongphoto.local:38420',
+      version: '0.1.0',
+      platform: 'macos',
+    });
+    const authStatus: AuthStatusResponse = {
+      initialized: true,
+      authenticated: false,
+      server_gate_passed: false,
+      desktop_pin_lock: false,
+      user: null,
+      profiles: null,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/auth/status') return jsonResponse(authStatus);
+      if (url === '/api/auth/desktop-bootstrap') {
+        return jsonResponse({ user: sampleAdmin, session_expires_at_ms: 9999999999999 });
+      }
+      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
+      if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
+      if (url === '/api/admin/settings') return jsonResponse(sampleSettings);
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().authenticated).toBe(true);
+    tauriMocks.invoke.mockClear();
+
+    useAppStore.getState().handleUnauthorized();
+    // A second 401 from the old session while signing back in is ignored.
+    useAppStore.getState().handleUnauthorized();
+    expect(useAppStore.getState().bootstrapping).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(tauriMocks.invoke).toHaveBeenCalledWith('get_desktop_bootstrap', undefined);
+      expect(useAppStore.getState().authenticated).toBe(true);
+      expect(useAppStore.getState().bootstrapping).toBe(false);
+    });
+    expect(tauriMocks.invoke).toHaveBeenCalledTimes(1);
+
+    // Someone other than the desktop's own account signed in here: back to the sign-in screen.
+    tauriMocks.invoke.mockClear();
+    useAppStore.setState({ user: sampleViewer });
+    useAppStore.getState().handleUnauthorized();
+    await Promise.resolve();
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
+    expect(useAppStore.getState().authenticated).toBe(false);
+  });
+
   it('skips auto-auth in Tauri when desktop_pin_lock is true', async () => {
     (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
 
@@ -617,6 +674,9 @@ describe('live library counters', () => {
       }),
     );
     useAppStore.setState({ authenticated: true, user: sampleAdmin, systemInfo: sampleSystemInfo });
+    // The status drawer is open, so the AI queue numbers are kept live.
+    const stopWatching = watchAiDashboard();
+    onTestFinished(stopWatching);
 
     for (let processed = 25; processed <= 100; processed += 25) {
       useAppStore.getState().applyWsEvent({
@@ -650,6 +710,31 @@ describe('live library counters', () => {
     expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(4_000);
     expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(2);
+  });
+
+  it('leaves the AI queue alone while nothing shows it', async () => {
+    vi.useFakeTimers();
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        urls.push(String(input));
+        return jsonResponse({}, 404);
+      }),
+    );
+    useAppStore.setState({ authenticated: true, user: sampleAdmin, systemInfo: sampleSystemInfo });
+
+    useAppStore.getState().applyWsEvent({
+      type: 'job_progress',
+      job_id: 0,
+      kind: 'stage2_ai',
+      status: 'running',
+      processed: 1,
+      total: 100,
+      message: null,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(urls.filter((u) => u === '/api/admin/ai/models')).toHaveLength(0);
   });
 });
 

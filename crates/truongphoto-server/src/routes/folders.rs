@@ -193,6 +193,14 @@ pub async fn create_folder(
     state
         .watcher
         .watch_folder(&state, folder_id.clone(), root_path_for_watch);
+    // Bring in the photos already there, without waiting for a Scan Now press.
+    if let Err(err) = state
+        .scanner
+        .enqueue_folder_scan(&state, folder_id.clone())
+        .await
+    {
+        tracing::warn!(error = ?err, "could not start the first scan of a new folder");
+    }
 
     let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
         folder_id,

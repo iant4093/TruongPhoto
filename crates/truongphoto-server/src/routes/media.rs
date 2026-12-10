@@ -34,6 +34,14 @@ use truongphoto_media::{
     video::{transcode_live_clip_to_mp4, transcode_to_hls, video_capabilities},
 };
 
+/// Live Photo clips (a few seconds each) convert under their own limit, so a long video's HLS
+/// conversion, which can run for minutes even after its player gave up, never holds them up.
+static LIVE_CLIP_CONVERSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn live_clip_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    LIVE_CLIP_CONVERSIONS.acquire().await.ok()
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct OriginalQuery {
@@ -1014,7 +1022,7 @@ pub async fn get_live_video(
                 } else {
                     let src_clone = src_path.clone();
                     let dst_clone = mp4_path.clone();
-                    let _permit = state.cache_mgr.acquire_hls_transcode_permit().await;
+                    let _permit = live_clip_permit().await;
                     if let Ok(Ok(size_bytes)) = tokio::task::spawn_blocking(move || {
                         transcode_live_clip_to_mp4(&src_clone, &dst_clone)
                     })
@@ -1117,8 +1125,8 @@ pub async fn get_live_video(
                 let vid_out = video_cache_path.clone();
                 let mp4_out = mp4_cache_path.clone();
                 let mime_out = mime_cache_path.clone();
-                // Same limit on ffmpeg runs as every other video conversion.
-                let _transcode_permit = state.cache_mgr.acquire_hls_transcode_permit().await;
+                // Limited like the other Live Photo clip conversions.
+                let _transcode_permit = live_clip_permit().await;
                 let (bytes_len, mime) = tokio::task::spawn_blocking(move || {
                     let entries = inspect_livp(&src_path)?;
                     let v_entry = entries.video_entry.ok_or_else(|| {

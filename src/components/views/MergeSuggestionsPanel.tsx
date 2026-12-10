@@ -53,6 +53,8 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [round, setRound] = useState(0);
   const [wasFull, setWasFull] = useState(false);
+  // Something was merged or answered since the last fetch (only then can a new fetch differ).
+  const [answeredSinceFetch, setAnsweredSinceFetch] = useState(false);
   // Ticks changed by hand, per card (cards not in here use the likely matches).
   const [tickEdits, setTickEdits] = useState<Map<string, Set<string>>>(
     new Map(),
@@ -71,6 +73,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
         const list = Array.isArray(res?.items) ? res.items : [];
         setItems(list);
         setWasFull(list.length >= SERVER_PAGE);
+        setAnsweredSinceFetch(false);
       })
       .catch(() => {
         if (!cancelled) setItems([]);
@@ -83,19 +86,20 @@ export const MergeSuggestionsPanel: React.FC = () => {
     };
   }, [round]);
 
-  // Everything shown has been answered but the server held more back: fetch the next batch.
-  useEffect(() => {
-    if (!loading && wasFull && items.length === 0) {
-      setWasFull(false);
-      setLoading(true);
-      setRound((r) => r + 1);
-    }
-  }, [items.length, loading, wasFull]);
-
   const groups = useMemo(
     () => groupSuggestions(items).filter((g) => !hidden.has(g.keep.id)),
     [items, hidden],
   );
+
+  // No cards left to show but the server held more back: fetch the next batch (cards put off
+  // with "Later" stay hidden, so only after something was answered).
+  useEffect(() => {
+    if (!loading && wasFull && answeredSinceFetch && groups.length === 0) {
+      setWasFull(false);
+      setLoading(true);
+      setRound((r) => r + 1);
+    }
+  }, [groups.length, loading, wasFull, answeredSinceFetch]);
 
   const handleDone = (keepId: string, result: MatchResult) => {
     const gone = new Set(result.merged);
@@ -110,6 +114,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
       ),
     );
     setHidden((prev) => new Set(prev).add(keepId));
+    setAnsweredSinceFetch(true);
     if (result.merged.length > 0) bumpLibraryRevision();
   };
 
@@ -174,9 +179,18 @@ export const MergeSuggestionsPanel: React.FC = () => {
         (s) => !joinedInto.has(s.keep.id) && !joinedInto.has(s.merge.id),
       ),
     );
-    setTickEdits(new Map());
+    // Cards that stay keep their hand-made ticks (unticked groups stay unticked).
+    setTickEdits((prev) => {
+      const next = new Map<string, Set<string>>();
+      for (const [keepId, ticked] of prev) {
+        if (joinedInto.has(keepId)) continue;
+        next.set(keepId, new Set([...ticked].filter((id) => !joinedInto.has(id))));
+      }
+      return next;
+    });
     setBulk(null);
     if (joinedInto.size > 0) {
+      setAnsweredSinceFetch(true);
       notifySuccess(
         `Merged ${plural(joinedInto.size, "group")} (${plural(faces, "face")})`,
       );

@@ -235,6 +235,9 @@ fn decode_jxl_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {
         .ok_or_else(|| MediaError::Decode("JXL buffer size mismatch".to_string()))
 }
 
+/// Largest PNG accepted from ffmpeg's fallback decode (room for an 8-bit 48+ MP photo).
+const FFMPEG_PNG_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 fn decode_via_ffmpeg_png(path: &Path) -> Result<RgbImage, MediaError> {
     let ffmpeg = video::video_capabilities()
         .ffmpeg_path
@@ -254,15 +257,23 @@ fn decode_via_ffmpeg_png(path: &Path) -> Result<RgbImage, MediaError> {
         "png",
         "-",
     ]);
-    let out = truongphoto_core::process::run_command_with_timeout(
+    // A full-resolution PNG of a 24-48 MP HEIC is 50-150 MB; the default 64 MB stdout cap would
+    // cut it off and the decode would fail.
+    let out = truongphoto_core::process::run_command_with_timeout_capped(
         &mut cmd,
         std::time::Duration::from_secs(30),
+        FFMPEG_PNG_MAX_BYTES,
     )?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err(MediaError::ExternalTool {
             tool: "ffmpeg",
             message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
+    }
+    if out.stdout.len() >= FFMPEG_PNG_MAX_BYTES {
+        return Err(MediaError::Decode(
+            "ffmpeg PNG fallback output too large".to_string(),
+        ));
     }
     let dyn_img = image::load_from_memory(&out.stdout)
         .map_err(|e| MediaError::Decode(format!("ffmpeg PNG fallback decode failed: {e}")))?;

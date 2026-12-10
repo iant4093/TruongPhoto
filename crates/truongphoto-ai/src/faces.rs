@@ -58,6 +58,10 @@ impl DetectedFace {
 /// Trait abstracting face detection, landmark alignment, and embedding extraction.
 pub trait FaceBackend: Send + Sync {
     fn detect_and_embed(&self, img: &RgbImage) -> Result<Vec<DetectedFace>, AiError>;
+    /// Returns `true` when the face detection model files are installed.
+    fn is_available(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +288,12 @@ impl OrtFaceBackend {
 }
 
 impl FaceBackend for OrtFaceBackend {
+    fn is_available(&self) -> bool {
+        model_dir(&self.models_dir, "yunet")
+            .join("face_detection_yunet_2023mar.onnx")
+            .is_file()
+    }
+
     fn detect_and_embed(&self, img: &RgbImage) -> Result<Vec<DetectedFace>, AiError> {
         let orig_w = img.width() as f64;
         let orig_h = img.height() as f64;

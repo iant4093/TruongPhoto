@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { mediaThumbUrl } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { formatLocalDate } from '../lib/format';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AssetKind, ChatTier, RouterPlan } from '../types/api';
@@ -33,11 +34,6 @@ function formatTimestamp(seconds: number): string {
     return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${mins}:${String(secs).padStart(2, '0')}`;
-}
-
-function formatUtcDate(ms: number): string {
-  if (!Number.isFinite(ms)) return '';
-  return new Date(ms).toISOString().slice(0, 10);
 }
 
 function buildFilterChips(plan: RouterPlan | null): string[] {
@@ -139,8 +135,8 @@ function buildFilterChips(plan: RouterPlan | null): string[] {
     chips.push('Exclude Favorites');
   }
   if (plan.date_from_ms != null || plan.date_to_ms != null) {
-    const from = plan.date_from_ms != null ? formatUtcDate(plan.date_from_ms) : null;
-    const to = plan.date_to_ms != null ? formatUtcDate(plan.date_to_ms) : null;
+    const from = plan.date_from_ms != null ? formatLocalDate(plan.date_from_ms) : null;
+    const to = plan.date_to_ms != null ? formatLocalDate(plan.date_to_ms) : null;
     if (from && to) {
       chips.push(`Date range: ${from} → ${to}`);
     } else if (from) {
@@ -334,7 +330,8 @@ export const ChatDrawer: React.FC = () => {
               }
 
               const filterChips = buildFilterChips(msg.plan);
-              const allHitIds = msg.hits.map((h) => h.asset.id);
+              // A photo can match more than once (a video at several moments): list it once.
+              const allHitIds = Array.from(new Set(msg.hits.map((h) => h.asset.id)));
               const suggestions = msg.plan?.follow_up_suggestions ?? [];
 
               return (

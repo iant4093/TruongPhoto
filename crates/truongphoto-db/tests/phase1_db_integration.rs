@@ -213,6 +213,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (13, "0013_cleanup_smart_albums_links".to_string()),
             (14, "0014_stack_covers".to_string()),
             (15, "0015_purge_claim".to_string()),
+            (16, "0016_ai_skipped_assets".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");
@@ -813,6 +814,146 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
     })
     .await
     .expect("albums, tags, overrides, trash/purge test");
+
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cross_folder_move_relinks_and_recent_missing_files_survive_cleanup() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).expect("open db");
+
+    db.write(|conn| {
+        seed_folder(conn, "f1", "Folder1", "/tmp/f1", false);
+        seed_folder(conn, "f2", "Folder2", "/tmp/f2", false);
+        seed_folder(conn, "f3", "Folder3", "/tmp/f3", false);
+
+        let mut data =
+            make_still_ingest("f1", "a/moved.jpg", "jpg", 1_700_000_000_000, None, false);
+        data.partial_blake3 = "hash-moved".to_string();
+        data.file_size = 1234;
+        let asset_id = repo::ingest::reconcile_ingested_file(conn, &data)?;
+        let file_id = repo::ingest::list_folder_file_index(conn, "f1")?
+            .get("a/moved.jpg")
+            .expect("indexed")
+            .file_id
+            .clone();
+        repo::ingest::mark_files_missing(conn, std::slice::from_ref(&file_id), 5_000)?;
+
+        // The source folder's scan runs first: a file missing only since this scan is kept.
+        repo::ingest::cleanup_missing_files_before(conn, "f1", 4_999, 6_000)?;
+        assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &asset_id)?.is_some());
+
+        // The destination folder finds it across folders, but not out of an offline folder.
+        let found = repo::ingest::find_missing_by_fingerprint(conn, "f2", "hash-moved", 1234)?
+            .expect("found in another online folder");
+        assert_eq!(found.file_id, file_id);
+        repo::folders::set_folder_offline(conn, "f1", true, 7_000)?;
+        assert!(
+            repo::ingest::find_missing_by_fingerprint(conn, "f2", "hash-moved", 1234)?.is_none()
+        );
+        repo::folders::set_folder_offline(conn, "f1", false, 7_000)?;
+
+        assert_eq!(
+            repo::ingest::relink_moved_file(conn, &file_id, "f2", "b/moved.jpg", 8_000, 8_000)?,
+            asset_id
+        );
+
+        // A file missing for longer than the grace period is removed with its photo.
+        let mut gone = make_still_ingest("f3", "gone.jpg", "jpg", 1_700_000_000_000, None, false);
+        gone.partial_blake3 = "hash-gone".to_string();
+        let gone_id = repo::ingest::reconcile_ingested_file(conn, &gone)?;
+        let gone_file = repo::ingest::list_folder_file_index(conn, "f3")?
+            .get("gone.jpg")
+            .expect("indexed")
+            .file_id
+            .clone();
+        // Two recently missing files: only the one named is removed early (a different file
+        // was saved at its path).
+        let mut other = make_still_ingest("f3", "other.jpg", "jpg", 1_700_000_100_000, None, false);
+        other.partial_blake3 = "hash-other".to_string();
+        let other_id = repo::ingest::reconcile_ingested_file(conn, &other)?;
+        let other_file = repo::ingest::list_folder_file_index(conn, "f3")?
+            .get("other.jpg")
+            .expect("indexed")
+            .file_id
+            .clone();
+        repo::ingest::mark_files_missing(conn, &[gone_file.clone(), other_file], 5_000)?;
+        repo::ingest::cleanup_missing_files_matching(
+            conn,
+            "f3",
+            i64::MAX,
+            Some(&gone_file),
+            6_000,
+        )?;
+        assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &gone_id)?.is_none());
+        assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &other_id)?.is_some());
+        repo::ingest::cleanup_missing_files_before(conn, "f3", 5_000, 9_000)?;
+        assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &other_id)?.is_none());
+        Ok(())
+    })
+    .await
+    .expect("cross-folder relink test");
+
+    db.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn local_capture_offset_backfill_runs_once() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).expect("open db");
+
+    db.write(|conn| {
+        seed_folder(conn, "f1", "Folder1", "/tmp/f1", false);
+        // Zone-less EXIF stored as if the wall clock were UTC.
+        let naive_wall = 1_700_000_000_000;
+        let exif_id = repo::ingest::reconcile_ingested_file(
+            conn,
+            &make_still_ingest("f1", "exif.jpg", "jpg", naive_wall, None, false),
+        )?;
+        // File-time fallback: a true instant, no photo date.
+        let mut mtime_only = make_still_ingest("f1", "plain.jpg", "jpg", naive_wall, None, false);
+        mtime_only.photo_meta = None;
+        let mtime_id = repo::ingest::reconcile_ingested_file(conn, &mtime_only)?;
+
+        // Pretend the computer is at UTC+7.
+        let naive_to_utc = |ms: i64| (ms - 7 * 3_600_000, 420);
+        // Interrupted after one chunk of one row: the next start begins again from the start,
+        // and the row already converted is not converted twice.
+        let first =
+            repo::stacks::backfill_local_capture_offsets_chunk(conn, "", 1, naive_to_utc, |_| 420)?
+                .expect("one chunk");
+        assert_eq!(first.1, 1);
+        assert!(!repo::stacks::local_capture_offsets_backfilled(conn)?);
+        let n = repo::stacks::backfill_local_capture_offsets(conn, naive_to_utc, |_| 420)?;
+        assert_eq!(n, 1);
+        assert!(repo::stacks::local_capture_offsets_backfilled(conn)?);
+        let read = |id: &str| -> rusqlite::Result<(i64, Option<i64>)> {
+            conn.query_row(
+                "SELECT capture_at_ms, capture_tz_offset_m FROM assets WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        };
+        assert_eq!(read(&exif_id)?, (naive_wall - 7 * 3_600_000, Some(420)));
+        assert_eq!(read(&mtime_id)?, (naive_wall, Some(420)));
+        let taken: i64 = conn.query_row(
+            "SELECT taken_at_ms FROM deterministic_photo_meta WHERE asset_id = ?1",
+            params![exif_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(taken, naive_wall - 7 * 3_600_000);
+
+        // Second run is a no-op.
+        assert_eq!(
+            repo::stacks::backfill_local_capture_offsets(conn, naive_to_utc, |_| 420)?,
+            0
+        );
+        assert_eq!(read(&exif_id)?, (naive_wall - 7 * 3_600_000, Some(420)));
+        Ok(())
+    })
+    .await
+    .expect("backfill test");
 
     db.shutdown().await.expect("shutdown");
 }

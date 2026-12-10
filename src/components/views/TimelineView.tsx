@@ -19,6 +19,7 @@ import {
   timelineLayoutToAssets,
 } from '../../lib/api';
 import { readCachedLayout, writeCachedLayout } from '../../lib/layoutCache';
+import { patchFavoritesList, type DroppedFavorite } from '../../lib/assetPatches';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
@@ -273,9 +274,38 @@ export const TimelineView: React.FC = () => {
     };
   }, [error, items, libraryRevision, loading, totalCount, viewKey]);
 
-  const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
-    setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
-  }, []);
+  // With the heart filter on, unfavourited photos leave the list and favouriting one again
+  // puts it back.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const droppedRef = useRef(new Map<string, DroppedFavorite>());
+  useEffect(() => {
+    droppedRef.current.clear();
+  }, [viewKey]);
+  const handleAssetUpdated = useCallback(
+    (assetId: string, patch: Partial<AssetSummary>) => {
+      if (!favoritesOnly) {
+        setItems((prev) =>
+          prev.some((a) => a.id === assetId)
+            ? prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a))
+            : prev,
+        );
+        return;
+      }
+      const result = patchFavoritesList(itemsRef.current, droppedRef.current, assetId, patch);
+      if (result === 'reload') {
+        void loadInitial();
+        return;
+      }
+      if (result.items === itemsRef.current) return;
+      itemsRef.current = result.items;
+      setItems(result.items);
+      if (result.countDelta !== 0) {
+        setTotalCount((prev) => Math.max(0, prev + result.countDelta));
+      }
+    },
+    [favoritesOnly, loadInitial],
+  );
 
   const handleAssetsTrashed = useCallback((assetIds: string[]) => {
     const removed = new Set(assetIds);

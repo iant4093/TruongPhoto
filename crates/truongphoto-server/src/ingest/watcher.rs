@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use truongphoto_core::RbacScope;
+use truongphoto_core::WsServerEvent;
 use truongphoto_db::repo;
 use truongphoto_media::classify::{classify_path, is_ignored_entry};
 
@@ -178,17 +179,31 @@ async fn run_folder_debounce_loop(
                         // queue a full walk of the library each time.
                         let removal_matters = event.paths.is_empty()
                             || event.paths.iter().any(|p| !is_known_non_media_file(p));
+                        let is_removal = matches!(
+                            event.kind,
+                            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                        );
                         if event.need_rescan()
-                            || (!all_ignored
-                                && removal_matters
-                                && matches!(
-                                    event.kind,
-                                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-                                ))
+                            || (!all_ignored && removal_matters && is_removal && event.paths.is_empty())
                         {
                             needs_full_scan = true;
                             debounce_active = true;
                             sleep.as_mut().reset(tokio::time::Instant::now() + WATCHER_DEBOUNCE);
+                        } else if is_removal {
+                            // Removed/renamed paths are checked one by one (a removed photo is
+                            // marked missing, a renamed one relinked); only folders, or many
+                            // changes at once, fall back to a full walk.
+                            let mut added = false;
+                            for p in event.paths {
+                                if !ignored(&p) && !is_known_non_media_file(&p) {
+                                    pending_paths.insert(p);
+                                    added = true;
+                                }
+                            }
+                            if added {
+                                debounce_active = true;
+                                sleep.as_mut().reset(tokio::time::Instant::now() + WATCHER_DEBOUNCE);
+                            }
                         } else if matches!(
                             event.kind,
                             EventKind::Create(_) | EventKind::Modify(_)
@@ -248,20 +263,81 @@ async fn process_debounced_paths(state: &Arc<AppState>, folder_id: &str, paths: 
     };
 
     // Checking paths can stall for seconds while a sleeping hard drive spins up.
-    let (files, trigger_rescan) = tokio::task::spawn_blocking(move || {
+    let root = PathBuf::from(&folder.root_path);
+    let (files, gone, mut trigger_rescan) = tokio::task::spawn_blocking(move || {
         let mut files = Vec::new();
+        let mut gone = Vec::new();
         let mut rescan = false;
         for path in paths {
-            if path.is_dir() || !path.exists() {
+            if path.is_dir() {
                 rescan = true;
+            } else if !path.exists() {
+                match rel_path_of_removed(&root, &path) {
+                    Some(rel) => gone.push(rel),
+                    None => rescan = true,
+                }
             } else if classify_path(&path).is_some() {
                 files.push(path);
             }
         }
-        (files, rescan)
+        (files, gone, rescan)
     })
     .await
-    .unwrap_or((Vec::new(), true));
+    .unwrap_or((Vec::new(), Vec::new(), true));
+
+    // Removed paths first, so a rename's new path below is relinked to the same photo. A drive
+    // being unplugged also reports removals: never mark files missing unless it is still there.
+    if !gone.is_empty()
+        && !trigger_rescan
+        && !matches!(
+            crate::ingest::scanner::verify_volume_online(state, &folder).await,
+            Ok(true)
+        )
+    {
+        return;
+    }
+    if !gone.is_empty() && !trigger_rescan {
+        let fid = folder.id.clone();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        match state
+            .db
+            .write(move |conn| {
+                let mut missing = Vec::new();
+                let mut is_dir = false;
+                for rel in &gone {
+                    match repo::ingest::get_folder_file_by_rel_path(conn, &fid, rel)? {
+                        Some(entry) if !entry.is_missing => missing.push(entry.file_id),
+                        Some(_) => {}
+                        // Not a recorded file: a removed folder needs a walk; anything else
+                        // (temporary files, photos the app itself just deleted) needs nothing.
+                        None => is_dir |= repo::ingest::folder_has_files_under(conn, &fid, rel)?,
+                    }
+                }
+                if !is_dir {
+                    repo::ingest::mark_files_missing(conn, &missing, now_ms)?;
+                }
+                Ok((is_dir, !missing.is_empty()))
+            })
+            .await
+        {
+            Ok((true, _)) => trigger_rescan = true,
+            Ok((false, true)) => {
+                let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+                    folder_id: folder.id.clone(),
+                    action: "scanned".to_string(),
+                });
+                // Unless the file comes back (or is moved into another library folder) within
+                // the grace period, its photo is removed then.
+                crate::ingest::scanner::schedule_missing_purge(state, folder.id.clone());
+            }
+            Ok((false, false)) => {}
+            Err(err) => {
+                tracing::warn!(folder_id = %folder.id, error = %err, "marking removed files failed");
+                trigger_rescan = true;
+            }
+        }
+    }
+
     for path in files {
         if let Err(err) = ingest_single_file(state, &folder, &path).await {
             tracing::warn!(
@@ -276,6 +352,27 @@ async fn process_debounced_paths(state: &Arc<AppState>, folder_id: &str, paths: 
     if trigger_rescan {
         let _ = state.scanner.enqueue_folder_scan(state, folder.id).await;
     }
+}
+
+/// Library-relative path (`/`-separated) of a path that no longer exists, or `None` when it can't
+/// be placed under `root` (or is `root` itself).
+fn rel_path_of_removed(root: &Path, path: &Path) -> Option<String> {
+    let rel = match path.strip_prefix(root) {
+        Ok(r) => r.to_path_buf(),
+        // Event paths may be canonical (e.g. /private/var on macOS) while the root is not.
+        Err(_) => path
+            .strip_prefix(std::fs::canonicalize(root).ok()?)
+            .ok()?
+            .to_path_buf(),
+    };
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Files other apps create and delete all the time (databases, journals, locks, logs, temp

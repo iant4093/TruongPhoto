@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, FolderOpen, Sparkles } from 'lucide-react';
-import { downloadAiModel, scanFolder, setAiChatTier, setAiVisionTier } from '../../lib/api';
+import { downloadAiModel, setAiChatTier, setAiVisionTier } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
 import { isTauri, pickFolderDialog } from '../../lib/tauri';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
@@ -78,6 +78,7 @@ export const SetupWizardView: React.FC = () => {
   const [backupDir, setBackupDir] = useState(() => setupStatus?.default_paths.backup_dir ?? '');
   const [initialFolderPath, setInitialFolderPath] = useState('');
   const [initialFolderName, setInitialFolderName] = useState('');
+  const [folderNameTouched, setFolderNameTouched] = useState(false);
   const [showAdvancedStorage, setShowAdvancedStorage] = useState(false);
 
   useEffect(() => {
@@ -163,7 +164,7 @@ export const SetupWizardView: React.FC = () => {
       const picked = await pickFolderDialog('Select your photo folder');
       if (picked) {
         setInitialFolderPath(picked);
-        if (!initialFolderName.trim()) {
+        if (!folderNameTouched) {
           setInitialFolderName(basename(picked));
         }
       }
@@ -172,12 +173,8 @@ export const SetupWizardView: React.FC = () => {
     }
   };
 
+  // The server starts the first scan of the photo folder itself when setup completes.
   const startInitialTasksInBackground = () => {
-    const firstFolder = useAppStore.getState().folders[0];
-    if (firstFolder) {
-      void scanFolder(firstFolder.id).catch(() => {});
-    }
-
     if (!autoDownloadAi) return;
 
     const visionModelId = visionModelIdForTier(selectedVisionTier);
@@ -579,8 +576,9 @@ export const SetupWizardView: React.FC = () => {
                   onChange={(e) => {
                     const nextPath = e.target.value;
                     setInitialFolderPath(nextPath);
-                    if (!initialFolderName.trim() && nextPath.trim()) {
-                      setInitialFolderName(basename(nextPath.trim()));
+                    // Follow the typed path until the nickname is edited by hand.
+                    if (!folderNameTouched) {
+                      setInitialFolderName(nextPath.trim() ? basename(nextPath.trim()) : '');
                     }
                   }}
                 />
@@ -605,7 +603,10 @@ export const SetupWizardView: React.FC = () => {
                   type="text"
                   placeholder="Pictures"
                   value={initialFolderName}
-                  onChange={(e) => setInitialFolderName(e.target.value)}
+                  onChange={(e) => {
+                    setInitialFolderName(e.target.value);
+                    setFolderNameTouched(true);
+                  }}
                 />
               </label>
             )}

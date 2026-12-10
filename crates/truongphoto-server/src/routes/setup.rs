@@ -324,7 +324,11 @@ pub async fn setup_initialize(
         })?;
 
     if let Some((fid, root_path)) = initial_folder_for_watch {
-        state.watcher.watch_folder(&state, fid, root_path);
+        state.watcher.watch_folder(&state, fid.clone(), root_path);
+        // Bring in the photos already there, without waiting for a Scan Now press.
+        if let Err(err) = state.scanner.enqueue_folder_scan(&state, fid).await {
+            tracing::warn!(error = ?err, "could not start the first scan after setup");
+        }
     }
     // Set up the uploads folder now, so contributors can be given access to it straight away.
     if let Err(err) =

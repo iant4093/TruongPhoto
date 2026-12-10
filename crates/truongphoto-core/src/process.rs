@@ -55,6 +55,19 @@ pub fn assign_to_kill_on_close_job(_child: &Child) {}
 /// Spawns `cmd` with piped stdout/stderr, assigns it to the Windows kill-on-close Job Object,
 /// drains pipes without deadlock, and terminates the child if it exceeds `timeout`.
 pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    run_command_with_timeout_capped(cmd, timeout, DEFAULT_MAX_STDOUT_BYTES)
+}
+
+/// Default cap on captured stdout for [`run_command_with_timeout`].
+pub const DEFAULT_MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Like [`run_command_with_timeout`], keeping at most `max_stdout_bytes` of stdout (for tools that
+/// write whole full-resolution images to stdout).
+pub fn run_command_with_timeout_capped(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> std::io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -82,12 +95,11 @@ pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io
         buf
     }
 
-    const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
     const MAX_STDERR_BYTES: usize = 16 * 1024 * 1024;
 
     let stdout_handle = std::thread::spawn(move || {
         stdout_pipe
-            .map(|r| read_capped(r, MAX_STDOUT_BYTES))
+            .map(|r| read_capped(r, max_stdout_bytes))
             .unwrap_or_default()
     });
     let stderr_handle = std::thread::spawn(move || {

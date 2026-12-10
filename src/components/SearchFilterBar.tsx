@@ -42,24 +42,39 @@ function parsePositiveInt(raw: string): number | null {
   return n !== null ? Math.round(n) : null;
 }
 
-function msToDateInput(ms: number | null | undefined): string {
+const DAY_MS = 86_400_000;
+
+/**
+ * A stored filter date for a date box. Saved searches from before the boxes used local days
+ * hold UTC midnight (start) or 23:59 UTC (end): those show their UTC date, or they would read
+ * a day off.
+ */
+export function msToDateInput(ms: number | null | undefined, edge: 'start' | 'end'): string {
   if (!ms || !Number.isFinite(ms)) return '';
   const d = new Date(ms);
-  const year = d.getUTCFullYear();
-  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(d.getUTCDate()).padStart(2, '0');
+  const intoUtcDay = ((ms % DAY_MS) + DAY_MS) % DAY_MS;
+  const savedAsUtc =
+    edge === 'start'
+      ? intoUtcDay === 0
+      : intoUtcDay === DAY_MS - 1 || intoUtcDay === DAY_MS - 1000 || intoUtcDay === DAY_MS - 60_000;
+  if (savedAsUtc) return d.toISOString().slice(0, 10);
+  // The date boxes are in local days, like the photo dates in the timeline.
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
 
 function parseDateStartMs(value: string): number | null {
   if (!value) return null;
-  const parsed = Date.parse(`${value}T00:00:00.000Z`);
+  // No "Z": local midnight, so a photo taken late in the evening is in its own day.
+  const parsed = new Date(`${value}T00:00:00`).getTime();
   return Number.isFinite(parsed) ? parsed : null;
 }
 
 function parseDateEndMs(value: string): number | null {
   if (!value) return null;
-  const parsed = Date.parse(`${value}T23:59:59.999Z`);
+  const parsed = new Date(`${value}T23:59:59.999`).getTime();
   return Number.isFinite(parsed) ? parsed : null;
 }
 
@@ -98,8 +113,12 @@ export const SearchFilterBar: React.FC = () => {
   );
   const [geoInput, setGeoInput] = useState(searchRequest.geo_query ?? '');
   const [tagInput, setTagInput] = useState((searchRequest.tags ?? []).join(', '));
-  const [dateFromInput, setDateFromInput] = useState(msToDateInput(searchRequest.date_from_ms));
-  const [dateToInput, setDateToInput] = useState(msToDateInput(searchRequest.date_to_ms));
+  const [dateFromInput, setDateFromInput] = useState(() =>
+    msToDateInput(searchRequest.date_from_ms, 'start'),
+  );
+  const [dateToInput, setDateToInput] = useState(() =>
+    msToDateInput(searchRequest.date_to_ms, 'end'),
+  );
 
   useEffect(() => {
     setCameraInput(searchRequest.camera_model ?? '');
@@ -116,8 +135,8 @@ export const SearchFilterBar: React.FC = () => {
     setIsoMinInput(searchRequest.iso_min != null ? String(searchRequest.iso_min) : '');
     setGeoInput(searchRequest.geo_query ?? '');
     setTagInput((searchRequest.tags ?? []).join(', '));
-    setDateFromInput(msToDateInput(searchRequest.date_from_ms));
-    setDateToInput(msToDateInput(searchRequest.date_to_ms));
+    setDateFromInput(msToDateInput(searchRequest.date_from_ms, 'start'));
+    setDateToInput(msToDateInput(searchRequest.date_to_ms, 'end'));
   }, [
     searchRequest.camera_model,
     searchRequest.lens_model,

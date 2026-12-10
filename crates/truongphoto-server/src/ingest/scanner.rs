@@ -62,6 +62,15 @@ impl ScanCoordinator {
             .clone()
     }
 
+    /// The scan turn, taken only when no folder scan is running or queued: held, it keeps any
+    /// scan from starting until it is dropped.
+    fn try_idle_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if !self.waiting.lock().is_empty() {
+            return None;
+        }
+        self.one_at_a_time.try_acquire().ok()
+    }
+
     /// Creates a `folder_scan` job row immediately and spawns a background scan task.
     pub async fn enqueue_folder_scan(
         &self,
@@ -268,7 +277,7 @@ pub fn spawn_offline_folder_recheck(state: Arc<AppState>) -> tokio::task::JoinHa
 }
 
 /// Checks if a watched folder directory and volume UUID are online; updates DB and broadcasts events on transitions.
-async fn verify_volume_online(
+pub(crate) async fn verify_volume_online(
     state: &Arc<AppState>,
     folder: &FolderRecord,
 ) -> anyhow::Result<bool> {
@@ -329,6 +338,9 @@ async fn verify_volume_online(
     Ok(true)
 }
 
+/// Blocks a folder scan while the computer sleeps. Battery power does not pause scans (it only
+/// drops them to one worker): a scan stopped halfway would leave the library half updated, with
+/// moved files already marked missing. The battery pause applies to AI work only.
 async fn wait_while_sleeping_or_cancelled(state: &AppState) -> bool {
     let mut power_rx = state.power_rx.clone();
     let mut throttle_rx = state.throttle_rx.clone();
@@ -338,8 +350,7 @@ async fn wait_while_sleeping_or_cancelled(state: &AppState) -> bool {
         }
         let sleeping = power_rx.borrow().sleeping;
         let throttle = throttle_rx.borrow().clone();
-        let paused_by_throttle = throttle.active
-            && matches!(throttle.reason.as_deref(), Some("sleep") | Some("battery"));
+        let paused_by_throttle = throttle.active && throttle.reason.as_deref() == Some("sleep");
 
         if sleeping || paused_by_throttle {
             tokio::select! {
@@ -409,12 +420,14 @@ async fn run_folder_scan(
         .await?;
 
     let root_path = PathBuf::from(&folder.root_path);
-    let existing_for_walk = existing_index.clone();
     let skip_dirs = app_owned_dirs_inside(state, &root_path).await;
-    let (candidates, seen_rel_paths, walk_had_errors) = tokio::task::spawn_blocking(move || {
-        walk_folder_candidates(&root_path, &existing_for_walk, &skip_dirs)
-    })
-    .await?;
+    // The index moves into the walk and back (no copy of a possibly 100k-entry map).
+    let (candidates, seen_rel_paths, walk_had_errors, existing_index) =
+        tokio::task::spawn_blocking(move || {
+            let (c, seen, errs) = walk_folder_candidates(&root_path, &existing_index, &skip_dirs);
+            (c, seen, errs, existing_index)
+        })
+        .await?;
 
     // Whether this scan changed anything; an unchanged rescan stays quiet so open apps and phones
     // don't reload the whole library for nothing.
@@ -468,6 +481,9 @@ async fn run_folder_scan(
     let mut last_progress_at = Instant::now();
     let mut iter = candidates.into_iter().peekable();
     let mut active: JoinSet<anyhow::Result<()>> = JoinSet::new();
+    // Failures are summed up in one line (a drive unplugged mid-scan fails every file).
+    let mut failed_files = 0u64;
+    let mut first_failure: Option<String> = None;
 
     loop {
         if state.shutdown_token.is_cancelled() {
@@ -510,7 +526,10 @@ async fn run_folder_scan(
                     match join_res {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
-                            tracing::warn!(folder_id = %folder.id, error = %err, "failed to ingest media file during scan");
+                            failed_files += 1;
+                            if first_failure.is_none() {
+                                first_failure = Some(err.to_string());
+                            }
                         }
                         Err(join_err) => {
                             tracing::warn!(folder_id = %folder.id, error = %join_err, "ingest worker panicked");
@@ -533,64 +552,36 @@ async fn run_folder_scan(
         }
     }
 
+    if let Some(first) = first_failure {
+        tracing::warn!(
+            folder_id = %folder.id,
+            failed = failed_files,
+            first_error = %first,
+            "some media files could not be imported during the scan"
+        );
+    }
+
     // Pass 3: re-verify volume online before cleaning up missing files.
     if !verify_volume_online(state, &folder).await? {
         anyhow::bail!("Watched folder volume went offline during scan");
     }
 
-    let fid_cleanup = folder.id.clone();
     let now_ms = Utc::now().timestamp_millis();
-    let default_paths_cleanup = state.default_paths.clone();
-    let faces_idx = Arc::clone(state.ai.faces_index());
-    let (cleanup_artifacts, cleanup_thumbs_dir, cleanup_cache_dir, removed_assets) = state
+    library_changed |= purge_missing_files(
+        state,
+        &folder.id,
+        now_ms.saturating_sub(MISSING_FILE_GRACE_MS),
+    )
+    .await?;
+    let fid_done = folder.id.clone();
+    state
         .db
         .write(move |conn| {
-            let tx = conn.transaction()?;
-            let settings = repo::settings::load_app_settings(&tx, &default_paths_cleanup)?;
-            let doomed_assets: Vec<String> = {
-                let mut stmt = tx.prepare(
-                    "SELECT DISTINCT af.asset_id
-                     FROM asset_files af
-                     WHERE af.folder_id = ?1
-                       AND af.is_missing = 1
-                       AND NOT EXISTS (
-                           SELECT 1 FROM asset_files af2
-                           WHERE af2.asset_id = af.asset_id
-                             AND NOT (af2.folder_id = ?1 AND af2.is_missing = 1)
-                       )",
-                )?;
-                let rows = stmt
-                    .query_map(params![&fid_cleanup], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            };
-            let artifacts =
-                crate::ingest::trash_gc::collect_artifacts_for_assets(&tx, &doomed_assets)?;
-            repo::ingest::cleanup_missing_files(&tx, &fid_cleanup, now_ms)?;
-            for pid in &artifacts.affected_people {
-                let _ =
-                    crate::routes::people::recompute_person_centroid(&tx, &faces_idx, pid, now_ms);
-            }
-            repo::folders::set_folder_last_scanned(&tx, &fid_cleanup, now_ms)?;
-            repo::jobs::complete_job(&tx, job_id, now_ms)?;
-            tx.commit()?;
-            Ok((
-                artifacts,
-                PathBuf::from(settings.thumbnails_dir),
-                PathBuf::from(settings.cache_dir),
-                !doomed_assets.is_empty(),
-            ))
+            repo::folders::set_folder_last_scanned(conn, &fid_done, now_ms)?;
+            repo::jobs::complete_job(conn, job_id, now_ms)?;
+            Ok(())
         })
         .await?;
-    library_changed |= removed_assets;
-
-    crate::ingest::trash_gc::reap_cleanup_artifacts(
-        Arc::clone(&state.ai),
-        cleanup_thumbs_dir,
-        cleanup_cache_dir,
-        cleanup_artifacts,
-    )
-    .await;
 
     let _ = state.ws_tx.send(WsServerEvent::JobProgress {
         job_id,
@@ -609,6 +600,226 @@ async fn run_folder_scan(
     state.ai.notify_work();
 
     Ok(())
+}
+
+/// How long a file stays recorded as missing before its photo is removed from the library. A
+/// photo moved into another library folder is relinked by that folder's watcher or scan within
+/// this time, keeping its favourite, albums and faces.
+pub(crate) const MISSING_FILE_GRACE_MS: i64 = 2 * 60 * 1000;
+/// After the watcher marks files missing, their folder is purged this long after the last such
+/// change (the grace period plus a margin), instead of waiting for the hourly sweep.
+const WATCHER_PURGE_DELAY: Duration = Duration::from_millis(MISSING_FILE_GRACE_MS as u64 + 30_000);
+
+/// Folders with a purge scheduled by [`schedule_missing_purge`], and when it is due.
+static MISSING_PURGE_DUE: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<String, tokio::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Removes `folder_id`'s expired missing files [`WATCHER_PURGE_DELAY`] after the latest call for
+/// that folder (one waiting task per folder). Skipped when the folder is offline then.
+pub(crate) fn schedule_missing_purge(state: &Arc<AppState>, folder_id: String) {
+    let due = tokio::time::Instant::now() + WATCHER_PURGE_DELAY;
+    if MISSING_PURGE_DUE
+        .lock()
+        .insert(folder_id.clone(), due)
+        .is_some()
+    {
+        return;
+    }
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        loop {
+            let due = {
+                let mut pending = MISSING_PURGE_DUE.lock();
+                match pending.get(&folder_id) {
+                    Some(&due) if due > tokio::time::Instant::now() => due,
+                    _ => {
+                        pending.remove(&folder_id);
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep_until(due) => {}
+                _ = state.shutdown_token.cancelled() => {
+                    MISSING_PURGE_DUE.lock().remove(&folder_id);
+                    return;
+                }
+            }
+        }
+        let folder = state
+            .db
+            .read({
+                let fid = folder_id.clone();
+                move |conn| repo::folders::get_folder_by_id(conn, &fid)
+            })
+            .await;
+        if let Ok(Some(folder)) = folder {
+            let cutoff = Utc::now()
+                .timestamp_millis()
+                .saturating_sub(MISSING_FILE_GRACE_MS);
+            if !purge_folder_if_online(&state, &folder, cutoff).await {
+                // A scan is running or queued: check again later.
+                schedule_missing_purge(&state, folder_id);
+            }
+        }
+    });
+}
+
+/// Removes `folder_id`'s files marked missing at or before `missing_before_ms`, and photos left
+/// without any file, with their thumbnails, previews and AI data. Returns whether any photo was
+/// removed. Call only while the folder is verified online.
+pub(crate) async fn purge_missing_files(
+    state: &Arc<AppState>,
+    folder_id: &str,
+    missing_before_ms: i64,
+) -> anyhow::Result<bool> {
+    purge_missing_files_matching(state, folder_id, missing_before_ms, None).await
+}
+
+/// [`purge_missing_files`], limited to the file `only_file_id` when given.
+async fn purge_missing_files_matching(
+    state: &Arc<AppState>,
+    folder_id: &str,
+    missing_before_ms: i64,
+    only_file_id: Option<String>,
+) -> anyhow::Result<bool> {
+    let fid_cleanup = folder_id.to_string();
+    let now_ms = Utc::now().timestamp_millis();
+    let default_paths_cleanup = state.default_paths.clone();
+    let faces_idx = Arc::clone(state.ai.faces_index());
+    let (cleanup_artifacts, cleanup_thumbs_dir, cleanup_cache_dir, removed_assets) = state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let settings = repo::settings::load_app_settings(&tx, &default_paths_cleanup)?;
+            let doomed_assets: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT af.asset_id
+                     FROM asset_files af
+                     WHERE af.folder_id = ?1
+                       AND af.is_missing = 1
+                       AND af.updated_at_ms <= ?2
+                       AND (?3 IS NULL OR af.id = ?3)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM asset_files af2
+                           WHERE af2.asset_id = af.asset_id
+                             AND NOT (af2.folder_id = ?1 AND af2.is_missing = 1
+                                      AND af2.updated_at_ms <= ?2
+                                      AND (?3 IS NULL OR af2.id = ?3))
+                       )",
+                )?;
+                let rows = stmt
+                    .query_map(
+                        params![&fid_cleanup, missing_before_ms, only_file_id.as_deref()],
+                        |row| row.get::<_, String>(0),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            let artifacts =
+                crate::ingest::trash_gc::collect_artifacts_for_assets(&tx, &doomed_assets)?;
+            repo::ingest::cleanup_missing_files_matching(
+                &tx,
+                &fid_cleanup,
+                missing_before_ms,
+                only_file_id.as_deref(),
+                now_ms,
+            )?;
+            for pid in &artifacts.affected_people {
+                let _ =
+                    crate::routes::people::recompute_person_centroid(&tx, &faces_idx, pid, now_ms);
+            }
+            tx.commit()?;
+            Ok((
+                artifacts,
+                PathBuf::from(settings.thumbnails_dir),
+                PathBuf::from(settings.cache_dir),
+                !doomed_assets.is_empty(),
+            ))
+        })
+        .await?;
+
+    crate::ingest::trash_gc::reap_cleanup_artifacts(
+        Arc::clone(&state.ai),
+        cleanup_thumbs_dir,
+        cleanup_cache_dir,
+        cleanup_artifacts,
+    )
+    .await;
+    Ok(removed_assets)
+}
+
+/// Hourly: removes photos whose files have been missing longer than the grace period, in online
+/// folders only (an unplugged drive's photos are never marked missing, and are kept).
+pub(crate) async fn purge_stale_missing_files(state: &Arc<AppState>) {
+    let cutoff = Utc::now()
+        .timestamp_millis()
+        .saturating_sub(MISSING_FILE_GRACE_MS);
+    let Ok(folders) = state
+        .db
+        .read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT af.folder_id FROM asset_files af
+                 JOIN folders f ON f.id = af.folder_id
+                 WHERE af.is_missing = 1 AND af.updated_at_ms <= ?1 AND f.is_offline = 0",
+            )?;
+            let ids = stmt
+                .query_map(params![cutoff], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut records = Vec::new();
+            for id in ids {
+                if let Some(record) = repo::folders::get_folder_by_id(conn, &id)? {
+                    records.push(record);
+                }
+            }
+            Ok(records)
+        })
+        .await
+    else {
+        return;
+    };
+    for folder in folders {
+        if state.shutdown_token.is_cancelled() {
+            return;
+        }
+        // Skipped while a scan runs; the scan's own purge or the next sweep catches up.
+        let _ = purge_folder_if_online(state, &folder, cutoff).await;
+    }
+}
+
+/// [`purge_missing_files`] for one folder, only while it is online (an unplugged drive's photos
+/// are kept), telling the app when photos were removed. Returns false when skipped because a
+/// folder scan is running or queued.
+async fn purge_folder_if_online(state: &Arc<AppState>, folder: &FolderRecord, cutoff: i64) -> bool {
+    // A scan marks moved and renamed files missing first and relinks them later on (possibly in
+    // another folder's scan): purging in between would delete photos that are only moving, with
+    // their favourite, albums and faces. So wait until no scan is running or queued, and hold
+    // this folder's lock and the scan turn while purging so no scan starts in the middle. The
+    // scan's own purge, or a later one, removes what is really gone.
+    let lock = state.scanner.folder_lock(&folder.id);
+    let Ok(_folder_guard) = lock.try_lock() else {
+        return false;
+    };
+    let Some(_turn) = state.scanner.try_idle_turn() else {
+        return false;
+    };
+    if folder.is_offline || !matches!(verify_volume_online(state, folder).await, Ok(true)) {
+        return true;
+    }
+    match purge_missing_files(state, &folder.id, cutoff).await {
+        Ok(true) => {
+            let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+                folder_id: folder.id.clone(),
+                action: "scanned".to_string(),
+            });
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(folder_id = %folder.id, error = %err, "removing missing files failed")
+        }
+    }
+    true
 }
 
 /// The app's own folders (data, thumbnails, cache, backups, maps) that sit inside `root`, as
@@ -699,11 +910,17 @@ fn walk_folder_candidates(
                     .is_ok_and(|rel| skip_dirs.iter().any(|d| d == rel)))
         });
 
+    // One summary line per walk: an unplugged drive would otherwise log one line per file.
+    let mut walk_errors = 0usize;
+    let mut first_walk_error: Option<String> = None;
     for item in walker {
         let entry = match item {
             Ok(e) => e,
             Err(err) => {
-                tracing::warn!(path = %root_path.display(), error = %err, "walkdir error");
+                walk_errors += 1;
+                if first_walk_error.is_none() {
+                    first_walk_error = Some(err.to_string());
+                }
                 walk_had_errors = true;
                 continue;
             }
@@ -720,7 +937,10 @@ fn walk_folder_candidates(
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(err) => {
-                tracing::warn!(path = %entry.path().display(), error = %err, "metadata error");
+                walk_errors += 1;
+                if first_walk_error.is_none() {
+                    first_walk_error = Some(format!("{}: {err}", entry.path().display()));
+                }
                 walk_had_errors = true;
                 continue;
             }
@@ -752,6 +972,15 @@ fn walk_folder_candidates(
             file_size,
             mtime_ms,
         });
+    }
+
+    if let Some(first) = first_walk_error {
+        tracing::warn!(
+            path = %root_path.display(),
+            errors = walk_errors,
+            first_error = %first,
+            "some files or folders could not be read during the scan"
+        );
     }
 
     (candidates, seen_rel_paths, walk_had_errors)
@@ -833,6 +1062,52 @@ pub async fn ingest_single_file(
     Ok(final_id)
 }
 
+/// A file moved from one library folder into another can reach this folder's watcher before the
+/// old folder has marked it missing. If a present record with the same fingerprint points at a
+/// file that is gone from disk (in a folder whose root is still there), mark it missing now so the
+/// new path is relinked to the same photo instead of becoming a duplicate.
+async fn claim_moved_away_file(
+    state: &Arc<AppState>,
+    folder_id: &str,
+    partial_blake3: &str,
+    file_size: u64,
+) -> anyhow::Result<Option<repo::ingest::ExistingFileEntry>> {
+    let hash = partial_blake3.to_string();
+    let present = state
+        .db
+        .read(move |conn| repo::ingest::list_present_by_fingerprint(conn, &hash, file_size))
+        .await?;
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let gone: Vec<String> = tokio::task::spawn_blocking(move || {
+        present
+            .into_iter()
+            .filter(|m| {
+                let root = Path::new(&m.root_path);
+                let mut abs = root.to_path_buf();
+                abs.extend(m.rel_path.split('/').filter(|s| !s.is_empty()));
+                root.is_dir() && !abs.exists()
+            })
+            .map(|m| m.file_id)
+            .collect()
+    })
+    .await?;
+    if gone.is_empty() {
+        return Ok(None);
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    state
+        .db
+        .write(move |conn| repo::ingest::mark_files_missing(conn, &gone, now_ms))
+        .await?;
+    let (fid, hash) = (folder_id.to_string(), partial_blake3.to_string());
+    Ok(state
+        .db
+        .read(move |conn| repo::ingest::find_missing_by_fingerprint(conn, &fid, &hash, file_size))
+        .await?)
+}
+
 async fn process_candidate_file(
     state: &Arc<AppState>,
     folder: &FolderRecord,
@@ -843,6 +1118,24 @@ async fn process_candidate_file(
     let abs_for_hash = cand.abs_path.clone();
     let partial_blake3 =
         tokio::task::spawn_blocking(move || partial_blake3_path(&abs_for_hash)).await??;
+
+    // A different file saved where a deleted photo was, before the deleted photo's grace period
+    // ran out, is a new photo: remove the old one now (as the end of its grace period would)
+    // so the new file doesn't inherit its favourite, albums and faces.
+    {
+        let (fid, rel) = (folder.id.clone(), cand.rel_path.clone());
+        let stale = state
+            .db
+            .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
+            .await?
+            .filter(|e| {
+                e.is_missing
+                    && (e.partial_blake3 != partial_blake3 || e.file_size != cand.file_size)
+            });
+        if let Some(stale) = stale {
+            purge_missing_files_matching(state, &folder.id, i64::MAX, Some(stale.file_id)).await?;
+        }
+    }
 
     // Same bytes, new date only: record the date and skip the decode (on a hard drive a full
     // re-decode of every photo after a clock change would take hours).
@@ -890,16 +1183,20 @@ async fn process_candidate_file(
             .map(|(asset_id, _)| asset_id)
     };
 
-    // Move/rename re-linking check against missing asset_files within the same folder.
+    // Move/rename re-linking check against missing asset_files (this folder first, then other
+    // online library folders).
     let blake_lookup = partial_blake3.clone();
     let folder_lookup = folder.id.clone();
     let fsize = cand.file_size;
-    let missing_match = state
+    let mut missing_match = state
         .db
         .read(move |conn| {
             repo::ingest::find_missing_by_fingerprint(conn, &folder_lookup, &blake_lookup, fsize)
         })
         .await?;
+    if missing_match.is_none() && replaced_asset.is_none() {
+        missing_match = claim_moved_away_file(state, &folder.id, &partial_blake3, fsize).await?;
+    }
 
     if let Some(missing) = missing_match {
         let file_id = missing.file_id.clone();
@@ -993,6 +1290,11 @@ async fn process_candidate_file(
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
+    let (capture_at_ms, capture_tz_offset_m) = match meta.capture_at_ms {
+        Some(ms) => (ms, meta.capture_tz_offset_m),
+        None => fallback_capture_time(&cand.rel_path, cand.mtime_ms),
+    };
+
     let ingest_data = repo::ingest::IngestedFileData {
         asset_id_hint: Some(cand_id),
         folder_id: folder.id.clone(),
@@ -1002,8 +1304,8 @@ async fn process_candidate_file(
         file_size: cand.file_size,
         mtime_ms: cand.mtime_ms,
         partial_blake3,
-        capture_at_ms: meta.capture_at_ms.unwrap_or(cand.mtime_ms),
-        capture_tz_offset_m: meta.capture_tz_offset_m,
+        capture_at_ms,
+        capture_tz_offset_m,
         width: meta.width.or(thumb_w),
         height: meta.height.or(thumb_h),
         duration_ms: meta.duration_ms,
@@ -1119,6 +1421,20 @@ fn compute_rel_path(root_path: &Path, abs_path: &Path) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
+}
+
+/// Capture time for a file with no embedded date: a date in the file name (camera / phone /
+/// messenger naming, read as local time), else the file's modification time. Both carry the
+/// computer's local UTC offset so local-day grouping puts them on the right date.
+fn fallback_capture_time(rel_path: &str, mtime_ms: i64) -> (i64, Option<i32>) {
+    if let Some(naive) = truongphoto_media::parse_filename_datetime(rel_path) {
+        let (utc_ms, off_m) = truongphoto_media::naive_local_to_utc(naive);
+        return (utc_ms, Some(off_m));
+    }
+    (
+        mtime_ms,
+        Some(truongphoto_media::local_offset_minutes_at(mtime_ms)),
+    )
 }
 
 /// Backfills sub-second EXIF timestamps, editing `Software` / `ModifyDate`, and 64-bit `dhash64`
@@ -1250,4 +1566,25 @@ pub async fn backfill_exif_and_stacks(
     });
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod scan_turn_tests {
+    use super::ScanCoordinator;
+
+    #[test]
+    fn idle_turn_is_refused_while_a_scan_runs_or_waits() {
+        let scanner = ScanCoordinator::new();
+        {
+            let _turn = scanner.try_idle_turn().expect("idle");
+            assert!(scanner.try_idle_turn().is_none(), "held turn blocks a scan");
+        }
+        let running = scanner.one_at_a_time.try_acquire().expect("free");
+        assert!(scanner.try_idle_turn().is_none(), "a running scan");
+        drop(running);
+        scanner.waiting.lock().insert("f".to_string(), 1);
+        assert!(scanner.try_idle_turn().is_none(), "a queued scan");
+        scanner.waiting.lock().clear();
+        assert!(scanner.try_idle_turn().is_some());
+    }
 }

@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { Image as ImageIcon, Play, Search } from 'lucide-react';
 import { mediaThumbUrl } from '../lib/api';
+import { subscribeAssetPatches } from '../lib/assetPatches';
 import { formatDateTime } from '../lib/format';
 import { notifyError } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
-import type { PlannerMode, SearchHit } from '../types/api';
+import type { AssetSummary, PlannerMode, SearchHit, SearchRequest } from '../types/api';
 import { SearchFilterBar } from './SearchFilterBar';
 import { SaveSmartAlbumButton } from './SmartAlbums';
 import { EmptyState, ViewHeader } from './ui';
@@ -107,6 +108,16 @@ const SearchHitCard: React.FC<{
 /** Results per page for a search (matches the server's default page). */
 const SEARCH_PAGE_SIZE = 60;
 
+/** Whether an edit made in the viewer can change which photos match this search. */
+export function patchAffectsSearch(req: SearchRequest, patch: Partial<AssetSummary>): boolean {
+  if ('is_favorite' in patch && req.favorite != null) return true;
+  if (('geo_city' in patch || 'geo_country' in patch) && (req.geo_query || req.exclude_geo_query)) {
+    return true;
+  }
+  // A text query can match titles.
+  return 'title' in patch && Boolean(req.query?.trim());
+}
+
 export const SearchResultsView: React.FC = () => {
   const searchQuery = useAppStore((s) => s.searchQuery);
   const searchResponse = useAppStore((s) => s.searchResponse);
@@ -120,17 +131,19 @@ export const SearchResultsView: React.FC = () => {
   const clearSearch = useAppStore((s) => s.clearSearch);
   const openLightbox = useAppStore((s) => s.openLightbox);
 
-  const initialRevisionRef = React.useRef(libraryRevision);
-  React.useEffect(() => {
-    if (libraryRevision === initialRevisionRef.current) return;
-    initialRevisionRef.current = libraryRevision;
+  const refreshResults = React.useCallback(() => {
     // "Similar photos" results are not a text query and cannot be re-run here.
-    if (useAppStore.getState().searchSimilarTo) return;
+    const st = useAppStore.getState();
+    if (st.searchSimilarTo) return;
     // Re-run for everything already loaded, so "Load more" pages aren't lost when a favourite
     // or scan refreshes the results.
-    const loaded = useAppStore.getState().searchResponse?.items.length ?? 0;
+    const loaded = st.searchResponse?.items.length ?? 0;
     const refreshLimit = Math.min(Math.max(SEARCH_PAGE_SIZE, loaded), 500);
-    void runSearch({ offset: 0, limit: refreshLimit })
+    // The search that is showing, not text half-typed in the search box since.
+    void runSearch(
+      { offset: 0, limit: refreshLimit, query: st.searchRequest.query ?? '' },
+      { keepInput: true },
+    )
       .catch(() => {})
       .finally(() => {
         // Back to the normal page size (unless a newer search already set its own), so later
@@ -141,7 +154,38 @@ export const SearchResultsView: React.FC = () => {
             : {},
         );
       });
-  }, [libraryRevision, runSearch]);
+  }, [runSearch]);
+
+  const initialRevisionRef = React.useRef(libraryRevision);
+  React.useEffect(() => {
+    if (libraryRevision === initialRevisionRef.current) return;
+    initialRevisionRef.current = libraryRevision;
+    refreshResults();
+  }, [libraryRevision, refreshResults]);
+
+  // Edits made in the viewer: re-run the search when they can change which photos match its
+  // filters (a favourite under the favourites filter), otherwise update the tiles in place.
+  React.useEffect(
+    () =>
+      subscribeAssetPatches((assetId, patch) => {
+        const st = useAppStore.getState();
+        if (!st.searchSimilarTo && patchAffectsSearch(st.searchRequest, patch)) {
+          refreshResults();
+          return;
+        }
+        const res = st.searchResponse;
+        if (!res || !res.items.some((h) => h.asset.id === assetId)) return;
+        useAppStore.setState({
+          searchResponse: {
+            ...res,
+            items: res.items.map((h) =>
+              h.asset.id === assetId ? { ...h, asset: { ...h.asset, ...patch } } : h,
+            ),
+          },
+        });
+      }),
+    [refreshResults],
+  );
 
   const hits = searchResponse?.items ?? [];
   const totalCount = searchResponse?.total_count ?? 0;

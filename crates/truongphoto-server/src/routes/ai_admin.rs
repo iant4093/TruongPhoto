@@ -27,19 +27,21 @@ pub async fn list_ai_models(
     RequireAdmin(_auth): RequireAdmin,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<AiModelsDashboardResponse>, AppError> {
-    let (ai_state, db_rows, queue) = state
+    let (ai_state, db_rows) = state
         .db
         .read(move |conn| {
             let st = repo::ai::get_ai_index_state(conn)?;
             let rows = repo::ai::list_ai_model_rows(conn)?;
-            let queue = repo::ai::count_ai_queue_stats(
-                conn,
-                st.active_vision_tier,
-                st.staging_vision_tier,
-            )?;
-            Ok((st, rows, queue))
+            Ok((st, rows))
         })
         .await?;
+    // Polled every few seconds by the AI settings page: reuse the counts while nothing changed.
+    let queue = crate::ai::worker::ai_queue_stats(
+        &state,
+        ai_state.active_vision_tier,
+        ai_state.staging_vision_tier,
+    )
+    .await?;
 
     let row_map: HashMap<String, repo::ai::AiModelRow> = db_rows
         .into_iter()
@@ -306,6 +308,8 @@ async fn run_model_download(
                 message: Some(format!("Installed {}", spec.name)),
             });
             state.ai.clear_runtime_caches();
+            // Photos held back only because the vision model was missing can go now.
+            crate::ai::worker::clear_vision_missing();
             state.ai.notify_work();
         }
         Err(AiError::Cancelled) => {

@@ -31,9 +31,14 @@ import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
 import { openContextMenu } from './ContextMenu';
+import { subscribeAssetPatches, subscribeAssetsTrashed } from '../lib/assetPatches';
 
 const HEADER_ROW_HEIGHT = 42;
 const ROW_GAP = 4;
+/** Width changes from dragging a window edge are applied once they settle for this long. */
+const RESIZE_DEBOUNCE_MS = 150;
+/** The viewer asks the grid for its next page when it is this many photos from the end. */
+const VIEWER_LOAD_MORE_THRESHOLD = 3;
 
 /**
  * Stable ref callback that drops a thumbnail's `src` when its tile unmounts (scrolled out of the
@@ -180,20 +185,29 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     updateWidth(el.clientWidth);
 
     if (typeof ResizeObserver === 'undefined') return;
+    // Dragging a window edge fires every frame; relayout once the width settles.
+    let resizeTimer: number | null = null;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       const measured = entry ? entry.contentRect.width : el.clientWidth;
-      updateWidth(measured);
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        updateWidth(measured);
+      }, RESIZE_DEBOUNCE_MS);
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+    };
   }, []);
 
   // Prune selections that are no longer present in the loaded assets list.
   useEffect(() => {
-    const assetSet = new Set(assets.map((a) => a.id));
     setSelectedIds((prev) => {
       if (prev.size === 0) return prev;
+      const assetSet = new Set(assets.map((a) => a.id));
       let changed = false;
       const next = new Set<string>();
       for (const id of prev) {
@@ -215,11 +229,118 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
 
   const allAssetIds = useMemo(() => assets.map((a) => a.id), [assets]);
 
-  const assetIndexById = useMemo(() => {
-    const map = new Map<string, number>();
-    assets.forEach((asset, idx) => map.set(asset.id, idx));
-    return map;
-  }, [assets]);
+  // A favourite or new title set in the viewer updates this grid's tile in place. A new
+  // favourite outside the grid is passed on too: a favourites-only list adds it back.
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
+  useEffect(() => {
+    if (!onAssetUpdated) return;
+    return subscribeAssetPatches((assetId, patch) => {
+      if (patch.is_favorite === true || assetsRef.current.some((a) => a.id === assetId)) {
+        onAssetUpdated(assetId, patch);
+      }
+    });
+  }, [onAssetUpdated]);
+
+  // The id list this grid last gave the viewer, so the viewer can follow "load more" pages.
+  const viewerIdsRef = useRef<string[] | null>(null);
+  const viewerShowsThisGrid = useCallback((ids: string[]): boolean => {
+    const given = viewerIdsRef.current;
+    if (!given) return false;
+    if (ids === given) return true;
+    // Photos trashed in the viewer leave it with a shorter copy of this grid's list.
+    if (ids.length >= given.length) return false;
+    const givenSet = new Set(given);
+    if (!ids.every((id) => givenSet.has(id))) return false;
+    viewerIdsRef.current = ids;
+    return true;
+  }, []);
+  // Photos trashed in the viewer leave this grid's list in place, without a library reload.
+  const onAssetsTrashedRef = useRef(onAssetsTrashed);
+  onAssetsTrashedRef.current = onAssetsTrashed;
+  useEffect(
+    () =>
+      subscribeAssetsTrashed((ids) => {
+        const onTrashed = onAssetsTrashedRef.current;
+        if (!onTrashed) return false;
+        const state = useAppStore.getState();
+        const viewerFromHere =
+          state.lightboxAssetId !== null && viewerShowsThisGrid(state.lightboxAssetIds);
+        const shown = ids.filter((id) => assetsRef.current.some((a) => a.id === id));
+        if (shown.length > 0) onTrashed(shown);
+        return viewerFromHere;
+      }),
+    [viewerShowsThisGrid],
+  );
+  useEffect(
+    () =>
+      useAppStore.subscribe((state, prev) => {
+        if (state.lightboxAssetId === null && prev.lightboxAssetId !== null) {
+          viewerIdsRef.current = null;
+        }
+      }),
+    [],
+  );
+  const openViewer = useCallback(
+    (assetId: string) => {
+      viewerIdsRef.current = allAssetIds;
+      openLightbox(assetId, allAssetIds);
+    },
+    [allAssetIds, openLightbox],
+  );
+  // When the grid loads another page while the viewer is open from it, add those photos to the
+  // viewer's list so Next keeps going past the end of the first page.
+  useEffect(() => {
+    const state = useAppStore.getState();
+    if (state.lightboxAssetId === null || !viewerShowsThisGrid(state.lightboxAssetIds)) return;
+    const have = new Set(state.lightboxAssetIds);
+    let firstNew = allAssetIds.length;
+    while (firstNew > 0 && !have.has(allAssetIds[firstNew - 1])) firstNew -= 1;
+    // Nothing new at the end, or a different list altogether (no overlap): leave the viewer be.
+    if (firstNew === allAssetIds.length || firstNew === 0) return;
+    const next = [...state.lightboxAssetIds, ...allAssetIds.slice(firstNew)];
+    viewerIdsRef.current = next;
+    useAppStore.setState({ lightboxAssetIds: next });
+  }, [allAssetIds, viewerShowsThisGrid]);
+  // Load the next page when the viewer gets within a few photos of the end of this grid's list.
+  useEffect(() => {
+    if (!onLoadMore || !hasMore || loadingMore) return;
+    const check = (state: ReturnType<typeof useAppStore.getState>) => {
+      const currentId = state.lightboxAssetId;
+      if (currentId === null || !viewerShowsThisGrid(state.lightboxAssetIds)) return false;
+      const ids = state.lightboxAssetIds;
+      const idx = ids.lastIndexOf(currentId);
+      if (idx >= 0 && idx >= ids.length - 1 - VIEWER_LOAD_MORE_THRESHOLD) {
+        onLoadMore();
+        return true;
+      }
+      return false;
+    };
+    if (check(useAppStore.getState())) return;
+    let requested = false;
+    return useAppStore.subscribe((state, prev) => {
+      if (requested || state.lightboxAssetId === prev.lightboxAssetId) return;
+      requested = check(state);
+    });
+  }, [hasMore, loadingMore, onLoadMore, viewerShowsThisGrid]);
+
+  // Position of each photo, built only when a shift-click range selection needs it.
+  const assetIndexCacheRef = useRef<{ assets: AssetSummary[]; map: Map<string, number> } | null>(
+    null,
+  );
+  const getAssetIndex = useCallback(
+    (assetId: string): number => {
+      let cache = assetIndexCacheRef.current;
+      if (!cache || cache.assets !== assets) {
+        const map = new Map<string, number>();
+        assets.forEach((asset, idx) => map.set(asset.id, idx));
+        cache = { assets, map };
+        assetIndexCacheRef.current = cache;
+      }
+      return cache.map.get(assetId) ?? -1;
+    },
+    [assets],
+  );
 
   const getScrollElement = useCallback((): HTMLElement | null => {
     const el = containerRef.current;
@@ -330,11 +451,13 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     let hideTimer: number | null = null;
     const onScroll = () => {
       const rect = scroller.getBoundingClientRect();
-      setScrollDate((prev) => ({
-        label: prev?.label ?? '',
-        top: rect.top + 12,
-        right: Math.max(12, window.innerWidth - rect.right + 18),
-      }));
+      const top = rect.top + 12;
+      const right = Math.max(12, window.innerWidth - rect.right + 18);
+      setScrollDate((prev) =>
+        prev && prev.top === top && prev.right === right
+          ? prev
+          : { label: prev?.label ?? '', top, right },
+      );
       if (hideTimer !== null) window.clearTimeout(hideTimer);
       hideTimer = window.setTimeout(() => setScrollDate(null), SCROLL_DATE_LINGER_MS);
     };
@@ -449,11 +572,10 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
 
   const toggleSelect = useCallback(
     (assetId: string, shiftKey: boolean) => {
-      const idx = assetIndexById.get(assetId) ?? -1;
-      const anchor =
-        lastSelectedIdRef.current !== null
-          ? (assetIndexById.get(lastSelectedIdRef.current) ?? -1)
-          : -1;
+      const anchorId = lastSelectedIdRef.current;
+      const wantsRange = shiftKey && anchorId !== null;
+      const idx = wantsRange ? getAssetIndex(assetId) : -1;
+      const anchor = wantsRange ? getAssetIndex(anchorId) : -1;
       setSelectedIds((prev) => {
         const next = new Set(prev);
         if (shiftKey && anchor >= 0 && idx >= 0) {
@@ -469,11 +591,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         }
         return next;
       });
-      if (idx >= 0) {
-        lastSelectedIdRef.current = assetId;
-      }
+      lastSelectedIdRef.current = assetId;
     },
-    [assetIndexById, assets],
+    [getAssetIndex, assets],
   );
 
   const handleToggleFavorite = async (asset: AssetSummary) => {
@@ -688,7 +808,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                   return;
                 }
                 selectAsset(asset.id);
-                openLightbox(asset.id, allAssetIds);
+                openViewer(asset.id);
               }}
               onContextMenu={(e) => {
                 // On coarse-pointer touch browsers (Android Chrome / mobile Safari), prevent the
@@ -708,7 +828,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                     icon: <Eye size={14} />,
                     onSelect: () => {
                       selectAsset(asset.id);
-                      openLightbox(asset.id, allAssetIds);
+                      openViewer(asset.id);
                     },
                   },
                   {
@@ -772,7 +892,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   selectAsset(asset.id);
-                  openLightbox(asset.id, allAssetIds);
+                  openViewer(asset.id);
                 }
               }}
             >

@@ -871,6 +871,34 @@ pub fn count_shared_photos_between_people(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Like [`list_face_vector_ids_for_person`], with each face's quality (`None` for faces from
+/// before quality scoring).
+pub fn list_face_vector_ids_with_quality_for_person(
+    conn: &Connection,
+    person_id: &str,
+) -> DbResult<Vec<(u32, Option<f32>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(fe.vector_id, f.vector_id) AS vid, f.quality
+         FROM faces f
+         JOIN assets a ON a.id = f.asset_id
+         LEFT JOIN face_embeddings fe ON fe.face_id = f.id
+         WHERE f.person_id = ?1
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
+         ORDER BY vid ASC",
+    )?;
+    let rows = stmt.query_map(params![person_id], |row| {
+        let vid: i64 = row.get(0)?;
+        let quality: Option<f64> = row.get(1)?;
+        Ok((
+            u32::try_from(vid).map_err(|e| to_sql_err(e, 0))?,
+            quality.map(|q| q as f32),
+        ))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Lists all face embedding `vector_id`s belonging to `person_id` on active, non-deleted assets.
 pub fn list_face_vector_ids_for_person(conn: &Connection, person_id: &str) -> DbResult<Vec<u32>> {
     let mut stmt = conn.prepare(

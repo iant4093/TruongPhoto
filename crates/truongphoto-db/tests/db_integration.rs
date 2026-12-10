@@ -87,7 +87,7 @@ async fn idempotent_migrations_on_reopen() {
         )
         .await
         .expect("query schema_migrations");
-    assert_eq!(count1, 15);
+    assert_eq!(count1, 16);
     assert!(db1.db_size_bytes() > 0);
     db1.shutdown().await.expect("shutdown db1");
 
@@ -98,7 +98,7 @@ async fn idempotent_migrations_on_reopen() {
         )
         .await
         .expect("query schema_migrations after reopen");
-    assert_eq!(count2, 15);
+    assert_eq!(count2, 16);
     db2.shutdown().await.expect("shutdown db2");
 }
 
@@ -611,7 +611,12 @@ async fn repos_crud_and_rbac_smoke() {
             },
         )?;
         assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now)?.is_some());
-        repo::sessions::touch_session(conn, &sess.id, now + 1000)?;
+        // Touching slides the expiry forward, so a session in use outlives its first deadline.
+        repo::sessions::touch_session(conn, &sess.id, now + 1000, now + 120_000)?;
+        assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now + 90_000)?.is_some());
+        // An older deadline never shortens it.
+        repo::sessions::touch_session(conn, &sess.id, now + 1500, now + 10_000)?;
+        assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now + 90_000)?.is_some());
         assert!(repo::sessions::revoke_session_by_token_hash(conn, "hash1", now + 2000)?);
         assert!(repo::sessions::find_active_session_by_token_hash(conn, "hash1", now + 2000)?.is_none());
         assert_eq!(repo::sessions::prune_expired_sessions(conn, now + 2000)?, 1);

@@ -22,15 +22,20 @@ pub use chat::{
     RerankResult, SidecarLlamaRouter, ROUTER_PLAN_JSON_SCHEMA,
 };
 pub use clustering::{
-    chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, match_face_to_centroids,
-    update_running_centroid, DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD,
+    chinese_whispers_cluster, cosine_similarity, decode_centroid_le, encode_centroid_le,
+    match_face_to_centroids, update_running_centroid, vote_face_neighbours, FaceNeighbour,
+    DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD, NEIGHBOUR_VOTE_K,
+    NEIGHBOUR_VOTE_MIN_CENTROID_SIMILARITY, NEIGHBOUR_VOTE_MIN_SIMILARITY,
+    STRONG_NEIGHBOUR_FACE_SIMILARITY,
 };
 pub use faces::{
     crop_face_thumbnail_webp, DetectedFace, DeterministicTestFaceBackend, FaceBackend,
     OrtFaceBackend, MIN_SEED_FACE_QUALITY,
 };
 pub use hardware::{detect_hardware_info, recommend_tiers_for_ram};
-pub use keyframes::{sample_video_keyframes, SampledKeyframe};
+pub use keyframes::{
+    is_keyframe_timeout, sample_video_keyframes, SampledKeyframe, KEYFRAME_SCALE_FILTER,
+};
 pub use models::{
     find_model_spec, is_model_installed, model_dir, ModelDownloader, ModelFileSpec, ModelSpec,
     MODEL_MANIFEST,

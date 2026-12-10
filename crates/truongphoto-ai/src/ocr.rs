@@ -33,6 +33,10 @@ pub trait OcrBackend: Send + Sync {
     fn quality(&self) -> OcrQuality {
         OcrQuality::Standard
     }
+    /// Returns `true` when the selected text detection model files are installed.
+    fn is_available(&self) -> bool {
+        true
+    }
 }
 
 /// Selects the smallest fixed PP-OCRv6 recognition width bucket (`320`, `640`, or `960`)
@@ -496,6 +500,13 @@ impl OrtOcrBackend {
 }
 
 impl OcrBackend for OrtOcrBackend {
+    fn is_available(&self) -> bool {
+        let quality = *self.quality.read();
+        model_dir(&self.models_dir, quality.det_model_id())
+            .join("inference.onnx")
+            .is_file()
+    }
+
     fn recognize(&self, img: &RgbImage) -> Result<OcrResult, AiError> {
         // Read the choice once so one photo never mixes detector/recognizer/dict generations.
         let quality = *self.quality.read();

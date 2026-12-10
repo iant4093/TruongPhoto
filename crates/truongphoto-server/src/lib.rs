@@ -277,6 +277,53 @@ pub async fn start_server(
     {
         let backfill_state = state.clone();
         bg_tasks.push(tokio::spawn(async move {
+            // One-time: re-read zone-less capture times of older rows in the local time zone,
+            // a chunk per write so other work isn't held up (an interrupted run resumes).
+            let done = backfill_state
+                .db
+                .read(repo::stacks::local_capture_offsets_backfilled)
+                .await
+                .unwrap_or(true);
+            let mut after = String::new();
+            let mut updated = 0usize;
+            while !done && !backfill_state.shutdown_token.is_cancelled() {
+                let from = std::mem::take(&mut after);
+                match backfill_state
+                    .db
+                    .write(move |conn| {
+                        repo::stacks::backfill_local_capture_offsets_chunk(
+                            conn,
+                            &from,
+                            repo::stacks::LOCAL_TZ_BACKFILL_CHUNK,
+                            |naive_ms| {
+                                chrono::DateTime::from_timestamp_millis(naive_ms)
+                                    .map(|dt| truongphoto_media::naive_local_to_utc(dt.naive_utc()))
+                                    .unwrap_or((naive_ms, 0))
+                            },
+                            truongphoto_media::local_offset_minutes_at,
+                        )
+                    })
+                    .await
+                {
+                    Ok(Some((last, n))) => {
+                        after = last;
+                        updated += n;
+                    }
+                    Ok(None) => {
+                        if updated > 0 {
+                            tracing::info!(
+                                n = updated,
+                                "stored local time zone for older capture times"
+                            );
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "capture time zone backfill failed");
+                        break;
+                    }
+                }
+            }
             if let Err(err) = ingest::scanner::backfill_exif_and_stacks(backfill_state, false).await
             {
                 tracing::warn!(error = %err, "background EXIF & stack backfill failed");

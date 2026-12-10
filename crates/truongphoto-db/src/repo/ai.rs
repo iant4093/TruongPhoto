@@ -451,7 +451,8 @@ pub fn count_ai_queue_stats(
            AND EXISTS (
                SELECT 1 FROM asset_files af
                WHERE af.asset_id = a.id AND af.is_missing = 0
-           )",
+           )
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)",
         params![active_tier.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -468,6 +469,7 @@ pub fn count_ai_queue_stats(
                    SELECT 1 FROM asset_files af
                    WHERE af.asset_id = a.id AND af.is_missing = 0
                )
+               AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
                AND NOT EXISTS (
                    SELECT 1 FROM vision_embeddings ve
                    WHERE ve.model_tier = ?1 AND ve.asset_id = a.id
@@ -510,6 +512,7 @@ pub fn list_assets_needing_stage2(
                SELECT 1 FROM asset_files af
                WHERE af.asset_id = a.id AND af.is_missing = 0
            )
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
            AND (
                a.ai_stage < 2
                OR NOT EXISTS (
@@ -554,6 +557,7 @@ pub fn list_assets_needing_staging_tier(
                SELECT 1 FROM asset_files af
                WHERE af.asset_id = a.id AND af.is_missing = 0
            )
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
            AND NOT EXISTS (
                SELECT 1
                FROM vision_embeddings ve
@@ -590,8 +594,20 @@ pub fn mark_asset_ai_stage(
     Ok(())
 }
 
-/// Resets `ai_stage` from `2` back to `1` on all active, non-deleted assets for reindexing.
+/// Gives up on analysing `asset_id` (it failed to decode several times): it no longer counts as
+/// pending or gets picked again until its file changes or the library is re-analysed.
+pub fn mark_asset_ai_skipped(conn: &Connection, asset_id: &str, now_ms: i64) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO ai_skipped_assets (asset_id, skipped_at_ms) VALUES (?1, ?2)",
+        params![asset_id, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Resets `ai_stage` from `2` back to `1` on all active, non-deleted assets for reindexing
+/// (and retries photos that were given up on after decode failures).
 pub fn reset_all_assets_ai_stage_to_1(conn: &Connection, now_ms: i64) -> DbResult<u64> {
+    conn.execute("DELETE FROM ai_skipped_assets", [])?;
     let updated = conn.execute(
         "UPDATE assets
          SET ai_stage = 1, updated_at_ms = ?1
@@ -738,13 +754,13 @@ pub fn set_face_quality(conn: &Connection, face_id: &str, quality: f32) -> DbRes
     Ok(())
 }
 
-/// Lists unassigned faces as `(face_id, vector_id, quality)`; `quality` is `None` for faces
-/// detected before quality scoring existed.
-pub fn list_unassigned_faces_with_quality(
-    conn: &Connection,
-) -> DbResult<Vec<(String, u32, Option<f32>)>> {
+/// An unassigned face: `(face_id, vector_id, quality, asset_id)`.
+pub type UnassignedFace = (String, u32, Option<f32>, String);
+
+/// Lists unassigned faces; `quality` is `None` for faces detected before quality scoring existed.
+pub fn list_unassigned_faces_with_quality(conn: &Connection) -> DbResult<Vec<UnassignedFace>> {
     let mut stmt = conn.prepare(
-        "SELECT f.id, COALESCE(fe.vector_id, f.vector_id) AS vid, f.quality
+        "SELECT f.id, COALESCE(fe.vector_id, f.vector_id) AS vid, f.quality, f.asset_id
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id = f.id
@@ -760,9 +776,71 @@ pub fn list_unassigned_faces_with_quality(
         let vid: i64 = row.get(1)?;
         let vid_u32 = u32::try_from(vid).map_err(|e| to_sql_err(e, 1))?;
         let quality: Option<f64> = row.get(2)?;
-        Ok((face_id, vid_u32, quality.map(|q| q as f32)))
+        Ok((face_id, vid_u32, quality.map(|q| q as f32), row.get(3)?))
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// A face that belongs to a person: `(vector_id, person_id, asset_id, quality)`; `quality` is
+/// `None` for faces detected before quality scoring existed.
+pub type AssignedFaceOwner = (u32, String, String, Option<f32>);
+
+/// Faces that belong to a person, on photos that aren't deleted or hidden (the faces person
+/// matching compares with).
+pub fn list_assigned_face_owners(conn: &Connection) -> DbResult<Vec<AssignedFaceOwner>> {
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(fe.vector_id, f.vector_id) AS vid, f.person_id, f.asset_id, f.quality
+         FROM faces f
+         JOIN assets a ON a.id = f.asset_id
+         LEFT JOIN face_embeddings fe ON fe.face_id = f.id
+         WHERE f.person_id IS NOT NULL
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL",
+    )?;
+    let mut out = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(vid) = u32::try_from(row.get::<_, i64>(0)?) else {
+            continue;
+        };
+        let quality: Option<f64> = row.get(3)?;
+        out.push((vid, row.get(1)?, row.get(2)?, quality.map(|q| q as f32)));
+    }
+    Ok(out)
+}
+
+/// The face behind a face vector: `(person_id, asset_id, quality)`; `person_id` is `None` for
+/// an unassigned face.
+pub type FaceOwner = (Option<String>, String, Option<f32>);
+
+/// The face behind each of the given face vectors, on photos that aren't deleted or hidden.
+pub fn face_owners_for_vector_ids(
+    conn: &Connection,
+    vector_ids: &[u32],
+) -> DbResult<HashMap<u32, FaceOwner>> {
+    let mut out = HashMap::with_capacity(vector_ids.len());
+    for chunk in vector_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT f.vector_id, f.person_id, f.asset_id, f.quality
+             FROM faces f
+             JOIN assets a ON a.id = f.asset_id
+             WHERE f.vector_id IN ({placeholders})
+               AND a.deleted_at_ms IS NULL
+               AND a.is_hidden = 0"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(chunk.iter().map(|&v| i64::from(v))))?;
+        while let Some(row) = rows.next()? {
+            let Ok(vid) = u32::try_from(row.get::<_, i64>(0)?) else {
+                continue;
+            };
+            let quality: Option<f64> = row.get(3)?;
+            out.insert(vid, (row.get(1)?, row.get(2)?, quality.map(|q| q as f32)));
+        }
+    }
+    Ok(out)
 }
 
 /// Lists unassigned faces (`person_id IS NULL`) on active, non-deleted assets with their `vector_id`.

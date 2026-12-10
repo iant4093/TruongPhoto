@@ -4,7 +4,7 @@ use crate::auth::{
     SESSION_COOKIE_NAME, SESSION_TTL_SECS,
 };
 use crate::error::{ApiJson, AppError};
-use crate::extractors::{AuthSession, PeerIdentityExtractor, RbacContext};
+use crate::extractors::{touch_session_if_due, AuthSession, PeerIdentityExtractor, RbacContext};
 use crate::state::AppState;
 use axum::{
     extract::State,
@@ -70,7 +70,7 @@ pub async fn auth_status(
     PeerIdentityExtractor(peer): PeerIdentityExtractor,
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
-) -> Result<Json<AuthStatusResponse>, AppError> {
+) -> Result<(CookieJar, Json<AuthStatusResponse>), AppError> {
     let raw_session = jar
         .get(SESSION_COOKIE_NAME)
         .map(|c| c.value().to_string())
@@ -93,38 +93,54 @@ pub async fn auth_status(
                 return Ok((false, desktop_pin_lock, None, None));
             }
 
-            let mut authed_user = None;
+            let mut authed = None;
             if let Some(ref hash) = session_hash {
                 if let Some(session) =
                     repo::sessions::find_active_session_by_token_hash(conn, hash, now_ms)?
                 {
                     if let Some(user) = repo::users::get_user_by_id(conn, &session.user_id)? {
                         if user.disabled_at_ms.is_none() {
-                            authed_user = Some(UserPublic::from(user));
+                            authed = Some((session, UserPublic::from(user)));
                         }
                     }
                 }
             }
 
-            let profiles = if authed_user.is_none() && gate_passed {
+            let profiles = if authed.is_none() && gate_passed {
                 Some(repo::users::list_active_profiles(conn)?)
             } else {
                 None
             };
 
-            Ok((true, desktop_pin_lock, authed_user, profiles))
+            Ok((true, desktop_pin_lock, authed, profiles))
         })
         .await?;
 
+    // The app checks this on every start: slide the session's expiry and hand the browser a
+    // cookie with a fresh lifetime, so a profile in regular use is never signed out.
+    let (jar, auth_user) = match (auth_user, raw_session) {
+        (Some((session, user)), Some(raw)) => {
+            touch_session_if_due(&state, &session, now_ms);
+            (
+                jar.add(build_session_cookie(&raw, peer.is_https)),
+                Some(user),
+            )
+        }
+        (authed, _) => (jar, authed.map(|(_, user)| user)),
+    };
+
     let authenticated = auth_user.is_some();
-    Ok(Json(AuthStatusResponse {
-        initialized,
-        authenticated,
-        server_gate_passed: authenticated || gate_passed,
-        desktop_pin_lock,
-        user: auth_user,
-        profiles,
-    }))
+    Ok((
+        jar,
+        Json(AuthStatusResponse {
+            initialized,
+            authenticated,
+            server_gate_passed: authenticated || gate_passed,
+            desktop_pin_lock,
+            user: auth_user,
+            profiles,
+        }),
+    ))
 }
 
 /// Whether wrong server PINs from `peer` count toward (and are stopped by) the shared hourly
@@ -528,10 +544,24 @@ pub async fn logout(
 }
 
 /// `GET /api/auth/me` (Authenticated + RbacContext).
-pub async fn me(rbac: RbacContext) -> Json<MeResponse> {
+///
+/// The extractor already slid the session's expiry; re-issue the cookie with a fresh lifetime
+/// to match.
+pub async fn me(rbac: RbacContext, jar: CookieJar) -> (CookieJar, Json<MeResponse>) {
     let allowed_folder_ids = rbac.scope.allowed_folder_ids().map(|ids| ids.to_vec());
-    Json(MeResponse {
-        user: UserPublic::from(rbac.auth.user),
-        allowed_folder_ids,
-    })
+    let raw = jar
+        .get(SESSION_COOKIE_NAME)
+        .map(|c| c.value().to_string())
+        .filter(|v| !v.is_empty());
+    let jar = match raw {
+        Some(raw) => jar.add(build_session_cookie(&raw, rbac.auth.peer.is_https)),
+        None => jar,
+    };
+    (
+        jar,
+        Json(MeResponse {
+            user: UserPublic::from(rbac.auth.user),
+            allowed_folder_ids,
+        }),
+    )
 }

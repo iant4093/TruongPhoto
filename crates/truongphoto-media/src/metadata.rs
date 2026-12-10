@@ -2,7 +2,7 @@ use crate::classify::{self, MediaCategory};
 use crate::geocode;
 use crate::video;
 use crate::MediaError;
-use chrono::{DateTime, FixedOffset, NaiveDateTime};
+use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone};
 use nom_exif::{EntryValue, Exif, ExifTag, MediaParser, MediaSource, TrackInfo, TrackInfoTag};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -733,6 +733,149 @@ pub fn is_editing_software(software: &str) -> bool {
     EDITOR_KEYWORDS.iter().any(|kw| low.contains(kw))
 }
 
+/// UTC offset (minutes) of this computer's local time zone at the given UTC instant.
+pub fn local_offset_minutes_at(utc_ms: i64) -> i32 {
+    match DateTime::from_timestamp_millis(utc_ms) {
+        Some(dt) => {
+            chrono::Local
+                .offset_from_utc_datetime(&dt.naive_utc())
+                .fix()
+                .local_minus_utc()
+                / 60
+        }
+        None => 0,
+    }
+}
+
+/// Interprets a zone-less wall-clock time (EXIF without `OffsetTime*`, file names) in this
+/// computer's local time zone. Returns the true UTC instant in ms and the offset in minutes.
+/// Ambiguous times (DST fall-back) pick the earlier instant; times in a DST gap use the offset
+/// in effect just before the gap.
+pub fn naive_local_to_utc(naive: NaiveDateTime) -> (i64, i32) {
+    let offset = match chrono::Local.offset_from_local_datetime(&naive) {
+        LocalResult::Single(off) | LocalResult::Ambiguous(off, _) => off.fix(),
+        LocalResult::None => chrono::Local.offset_from_utc_datetime(&naive).fix(),
+    };
+    let off_s = offset.local_minus_utc();
+    let utc_ms = naive
+        .and_utc()
+        .timestamp_millis()
+        .saturating_sub(i64::from(off_s) * 1000);
+    (utc_ms, off_s / 60)
+}
+
+/// Container dates in MP4/MOV/MKV are plain UTC (`+00:00`); only Apple's
+/// `com.apple.quicktime.creationdate` carries a real zone. Treat a zero offset as "unknown" and
+/// use the computer's local offset so local-date grouping lands on the right day.
+fn video_offset_minutes(utc_ms: i64, container_offset_m: i32) -> i32 {
+    if container_offset_m == 0 {
+        local_offset_minutes_at(utc_ms)
+    } else {
+        container_offset_m
+    }
+}
+
+/// Parses a capture date/time from common camera/phone/messenger file names, as local
+/// wall-clock time. Recognises `IMG-YYYYMMDD-WA…` (date only, noon), `Screenshot_YYYYMMDD-HHMMSS`,
+/// `Screenshot YYYY-MM-DD at HH.MM.SS`, `PXL_YYYYMMDD_HHMMSSmmm`, `IMG_YYYYMMDD_HHMMSS` and
+/// `VID_YYYYMMDD_HHMMSS`. Returns `None` for anything outside 1990..=now+1 day.
+pub fn parse_filename_datetime(file_name: &str) -> Option<NaiveDateTime> {
+    let stem = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let upper = stem.to_ascii_uppercase();
+
+    fn digits(s: &str, n: usize) -> Option<&str> {
+        let d = s.get(..n)?;
+        d.bytes().all(|b| b.is_ascii_digit()).then_some(d)
+    }
+    fn num(s: &str) -> Option<u32> {
+        s.parse().ok()
+    }
+    fn build(
+        y: &str,
+        mo: &str,
+        d: &str,
+        h: u32,
+        mi: u32,
+        se: u32,
+        ms: u32,
+    ) -> Option<NaiveDateTime> {
+        NaiveDate::from_ymd_opt(y.parse().ok()?, num(mo)?, num(d)?)?
+            .and_hms_milli_opt(h, mi, se, ms)
+    }
+    // `YYYYMMDD<sep>HHMMSS[mmm]`
+    fn compact(rest: &str, sep: u8, millis: bool) -> Option<NaiveDateTime> {
+        let date = digits(rest, 8)?;
+        if rest.as_bytes().get(8) != Some(&sep) {
+            return None;
+        }
+        let time = digits(rest.get(9..)?, 6)?;
+        let ms = if millis {
+            rest.get(15..)
+                .and_then(|t| digits(t, 3))
+                .and_then(num)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        build(
+            &date[..4],
+            &date[4..6],
+            &date[6..8],
+            num(&time[..2])?,
+            num(&time[2..4])?,
+            num(&time[4..6])?,
+            ms,
+        )
+    }
+
+    let parsed = if let Some(rest) = upper.strip_prefix("IMG-") {
+        // WhatsApp: IMG-20230115-WA0001.jpg (no time; use midday so the local date is stable).
+        let date = digits(rest, 8)?;
+        if !rest[8..].starts_with("-WA") {
+            return None;
+        }
+        build(&date[..4], &date[4..6], &date[6..8], 12, 0, 0, 0)
+    } else if let Some(rest) = upper.strip_prefix("SCREENSHOT_") {
+        compact(rest, b'-', false).or_else(|| compact(rest, b'_', false))
+    } else if let Some(rest) = upper.strip_prefix("SCREENSHOT ") {
+        // macOS: "Screenshot 2024-03-05 at 14.22.10.png"
+        let b = rest.as_bytes();
+        let ok = rest.len() >= 22
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && rest.get(10..14) == Some(" AT ")
+            && b[16] == b'.'
+            && b[19] == b'.';
+        if !ok {
+            return None;
+        }
+        let (y, mo, d) = (
+            digits(rest, 4)?,
+            digits(&rest[5..], 2)?,
+            digits(&rest[8..], 2)?,
+        );
+        let (h, mi, se) = (
+            digits(&rest[14..], 2)?,
+            digits(&rest[17..], 2)?,
+            digits(&rest[20..], 2)?,
+        );
+        build(y, mo, d, num(h)?, num(mi)?, num(se)?, 0)
+    } else if let Some(rest) = upper.strip_prefix("PXL_") {
+        compact(rest, b'_', true)
+    } else if let Some(rest) = upper
+        .strip_prefix("IMG_")
+        .or_else(|| upper.strip_prefix("VID_"))
+    {
+        compact(rest, b'_', false)
+    } else {
+        None
+    }?;
+
+    let min = NaiveDate::from_ymd_opt(1990, 1, 1)?.and_hms_opt(0, 0, 0)?;
+    let max = (chrono::Utc::now() + chrono::Duration::days(1)).naive_utc();
+    (parsed >= min && parsed <= max).then_some(parsed)
+}
+
 fn parse_single_exif_timestamp(
     exif: &Exif,
     tag: ExifTag,
@@ -783,11 +926,8 @@ fn parse_single_exif_timestamp(
                     );
                 }
             }
-            (
-                Some(apply_subsec(naive.and_utc().timestamp_millis())),
-                None,
-                has_subsec,
-            )
+            let (utc_ms, off_m) = naive_local_to_utc(*naive);
+            (Some(apply_subsec(utc_ms)), Some(off_m), has_subsec)
         }
         EntryValue::Text(s) => {
             if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
@@ -807,11 +947,8 @@ fn parse_single_exif_timestamp(
                         );
                     }
                 }
-                return (
-                    Some(apply_subsec(naive.and_utc().timestamp_millis())),
-                    None,
-                    has_subsec,
-                );
+                let (utc_ms, off_m) = naive_local_to_utc(naive);
+                return (Some(apply_subsec(utc_ms)), Some(off_m), has_subsec);
             }
             (None, None, false)
         }
@@ -1130,14 +1267,17 @@ fn extract_video_metadata(path: &Path) -> ExtractedMetadata {
                     if ms > 0 {
                         video_meta.taken_at_ms = Some(ms);
                         meta.capture_at_ms = Some(ms);
-                        meta.capture_tz_offset_m = Some(dt.offset().local_minus_utc() / 60);
+                        meta.capture_tz_offset_m =
+                            Some(video_offset_minutes(ms, dt.offset().local_minus_utc() / 60));
                     }
                 }
                 Some(EntryValue::NaiveDateTime(naive)) => {
+                    // Container dates (mvhd/mkv) are UTC instants without a zone.
                     let ms = naive.and_utc().timestamp_millis();
                     if ms > 0 {
                         video_meta.taken_at_ms = Some(ms);
                         meta.capture_at_ms = Some(ms);
+                        meta.capture_tz_offset_m = Some(local_offset_minutes_at(ms));
                     }
                 }
                 _ => {}
@@ -1210,7 +1350,8 @@ fn extract_video_metadata(path: &Path) -> ExtractedMetadata {
                         if ms > 0 {
                             video_meta.taken_at_ms = Some(ms);
                             meta.capture_at_ms = Some(ms);
-                            meta.capture_tz_offset_m = Some(dt.offset().local_minus_utc() / 60);
+                            meta.capture_tz_offset_m =
+                                Some(video_offset_minutes(ms, dt.offset().local_minus_utc() / 60));
                         }
                     } else if let Ok(naive) =
                         chrono::NaiveDateTime::parse_from_str(ts_str, "%Y-%m-%dT%H:%M:%S%.f")
@@ -1222,6 +1363,7 @@ fn extract_video_metadata(path: &Path) -> ExtractedMetadata {
                         if ms > 0 {
                             video_meta.taken_at_ms = Some(ms);
                             meta.capture_at_ms = Some(ms);
+                            meta.capture_tz_offset_m = Some(local_offset_minutes_at(ms));
                         }
                     }
                 }
@@ -1478,5 +1620,87 @@ mod subsec_and_software_tests {
         assert!(!is_editing_software("Ver.1.4.0"));
         assert!(!is_editing_software("18.1.1"));
         assert!(!is_editing_software(""));
+    }
+}
+
+#[cfg(test)]
+mod capture_time_tests {
+    use super::*;
+
+    fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, ms: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_milli_opt(h, mi, s, ms)
+            .unwrap()
+    }
+
+    #[test]
+    fn parses_common_filename_dates() {
+        let cases = [
+            ("IMG-20230115-WA0001.jpg", dt(2023, 1, 15, 12, 0, 0, 0)),
+            (
+                "Screenshot_20230115-142233.png",
+                dt(2023, 1, 15, 14, 22, 33, 0),
+            ),
+            (
+                "Screenshot_20230115-142233_Chrome.jpg",
+                dt(2023, 1, 15, 14, 22, 33, 0),
+            ),
+            (
+                "Screenshot 2024-03-05 at 09.07.45.png",
+                dt(2024, 3, 5, 9, 7, 45, 0),
+            ),
+            (
+                "PXL_20220704_183012345.jpg",
+                dt(2022, 7, 4, 18, 30, 12, 345),
+            ),
+            (
+                "PXL_20220704_183012345.MP.jpg",
+                dt(2022, 7, 4, 18, 30, 12, 345),
+            ),
+            ("IMG_20211231_235959.jpg", dt(2021, 12, 31, 23, 59, 59, 0)),
+            ("img_20211231_235959_1.jpg", dt(2021, 12, 31, 23, 59, 59, 0)),
+            ("VID_20200229_101010.mp4", dt(2020, 2, 29, 10, 10, 10, 0)),
+            (
+                "DCIM/Camera/IMG_20211231_235959.jpg",
+                dt(2021, 12, 31, 23, 59, 59, 0),
+            ),
+        ];
+        for (name, want) in cases {
+            assert_eq!(parse_filename_datetime(name), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_dates_and_out_of_range() {
+        for name in [
+            "IMG_1234.JPG",
+            "IMG-20230115-0001.jpg",
+            "DSC_20230115_142233.jpg",
+            "IMG_20231315_142233.jpg",
+            "IMG_20230230_101010.jpg",
+            "IMG_19891231_101010.jpg",
+            "IMG_29991231_101010.jpg",
+            "Screenshot 2024-03-05 at 9.07.45.png",
+            "Screenshot_2024.png",
+            "VID_20200229.mp4",
+            "Screenshot ééééééééééééééééééééé.png",
+            "",
+        ] {
+            assert_eq!(parse_filename_datetime(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn naive_local_time_round_trips_to_wall_clock() {
+        // Whatever the host zone is, UTC + offset must reproduce the wall clock (outside DST gaps).
+        for naive in [dt(2023, 1, 15, 12, 0, 0, 0), dt(2023, 7, 15, 8, 30, 0, 0)] {
+            let (utc_ms, off_m) = naive_local_to_utc(naive);
+            assert_eq!(
+                utc_ms + i64::from(off_m) * 60_000,
+                naive.and_utc().timestamp_millis()
+            );
+            assert_eq!(local_offset_minutes_at(utc_ms), off_m);
+        }
     }
 }

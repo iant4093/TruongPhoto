@@ -27,6 +27,7 @@ import {
   triggerAssetDownload,
 } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { publishAssetPatch, publishAssetsTrashed } from '../lib/assetPatches';
 import { formatDateTime } from '../lib/format';
 import { isTauri } from '../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess, useFeedback } from '../store/feedback';
@@ -563,13 +564,14 @@ export const Lightbox: React.FC = () => {
     setDetail(optimistic);
     try {
       await setAssetFavorite(displayedAssetId, nextFav);
-      bumpLibraryRevision();
+      // Update the grid's tile in place: reloading the whole library for one star is slow.
+      publishAssetPatch(displayedAssetId, { is_favorite: nextFav });
     } catch (err) {
       setCachedDetail(displayedAssetId, activeDetail);
       setDetail((prev) => (prev && prev.summary.id === displayedAssetId ? activeDetail : prev));
       notifyError(err, 'Could not update favorite');
     }
-  }, [activeDetail, bumpLibraryRevision, canMutate, displayedAssetId]);
+  }, [activeDetail, canMutate, displayedAssetId]);
 
   const handleMoveToTrash = useCallback(async () => {
     // Wait for this photo's own details: the previous photo's stack must never decide what
@@ -584,10 +586,15 @@ export const Lightbox: React.FC = () => {
       for (const m of ownStack) {
         detailCache.delete(m.asset_id);
       }
-      bumpLibraryRevision();
-      notifySuccess('Moved item to Trash');
       // If user trashed one version of a multi-version stack, switch to another surviving version.
       const remainingSibling = ownStack.find((m) => m.asset_id !== trashedId);
+      // Take the photo out of the grid it was opened from in place: reloading the whole library
+      // for one photo is slow. Stacks (the tile changes), search results and other lists reload.
+      const handled = !remainingSibling && publishAssetsTrashed([trashedId]);
+      if (!handled || useAppStore.getState().searchActive) {
+        bumpLibraryRevision();
+      }
+      notifySuccess('Moved item to Trash');
       if (remainingSibling) {
         switchStackVersion(remainingSibling.asset_id);
       } else if (lightboxAssetId) {
