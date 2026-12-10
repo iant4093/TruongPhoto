@@ -599,6 +599,13 @@ pub fn spawn_trash_gc_task(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
                         .db
                         .write(move |conn| repo::sessions::prune_expired_sessions(conn, now_ms))
                         .await;
+                    // The job history otherwise only shrinks at startup; a library left
+                    // running for weeks keeps adding scan and AI job rows.
+                    let _ = state
+                        .db
+                        .write_bookkeeping(move |conn| repo::jobs::prune_old_jobs(conn, now_ms))
+                        .await;
+                    crate::ingest::scanner::purge_stale_missing_files(&state).await;
                     // Keep query plans current as the library grows, and let the write-ahead
                     // log shrink back (it is capped by `journal_size_limit`).
                     let _ = state

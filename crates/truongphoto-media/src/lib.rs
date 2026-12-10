@@ -26,7 +26,8 @@ pub use decode::{
 pub use geocode::{reverse_geocode, GeoLocation};
 pub use metadata::{
     extract_livp, extract_livp_entry_bytes, extract_metadata, inspect_livp, is_editing_software,
-    parse_android_motion_photo, parse_apple_makernote_content_id, parse_isobmff_content_id,
+    local_offset_minutes_at, naive_local_to_utc, parse_android_motion_photo,
+    parse_apple_makernote_content_id, parse_filename_datetime, parse_isobmff_content_id,
     parse_isobmff_content_id_bytes, parse_subsec_ms, ExtractedMetadata, LivpContents, LivpEntries,
 };
 pub use raw::{demosaic_raw_to_jpeg, extract_embedded_raw_jpeg, try_libraw_demosaic_jpeg};

@@ -86,6 +86,18 @@ fn backup_blocking(db_path: &Path, backup_dir: &Path, keep_count: usize) -> DbRe
     })
 }
 
+/// A temporary backup file this old is not being written any more.
+const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn is_older_than(entry: &std::fs::DirEntry, age: std::time::Duration) -> bool {
+    entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|elapsed| elapsed >= age)
+}
+
 fn prune_old_backups(backup_dir: &Path, keep_count: usize) -> DbResult<usize> {
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(backup_dir)? {
@@ -97,6 +109,13 @@ fn prune_old_backups(backup_dir: &Path, keep_count: usize) -> DbResult<usize> {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             if name.starts_with("library-") && name.ends_with(".db") {
                 entries.push((name.to_string(), path));
+            } else if name.starts_with(".library-")
+                && name.ends_with(".db.tmp")
+                && is_older_than(&entry, STALE_TMP_AGE)
+            {
+                // Left behind by a backup cut off by a crash or power loss (each is a full copy
+                // of the library database).
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
@@ -114,4 +133,37 @@ fn prune_old_backups(backup_dir: &Path, keep_count: usize) -> DbResult<usize> {
     }
 
     Ok(pruned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_removes_only_stale_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir
+            .path()
+            .join(".library-20200101-000000-000-abcd1234.db.tmp");
+        let fresh = dir
+            .path()
+            .join(".library-20200101-000001-000-abcd1234.db.tmp");
+        let backup = dir.path().join("library-20200101-000000-000.db");
+        for p in [&stale, &fresh, &backup] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        let pruned = prune_old_backups(dir.path(), 5).unwrap();
+        assert_eq!(pruned, 0);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(backup.exists());
+    }
 }
