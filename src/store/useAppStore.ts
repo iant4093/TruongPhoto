@@ -245,6 +245,27 @@ let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
 let desktopReloginInFlight = false;
 
+/**
+ * Whether `user` is the account the desktop app signs in as by itself: the server picks the
+ * oldest active admin.
+ */
+function isDesktopAccount(user: UserPublic | null, adminUsers: AdminUserView[]): boolean {
+  if (!user || user.role !== 'admin') return false;
+  const primary = adminUsers
+    .filter((u) => u.role === 'admin' && u.disabled_at_ms === null)
+    .reduce<AdminUserView | null>(
+      (best, u) =>
+        !best ||
+        u.created_at_ms < best.created_at_ms ||
+        (u.created_at_ms === best.created_at_ms && u.id < best.id)
+          ? u
+          : best,
+      null,
+    );
+  // No list loaded: an admin is the best guess.
+  return primary === null || primary.id === user.id;
+}
+
 /** AI analysis counts as idle once no batch progress arrived for this long. */
 const AI_BUSY_IDLE_MS = 30_000;
 
@@ -1204,12 +1225,18 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     handleUnauthorized: () => {
+      // Requests of the lapsed session still finishing while the desktop signs back in.
+      if (desktopReloginInFlight) return;
       // The desktop app signs this computer in by itself at start (unless the PIN lock is on):
       // if its session was revoked or lapsed while open, sign in again the same way instead of
-      // leaving the owner on the sign-in screen. Only from a signed-in state, and once at a
-      // time, so a failing sign-in can't loop.
+      // leaving the owner on the sign-in screen. Only from a signed-in state, only when that
+      // sign-in is the account the desktop signs in as (someone else who signed in here gets
+      // the sign-in screen), and once at a time, so a failing sign-in can't loop.
       const desktopRelogin =
-        isTauri() && get().authenticated && !get().desktopPinLock && !desktopReloginInFlight;
+        isTauri() &&
+        get().authenticated &&
+        !get().desktopPinLock &&
+        isDesktopAccount(get().user, get().adminUsers);
       clearAiBusy();
       liveLibraryCounts.cancel();
       liveAiQueue.cancel();

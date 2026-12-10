@@ -497,12 +497,24 @@ describe('useAppStore.ts', () => {
     tauriMocks.invoke.mockClear();
 
     useAppStore.getState().handleUnauthorized();
+    // A second 401 from the old session while signing back in is ignored.
+    useAppStore.getState().handleUnauthorized();
+    expect(useAppStore.getState().bootstrapping).toBe(true);
 
     await vi.waitFor(() => {
       expect(tauriMocks.invoke).toHaveBeenCalledWith('get_desktop_bootstrap', undefined);
       expect(useAppStore.getState().authenticated).toBe(true);
       expect(useAppStore.getState().bootstrapping).toBe(false);
     });
+    expect(tauriMocks.invoke).toHaveBeenCalledTimes(1);
+
+    // Someone other than the desktop's own account signed in here: back to the sign-in screen.
+    tauriMocks.invoke.mockClear();
+    useAppStore.setState({ user: sampleViewer });
+    useAppStore.getState().handleUnauthorized();
+    await Promise.resolve();
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
+    expect(useAppStore.getState().authenticated).toBe(false);
   });
 
   it('skips auto-auth in Tauri when desktop_pin_lock is true', async () => {
