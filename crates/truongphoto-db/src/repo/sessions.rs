@@ -93,13 +93,20 @@ pub fn find_active_session_by_token_hash(
     Ok(session)
 }
 
-/// Updates `last_seen_at_ms` for an active session.
-pub fn touch_session(conn: &Connection, session_id: &str, now_ms: i64) -> DbResult<()> {
+/// Updates `last_seen_at_ms` for an active session and slides its expiry forward to
+/// `expires_at_ms` (never shortening it), so a session in regular use doesn't lapse.
+pub fn touch_session(
+    conn: &Connection,
+    session_id: &str,
+    now_ms: i64,
+    expires_at_ms: i64,
+) -> DbResult<()> {
     conn.execute(
         "UPDATE sessions
-         SET last_seen_at_ms = ?2
-         WHERE id = ?1 AND revoked_at_ms IS NULL",
-        params![session_id, now_ms],
+         SET last_seen_at_ms = ?2,
+             expires_at_ms = MAX(expires_at_ms, ?3)
+         WHERE id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2",
+        params![session_id, now_ms, expires_at_ms],
     )?;
     Ok(())
 }

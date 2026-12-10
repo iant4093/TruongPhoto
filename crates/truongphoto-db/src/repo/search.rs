@@ -13,8 +13,23 @@ const MAX_SEARCH_LIMIT: u32 = 500;
 /// RBAC- and filter-scoped candidate assets and vision vector slots for hybrid search.
 #[derive(Debug, Clone, Default)]
 pub struct FilteredSearchCandidates {
+    /// Candidate assets; left empty when `unrestricted` (every visible asset is a candidate).
     pub asset_ids: HashSet<String>,
     pub vector_ids: RoaringBitmap,
+    /// No filter narrows the search and the profile sees every folder: `asset_ids` isn't built
+    /// (OCR and metadata queries apply the same visibility rules themselves).
+    pub unrestricted: bool,
+}
+
+impl FilteredSearchCandidates {
+    /// The asset allow-list to pass to `search_ocr_fts`: `None` when every visible asset counts.
+    pub fn asset_filter(&self) -> Option<&HashSet<String>> {
+        if self.unrestricted {
+            None
+        } else {
+            Some(&self.asset_ids)
+        }
+    }
 }
 
 fn escape_like_lower(raw: &str) -> String {
@@ -534,6 +549,42 @@ pub fn build_filtered_candidates(
     let mut where_clauses = Vec::new();
     if !append_deterministic_filters(scope, req, &mut params, &mut where_clauses) {
         return Ok(FilteredSearchCandidates::default());
+    }
+
+    // Nothing narrows the search (the common case: just typed words): skip collecting every
+    // asset id in the library and take the vector slots of all visible assets straight from the
+    // embeddings table.
+    if matches!(scope, RbacScope::AdminAll) {
+        let mut base_params: Vec<Value> = vec![Value::Text(active_tier.as_str().to_string())];
+        let mut base_clauses = Vec::new();
+        append_deterministic_filters(
+            scope,
+            &SearchRequest::default(),
+            &mut base_params,
+            &mut base_clauses,
+        );
+        if base_clauses == where_clauses && base_params == params {
+            let mut stmt = conn.prepare(
+                "SELECT ve.vector_id
+                 FROM vision_embeddings ve
+                 JOIN assets a ON a.id = ve.asset_id
+                 WHERE ve.model_tier = ?1
+                   AND a.deleted_at_ms IS NULL
+                   AND a.is_hidden = 0",
+            )?;
+            let mut rows = stmt.query([active_tier.as_str()])?;
+            let mut candidates = FilteredSearchCandidates {
+                unrestricted: true,
+                ..Default::default()
+            };
+            while let Some(row) = rows.next()? {
+                let vector_id: i64 = row.get(0)?;
+                if let Ok(vid) = u32::try_from(vector_id) {
+                    candidates.vector_ids.insert(vid);
+                }
+            }
+            return Ok(candidates);
+        }
     }
 
     let sql = format!(
