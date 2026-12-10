@@ -9,6 +9,22 @@ const STORE = 'timeline-layouts';
 /** Bump when the cached shape changes so old entries are ignored. */
 const VERSION = 1;
 
+/**
+ * The tiles last drawn from or written to the cache, and under which key, so a refresh that
+ * changed nothing (including coming back to the view) writes nothing.
+ */
+let lastStored: { key: string; shown: unknown } | null = null;
+
+/** Records that the layout cached under `key` is exactly what `shown` holds. */
+export function noteCachedLayout(key: string, shown: unknown): void {
+  lastStored = { key, shown };
+}
+
+/** Whether the layout cached under `key` is already exactly what `shown` holds. */
+export function cachedLayoutHolds(key: string, shown: unknown): boolean {
+  return lastStored !== null && lastStored.key === key && lastStored.shown === shown;
+}
+
 /** One shared connection (opening a new one per call left them all open). */
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -40,16 +56,50 @@ function openDbOnce(): Promise<IDBDatabase | null> {
   });
 }
 
+/** How many layouts (one per filter combination) are kept; older ones are deleted. */
+export const MAX_CACHED_LAYOUTS = 3;
+/** Entry holding the cached keys, most recently used first. */
+const RECENT_KEY = '__recent__';
+
+/** Moves `key` to the front of the recently used list and deletes layouts that fell off it. */
+function touch(store: IDBObjectStore, key: string): void {
+  const recentReq = store.get(RECENT_KEY);
+  recentReq.onsuccess = () => {
+    const prev = Array.isArray(recentReq.result) ? (recentReq.result as string[]) : [];
+    const recent = [key, ...prev.filter((k) => k !== key)].slice(0, MAX_CACHED_LAYOUTS);
+    if (recent.length !== prev.length || recent.some((k, i) => k !== prev[i])) {
+      store.put(recent, RECENT_KEY);
+    }
+    // Also drops layouts cached before the list existed.
+    const keysReq = store.getAllKeys();
+    keysReq.onsuccess = () => {
+      const keep = new Set<IDBValidKey>([RECENT_KEY, ...recent]);
+      for (const k of keysReq.result) {
+        if (!keep.has(k)) store.delete(k);
+      }
+    };
+  };
+}
+
 /** The cached layout for `key`, or `null` (never throws). */
 export async function readCachedLayout(key: string): Promise<TimelineLayoutResponse | null> {
   const db = await openDb();
   if (!db) return null;
   return new Promise((resolve) => {
     try {
-      const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
+      const store = db.transaction(STORE, 'readwrite').objectStore(STORE);
+      const req = store.get(key);
       req.onsuccess = () => {
         const value = req.result as TimelineLayoutResponse | undefined;
-        resolve(value && Array.isArray(value.ids) ? value : null);
+        const found = value && Array.isArray(value.ids) ? value : null;
+        if (found) {
+          try {
+            touch(store, key);
+          } catch {
+            // Recency is best effort.
+          }
+        }
+        resolve(found);
       };
       req.onerror = () => resolve(null);
     } catch {
@@ -58,12 +108,22 @@ export async function readCachedLayout(key: string): Promise<TimelineLayoutRespo
   });
 }
 
-/** Stores `layout` under `key` (best effort). */
-export async function writeCachedLayout(key: string, layout: TimelineLayoutResponse): Promise<void> {
+/**
+ * Stores `layout` under `key` (best effort), keeping only the {@link MAX_CACHED_LAYOUTS} most
+ * recently used layouts. `shown` is what the layout was taken from, when it is exactly that.
+ */
+export async function writeCachedLayout(
+  key: string,
+  layout: TimelineLayoutResponse,
+  shown?: unknown,
+): Promise<void> {
+  lastStored = shown === undefined ? null : { key, shown };
   const db = await openDb();
   if (!db) return;
   try {
-    db.transaction(STORE, 'readwrite').objectStore(STORE).put(layout, key);
+    const store = db.transaction(STORE, 'readwrite').objectStore(STORE);
+    store.put(layout, key);
+    touch(store, key);
   } catch {
     // Storage full or unavailable: the timeline simply loads from the server next time.
   }
@@ -71,6 +131,7 @@ export async function writeCachedLayout(key: string, layout: TimelineLayoutRespo
 
 /** Forgets every cached layout (on sign-out). */
 export async function clearCachedLayouts(): Promise<void> {
+  lastStored = null;
   const db = await openDb();
   if (!db) return;
   try {
