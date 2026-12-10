@@ -129,6 +129,7 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (13, "0013_cleanup_smart_albums_links".to_string()),
             (14, "0014_stack_covers".to_string()),
             (15, "0015_purge_claim".to_string()),
+            (16, "0016_ai_skipped_assets".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);
@@ -233,6 +234,15 @@ async fn vision_embeddings_dual_tier_isolation_and_cutover() {
         let stats_mid = repo::ai::count_ai_queue_stats(conn, AiTier::Tier2, Some(AiTier::Tier3))?;
         assert_eq!(stats_mid.indexed_assets, 2);
         assert_eq!(stats_mid.staging_remaining, 1);
+
+        // A video the worker gave up on (it never decodes) stops counting as remaining, and a
+        // re-analysis of the library tries it again.
+        repo::ai::mark_asset_ai_skipped(conn, "a-video", 215)?;
+        let stats_skipped =
+            repo::ai::count_ai_queue_stats(conn, AiTier::Tier2, Some(AiTier::Tier3))?;
+        assert_eq!(stats_skipped.staging_remaining, 0);
+        assert!(repo::ai::list_assets_needing_staging_tier(conn, AiTier::Tier3, 10)?.is_empty());
+        conn.execute("DELETE FROM ai_skipped_assets", [])?;
 
         let t2_video_vecs = repo::ai::list_vector_ids_for_asset(conn, AiTier::Tier2, "a-video")?;
         assert_eq!(t2_video_vecs, vec![1, 2]);

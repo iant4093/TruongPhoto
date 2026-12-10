@@ -256,6 +256,7 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
             (13, "0013_cleanup_smart_albums_links".to_string()),
             (14, "0014_stack_covers".to_string()),
             (15, "0015_purge_claim".to_string()),
+            (16, "0016_ai_skipped_assets".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

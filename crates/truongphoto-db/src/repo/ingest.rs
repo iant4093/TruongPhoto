@@ -981,6 +981,11 @@ pub fn forget_vision_results(
         "UPDATE assets SET ai_stage = MIN(ai_stage, 1), updated_at_ms = ?2 WHERE id = ?1",
         params![asset_id, now_ms],
     )?;
+    // A replaced file that failed to decode before gets another try.
+    conn.execute(
+        "DELETE FROM ai_skipped_assets WHERE asset_id = ?1",
+        params![asset_id],
+    )?;
     Ok(removed)
 }
 
