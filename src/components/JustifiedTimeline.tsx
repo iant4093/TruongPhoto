@@ -31,7 +31,7 @@ import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
 import { openContextMenu } from './ContextMenu';
-import { subscribeAssetPatches } from '../lib/assetPatches';
+import { subscribeAssetPatches, subscribeAssetsTrashed } from '../lib/assetPatches';
 
 const HEADER_ROW_HEIGHT = 42;
 const ROW_GAP = 4;
@@ -255,6 +255,23 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     viewerIdsRef.current = ids;
     return true;
   }, []);
+  // Photos trashed in the viewer leave this grid's list in place, without a library reload.
+  const onAssetsTrashedRef = useRef(onAssetsTrashed);
+  onAssetsTrashedRef.current = onAssetsTrashed;
+  useEffect(
+    () =>
+      subscribeAssetsTrashed((ids) => {
+        const onTrashed = onAssetsTrashedRef.current;
+        if (!onTrashed) return false;
+        const state = useAppStore.getState();
+        const viewerFromHere =
+          state.lightboxAssetId !== null && viewerShowsThisGrid(state.lightboxAssetIds);
+        const shown = ids.filter((id) => assetsRef.current.some((a) => a.id === id));
+        if (shown.length > 0) onTrashed(shown);
+        return viewerFromHere;
+      }),
+    [viewerShowsThisGrid],
+  );
   useEffect(
     () =>
       useAppStore.subscribe((state, prev) => {

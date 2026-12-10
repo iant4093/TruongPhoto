@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { patchFavoritesList, type DroppedFavorite } from '../src/lib/assetPatches';
+import {
+  patchFavoritesList,
+  publishAssetsTrashed,
+  subscribeAssetsTrashed,
+  type DroppedFavorite,
+} from '../src/lib/assetPatches';
 import { patchAffectsSearch } from '../src/components/SearchResultsView';
 import type { AssetSummary } from '../src/types/api';
 
@@ -40,5 +45,23 @@ describe('patchAffectsSearch', () => {
     expect(patchAffectsSearch({ geo_query: 'Paris' }, { geo_city: 'Lyon' })).toBe(true);
     expect(patchAffectsSearch({ query: 'beach' }, { title: 'Beach day' })).toBe(true);
     expect(patchAffectsSearch({ query: '  ' }, { title: 'Beach day' })).toBe(false);
+  });
+});
+
+describe('publishAssetsTrashed', () => {
+  it('reports whether the grid the viewer was opened from took the photos out', () => {
+    expect(publishAssetsTrashed(['a'])).toBe(false);
+    const seen: string[][] = [];
+    const offOther = subscribeAssetsTrashed((ids) => {
+      seen.push(ids);
+      return false;
+    });
+    expect(publishAssetsTrashed(['a'])).toBe(false);
+    const offOwner = subscribeAssetsTrashed(() => true);
+    expect(publishAssetsTrashed(['b'])).toBe(true);
+    expect(seen).toEqual([['a'], ['b']]);
+    offOwner();
+    offOther();
+    expect(publishAssetsTrashed(['c'])).toBe(false);
   });
 });

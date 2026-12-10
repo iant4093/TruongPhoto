@@ -19,6 +19,34 @@ export function publishAssetPatch(assetId: string, patch: Partial<AssetSummary>)
   for (const listener of Array.from(listeners)) listener(assetId, patch);
 }
 
+/** Returns whether the viewer was opened from this listener's grid. */
+type AssetsTrashedListener = (assetIds: string[]) => boolean;
+
+const trashedListeners = new Set<AssetsTrashedListener>();
+
+/**
+ * Lets the viewer remove trashed photos from whichever grid is showing them without reloading
+ * the whole library.
+ */
+export function subscribeAssetsTrashed(listener: AssetsTrashedListener): () => void {
+  trashedListeners.add(listener);
+  return () => {
+    trashedListeners.delete(listener);
+  };
+}
+
+/**
+ * Tells the grids that photos were trashed. Returns whether the grid the viewer was opened from
+ * took them out; when not (search results, strips, other lists), the caller reloads instead.
+ */
+export function publishAssetsTrashed(assetIds: string[]): boolean {
+  let handled = false;
+  for (const listener of Array.from(trashedListeners)) {
+    if (listener(assetIds)) handled = true;
+  }
+  return handled;
+}
+
 /** A photo a favourites-only list dropped when it was unfavourited, and where it stood. */
 export interface DroppedFavorite {
   asset: AssetSummary;
