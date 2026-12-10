@@ -166,8 +166,9 @@ fn timestamps_match(a: &StackCandidate, b: &StackCandidate) -> Option<TimestampM
     ) {
         return Some(m);
     }
-    // Timezone-naive fallback: handle editors that omit OffsetTimeOriginal while the camera wrote it.
-    if a.tz_offset_m.is_some() != b.tz_offset_m.is_some() {
+    // Wall-clock fallback: editors that omit OffsetTimeOriginal while the camera wrote it (the
+    // zone-less copy is read in the computer's local zone, or has no offset on older rows).
+    if a.tz_offset_m != b.tz_offset_m {
         return check_ts_pair(
             a.wall_clock_ms(),
             b.wall_clock_ms(),
@@ -737,18 +738,23 @@ pub fn reconcile_stacks_for_asset(conn: &Connection, asset_id: &str) -> DbResult
         }
     }
 
-    // If target had no timezone offset and no peer found yet, check timezone-shifted UTC window (±14h).
-    if target.tz_offset_m.is_none() && bucket_map.len() <= 1 {
+    // No peer found yet: look for a peer recorded in another time zone whose local wall clock
+    // matches the target's (±14h UTC window, filtered to the same wall-clock second in SQL).
+    if bucket_map.len() <= 1 {
         let tz_sql = format!(
             "{CANDIDATE_SELECT_PREFIX}
              AND a.capture_tz_offset_m IS NOT NULL
-             AND p.taken_at_ms BETWEEN ?1 AND ?2"
+             AND p.taken_at_ms BETWEEN ?1 AND ?2
+             AND p.taken_at_ms + a.capture_tz_offset_m * 60000 BETWEEN ?3 AND ?4"
         );
+        let wall_ms = target.wall_clock_ms();
         let mut tz_stmt = conn.prepare(&tz_sql)?;
         let rows = tz_stmt.query_map(
             params![
                 target.taken_at_ms.saturating_sub(14 * 3_600_000),
-                target.taken_at_ms.saturating_add(14 * 3_600_000)
+                target.taken_at_ms.saturating_add(14 * 3_600_000),
+                wall_ms.saturating_sub(1000),
+                wall_ms.saturating_add(1000)
             ],
             load_candidates_sql_row,
         )?;
@@ -1361,6 +1367,91 @@ pub fn apply_backfill_and_reconcile(
             }
         }
         reconcile_all_stacks(conn)
+    })
+}
+
+const KEY_LOCAL_TZ_BACKFILL: &str = "capture_tz_local_backfill_v1";
+
+/// One-time fix for rows ingested before zone-less capture times were read as local time.
+///
+/// * Photos whose EXIF date had no offset were stored as if the wall clock were UTC with a NULL
+///   offset: `naive_ms_to_utc` converts that wall clock to the true instant and local offset.
+/// * Other rows without an offset (file-time fallback, zone-less video dates) already hold a true
+///   instant; they only get `offset_at(instant)`. Videos whose container date carried a bare
+///   `+00:00` get the same treatment.
+///
+/// Runs once per library (guarded by a settings key). Returns the number of updated assets.
+pub fn backfill_local_capture_offsets(
+    conn: &Connection,
+    naive_ms_to_utc: impl Fn(i64) -> (i64, i32),
+    offset_at: impl Fn(i64) -> i32,
+) -> DbResult<usize> {
+    if crate::repo::settings::get_setting::<bool>(conn, KEY_LOCAL_TZ_BACKFILL)?.unwrap_or(false) {
+        return Ok(0);
+    }
+    with_savepoint(conn, "backfill_local_capture_offsets", || {
+        // (id, capture_at_ms, offset, photo taken_at_ms, photo exif_modified_at_ms, has override)
+        type Row = (String, i64, Option<i64>, Option<i64>, Option<i64>, bool);
+        let rows: Vec<Row> = {
+            let mut stmt = conn.prepare(
+                "SELECT a.id, a.capture_at_ms, a.capture_tz_offset_m, p.taken_at_ms,
+                        p.exif_modified_at_ms, o.capture_at_ms IS NOT NULL
+                 FROM assets a
+                 LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+                 LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
+                 LEFT JOIN user_overrides o ON o.asset_id = a.id
+                 WHERE a.capture_tz_offset_m IS NULL
+                    OR (a.capture_tz_offset_m = 0 AND v.asset_id IS NOT NULL AND p.asset_id IS NULL)",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut updated = 0usize;
+        for (id, capture_ms, old_off, photo_taken, exif_modified, has_override) in rows {
+            match (old_off, photo_taken) {
+                (None, Some(taken)) => {
+                    let (utc, off) = naive_ms_to_utc(taken);
+                    let delta = utc - taken;
+                    conn.execute(
+                        "UPDATE deterministic_photo_meta
+                         SET taken_at_ms = ?1, exif_modified_at_ms = ?2
+                         WHERE asset_id = ?3",
+                        params![utc, exif_modified.map(|m| m.saturating_add(delta)), id],
+                    )?;
+                    let new_capture = if !has_override && capture_ms == taken {
+                        utc
+                    } else {
+                        capture_ms
+                    };
+                    conn.execute(
+                        "UPDATE assets SET capture_at_ms = ?1, capture_tz_offset_m = ?2 WHERE id = ?3",
+                        params![new_capture, i64::from(off), id],
+                    )?;
+                }
+                _ => {
+                    let off = offset_at(capture_ms);
+                    if old_off == Some(i64::from(off)) {
+                        continue;
+                    }
+                    conn.execute(
+                        "UPDATE assets SET capture_tz_offset_m = ?1 WHERE id = ?2",
+                        params![i64::from(off), id],
+                    )?;
+                }
+            }
+            updated += 1;
+        }
+        crate::repo::settings::set_setting(conn, KEY_LOCAL_TZ_BACKFILL, &true)?;
+        Ok(updated)
     })
 }
 

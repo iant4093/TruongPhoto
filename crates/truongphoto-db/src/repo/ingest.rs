@@ -189,8 +189,10 @@ pub fn mark_files_missing(conn: &Connection, file_ids: &[String], now_ms: i64) -
     Ok(total_affected)
 }
 
-/// Looks up a missing physical file matching `(partial_blake3, file_size)` within the same folder
-/// for move/rename re-linking (never relinking across folders or into hidden/trashed assets).
+/// Looks up a missing physical file matching `(partial_blake3, file_size)` for move/rename
+/// re-linking: in `folder_id` first, else in any other online folder (a photo moved between two
+/// library folders keeps its favourite, albums and faces). Never relinks into hidden/trashed
+/// assets or out of an offline folder (an unplugged drive's photos are not "moved").
 pub fn find_missing_by_fingerprint(
     conn: &Connection,
     folder_id: &str,
@@ -203,13 +205,14 @@ pub fn find_missing_by_fingerprint(
             "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing
              FROM asset_files af
              JOIN assets a ON a.id = af.asset_id
-             WHERE af.folder_id = ?1
-               AND af.partial_blake3 = ?2
+             JOIN folders f ON f.id = af.folder_id
+             WHERE af.partial_blake3 = ?2
                AND af.file_size = ?3
                AND af.is_missing = 1
+               AND (af.folder_id = ?1 OR f.is_offline = 0)
                AND a.deleted_at_ms IS NULL
                AND a.is_hidden = 0
-             ORDER BY af.updated_at_ms DESC, af.id ASC
+             ORDER BY (af.folder_id = ?1) DESC, af.updated_at_ms DESC, af.id ASC
              LIMIT 1",
             params![folder_id, partial_blake3, size_i64],
             |row| {
@@ -227,6 +230,61 @@ pub fn find_missing_by_fingerprint(
         )
         .optional()?;
     Ok(entry)
+}
+
+/// A file recorded as present that has the given fingerprint, with its folder's root.
+#[derive(Debug, Clone)]
+pub struct PresentFingerprintMatch {
+    pub file_id: String,
+    pub root_path: String,
+    pub rel_path: String,
+}
+
+/// Present (not missing) files with this fingerprint in online folders, for spotting a move whose
+/// old path has not been marked missing yet (the two folders' watchers race). At most 8 rows.
+pub fn list_present_by_fingerprint(
+    conn: &Connection,
+    partial_blake3: &str,
+    file_size: u64,
+) -> DbResult<Vec<PresentFingerprintMatch>> {
+    let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT af.id, f.root_path, af.rel_path
+         FROM asset_files af
+         JOIN assets a ON a.id = af.asset_id
+         JOIN folders f ON f.id = af.folder_id
+         WHERE af.partial_blake3 = ?1
+           AND af.file_size = ?2
+           AND af.is_missing = 0
+           AND f.is_offline = 0
+           AND a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+         LIMIT 8",
+    )?;
+    let rows = stmt.query_map(params![partial_blake3, size_i64], |row| {
+        Ok(PresentFingerprintMatch {
+            file_id: row.get(0)?,
+            root_path: row.get(1)?,
+            rel_path: row.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Whether any recorded file of `folder_id` lies under the folder `rel_dir` (relative path).
+pub fn folder_has_files_under(conn: &Connection, folder_id: &str, rel_dir: &str) -> DbResult<bool> {
+    let escaped = rel_dir
+        .trim_end_matches('/')
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("{escaped}/%");
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM asset_files
+                           WHERE folder_id = ?1 AND rel_path LIKE ?2 ESCAPE '\\')",
+        params![folder_id, pattern],
+        |row| row.get::<_, i64>(0),
+    )? != 0)
 }
 
 /// Re-links a previously missing `asset_files` row to a moved/renamed path, preserving its `asset_id`.
@@ -1467,14 +1525,28 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
 /// Removes missing `asset_files` rows in `folder_id`, downgrading split stacks or deleting
 /// orphaned assets whose files all vanished.
 pub fn cleanup_missing_files(conn: &Connection, folder_id: &str, now_ms: i64) -> DbResult<usize> {
+    cleanup_missing_files_before(conn, folder_id, i64::MAX, now_ms)
+}
+
+/// Like [`cleanup_missing_files`], but only for files marked missing at or before
+/// `missing_before_ms`; newer ones are kept a while so a move into another library folder can
+/// still be relinked (keeping favourites, albums and faces).
+pub fn cleanup_missing_files_before(
+    conn: &Connection,
+    folder_id: &str,
+    missing_before_ms: i64,
+    now_ms: i64,
+) -> DbResult<usize> {
     with_savepoint(conn, "cleanup_missing_files", || {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT asset_id
              FROM asset_files
-             WHERE folder_id = ?1 AND is_missing = 1",
+             WHERE folder_id = ?1 AND is_missing = 1 AND updated_at_ms <= ?2",
         )?;
         let affected_assets: Vec<String> = stmt
-            .query_map(params![folder_id], |row| row.get::<_, String>(0))?
+            .query_map(params![folder_id, missing_before_ms], |row| {
+                row.get::<_, String>(0)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -1483,8 +1555,8 @@ pub fn cleanup_missing_files(conn: &Connection, folder_id: &str, now_ms: i64) ->
         }
 
         let removed = conn.execute(
-            "DELETE FROM asset_files WHERE folder_id = ?1 AND is_missing = 1",
-            params![folder_id],
+            "DELETE FROM asset_files WHERE folder_id = ?1 AND is_missing = 1 AND updated_at_ms <= ?2",
+            params![folder_id, missing_before_ms],
         )?;
 
         for asset_id in affected_assets {
