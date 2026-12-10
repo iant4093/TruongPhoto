@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, FolderOpen, Sparkles } from 'lucide-react';
-import { downloadAiModel, scanFolder, setAiChatTier, setAiVisionTier } from '../../lib/api';
+import { downloadAiModel, setAiChatTier, setAiVisionTier } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
 import { isTauri, pickFolderDialog } from '../../lib/tauri';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
@@ -173,18 +173,8 @@ export const SetupWizardView: React.FC = () => {
     }
   };
 
-  const startInitialTasksInBackground = (addedFolderPath: string) => {
-    // Scan the photo folder just added; the uploads folder is listed first and starts empty.
-    if (addedFolderPath) {
-      const folders = useAppStore.getState().folders;
-      const addedFolder =
-        folders.find((f) => !f.is_managed_uploads && f.root_path === addedFolderPath) ??
-        folders.find((f) => !f.is_managed_uploads);
-      if (addedFolder) {
-        void scanFolder(addedFolder.id).catch(() => {});
-      }
-    }
-
+  // The server starts the first scan of the photo folder itself when setup completes.
+  const startInitialTasksInBackground = () => {
     if (!autoDownloadAi) return;
 
     const visionModelId = visionModelIdForTier(selectedVisionTier);
@@ -261,7 +251,7 @@ export const SetupWizardView: React.FC = () => {
         initial_folder_path: folderPath ? folderPath : null,
         initial_folder_name: folderPath ? folderName : null,
       });
-      startInitialTasksInBackground(folderPath);
+      startInitialTasksInBackground();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
