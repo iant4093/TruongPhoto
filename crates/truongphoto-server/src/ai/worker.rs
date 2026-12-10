@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_ai::{
-    chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, l2_normalize,
-    match_face_to_centroids, sample_video_keyframes, update_running_centroid, vote_face_neighbours,
-    AiError, DetectedFace, FaceNeighbour, HybridVectorIndex, OcrResult, SampledKeyframe,
-    DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD, DEFAULT_NEIGHBOUR_FACE_SIMILARITY,
-    MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY, NEIGHBOUR_VOTE_K,
+    chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, is_keyframe_timeout,
+    l2_normalize, match_face_to_centroids, sample_video_keyframes, update_running_centroid,
+    vote_face_neighbours, AiError, DetectedFace, FaceNeighbour, HybridVectorIndex, OcrResult,
+    SampledKeyframe, DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD,
+    DEFAULT_NEIGHBOUR_FACE_SIMILARITY, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY, NEIGHBOUR_VOTE_K,
 };
 use truongphoto_core::{
-    AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole, FolderRecord,
-    JobStatus, OcrQuality, RbacScope, WsServerEvent,
+    AiQueueStats, AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole,
+    FolderRecord, JobStatus, OcrQuality, RbacScope, WsServerEvent,
 };
 use truongphoto_db::repo;
 use truongphoto_media::decode::{decode_image_max_edge, decode_image_to_srgb};
@@ -242,15 +242,13 @@ fn sample_video_keyframes_fps_mode(
 
     let mut cmd = std::process::Command::new(&ffmpeg);
     truongphoto_media::video::hide_console_window(&mut cmd);
+    let filter = format!(
+        "select='if(isnan(prev_selected_t),1,gt(scene,0.3)*gte(t-prev_selected_t,5)+gte(t-prev_selected_t,30))',{},showinfo",
+        truongphoto_ai::KEYFRAME_SCALE_FILTER
+    );
     cmd.args(["-hide_banner", "-loglevel", "info", "-i"])
         .arg(video_path)
-        .args([
-            "-vf",
-            "select='if(isnan(prev_selected_t),1,gt(scene,0.3)*gte(t-prev_selected_t,5)+gte(t-prev_selected_t,30))',showinfo",
-            "-fps_mode",
-            "vfr",
-            "-frames:v",
-        ])
+        .args(["-vf", filter.as_str(), "-fps_mode", "vfr", "-frames:v"])
         .arg(max_frames.to_string())
         .arg(&pattern);
     let output =
@@ -332,17 +330,23 @@ fn decode_frames_for_asset(
     video_max_frames: u32,
 ) -> Result<Vec<SampledKeyframe>, String> {
     if kind == AssetKind::Video {
-        if let Ok(mut kfs) = sample_video_keyframes(src_path, video_max_frames) {
-            if !kfs.is_empty() {
+        let mut timed_out = false;
+        match sample_video_keyframes(src_path, video_max_frames) {
+            Ok(mut kfs) if !kfs.is_empty() => {
                 for kf in &mut kfs {
                     kf.image = downscale_max_side(std::mem::take(&mut kf.image), 1600);
                 }
                 return Ok(kfs);
             }
+            Ok(_) => {}
+            Err(err) => timed_out = is_keyframe_timeout(&err),
         }
-        if let Ok(kfs) = sample_video_keyframes_fps_mode(src_path, video_max_frames) {
-            if !kfs.is_empty() {
-                return Ok(kfs);
+        // A pass that ran out of time would only time out again: go straight to the poster.
+        if !timed_out {
+            if let Ok(kfs) = sample_video_keyframes_fps_mode(src_path, video_max_frames) {
+                if !kfs.is_empty() {
+                    return Ok(kfs);
+                }
             }
         }
         let poster = downscale_max_side(
@@ -465,7 +469,26 @@ pub async fn process_stage2_batch(
         }
     }
 
+    // New photos are analysed first, even while a Smart Search quality switch is running; the
+    // switch only works on the library once nothing new is waiting.
+    let processed = process_active_stage2_batch(
+        state,
+        active_tier,
+        ai_state.ocr_quality,
+        settings.video_max_frames,
+        &cache_dir,
+        max_assets,
+    )
+    .await?;
+    if processed > 0 {
+        return Ok(processed);
+    }
+
     if let Some(staging_tier) = staging_vision_tier {
+        // Nothing to do until the chosen quality's model is installed.
+        if !state.ai.pipeline().vision.is_tier_available(staging_tier) {
+            return Ok(0);
+        }
         return process_staging_tier_batch(
             state,
             active_tier,
@@ -477,15 +500,46 @@ pub async fn process_stage2_batch(
         .await;
     }
 
-    process_active_stage2_batch(
-        state,
-        active_tier,
-        ai_state.ocr_quality,
-        settings.video_max_frames,
-        &cache_dir,
-        max_assets,
-    )
-    .await
+    Ok(0)
+}
+
+/// Queue counters, reused while nothing in the database has changed (the AI dashboard polls
+/// them every few seconds, and each count scans the whole library).
+pub(crate) async fn ai_queue_stats(
+    state: &AppState,
+    active: AiTier,
+    staging: Option<AiTier>,
+) -> truongphoto_db::DbResult<AiQueueStats> {
+    let generation = state.db.any_generation();
+    if let Some(hit) = state.ai.cached_queue_stats(generation, active, staging) {
+        return Ok(hit);
+    }
+    let stats = state
+        .db
+        .read(move |conn| repo::ai::count_ai_queue_stats(conn, active, staging))
+        .await?;
+    state
+        .ai
+        .store_queue_stats(generation, active, staging, stats);
+    Ok(stats)
+}
+
+/// Records a failed decode of `asset_id`; after a few failures (spread over about 20 minutes)
+/// the photo is given up on, so it stops counting as left to analyse.
+async fn note_decode_failure(state: &AppState, asset_id: &str) {
+    if state.ai.record_decode_failure(asset_id) < super::coordinator::DECODE_GIVE_UP_FAILURES {
+        return;
+    }
+    let aid = asset_id.to_string();
+    let now_ms = Utc::now().timestamp_millis();
+    match state
+        .db
+        .write(move |conn| repo::ai::mark_asset_ai_skipped(conn, &aid, now_ms))
+        .await
+    {
+        Ok(()) => tracing::info!(asset_id, "photo could not be decoded; skipping AI analysis"),
+        Err(err) => tracing::warn!(asset_id, error = %err, "failed to mark photo as skipped"),
+    }
 }
 
 /// Returns `true` when switching from `active` to `target` should apply immediately instead of
@@ -551,14 +605,13 @@ async fn process_staging_tier_batch(
         .saturating_add(backed_off_count)
         .saturating_mul(2)
         .clamp(32, 4096);
-    let (raw_asset_ids, queue_stats) = state
+    let raw_asset_ids = state
         .db
         .read(move |conn| {
-            let ids = repo::ai::list_assets_needing_staging_tier(conn, staging_tier, fetch_limit)?;
-            let stats = repo::ai::count_ai_queue_stats(conn, active_tier, Some(staging_tier))?;
-            Ok((ids, stats))
+            repo::ai::list_assets_needing_staging_tier(conn, staging_tier, fetch_limit)
         })
         .await?;
+    let queue_stats = ai_queue_stats(state, active_tier, Some(staging_tier)).await?;
 
     let asset_ids: Vec<String> = raw_asset_ids
         .into_iter()
@@ -605,6 +658,7 @@ async fn process_staging_tier_batch(
                 continue;
             };
             let Some(src_path) = resolve_source_path(&folder, src_file) else {
+                // The file is unreachable right now (not a bad file): back off, never give up.
                 state.ai.record_decode_failure(&asset_id);
                 continue;
             };
@@ -661,7 +715,7 @@ async fn process_staging_tier_batch(
                     (v, tags)
                 }
                 StagingInferOutcome::DecodeSkipped => {
-                    state.ai.record_decode_failure(&asset_id);
+                    note_decode_failure(state, &asset_id).await;
                     continue;
                 }
                 StagingInferOutcome::EngineUnavailable => {
@@ -740,10 +794,11 @@ async fn process_staging_tier_batch(
         }
     }
 
+    let stats_now = ai_queue_stats(state, active_tier, Some(staging_tier)).await?;
     let remaining_now = state
         .db
         .read(move |conn| {
-            let stats = repo::ai::count_ai_queue_stats(conn, active_tier, Some(staging_tier))?;
+            let stats = stats_now;
             let rem_ids = if stats.staging_remaining > 0 && stats.staging_remaining <= 512 {
                 repo::ai::list_assets_needing_staging_tier(
                     conn,
@@ -761,10 +816,9 @@ async fn process_staging_tier_batch(
         && remaining_now.0 > 0
         && !remaining_now.1.is_empty()
         && remaining_now.1.len() as u64 == remaining_now.0
-        && remaining_now
-            .1
-            .iter()
-            .all(|id| state.ai.decode_failure_count(id) >= 3);
+        && remaining_now.1.iter().all(|id| {
+            state.ai.decode_failure_count(id) >= super::coordinator::DECODE_GIVE_UP_FAILURES
+        });
 
     let staging_model_ready = state.ai.pipeline().vision.is_tier_available(staging_tier);
 
@@ -808,6 +862,12 @@ static VISION_MISSING_SINCE: parking_lot::Mutex<Option<std::time::Instant>> =
     parking_lot::Mutex::new(None);
 const VISION_RECHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+/// Forgets that the vision model was missing (a model was just installed), so photos waiting
+/// only for a vision embedding are picked again right away.
+pub(crate) fn clear_vision_missing() {
+    *VISION_MISSING_SINCE.lock() = None;
+}
+
 fn vision_presumed_available() -> bool {
     let mut since = VISION_MISSING_SINCE.lock();
     match *since {
@@ -833,15 +893,18 @@ async fn process_active_stage2_batch(
         .saturating_add(backed_off_count)
         .saturating_mul(2)
         .clamp(32, 4096);
+    // With no AI model installed there is nothing to compute: don't decode photos for nothing.
+    let pipeline = Arc::clone(state.ai.pipeline());
+    let vision_installed = pipeline.vision.is_tier_available(active_tier);
+    if !vision_installed && !pipeline.faces.is_available() && !pipeline.ocr.is_available() {
+        return Ok(0);
+    }
     let include_missing_vision = vision_presumed_available();
-    let (raw_asset_ids, raw_centroids, queue_stats) = state
+    // Cheap check first; the counters and people are only loaded when there is work.
+    let raw_asset_ids = state
         .db
         .read(move |conn| {
-            let ids =
-                repo::ai::list_assets_needing_stage2(conn, fetch_limit, include_missing_vision)?;
-            let cents = repo::ai::list_person_centroids(conn)?;
-            let stats = repo::ai::count_ai_queue_stats(conn, active_tier, None)?;
-            Ok((ids, cents, stats))
+            repo::ai::list_assets_needing_stage2(conn, fetch_limit, include_missing_vision)
         })
         .await?;
 
@@ -855,6 +918,9 @@ async fn process_active_stage2_batch(
         return Ok(0);
     }
 
+    let raw_centroids = state.db.read(repo::ai::list_person_centroids).await?;
+    let queue_stats = ai_queue_stats(state, active_tier, None).await?;
+
     let centroids: PersonCentroidCache = Arc::new(Mutex::new(
         raw_centroids
             .into_iter()
@@ -864,7 +930,6 @@ async fn process_active_stage2_batch(
 
     let vision_idx = state.ai.vision_index(active_tier)?;
     let faces_idx = Arc::clone(state.ai.faces_index());
-    let pipeline = Arc::clone(state.ai.pipeline());
     let total_pending = queue_stats.pending_assets;
     let mut processed = 0usize;
 
@@ -1037,7 +1102,7 @@ async fn process_active_stage2_batch(
         .await??;
 
         let Some(data) = inferred else {
-            state.ai.record_decode_failure(&asset_id);
+            note_decode_failure(state, &asset_id).await;
             continue;
         };
         state.ai.clear_decode_failure(&asset_id);

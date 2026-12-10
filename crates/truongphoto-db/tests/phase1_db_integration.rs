@@ -213,6 +213,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (13, "0013_cleanup_smart_albums_links".to_string()),
             (14, "0014_stack_covers".to_string()),
             (15, "0015_purge_claim".to_string()),
+            (16, "0016_ai_skipped_assets".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");

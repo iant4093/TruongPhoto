@@ -177,7 +177,21 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Scales selected frames down so their longest side is at most 1600 px (the AI working size),
+/// keeping smaller videos as they are. Appended after the `select` filter.
+pub const KEYFRAME_SCALE_FILTER: &str =
+    "scale='if(gt(iw,ih),min(1600,iw),-2)':'if(gt(iw,ih),-2,min(1600,ih))'";
+
+/// Whether a keyframe sampling error was ffmpeg running out of time (retrying the same
+/// full-length pass would only time out again).
+pub fn is_keyframe_timeout(err: &AiError) -> bool {
+    matches!(err, AiError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+}
+
 /// Samples scene-change + interval-capped keyframes from `video_path` using `ffmpeg`.
+///
+/// Every frame is decoded (`-skip_frame nokey` would miss scene changes between a video's
+/// keyframes, which can be many seconds apart), but frames are written at the working size.
 pub fn sample_video_keyframes(
     video_path: &Path,
     max_frames: u32,
@@ -194,15 +208,12 @@ pub fn sample_video_keyframes(
 
     let mut cmd = Command::new(&ffmpeg);
     hide_console_window(&mut cmd);
+    let filter = format!(
+        "select='eq(n,0)+gt(scene,0.3)*gte(t-prev_selected_t,5)+gte(t-prev_selected_t,30)',{KEYFRAME_SCALE_FILTER},showinfo"
+    );
     cmd.args(["-hide_banner", "-loglevel", "info", "-i"])
         .arg(video_path)
-        .args([
-            "-vf",
-            "select='eq(n,0)+gt(scene,0.3)*gte(t-prev_selected_t,5)+gte(t-prev_selected_t,30)',showinfo",
-            "-fps_mode",
-            "vfr",
-            "-frames:v",
-        ])
+        .args(["-vf", filter.as_str(), "-fps_mode", "vfr", "-frames:v"])
         .arg(max_frames.to_string())
         .arg(&pattern);
     let output = truongphoto_core::process::run_command_with_timeout(
@@ -234,7 +245,7 @@ pub fn sample_video_keyframes(
         fb_cmd
             .args(["-hide_banner", "-loglevel", "error", "-i"])
             .arg(video_path)
-            .args(["-frames:v", "1"])
+            .args(["-vf", KEYFRAME_SCALE_FILTER, "-frames:v", "1"])
             .arg(&fallback_out);
         let fb_out = truongphoto_core::process::run_command_with_timeout(
             &mut fb_cmd,

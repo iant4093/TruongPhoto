@@ -451,7 +451,8 @@ pub fn count_ai_queue_stats(
            AND EXISTS (
                SELECT 1 FROM asset_files af
                WHERE af.asset_id = a.id AND af.is_missing = 0
-           )",
+           )
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)",
         params![active_tier.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -468,6 +469,7 @@ pub fn count_ai_queue_stats(
                    SELECT 1 FROM asset_files af
                    WHERE af.asset_id = a.id AND af.is_missing = 0
                )
+               AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
                AND NOT EXISTS (
                    SELECT 1 FROM vision_embeddings ve
                    WHERE ve.model_tier = ?1 AND ve.asset_id = a.id
@@ -510,6 +512,7 @@ pub fn list_assets_needing_stage2(
                SELECT 1 FROM asset_files af
                WHERE af.asset_id = a.id AND af.is_missing = 0
            )
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
            AND (
                a.ai_stage < 2
                OR NOT EXISTS (
@@ -554,6 +557,7 @@ pub fn list_assets_needing_staging_tier(
                SELECT 1 FROM asset_files af
                WHERE af.asset_id = a.id AND af.is_missing = 0
            )
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
            AND NOT EXISTS (
                SELECT 1
                FROM vision_embeddings ve
@@ -590,8 +594,20 @@ pub fn mark_asset_ai_stage(
     Ok(())
 }
 
-/// Resets `ai_stage` from `2` back to `1` on all active, non-deleted assets for reindexing.
+/// Gives up on analysing `asset_id` (it failed to decode several times): it no longer counts as
+/// pending or gets picked again until its file changes or the library is re-analysed.
+pub fn mark_asset_ai_skipped(conn: &Connection, asset_id: &str, now_ms: i64) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO ai_skipped_assets (asset_id, skipped_at_ms) VALUES (?1, ?2)",
+        params![asset_id, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Resets `ai_stage` from `2` back to `1` on all active, non-deleted assets for reindexing
+/// (and retries photos that were given up on after decode failures).
 pub fn reset_all_assets_ai_stage_to_1(conn: &Connection, now_ms: i64) -> DbResult<u64> {
+    conn.execute("DELETE FROM ai_skipped_assets", [])?;
     let updated = conn.execute(
         "UPDATE assets
          SET ai_stage = 1, updated_at_ms = ?1

@@ -696,7 +696,16 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         if !max_idle.is_zero() && self.in_flight.load(Ordering::Acquire) > 0 {
             return 0;
         }
-        let mut guard = self.process.lock();
+        // The lock is held while the server starts (up to minutes): it is in use, so not idle,
+        // and the periodic sweep must not wait for it. A forced eviction (`ZERO`) still waits.
+        let mut guard = if max_idle.is_zero() {
+            self.process.lock()
+        } else {
+            match self.process.try_lock() {
+                Some(guard) => guard,
+                None => return 0,
+            }
+        };
         let Some(proc) = guard.as_ref() else {
             return 0;
         };
@@ -720,7 +729,11 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         let want_mmproj = self
             .resolve_model_paths(tier)
             .is_some_and(|(_, mmproj)| mmproj.is_some());
-        let mut guard = self.process.lock();
+        // Busy means the server is starting (or a request is touching it): not ready yet, and
+        // this must not block the caller for the whole start-up.
+        let Some(mut guard) = self.process.try_lock() else {
+            return false;
+        };
         if let Some(existing) = guard.as_mut() {
             if matches!(existing.child.try_wait(), Ok(None)) {
                 return existing.tier == tier && existing.has_mmproj == want_mmproj;
