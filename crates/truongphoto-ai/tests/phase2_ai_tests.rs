@@ -11,8 +11,9 @@ use truongphoto_ai::alignment::{
     align_face_112, estimate_similarity_transform, ARCFACE_REF_LANDMARKS,
 };
 use truongphoto_ai::clustering::{
-    chinese_whispers_cluster, decode_centroid_le, encode_centroid_le, match_face_to_centroids,
-    update_running_centroid, DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD,
+    chinese_whispers_cluster, chinese_whispers_cluster_indexed, decode_centroid_le,
+    encode_centroid_le, match_face_to_centroids, update_running_centroid, DEFAULT_CW_SIM_THRESHOLD,
+    DEFAULT_FACE_MATCH_THRESHOLD,
 };
 use truongphoto_ai::faces::crop_face_thumbnail_webp;
 use truongphoto_ai::models::{find_model_spec, ModelDownloader, ModelFileSpec, MODEL_MANIFEST};
@@ -330,6 +331,48 @@ fn chinese_whispers_clusters_three_pure_groups_and_excludes_outlier() {
     assert_eq!(blob.len(), dim * 4);
     let decoded = decode_centroid_le(&blob).unwrap();
     assert_eq!(decoded, updated);
+}
+
+#[test]
+fn chinese_whispers_from_vector_index_matches_pairwise_graph() {
+    let mut rng = TestRng(0x0bad_cafe_1234_5678);
+    let dim = 512;
+    let dir = tempdir().unwrap();
+    let index = HybridVectorIndex::open(dir.path(), "faces", dim).unwrap();
+
+    // 12 people (6-15 faces each) plus loners, spread over ids with faces of others in between
+    // (assigned faces, which the search must skip).
+    let mut nodes: Vec<(u32, Vec<f32>)> = Vec::new();
+    let mut vid = 0u32;
+    for person in 0..12 {
+        let center = random_unit_vec(&mut rng, dim);
+        for _ in 0..(6 + person % 10) {
+            let v = jitter_unit_vec(&center, &mut rng, 0.03);
+            index.add(vid, &v).unwrap();
+            nodes.push((vid, v));
+            vid += 1;
+            let other = random_unit_vec(&mut rng, dim);
+            index.add(vid, &other).unwrap();
+            vid += 1;
+        }
+    }
+    for _ in 0..20 {
+        let v = random_unit_vec(&mut rng, dim);
+        index.add(vid, &v).unwrap();
+        nodes.push((vid, v));
+        vid += 1;
+    }
+
+    let pairwise = chinese_whispers_cluster(&nodes, DEFAULT_CW_SIM_THRESHOLD, 3, 7);
+    assert_eq!(pairwise.len(), 12);
+    // Recent vectors (in-memory graph), then after compaction into the on-disk graph.
+    let from_delta =
+        chinese_whispers_cluster_indexed(&nodes, &index, DEFAULT_CW_SIM_THRESHOLD, 3, 7);
+    assert_eq!(from_delta, pairwise);
+    index.compact_and_swap().unwrap();
+    let from_base =
+        chinese_whispers_cluster_indexed(&nodes, &index, DEFAULT_CW_SIM_THRESHOLD, 3, 7);
+    assert_eq!(from_base, pairwise);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use crate::faces::MIN_SEED_FACE_QUALITY;
-use crate::vector::l2_normalize;
+use crate::vector::{l2_normalize, HybridVectorIndex};
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 use std::collections::HashMap;
 
 /// Default Stage 1 cosine similarity threshold for matching a face to existing named people.
@@ -210,6 +211,9 @@ impl SplitMix64 {
     }
 }
 
+/// Neighbours kept per face in the Chinese Whispers graph.
+pub const CW_KNN_K: usize = 32;
+
 /// Stage 2 batch clustering: builds a sparse `k = 32` undirected cosine similarity graph
 /// (`>= sim_threshold`) and runs 20 deterministic-shuffled Chinese Whispers iterations.
 ///
@@ -220,34 +224,79 @@ pub fn chinese_whispers_cluster(
     min_cluster_size: usize,
     seed: u64,
 ) -> Vec<Vec<u32>> {
+    let norm_vecs: Vec<Vec<f32>> = nodes.iter().map(|(_, v)| l2_normalize(v)).collect();
+    // Compares every pair: fine for a few thousand faces; larger sets should pass neighbours
+    // from a vector index to [`chinese_whispers_cluster_with`].
+    chinese_whispers_cluster_with(nodes, sim_threshold, min_cluster_size, seed, |i| {
+        let vi = &norm_vecs[i];
+        norm_vecs
+            .iter()
+            .enumerate()
+            .map(|(j, vj)| (j, vi.iter().zip(vj.iter()).map(|(&a, &b)| a * b).sum()))
+            .filter(|&(_, sim): &(usize, f32)| sim >= sim_threshold)
+            .collect()
+    })
+}
+
+/// [`chinese_whispers_cluster`] for large sets: each face's neighbours come from `index` (which
+/// holds every node's vector under its id), searched only among the nodes, instead of comparing
+/// every pair.
+pub fn chinese_whispers_cluster_indexed(
+    nodes: &[(u32, Vec<f32>)],
+    index: &HybridVectorIndex,
+    sim_threshold: f32,
+    min_cluster_size: usize,
+    seed: u64,
+) -> Vec<Vec<u32>> {
+    let allowed: RoaringBitmap = nodes.iter().map(|&(vid, _)| vid).collect();
+    let position: HashMap<u32, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, &(vid, _))| (vid, i))
+        .collect();
+    chinese_whispers_cluster_with(nodes, sim_threshold, min_cluster_size, seed, |i| {
+        index
+            .search_approx(&nodes[i].1, &allowed, CW_KNN_K + 1)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(vid, sim)| position.get(&vid).map(|&j| (j, sim)))
+            .collect()
+    })
+}
+
+/// [`chinese_whispers_cluster`] with the candidate neighbours of node `i` (as `(node index,
+/// cosine similarity)`) supplied by `neighbours`, e.g. from a vector index. Candidates that are
+/// `i` itself or below `sim_threshold` are dropped and the best [`CW_KNN_K`] kept. The graph is
+/// built on the shared background pool.
+pub fn chinese_whispers_cluster_with(
+    nodes: &[(u32, Vec<f32>)],
+    sim_threshold: f32,
+    min_cluster_size: usize,
+    seed: u64,
+    neighbours: impl Fn(usize) -> Vec<(usize, f32)> + Sync,
+) -> Vec<Vec<u32>> {
     let n = nodes.len();
     if n == 0 || min_cluster_size == 0 {
         return Vec::new();
     }
 
-    const KNN_K: usize = 32;
-    let norm_vecs: Vec<Vec<f32>> = nodes.iter().map(|(_, v)| l2_normalize(v)).collect();
-
     // Build top-K neighbors per node above sim_threshold in parallel, then symmetrize deterministically.
-    let per_node_neighbors: Vec<Vec<(usize, f32)>> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let vi = &norm_vecs[i];
-            let mut candidates: Vec<(usize, f32)> = Vec::new();
-            for (j, vj) in norm_vecs.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                let sim: f32 = vi.iter().zip(vj.iter()).map(|(&a, &b)| a * b).sum();
-                if sim >= sim_threshold {
-                    candidates.push((j, sim));
-                }
-            }
-            candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            candidates.truncate(KNN_K);
-            candidates
-        })
-        .collect();
+    let per_node_neighbors: Vec<Vec<(usize, f32)>> =
+        crate::ort_runtime::run_on_background_pool(|| {
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let mut candidates: Vec<(usize, f32)> = neighbours(i)
+                        .into_iter()
+                        .filter(|&(j, sim)| j != i && j < n && sim >= sim_threshold)
+                        .collect();
+                    candidates
+                        .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    candidates.truncate(CW_KNN_K);
+                    candidates
+                })
+                .collect()
+        });
 
     let mut adj_maps: Vec<HashMap<usize, f32>> = vec![HashMap::new(); n];
     for (i, candidates) in per_node_neighbors.into_iter().enumerate() {

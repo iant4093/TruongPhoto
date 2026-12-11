@@ -108,6 +108,26 @@ fn intra_op_threads(cores: usize) -> usize {
     (cores / 2).clamp(1, 4)
 }
 
+/// A small shared pool (as many threads as one ONNX session gets) for heavy background work
+/// such as face grouping and vector index rebuilds, so it never takes over every core.
+/// Runs `f` on it, or on the current thread if the pool could not be started.
+pub fn run_on_background_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(intra_op_threads(cores))
+            .thread_name(|i| format!("tp-ai-bg-{i}"))
+            .build()
+            .map_err(|err| tracing::warn!(error = %err, "could not start AI background pool"))
+            .ok()
+    });
+    match pool {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
 fn init_global_ort() -> Result<GlobalOrtState, String> {
     let env = ort::init()
         .with_name("truongphoto")

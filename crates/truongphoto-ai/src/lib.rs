@@ -22,10 +22,10 @@ pub use chat::{
     RerankResult, SidecarLlamaRouter, ROUTER_PLAN_JSON_SCHEMA,
 };
 pub use clustering::{
-    chinese_whispers_cluster, cosine_similarity, decode_centroid_le, encode_centroid_le,
-    match_face_to_centroids, update_running_centroid, vote_face_neighbours, FaceNeighbour,
-    DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD, NEIGHBOUR_VOTE_K,
-    NEIGHBOUR_VOTE_MIN_CENTROID_SIMILARITY, NEIGHBOUR_VOTE_MIN_SIMILARITY,
+    chinese_whispers_cluster, chinese_whispers_cluster_indexed, cosine_similarity,
+    decode_centroid_le, encode_centroid_le, match_face_to_centroids, update_running_centroid,
+    vote_face_neighbours, FaceNeighbour, DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD,
+    NEIGHBOUR_VOTE_K, NEIGHBOUR_VOTE_MIN_CENTROID_SIMILARITY, NEIGHBOUR_VOTE_MIN_SIMILARITY,
     STRONG_NEIGHBOUR_FACE_SIMILARITY,
 };
 pub use faces::{
@@ -44,7 +44,7 @@ pub use ocr::{
     ctc_greedy_decode, parse_paddle_character_dict, select_rec_width_bucket,
     DeterministicTestOcrBackend, OcrBackend, OcrResult, OrtOcrBackend,
 };
-pub use ort_runtime::{discover_ort_dylib, OrtRuntimeManager, SessionKey};
+pub use ort_runtime::{discover_ort_dylib, run_on_background_pool, OrtRuntimeManager, SessionKey};
 pub use tags_bank::{tier_tag_threshold, MAX_AUTO_TAGS, PHOTOGRAPHY_TAGS};
 pub use vector::{
     collapse_video_keyframes, l2_normalize, overfetch_k, CollapsedAssetHit, FlatVectorStore,
