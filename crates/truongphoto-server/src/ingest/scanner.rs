@@ -326,6 +326,9 @@ pub(crate) async fn verify_volume_online(
             .db
             .write(move |conn| repo::folders::set_folder_offline(conn, &fid, false, now_ms))
             .await?;
+        // Photos on this drive skipped while it was offline can get their Smart Search embedding now.
+        *state.ai.vision_requeue.lock() = crate::ai::coordinator::VisionRequeue::Due;
+        state.ai.notify_work();
         state
             .watcher
             .ensure_watched(state, folder.id.clone(), PathBuf::from(&folder.root_path));
