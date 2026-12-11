@@ -172,6 +172,128 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
     db2.shutdown().await.expect("shutdown db2");
 }
 
+/// The Stage 2 queue before it became a plain `ai_stage` lookup (`include_missing_vision` was
+/// false while the vision model was missing).
+const OLD_STAGE2_QUEUE_SQL: &str = "SELECT a.id
+     FROM assets a
+     JOIN folders f ON f.id = a.folder_id
+     WHERE a.deleted_at_ms IS NULL
+       AND a.is_hidden = 0
+       AND f.is_offline = 0
+       AND EXISTS (
+           SELECT 1 FROM asset_files af
+           WHERE af.asset_id = a.id AND af.is_missing = 0
+       )
+       AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
+       AND (
+           a.ai_stage < 2
+           OR NOT EXISTS (
+               SELECT 1
+               FROM vision_embeddings ve
+               WHERE ve.model_tier = COALESCE(
+                   (SELECT active_vision_tier FROM ai_index_state WHERE id = 1),
+                   'tier2'
+               )
+                 AND ve.asset_id = a.id
+           )
+       )
+       AND (a.ai_stage < 2 OR ?2 = 1)
+     ORDER BY a.capture_at_ms DESC, a.id DESC
+     LIMIT ?1";
+
+#[tokio::test]
+async fn stage2_queue_by_ai_stage_matches_the_old_embedding_check() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).expect("open db");
+
+    db.write(move |conn| {
+        seed_folder(conn, "f1", "Photos", "/tmp/f1");
+        seed_folder(conn, "f2", "Offline", "/tmp/f2");
+        conn.execute("UPDATE folders SET is_offline = 1 WHERE id = 'f2'", [])?;
+        let assets = [
+            ("new", "f1", AssetKind::Photo, 1, 0),
+            ("done", "f1", AssetKind::Photo, 2, 1),
+            ("video", "f1", AssetKind::Video, 2, 2),
+            ("no-vision", "f1", AssetKind::Photo, 2, 0),
+            ("no-vision-video", "f1", AssetKind::Video, 2, 0),
+            ("other-tier", "f1", AssetKind::Photo, 2, 0),
+            ("skipped", "f1", AssetKind::Photo, 1, 0),
+            ("skipped-done", "f1", AssetKind::Photo, 2, 0),
+            ("hidden", "f1", AssetKind::Photo, 2, 0),
+            ("offline", "f2", AssetKind::Photo, 1, 0),
+            ("missing", "f1", AssetKind::Photo, 2, 0),
+            ("deleted", "f1", AssetKind::Photo, 1, 0),
+        ];
+        let mut vid = 0u32;
+        for (i, (id, folder, kind, stage, frames)) in assets.into_iter().enumerate() {
+            seed_asset_with_file(conn, id, folder, kind, 1000 + i as i64, false, id);
+            repo::ai::mark_asset_ai_stage(conn, id, stage, 100)?;
+            for frame in 0..frames {
+                repo::ai::upsert_vision_embedding(conn, AiTier::Tier2, vid, id, frame * 1000, 100)?;
+                vid += 1;
+            }
+        }
+        repo::ai::upsert_vision_embedding(conn, AiTier::Tier3, 0, "other-tier", 0, 100)?;
+        repo::ai::mark_asset_ai_skipped(conn, "skipped", 100)?;
+        repo::ai::mark_asset_ai_skipped(conn, "skipped-done", 100)?;
+        conn.execute("UPDATE assets SET is_hidden = 1 WHERE id = 'hidden'", [])?;
+        conn.execute(
+            "UPDATE asset_files SET is_missing = 1 WHERE asset_id = 'missing'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE assets SET deleted_at_ms = 5 WHERE id = 'deleted'",
+            [],
+        )?;
+
+        let old_queue = |include_missing_vision: bool| -> rusqlite::Result<Vec<String>> {
+            let mut stmt = conn.prepare(OLD_STAGE2_QUEUE_SQL)?;
+            let rows = stmt
+                .query_map(params![100, i64::from(include_missing_vision)], |r| {
+                    r.get(0)
+                })?
+                .collect();
+            rows
+        };
+
+        // Vision model missing: only photos not analysed yet.
+        assert_eq!(
+            repo::ai::list_assets_needing_stage2(conn, 100)?,
+            old_queue(false)?
+        );
+        assert_eq!(
+            repo::ai::list_assets_needing_stage2(conn, 100)?,
+            vec!["new"]
+        );
+
+        // Vision model usable: photos analysed without its embedding come back once requeued.
+        assert_eq!(
+            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2)?,
+            6
+        );
+        assert_eq!(
+            repo::ai::list_assets_needing_stage2(conn, 100)?,
+            old_queue(true)?
+        );
+        assert_eq!(
+            repo::ai::list_assets_needing_stage2(conn, 100)?,
+            vec!["other-tier", "no-vision-video", "no-vision", "new"]
+        );
+        let stats = repo::ai::count_ai_queue_stats(conn, AiTier::Tier2, None)?;
+        assert_eq!((stats.pending_assets, stats.indexed_assets), (4, 2));
+        // Nothing more to requeue.
+        assert_eq!(
+            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2)?,
+            0
+        );
+        Ok(())
+    })
+    .await
+    .expect("stage 2 queue");
+
+    db.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn vision_embeddings_dual_tier_isolation_and_cutover() {
     let tmp = TempDir::new();
@@ -274,10 +396,7 @@ async fn vision_embeddings_dual_tier_isolation_and_cutover() {
         // Reset stage to 1 marks assets needing Stage 2.
         let reset = repo::ai::reset_all_assets_ai_stage_to_1(conn, 400)?;
         assert_eq!(reset, 2);
-        assert_eq!(
-            repo::ai::list_assets_needing_stage2(conn, 10, true)?.len(),
-            2
-        );
+        assert_eq!(repo::ai::list_assets_needing_stage2(conn, 10)?.len(), 2);
         Ok(())
     })
     .await

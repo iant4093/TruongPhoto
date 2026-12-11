@@ -425,24 +425,19 @@ pub fn update_ai_model_download_progress(
 }
 
 /// Computes Stage 2 AI queue counters for the active tier and optional staging tier
-/// (excluding assets on offline folders or with all files missing).
+/// (excluding assets on offline folders or with all files missing). `pending_assets` are the
+/// photos [`list_assets_needing_stage2`] will still pick; `indexed_assets` those analysed
+/// (photos missing the active tier's vision embedding are requeued, see
+/// [`requeue_assets_missing_vision`], so the counts no longer depend on the active tier).
 pub fn count_ai_queue_stats(
     conn: &Connection,
-    active_tier: AiTier,
+    _active_tier: AiTier,
     staging_tier: Option<AiTier>,
 ) -> DbResult<AiQueueStats> {
     let (pending_i64, indexed_i64): (i64, i64) = conn.query_row(
         "SELECT
-            COALESCE(SUM(CASE
-                WHEN a.ai_stage < 2 OR NOT EXISTS (
-                    SELECT 1 FROM vision_embeddings ve
-                    WHERE ve.model_tier = ?1 AND ve.asset_id = a.id
-                ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE
-                WHEN a.ai_stage >= 2 AND EXISTS (
-                    SELECT 1 FROM vision_embeddings ve
-                    WHERE ve.model_tier = ?1 AND ve.asset_id = a.id
-                ) THEN 1 ELSE 0 END), 0)
+            COALESCE(SUM(a.ai_stage < 2), 0),
+            COALESCE(SUM(a.ai_stage >= 2), 0)
          FROM assets a
          JOIN folders f ON f.id = a.folder_id
          WHERE a.deleted_at_ms IS NULL
@@ -453,7 +448,7 @@ pub fn count_ai_queue_stats(
                WHERE af.asset_id = a.id AND af.is_missing = 0
            )
            AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)",
-        params![active_tier.as_str()],
+        [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
 
@@ -489,23 +484,20 @@ pub fn count_ai_queue_stats(
     })
 }
 
-/// Lists active, non-deleted, online asset IDs that still need Stage 2 indexing for the active tier.
-/// With `include_missing_vision` false (no vision model to make one), photos already analysed
-/// are not picked again just because they lack a vision embedding.
-pub fn list_assets_needing_stage2(
-    conn: &Connection,
-    limit: usize,
-    include_missing_vision: bool,
-) -> DbResult<Vec<String>> {
+/// Lists active, non-deleted, online asset IDs that still need Stage 2 indexing (`ai_stage < 2`).
+/// Analysed photos that lack the active tier's vision embedding are brought back with
+/// [`requeue_assets_missing_vision`] when a vision model becomes usable.
+pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT a.id
          FROM assets a
          JOIN folders f ON f.id = a.folder_id
          WHERE a.deleted_at_ms IS NULL
+           AND a.ai_stage < 2
            AND a.is_hidden = 0
            AND f.is_offline = 0
            AND EXISTS (
@@ -513,27 +505,29 @@ pub fn list_assets_needing_stage2(
                WHERE af.asset_id = a.id AND af.is_missing = 0
            )
            AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
-           AND (
-               a.ai_stage < 2
-               OR NOT EXISTS (
-                   SELECT 1
-                   FROM vision_embeddings ve
-                   WHERE ve.model_tier = COALESCE(
-                       (SELECT active_vision_tier FROM ai_index_state WHERE id = 1),
-                       'tier2'
-                   )
-                     AND ve.asset_id = a.id
-               )
-           )
-               AND (a.ai_stage < 2 OR ?2 = 1)
          ORDER BY a.capture_at_ms DESC, a.id DESC
          LIMIT ?1",
     )?;
-    let rows = stmt.query_map(
-        params![limit_i64, i64::from(include_missing_vision)],
-        |row| row.get::<_, String>(0),
-    )?;
+    let rows = stmt.query_map(params![limit_i64], |row| row.get::<_, String>(0))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Sends analysed photos (`ai_stage = 2`) that have no `tier` vision embedding back through
+/// Stage 2 (`ai_stage = 1`), e.g. once a vision model is installed or the tier changed; faces
+/// and text already found are kept and not computed again. Returns how many were requeued.
+pub fn requeue_assets_missing_vision(conn: &Connection, tier: AiTier) -> DbResult<u64> {
+    let updated = conn.execute(
+        "UPDATE assets
+         SET ai_stage = 1
+         WHERE deleted_at_ms IS NULL
+           AND ai_stage = 2
+           AND NOT EXISTS (
+               SELECT 1 FROM vision_embeddings ve
+               WHERE ve.model_tier = ?1 AND ve.asset_id = assets.id
+           )",
+        params![tier.as_str()],
+    )?;
+    Ok(u64::try_from(updated).unwrap_or(0))
 }
 
 /// Lists active, non-deleted, online asset IDs missing a vision embedding in `staging_tier`.

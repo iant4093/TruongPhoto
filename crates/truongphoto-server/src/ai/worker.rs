@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_ai::{
-    chinese_whispers_cluster, cosine_similarity, decode_centroid_le, encode_centroid_le,
-    is_keyframe_timeout, l2_normalize, match_face_to_centroids, sample_video_keyframes,
-    update_running_centroid, vote_face_neighbours, AiError, DetectedFace, FaceNeighbour,
-    HybridVectorIndex, OcrResult, SampledKeyframe, DEFAULT_CW_SIM_THRESHOLD,
-    DEFAULT_FACE_MATCH_THRESHOLD, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY, NEIGHBOUR_VOTE_K,
+    chinese_whispers_cluster, chinese_whispers_cluster_indexed, cosine_similarity,
+    decode_centroid_le, encode_centroid_le, is_keyframe_timeout, l2_normalize,
+    match_face_to_centroids, sample_video_keyframes, update_running_centroid, vote_face_neighbours,
+    AiError, DetectedFace, FaceNeighbour, HybridVectorIndex, OcrResult, SampledKeyframe,
+    DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY,
+    NEIGHBOUR_VOTE_K,
 };
 use truongphoto_core::{
     AiQueueStats, AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole,
@@ -548,14 +549,28 @@ pub async fn process_stage2_batch(
 }
 
 /// Queue counters, reused while nothing in the database has changed (the AI dashboard polls
-/// them every few seconds, and each count scans the whole library).
+/// them every few seconds, and each count scans the whole library), and while analysis runs
+/// for up to 30 seconds (every batch changes the database).
 pub(crate) async fn ai_queue_stats(
     state: &AppState,
     active: AiTier,
     staging: Option<AiTier>,
 ) -> truongphoto_db::DbResult<AiQueueStats> {
+    ai_queue_stats_with(state, active, staging, is_analysing()).await
+}
+
+/// [`ai_queue_stats`]; `allow_recent` reuses counters from the last 30 seconds.
+async fn ai_queue_stats_with(
+    state: &AppState,
+    active: AiTier,
+    staging: Option<AiTier>,
+    allow_recent: bool,
+) -> truongphoto_db::DbResult<AiQueueStats> {
     let generation = state.db.any_generation();
-    if let Some(hit) = state.ai.cached_queue_stats(generation, active, staging) {
+    if let Some(hit) = state
+        .ai
+        .cached_queue_stats(generation, active, staging, allow_recent)
+    {
         return Ok(hit);
     }
     let stats = state
@@ -846,7 +861,11 @@ async fn process_staging_tier_batch(
         }
     }
 
-    let stats_now = ai_queue_stats(state, active_tier, Some(staging_tier)).await?;
+    let mut stats_now = ai_queue_stats(state, active_tier, Some(staging_tier)).await?;
+    if stats_now.staging_remaining <= 512 {
+        // Near the end: decide on the cutover from current counts, not ones up to 30 s old.
+        stats_now = ai_queue_stats_with(state, active_tier, Some(staging_tier), false).await?;
+    }
     let remaining_now = state
         .db
         .read(move |conn| {
@@ -902,34 +921,84 @@ async fn process_staging_tier_batch(
             total: Some(total_staging),
             message: Some(format!("Cut over to {}", staging_tier.as_str())),
         });
+        discard_old_vision_tier(state, active_tier).await;
     }
 
     Ok(processed)
 }
 
-/// When the vision model was last found missing. Until it's back (checked again after a while,
-/// or as soon as a new photo gets a vision embedding), photos already analysed for faces and
-/// text aren't picked again just for lacking one: that re-ran the same batch over and over.
+/// Deletes the Smart Search vectors of `old_tier` once every photo has moved to the new tier
+/// (they were kept only so search worked during the switch).
+async fn discard_old_vision_tier(state: &Arc<AppState>, old_tier: AiTier) {
+    match state
+        .db
+        .write(move |conn| repo::ai::delete_vision_embeddings_for_tier(conn, old_tier))
+        .await
+    {
+        Ok(removed) => {
+            state.ai.discard_vision_index(old_tier);
+            tracing::info!(
+                removed,
+                tier = old_tier.as_str(),
+                "deleted the previous Smart Search vectors"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, tier = old_tier.as_str(), "could not delete old vectors");
+        }
+    }
+}
+
+/// When the vision model was last found missing. Photos analysed for faces and text without a
+/// vision embedding then are sent back for one once it works again (checked after a while, or
+/// as soon as a model is installed).
 static VISION_MISSING_SINCE: parking_lot::Mutex<Option<std::time::Instant>> =
     parking_lot::Mutex::new(None);
 const VISION_RECHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// Forgets that the vision model was missing (a model was just installed), so photos waiting
-/// only for a vision embedding are picked again right away.
+/// Forgets that the vision model was missing (a model was just installed).
 pub(crate) fn clear_vision_missing() {
     *VISION_MISSING_SINCE.lock() = None;
 }
 
-fn vision_presumed_available() -> bool {
+/// `true` once, when the vision model was found missing long enough ago to try it again.
+fn vision_recheck_due() -> bool {
     let mut since = VISION_MISSING_SINCE.lock();
     match *since {
-        Some(at) if at.elapsed() < VISION_RECHECK => false,
-        Some(_) => {
+        Some(at) if at.elapsed() >= VISION_RECHECK => {
             *since = None;
             true
         }
-        None => true,
+        _ => false,
     }
+}
+
+/// Sends photos analysed without an `active_tier` vision embedding back for one, once per tier
+/// (again after a vision model is installed or failed for a while). Keeps the Stage 2 queue a
+/// plain `ai_stage` lookup instead of checking every photo for an embedding.
+async fn requeue_missing_vision_if_due(
+    state: &Arc<AppState>,
+    active_tier: AiTier,
+) -> Result<(), anyhow::Error> {
+    if vision_recheck_due() {
+        *state.ai.vision_requeued_for.lock() = None;
+    }
+    if *state.ai.vision_requeued_for.lock() == Some(active_tier) {
+        return Ok(());
+    }
+    let requeued = state
+        .db
+        .write(move |conn| repo::ai::requeue_assets_missing_vision(conn, active_tier))
+        .await?;
+    if requeued > 0 {
+        tracing::info!(
+            requeued,
+            tier = active_tier.as_str(),
+            "photos queued again for a Smart Search embedding"
+        );
+    }
+    *state.ai.vision_requeued_for.lock() = Some(active_tier);
+    Ok(())
 }
 
 async fn process_active_stage2_batch(
@@ -951,13 +1020,13 @@ async fn process_active_stage2_batch(
     if !vision_installed && !pipeline.faces.is_available() && !pipeline.ocr.is_available() {
         return Ok(0);
     }
-    let include_missing_vision = vision_presumed_available();
+    if vision_installed {
+        requeue_missing_vision_if_due(state, active_tier).await?;
+    }
     // Cheap check first; the counters and people are only loaded when there is work.
     let raw_asset_ids = state
         .db
-        .read(move |conn| {
-            repo::ai::list_assets_needing_stage2(conn, fetch_limit, include_missing_vision)
-        })
+        .read(move |conn| repo::ai::list_assets_needing_stage2(conn, fetch_limit))
         .await?;
 
     let asset_ids: Vec<String> = raw_asset_ids
@@ -1439,18 +1508,34 @@ async fn process_active_stage2_batch(
     Ok(processed)
 }
 
+/// Above this many faces to group, each face's neighbours come from the faces vector index
+/// instead of comparing every pair of faces.
+const CLUSTERING_PAIRWISE_MAX_FACES: usize = 3000;
+
 /// Runs deterministic face matching against existing person centroids first, then Chinese Whispers
 /// clustering over any remaining unassigned faces in `faces_index`.
+///
+/// Only unassigned faces added since the last run in this process are matched against known
+/// people again (the first run after start matches all of them), and a run is skipped when the
+/// unassigned faces are the ones the last run left.
 pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesResponse, AppError> {
+    let mark = *state.ai.face_grouping_mark.lock();
+    let matched_through = mark.map(|m| m.matched_through);
     let (unassigned, existing_centroids_raw, owners) = state
         .db
-        .read(|conn| {
+        .read(move |conn| {
             let unassigned = repo::ai::list_unassigned_faces_with_quality(conn)?;
-            let centroids = repo::ai::list_person_centroids(conn)?;
-            let owners = if unassigned.is_empty() {
-                Vec::new()
+            let any_new = unassigned
+                .iter()
+                .any(|&(_, vid, _, _)| matched_through.is_none_or(|m| vid > m));
+            // People and their faces are only needed to match new faces.
+            let (centroids, owners) = if any_new {
+                (
+                    repo::ai::list_person_centroids(conn)?,
+                    repo::ai::list_assigned_face_owners(conn)?,
+                )
             } else {
-                repo::ai::list_assigned_face_owners(conn)?
+                (Vec::new(), Vec::new())
             };
             Ok((unassigned, centroids, owners))
         })
@@ -1459,6 +1544,12 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
     if unassigned.is_empty() {
         return Ok(ClusterFacesResponse::default());
     }
+    let input_fingerprint =
+        super::coordinator::face_set_fingerprint(unassigned.iter().map(|&(_, vid, _, _)| vid));
+    if mark.is_some_and(|m| m.leftover == input_fingerprint) {
+        return Ok(ClusterFacesResponse::default());
+    }
+    let max_vid = input_fingerprint.2;
 
     let existing_centroids: Vec<(String, Vec<f32>)> = existing_centroids_raw
         .into_iter()
@@ -1473,12 +1564,13 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
         .collect();
 
     let faces_idx = Arc::clone(state.ai.faces_index());
-    let (matched_existing, cluster_inputs, vid_to_face_id, vid_to_vec) =
+    let unassigned_vids: Vec<u32> = unassigned.iter().map(|&(_, vid, _, _)| vid).collect();
+    let (matched_existing, matched_vids, cluster_inputs, vid_to_face_id) =
         tokio::task::spawn_blocking(move || {
             let mut matched_existing: Vec<(String, String)> = Vec::new();
+            let mut matched_vids: Vec<u32> = Vec::new();
             let mut nodes = Vec::with_capacity(unassigned.len());
             let mut vid_to_face_id = HashMap::with_capacity(unassigned.len());
-            let mut vid_to_vec = HashMap::with_capacity(unassigned.len());
 
             // Faces to vote with (unassigned ones compete as unknown), and who is already in
             // each photo.
@@ -1502,44 +1594,60 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
 
             for (pos, (face_id, vid, quality, asset_id)) in unassigned.into_iter().enumerate() {
                 if let Some(vec) = faces_idx.flat().get_f32(vid) {
-                    let neighbours: Vec<NearFace> = if pos >= vote_from {
-                        faces_idx
-                            .search_hybrid(&vec, &voters, NEIGHBOUR_VOTE_K + 1)
-                            .map(|(hits, _)| hits)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|&(v, _)| v != vid)
-                            .map(|(v, sim)| match owner_of.get(&v) {
-                                Some((p, quality)) => (Some(p.clone()), *quality, sim),
-                                None => (None, None, sim),
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let photo_people = people_in_photo.get(&asset_id).unwrap_or(&no_people);
-                    if let Some(pid) =
-                        match_face_to_person(&vec, &neighbours, &existing_centroids, photo_people)
-                    {
-                        people_in_photo
-                            .entry(asset_id)
-                            .or_default()
-                            .insert(pid.clone());
-                        matched_existing.push((face_id, pid));
-                        continue;
+                    // Faces matched in an earlier run didn't match anyone then; only new ones
+                    // are compared with known people again.
+                    let is_new = matched_through.is_none_or(|m| vid > m);
+                    if is_new {
+                        let neighbours: Vec<NearFace> = if pos >= vote_from {
+                            faces_idx
+                                .search_hybrid(&vec, &voters, NEIGHBOUR_VOTE_K + 1)
+                                .map(|(hits, _)| hits)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|&(v, _)| v != vid)
+                                .map(|(v, sim)| match owner_of.get(&v) {
+                                    Some((p, quality)) => (Some(p.clone()), *quality, sim),
+                                    None => (None, None, sim),
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let photo_people = people_in_photo.get(&asset_id).unwrap_or(&no_people);
+                        if let Some(pid) = match_face_to_person(
+                            &vec,
+                            &neighbours,
+                            &existing_centroids,
+                            photo_people,
+                        ) {
+                            people_in_photo
+                                .entry(asset_id)
+                                .or_default()
+                                .insert(pid.clone());
+                            matched_existing.push((face_id, pid));
+                            matched_vids.push(vid);
+                            continue;
+                        }
                     }
                     // Side profiles, tiny or blurry faces may join an existing person above but
                     // never start a new one (faces from before quality scoring are allowed).
                     if quality.is_some_and(|q| q < MIN_SEED_FACE_QUALITY) {
                         continue;
                     }
-                    nodes.push((vid, vec.clone()));
+                    nodes.push((vid, vec));
                     vid_to_face_id.insert(vid, face_id);
-                    vid_to_vec.insert(vid, vec);
                 }
             }
 
-            let clusters = if nodes.len() >= 2 {
+            let clusters = if nodes.len() > CLUSTERING_PAIRWISE_MAX_FACES {
+                chinese_whispers_cluster_indexed(
+                    &nodes,
+                    &faces_idx,
+                    DEFAULT_CW_SIM_THRESHOLD,
+                    MIN_NEW_PERSON_FACES,
+                    CW_SEED,
+                )
+            } else if nodes.len() >= 2 {
                 chinese_whispers_cluster(
                     &nodes,
                     DEFAULT_CW_SIM_THRESHOLD,
@@ -1549,7 +1657,7 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             } else {
                 Vec::new()
             };
-            (matched_existing, clusters, vid_to_face_id, vid_to_vec)
+            (matched_existing, matched_vids, clusters, vid_to_face_id)
         })
         .await
         .map_err(|e| AppError::internal(format!("Face clustering worker panicked: {e}")))?;
@@ -1557,12 +1665,15 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
     let mut prepared_clusters: Vec<(Vec<String>, Vec<u8>)> =
         Vec::with_capacity(cluster_inputs.len());
     let mut faces_assigned = matched_existing.len() as u64;
+    let mut grouped_vids: HashSet<u32> = HashSet::new();
 
     for cluster_vids in cluster_inputs {
         let mut face_ids = Vec::with_capacity(cluster_vids.len());
+        let mut member_vids = Vec::with_capacity(cluster_vids.len());
         let mut sum: Vec<f32> = Vec::new();
         for vid in cluster_vids {
-            if let (Some(fid), Some(vec)) = (vid_to_face_id.get(&vid), vid_to_vec.get(&vid)) {
+            let vec = state.ai.faces_index().flat().get_f32(vid);
+            if let (Some(fid), Some(vec)) = (vid_to_face_id.get(&vid), vec) {
                 if sum.is_empty() {
                     sum = vec![0.0; vec.len()];
                 }
@@ -1570,18 +1681,34 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
                     *acc += v;
                 }
                 face_ids.push(fid.clone());
+                member_vids.push(vid);
             }
         }
         if face_ids.len() < 2 || sum.is_empty() {
             continue;
         }
         faces_assigned += face_ids.len() as u64;
+        grouped_vids.extend(member_vids);
         let centroid = l2_normalize(&sum);
         let blob = encode_centroid_le(&centroid);
         prepared_clusters.push((face_ids, blob));
     }
 
+    // What this run leaves unassigned, so an unchanged set isn't grouped again for nothing.
+    let next_mark = {
+        let assigned: HashSet<u32> = matched_vids.into_iter().chain(grouped_vids).collect();
+        super::coordinator::FaceGroupingMark {
+            matched_through: max_vid,
+            leftover: super::coordinator::face_set_fingerprint(
+                unassigned_vids
+                    .into_iter()
+                    .filter(|vid| !assigned.contains(vid)),
+            ),
+        }
+    };
+
     if matched_existing.is_empty() && prepared_clusters.is_empty() {
+        *state.ai.face_grouping_mark.lock() = Some(next_mark);
         return Ok(ClusterFacesResponse::default());
     }
 
@@ -1617,6 +1744,7 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             Ok(())
         })
         .await?;
+    *state.ai.face_grouping_mark.lock() = Some(next_mark);
 
     // New groups often turn out to be another angle of someone already known. Only new groups
     // can create new duplicates, so the all-pairs check is skipped when none were made, and

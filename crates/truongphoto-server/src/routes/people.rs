@@ -420,6 +420,8 @@ pub async fn cluster_people(
     State(state): State<Arc<AppState>>,
 ) -> Result<(StatusCode, Json<ClusterFacesResponse>), AppError> {
     let _worker_guard = state.ai.worker_lock.lock().await;
+    // Asked for by hand: look at every unassigned face again, not only new ones.
+    *state.ai.face_grouping_mark.lock() = None;
     let mut res = run_face_clustering(&state).await?;
     // Asked for by hand: merge waiting groups now rather than on the background schedule.
     res.people_merged += crate::ai::worker::maybe_auto_merge_people(&state, false, true).await;

@@ -54,7 +54,33 @@ fn record_failure(map: &mut DecodeBackoff, asset_id: &str, now: Instant, counts:
     failures
 }
 
-type QueueStatsMemo = Option<(u64, AiTier, Option<AiTier>, AiQueueStats)>;
+/// Last queue counters: database generation, tiers, when they were computed, the counters.
+type QueueStatsMemo = Option<(u64, AiTier, Option<AiTier>, Instant, AiQueueStats)>;
+
+/// While analysis runs, queue counters this recent are reused even though every batch changes
+/// the database (counting scans the whole library).
+const QUEUE_STATS_REUSE_WHILE_ANALYSING: Duration = Duration::from_secs(30);
+
+/// Where face grouping left off in this process (the first run after start looks at everything).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceGroupingMark {
+    /// Unassigned faces up to this vector id were already matched against known people.
+    pub matched_through: u32,
+    /// The unassigned faces left after the last run (see `face_set_fingerprint`): if nothing
+    /// changed since, a new run would find nothing either.
+    pub leftover: (u64, u64, u32),
+}
+
+/// Identifies a set of face vector ids: `(count, mixed sum, highest id)`.
+pub fn face_set_fingerprint(vids: impl IntoIterator<Item = u32>) -> (u64, u64, u32) {
+    vids.into_iter().fold((0, 0, 0), |(count, sum, max), vid| {
+        (
+            count + 1,
+            sum.wrapping_add(u64::from(vid).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            max.max(vid),
+        )
+    })
+}
 
 fn tier_index_name(tier: AiTier) -> &'static str {
     match tier {
@@ -76,6 +102,11 @@ pub struct AiCoordinator {
     decode_backoff: Mutex<DecodeBackoff>,
     /// Last queue counters and the database generation they were computed at.
     queue_stats_memo: Mutex<QueueStatsMemo>,
+    /// Where face grouping left off (`None` until the first run in this process).
+    pub face_grouping_mark: Mutex<Option<FaceGroupingMark>>,
+    /// The vision tier whose missing embeddings were last sent back for analysis (`None`: due,
+    /// e.g. at start or after a vision model was installed).
+    pub vision_requeued_for: Mutex<Option<AiTier>>,
     pub wake: Arc<Notify>,
     pub worker_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -106,6 +137,8 @@ impl AiCoordinator {
             downloads: Mutex::new(HashMap::new()),
             decode_backoff: Mutex::new(HashMap::new()),
             queue_stats_memo: Mutex::new(None),
+            face_grouping_mark: Mutex::new(None),
+            vision_requeued_for: Mutex::new(None),
             wake: Arc::new(Notify::new()),
             worker_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -149,6 +182,24 @@ impl AiCoordinator {
         )?);
         guard.insert(tier, Arc::clone(&opened));
         Ok(opened)
+    }
+
+    /// Closes `tier`'s vector index and deletes its files (after a Smart Search quality switch
+    /// has moved every photo to another tier). A file still in use is left for a later switch
+    /// to overwrite.
+    pub fn discard_vision_index(&self, tier: AiTier) {
+        self.vision_indices.write().remove(&tier);
+        let name = tier_index_name(tier);
+        for ext in ["usearch", "tombstones.roar", "f16"] {
+            let path = self.vectors_dir.join(format!("{name}.{ext}"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "could not delete old vector index file");
+                }
+            }
+        }
     }
 
     /// Wakes the Stage 2 background indexing worker.
@@ -238,15 +289,24 @@ impl AiCoordinator {
             .map_or(0, |&(count, _, _)| count)
     }
 
-    /// Queue counters remembered for this database `generation` and tier pair, if any.
+    /// Queue counters remembered for this tier pair at database `generation`, or (with
+    /// `analysing`, when every batch changes the database) computed in the last 30 seconds.
     pub fn cached_queue_stats(
         &self,
         generation: u64,
         active: AiTier,
         staging: Option<AiTier>,
+        analysing: bool,
     ) -> Option<AiQueueStats> {
         match *self.queue_stats_memo.lock() {
-            Some((g, a, s, stats)) if g == generation && a == active && s == staging => Some(stats),
+            Some((g, a, s, at, stats))
+                if a == active
+                    && s == staging
+                    && (g == generation
+                        || (analysing && at.elapsed() < QUEUE_STATS_REUSE_WHILE_ANALYSING)) =>
+            {
+                Some(stats)
+            }
             _ => None,
         }
     }
@@ -259,7 +319,7 @@ impl AiCoordinator {
         staging: Option<AiTier>,
         stats: AiQueueStats,
     ) {
-        *self.queue_stats_memo.lock() = Some((generation, active, staging, stats));
+        *self.queue_stats_memo.lock() = Some((generation, active, staging, Instant::now(), stats));
     }
 
     /// Clears all in-memory AI runtime caches and CPU-fallback latches (e.g. after model delete/install).
