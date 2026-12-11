@@ -389,11 +389,50 @@ export const getTimelinePlaceholders = (
   );
 };
 
-/** Expands a layout index into `AssetSummary` tiles (fields the timeline does not show are empty). */
-export const timelineLayoutToAssets = (layout: TimelineLayoutResponse): AssetSummary[] =>
-  layout.ids.map((id, i) => {
+/**
+ * Expands a layout index into `AssetSummary` tiles (fields the timeline does not show are empty).
+ * A tile the layout has no blurred placeholder for keeps the one `known` (the tiles on screen)
+ * has for the same photo and thumbnail version, so a refresh needs no second pass to keep them.
+ */
+export const timelineLayoutToAssets = (
+  layout: TimelineLayoutResponse,
+  known?: readonly AssetSummary[],
+): AssetSummary[] => {
+  // Tiles usually keep their order between refreshes, maybe shifted by a few new or removed
+  // photos: follow that shift, and look tiles up by id only when the order changed a lot.
+  let shift = 0;
+  let misses = 0;
+  let knownById: Map<string, AssetSummary> | null = null;
+  const knownTile = (id: string, i: number): AssetSummary | undefined => {
+    if (!known || known.length === 0) return undefined;
+    const same = known[i + shift];
+    if (same && same.id === id) return same;
+    if (knownById) return knownById.get(id);
+    for (let d = 1; d <= 8; d += 1) {
+      for (const j of [i + shift + d, i + shift - d]) {
+        if (known[j]?.id === id) {
+          shift = j - i;
+          return known[j];
+        }
+      }
+    }
+    misses += 1;
+    if (misses > 64) {
+      knownById = new Map();
+      for (const a of known) knownById.set(a.id, a);
+      return knownById.get(id);
+    }
+    return undefined;
+  };
+  return layout.ids.map((id, i) => {
     const flags = layout.flags[i] ?? 0;
     const aspect = layout.aspect_ratios[i] ?? 0;
+    const thumbV = layout.thumb_versions?.[i];
+    let placeholderHash = layout.placeholder_hashes?.[i] ?? null;
+    if (placeholderHash === null) {
+      const prev = knownTile(id, i);
+      if (prev && prev.thumb_v === thumbV) placeholderHash = prev.placeholder_hash ?? null;
+    }
     return {
       id,
       folder_id: '',
@@ -417,11 +456,99 @@ export const timelineLayoutToAssets = (layout: TimelineLayoutResponse): AssetSum
       stack_count: layout.stack_counts[i] ?? 1,
       stack_has_edited: (flags & 2) !== 0,
       stack_has_raw: (flags & 4) !== 0,
-      thumb_v: layout.thumb_versions?.[i],
+      thumb_v: thumbV,
       placeholder_rgb: layout.placeholder_colors?.[i] ?? null,
-      placeholder_hash: layout.placeholder_hashes?.[i] ?? null,
+      placeholder_hash: placeholderHash,
     };
   });
+};
+
+/**
+ * Whether `assets` already show exactly what `layout` describes (every field
+ * `timelineLayoutToAssets` fills in, blurred placeholders aside), so a refresh that changed
+ * nothing can leave the timeline as it is.
+ */
+export const layoutMatchesAssets = (
+  layout: TimelineLayoutResponse,
+  assets: readonly AssetSummary[],
+): boolean => {
+  const n = layout.ids.length;
+  if (assets.length !== n) return false;
+  const thumbVersions = layout.thumb_versions;
+  const colors = layout.placeholder_colors;
+  let titled = 0;
+  let timed = 0;
+  for (let i = 0; i < n; i += 1) {
+    const a = assets[i];
+    const flags = layout.flags[i] ?? 0;
+    const aspect = layout.aspect_ratios[i] ?? 0;
+    if (
+      a.id !== layout.ids[i] ||
+      a.capture_at_ms !== (layout.capture_at_ms[i] ?? 0) ||
+      a.aspect_ratio !== (aspect > 0 ? aspect : null) ||
+      a.is_favorite !== ((flags & 1) !== 0) ||
+      a.stack_has_edited !== ((flags & 2) !== 0) ||
+      a.stack_has_raw !== ((flags & 4) !== 0) ||
+      a.stack_count !== (layout.stack_counts[i] ?? 1) ||
+      a.kind !== (layout.kind_names[layout.kinds[i] ?? 0] ?? 'photo') ||
+      a.thumb_v !== thumbVersions?.[i] ||
+      a.placeholder_rgb !== (colors?.[i] ?? null) ||
+      // Tiles built from a layout have no size of their own.
+      a.width !== null ||
+      a.height !== null
+    ) {
+      return false;
+    }
+    if (a.title !== null) titled += 1;
+    if (a.duration_ms !== null) timed += 1;
+  }
+  // Titles and durations are sparse: check each one the layout has, then that no tile has more.
+  let layoutTitled = 0;
+  for (const key in layout.titles) {
+    const title = layout.titles[key] ?? null;
+    if (title === null) continue;
+    layoutTitled += 1;
+    if (assets[Number(key)]?.title !== title) return false;
+  }
+  let layoutTimed = 0;
+  for (const key in layout.durations_ms) {
+    const duration = layout.durations_ms[key] ?? null;
+    if (duration === null) continue;
+    layoutTimed += 1;
+    if (assets[Number(key)]?.duration_ms !== duration) return false;
+  }
+  return titled === layoutTitled && timed === layoutTimed;
+};
+
+/**
+ * `items` with the blurred placeholders loaded for the layout `ids`, in one pass; only tiles
+ * whose placeholder changes are copied. Returns `items` itself when nothing changes.
+ */
+export function applyTimelinePlaceholders(
+  items: AssetSummary[],
+  ids: readonly string[],
+  hashes: readonly (string | null)[],
+): AssetSummary[] {
+  // Tiles normally line up with the layout; after a change on screen, match them by id.
+  let byId: Map<string, number> | null = null;
+  let changed = false;
+  const next = items.map((a, i) => {
+    let at = i;
+    if (ids[i] !== a.id) {
+      if (!byId) {
+        byId = new Map();
+        ids.forEach((id, idx) => byId!.set(id, idx));
+      }
+      at = byId.get(a.id) ?? -1;
+      if (at < 0) return a;
+    }
+    const hash = hashes[at] ?? null;
+    if ((a.placeholder_hash ?? null) === hash) return a;
+    changed = true;
+    return { ...a, placeholder_hash: hash };
+  });
+  return changed ? next : items;
+}
 
 export const listAssetBuckets = (
   params: { folder_id?: string; path_prefix?: string; collapse_stacks?: boolean } = {},
