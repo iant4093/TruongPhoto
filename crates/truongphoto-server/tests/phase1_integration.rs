@@ -1258,6 +1258,20 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(detail_after["summary"]["title"], "Shibuya Sunset");
     assert_eq!(detail_after["tags"][0]["tag"], "tokyo");
+    // The histogram is computed from the thumbnail, in the same shape as when it was stored.
+    let histogram = &detail_after["histogram"];
+    for channel in ["r", "g", "b", "luma"] {
+        assert_eq!(
+            histogram[channel].as_array().map(Vec::len),
+            Some(256),
+            "histogram {channel}: {histogram}"
+        );
+    }
+    assert!(histogram["luma"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_u64().is_some_and(|n| n > 0)));
 
     // Verify before_ms filter works on GET /api/assets
     let (s, _, before_res) = app

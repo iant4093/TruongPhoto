@@ -12,14 +12,13 @@ use std::io::BufReader;
 use std::path::Path;
 use truongphoto_core::Histogram256;
 
-/// Thumbnail generation result containing oriented pixel dimensions, WebP size, RGB/Luma histogram,
-/// and 64-bit perceptual difference hash (`dhash64`).
+/// Thumbnail generation result containing oriented pixel dimensions, WebP size, and 64-bit
+/// perceptual difference hash (`dhash64`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedThumb {
     pub width: u32,
     pub height: u32,
     pub thumb_bytes_len: u64,
-    pub histogram: Histogram256,
     pub dhash64: i64,
     /// Average colour (`0xRRGGBB`) for timeline placeholders.
     pub avg_rgb: u32,
@@ -87,6 +86,17 @@ impl ThumbStats {
             sharpness: sharpness_score(rgb),
         }
     }
+}
+
+/// The 256-bin RGB + Luma histogram of an existing thumbnail file on disk (the detail panel's
+/// histogram; computed when asked rather than stored for every photo).
+pub fn histogram_from_file(path: &Path) -> Option<Histogram256> {
+    let file = File::open(path).ok()?;
+    let reader = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .ok()?;
+    let rgb = reader.decode().ok()?.to_rgb8();
+    Some(compute_histogram(&rgb))
 }
 
 /// Statistics of an existing thumbnail file on disk.
@@ -239,6 +249,15 @@ fn decode_jxl_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {
 const FFMPEG_PNG_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 fn decode_via_ffmpeg_png(path: &Path) -> Result<RgbImage, MediaError> {
+    decode_via_ffmpeg_png_max_edge(path, None)
+}
+
+/// Decodes through ffmpeg, letting ffmpeg shrink the image to a long edge of at most `max_edge`
+/// (never enlarging) so a full-size PNG is not encoded and piped just to be reduced.
+fn decode_via_ffmpeg_png_max_edge(
+    path: &Path,
+    max_edge: Option<u32>,
+) -> Result<RgbImage, MediaError> {
     let ffmpeg = video::video_capabilities()
         .ffmpeg_path
         .as_deref()
@@ -248,15 +267,13 @@ fn decode_via_ffmpeg_png(path: &Path) -> Result<RgbImage, MediaError> {
         })?;
     let mut cmd = std::process::Command::new(ffmpeg);
     video::hide_console_window(&mut cmd);
-    cmd.args(["-v", "error", "-i"]).arg(path).args([
-        "-frames:v",
-        "1",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "png",
-        "-",
-    ]);
+    cmd.args(["-v", "error", "-i"]).arg(path);
+    if let Some(edge) = max_edge {
+        cmd.arg("-vf").arg(format!(
+            "scale=w='min(iw,{edge})':h='min(ih,{edge})':force_original_aspect_ratio=decrease"
+        ));
+    }
+    cmd.args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
     // A full-resolution PNG of a 24-48 MP HEIC is 50-150 MB; the default 64 MB stdout cap would
     // cut it off and the decode would fail.
     let out = truongphoto_core::process::run_command_with_timeout_capped(
@@ -550,19 +567,140 @@ pub fn decode_image_max_edge(
             }
         }
     }
+    if let Some(reduced) = decode_reduced_heic_or_avif(src, max_edge) {
+        return Ok(reduced);
+    }
     let rgb = decode_image_to_srgb(src)?;
     let dims = rgb.dimensions();
     Ok((reduce_to_max_edge(rgb, max_edge), dims))
 }
 
-/// Generates a persistent 400px lossy WebP (Q80) thumbnail atomically and computes the 256-bin
-/// RGB+Luma histogram and dHash. `width`/`height` report the full-size source dimensions.
+/// Set once ffmpeg here cannot shrink while decoding (e.g. builds that assemble tiled HEIC in
+/// their own filter graph), so later files skip straight to the full decode.
+static FFMPEG_SCALED_DECODE_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// HEIC and AVIF are decoded by sips (macOS) or ffmpeg, which can shrink the image themselves:
+/// far cheaper than writing a 12-48 MP intermediate only to reduce it. Returns `None` to use the
+/// full decode instead (other formats, or when the full-size dimensions cannot be confirmed).
+fn decode_reduced_heic_or_avif(src: &Path, max_edge: u32) -> Option<(RgbImage, (u32, u32))> {
+    if max_edge == 0 || classify::classify_path(src) != Some(MediaCategory::Photo) {
+        return None;
+    }
+    let ext = classify::normalized_extension(src).unwrap_or_default();
+    let heic = classify::is_heic_extension(&ext);
+    if !heic && ext != "avif" {
+        return None;
+    }
+    let mut rgb = None;
+    #[cfg(target_os = "macos")]
+    if heic {
+        rgb = raw::sips_convert_to_jpeg_max_edge(src, 92, Some(max_edge))
+            .ok()
+            .and_then(|jpeg| {
+                decode_jpeg_bytes_with_exif_and_icc(&jpeg, exif_orientation_from_file(src)).ok()
+            });
+    }
+    // On macOS a HEIC that sips cannot read goes through the usual full decode.
+    let ffmpeg_decodes = !heic || cfg!(not(target_os = "macos"));
+    if rgb.is_none()
+        && ffmpeg_decodes
+        && !FFMPEG_SCALED_DECODE_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        match decode_via_ffmpeg_png_max_edge(src, Some(max_edge)) {
+            Ok(decoded) => rgb = Some(decoded),
+            Err(_) => {
+                // Stop asking ffmpeg to shrink only if the plain decode works where that failed.
+                let full = decode_via_ffmpeg_png(src).ok()?;
+                FFMPEG_SCALED_DECODE_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                let dims = full.dimensions();
+                return Some((reduce_to_max_edge(full, max_edge), dims));
+            }
+        }
+    }
+    let rgb = rgb?;
+    let dims = full_size_of_reduced(rgb.dimensions(), max_edge, || {
+        let mut candidates = heif_ispe_dims(src);
+        candidates.extend(exif_pixel_dims(src));
+        candidates
+    })?;
+    Some((reduce_to_max_edge(rgb, max_edge), dims))
+}
+
+/// Full-size dimensions of an image that was decoded with its long edge capped at `max_edge`:
+/// the decoded size when it was smaller than the cap, otherwise the largest of the recorded
+/// sizes (oriented like the decoded image) that has the decoded image's shape.
+fn full_size_of_reduced(
+    (w, h): (u32, u32),
+    max_edge: u32,
+    recorded_dims: impl FnOnce() -> Vec<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if w.max(h) < max_edge {
+        return Some((w, h));
+    }
+    let decoded = f64::from(w) / f64::from(h);
+    recorded_dims()
+        .into_iter()
+        .filter(|&(rw, rh)| rw > 0 && rh > 0)
+        .map(|(rw, rh)| {
+            if (rw >= rh) == (w >= h) {
+                (rw, rh)
+            } else {
+                (rh, rw)
+            }
+        })
+        .filter(|&(rw, rh)| {
+            let recorded = f64::from(rw) / f64::from(rh);
+            rw.max(rh) >= max_edge && (decoded - recorded).abs() <= recorded * 0.01
+        })
+        .max_by_key(|&(rw, rh)| u64::from(rw) * u64::from(rh))
+}
+
+/// Image sizes recorded in a HEIF/AVIF file's `ispe` boxes (the full image, its tiles and its
+/// thumbnails), read from the head of the file where the metadata lives.
+fn heif_ispe_dims(path: &Path) -> Vec<(u32, u32)> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    if File::open(path)
+        .and_then(|f| f.take(512 * 1024).read_to_end(&mut head))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let be32 = |at: usize| -> Option<u32> {
+        let bytes = head.get(at..at + 4)?;
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    // Box layout: size (20) | "ispe" | version + flags (0) | width | height.
+    head.windows(4)
+        .enumerate()
+        .filter(|&(i, tag)| tag == b"ispe" && i >= 4)
+        .filter_map(|(i, _)| {
+            (be32(i - 4)? == 20 && be32(i + 4)? == 0).then_some((be32(i + 8)?, be32(i + 12)?))
+        })
+        .collect()
+}
+
+fn exif_pixel_dims(path: &Path) -> Option<(u32, u32)> {
+    let mut parser = nom_exif::MediaParser::new();
+    let ms = nom_exif::MediaSource::open(path).ok()?;
+    let iter = parser.parse_exif(ms).ok()?;
+    let exif: nom_exif::Exif = iter.into();
+    let w = metadata::entry_as_u32(&exif, nom_exif::ExifTag::ExifImageWidth)?;
+    let h = metadata::entry_as_u32(&exif, nom_exif::ExifTag::ExifImageHeight)?;
+    Some((w, h))
+}
+
+/// Generates a persistent 400px lossy WebP (Q80) thumbnail atomically and computes its dHash and
+/// placeholder statistics. `width`/`height` report the full-size source dimensions.
 pub fn generate_thumb_and_histogram(
     src: &Path,
     thumb_out: &Path,
 ) -> Result<GeneratedThumb, MediaError> {
     let (work, (width, height)) = decode_image_max_edge(src, THUMB_WORK_EDGE)?;
-    let histogram = compute_histogram(&work);
     let dhash64 = compute_dhash64(&work);
     let avg_rgb = average_rgb(&work);
     let thumbhash = crate::thumbhash::rgb_to_thumbhash(&work);
@@ -573,7 +711,6 @@ pub fn generate_thumb_and_histogram(
         width,
         height,
         thumb_bytes_len: webp_bytes.len() as u64,
-        histogram,
         dhash64,
         avg_rgb,
         thumbhash,
@@ -599,6 +736,64 @@ pub fn generate_preview_webp(
 mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
+
+    #[test]
+    fn reduced_decode_reports_the_full_size() {
+        // Smaller than the cap: decoded as is.
+        assert_eq!(
+            full_size_of_reduced((600, 400), 800, Vec::new),
+            Some((600, 400))
+        );
+        // Shrunk: the largest recorded size with the same shape, turned like the decoded image.
+        let recorded = || vec![(512, 512), (4032, 3024), (320, 240), (99_999, 3)];
+        assert_eq!(
+            full_size_of_reduced((800, 600), 800, recorded),
+            Some((4032, 3024))
+        );
+        assert_eq!(
+            full_size_of_reduced((600, 800), 800, recorded),
+            Some((3024, 4032))
+        );
+        // Nothing recorded that fits: unknown, so the caller decodes in full.
+        assert_eq!(full_size_of_reduced((800, 450), 800, recorded), None);
+        assert_eq!(full_size_of_reduced((800, 600), 800, Vec::new), None);
+    }
+
+    #[test]
+    fn avif_is_shrunk_by_ffmpeg_and_reports_its_full_size() {
+        let Some(ffmpeg) = video::video_capabilities().ffmpeg_path.clone() else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src = dir.path().join("wide.avif");
+        let made = std::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=3000x2000",
+            ])
+            .args([
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libaom-av1",
+                "-still-picture",
+                "1",
+            ])
+            .args(["-cpu-used", "8"])
+            .arg(&src)
+            .status();
+        if !made.is_ok_and(|status| status.success()) {
+            return; // This ffmpeg cannot write AVIF.
+        }
+        let (rgb, dims) = decode_image_max_edge(&src, 800).expect("decode AVIF");
+        assert_eq!(dims, (3000, 2000));
+        assert_eq!(rgb.dimensions(), (800, 533));
+    }
 
     #[test]
     fn sharpness_score_ranks_detailed_images_above_blurred_copies() {

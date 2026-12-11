@@ -1266,6 +1266,8 @@ pub struct BackfillCandidateRow {
     pub rel_path: String,
     pub thumb_rel_path: Option<String>,
     pub needs_dhash: bool,
+    /// Never reconciled into stacks yet (`stack_role` unset).
+    pub needs_stack_role: bool,
 }
 
 /// Extracted EXIF & perceptual hash update to persist during backfill.
@@ -1286,7 +1288,7 @@ pub fn list_backfill_candidates(
     force: bool,
 ) -> DbResult<Vec<BackfillCandidateRow>> {
     let sql = if force {
-        "SELECT a.id, f.root_path, af.rel_path, a.thumb_rel_path, a.dhash64
+        "SELECT a.id, f.root_path, af.rel_path, a.thumb_rel_path, a.dhash64, a.stack_role IS NULL
          FROM assets a
          JOIN folders f ON f.id = a.folder_id
          JOIN asset_files af ON af.id = a.primary_file_id
@@ -1295,7 +1297,9 @@ pub fn list_backfill_candidates(
            AND af.is_missing = 0
            AND a.kind IN ('photo', 'raw_jpg_stack')"
     } else {
-        "SELECT a.id, f.root_path, af.rel_path, a.thumb_rel_path, a.dhash64
+        // A dHash comes from the thumbnail: photos whose thumbnail failed can't get one, so
+        // they don't count (they made every start re-run the whole stack reconciliation).
+        "SELECT a.id, f.root_path, af.rel_path, a.thumb_rel_path, a.dhash64, a.stack_role IS NULL
          FROM assets a
          JOIN folders f ON f.id = a.folder_id
          JOIN asset_files af ON af.id = a.primary_file_id
@@ -1303,7 +1307,10 @@ pub fn list_backfill_candidates(
            AND a.is_hidden = 0
            AND af.is_missing = 0
            AND a.kind IN ('photo', 'raw_jpg_stack')
-           AND (a.stack_role IS NULL OR a.dhash64 IS NULL)"
+           AND (
+               a.stack_role IS NULL
+               OR (a.dhash64 IS NULL AND a.thumb_ready = 1 AND a.thumb_rel_path IS NOT NULL)
+           )"
     };
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |row| {
@@ -1314,6 +1321,7 @@ pub fn list_backfill_candidates(
             rel_path: row.get(2)?,
             thumb_rel_path: row.get(3)?,
             needs_dhash: force || dhash.is_none(),
+            needs_stack_role: row.get(5)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)

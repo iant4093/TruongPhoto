@@ -2,8 +2,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use truongphoto_core::models::{
     AlbumPermission, AlbumSharePermission, AlbumSortOrder, AssetKind, CacheEntryKind, FileRole,
-    Histogram256, LruCacheEntry, PhotoMetaView, PlaybackMode, TagSource, TagState,
-    UpdateOverridesRequest, VideoMetaView, HISTOGRAM_BINS,
+    LruCacheEntry, PhotoMetaView, PlaybackMode, TagSource, TagState, UpdateOverridesRequest,
+    VideoMetaView,
 };
 use truongphoto_core::rbac::{RbacScope, Role};
 use truongphoto_db::repo::assets::AssetListQuery;
@@ -112,7 +112,6 @@ fn make_still_ingest(
         raw_exif_json: None,
         video_meta: None,
         raw_probe_json: None,
-        histogram: None,
         content_identifier: cid.map(ToString::to_string),
         embedded_video_offset: None,
         embedded_video_length: None,
@@ -168,7 +167,6 @@ fn make_video_ingest(
             ..Default::default()
         }),
         raw_probe_json: None,
-        histogram: None,
         content_identifier: cid.map(ToString::to_string),
         embedded_video_offset: None,
         embedded_video_length: None,
@@ -214,6 +212,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (14, "0014_stack_covers".to_string()),
             (15, "0015_purge_claim".to_string()),
             (16, "0016_ai_skipped_assets".to_string()),
+            (17, "0017_drop_asset_histograms".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");
@@ -227,17 +226,16 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             &make_still_ingest("f1", "a.jpg", "jpg", 1_700_000_000_000, None, false),
         )?;
 
-        let hist = Histogram256 {
-            r: (0..HISTOGRAM_BINS).map(|i| (i as u16) * 200).collect(),
-            g: vec![100; HISTOGRAM_BINS],
-            b: vec![200; HISTOGRAM_BINS],
-            luma: vec![150; HISTOGRAM_BINS],
-        };
-        repo::assets::upsert_asset_histogram(conn, &asset_id, &hist)?;
-
+        // Histograms are no longer stored: the detail endpoint computes one from the thumbnail.
         let detail = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &asset_id)?
             .expect("asset detail");
-        assert_eq!(detail.histogram.as_ref(), Some(&hist));
+        assert_eq!(detail.histogram, None);
+        let histogram_tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'asset_histograms'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(histogram_tables, 0);
 
         repo::cache::upsert_cache_entry(
             conn,

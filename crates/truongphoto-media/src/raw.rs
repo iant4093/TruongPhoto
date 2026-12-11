@@ -592,6 +592,19 @@ pub fn extract_embedded_raw_jpeg(path: &Path) -> Option<Vec<u8>> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn sips_convert_to_jpeg(path: &Path, quality: u8) -> Result<Vec<u8>, MediaError> {
+    sips_convert_to_jpeg_max_edge(path, quality, None)
+}
+
+/// Like [`sips_convert_to_jpeg`], shrinking the image so its long edge is at most `max_edge`.
+#[cfg(target_os = "macos")]
+pub(crate) fn sips_convert_to_jpeg_max_edge(
+    path: &Path,
+    quality: u8,
+    max_edge: Option<u32>,
+) -> Result<Vec<u8>, MediaError> {
+    let resize: Vec<String> = max_edge
+        .map(|edge| vec!["-Z".to_string(), edge.to_string()])
+        .unwrap_or_default();
     let tmp = tempfile::Builder::new()
         .prefix("tp_sips_")
         .suffix(".jpg")
@@ -616,7 +629,7 @@ pub(crate) fn sips_convert_to_jpeg(path: &Path, quality: u8) -> Result<Vec<u8>, 
     } else {
         cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", &q_str]);
     }
-    cmd.arg(path).arg("--out").arg(out_path);
+    cmd.args(&resize).arg(path).arg("--out").arg(out_path);
     let status = truongphoto_core::process::run_command_with_timeout(
         &mut cmd,
         std::time::Duration::from_secs(30),
@@ -629,6 +642,7 @@ pub(crate) fn sips_convert_to_jpeg(path: &Path, quality: u8) -> Result<Vec<u8>, 
             let mut retry_cmd = std::process::Command::new("/usr/bin/sips");
             retry_cmd
                 .args(["-s", "format", "jpeg", "-s", "formatOptions", &q_str])
+                .args(&resize)
                 .arg(path)
                 .arg("--out")
                 .arg(out_path);

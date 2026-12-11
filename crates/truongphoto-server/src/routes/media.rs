@@ -417,7 +417,6 @@ pub(crate) async fn generate_missing_thumb(
     };
 
     let aid_upd = asset_id.to_string();
-    let hist = generated.histogram;
     let stats = repo::assets::ThumbStatsRow {
         avg_rgb: generated.avg_rgb,
         thumbhash: generated.thumbhash,
@@ -433,7 +432,6 @@ pub(crate) async fn generate_missing_thumb(
                  WHERE id = ?3",
                 truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd],
             )?;
-            repo::assets::upsert_asset_histogram(conn, &aid_upd, &hist)?;
             repo::assets::set_asset_thumb_stats(conn, &aid_upd, &stats)?;
             Ok(())
         })

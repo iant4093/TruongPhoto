@@ -1,8 +1,8 @@
 use crate::error::{DbError, DbResult};
-use crate::repo::{assets::upsert_asset_histogram, bool_to_int, now_ms, with_savepoint};
+use crate::repo::{bool_to_int, now_ms, with_savepoint};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::HashMap;
-use truongphoto_core::models::{AssetKind, FileRole, Histogram256, PhotoMetaView, VideoMetaView};
+use truongphoto_core::models::{AssetKind, FileRole, PhotoMetaView, VideoMetaView};
 
 /// In-memory index entry for an `asset_files` row during incremental folder scans.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +39,6 @@ pub struct IngestedFileData {
     pub raw_exif_json: Option<String>,
     pub video_meta: Option<VideoMetaView>,
     pub raw_probe_json: Option<String>,
-    pub histogram: Option<Histogram256>,
     pub content_identifier: Option<String>,
     pub embedded_video_offset: Option<u64>,
     pub embedded_video_length: Option<u64>,
@@ -487,9 +486,6 @@ fn persist_side_metadata(
     }
     if let Some(vm) = &data.video_meta {
         upsert_video_meta(conn, asset_id, vm, data.raw_probe_json.as_deref())?;
-    }
-    if let Some(hist) = &data.histogram {
-        upsert_asset_histogram(conn, asset_id, hist)?;
     }
     Ok(())
 }

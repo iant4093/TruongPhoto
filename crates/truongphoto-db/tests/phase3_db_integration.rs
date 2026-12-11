@@ -119,7 +119,6 @@ fn make_photo_ingest(
         raw_exif_json: None,
         video_meta: None,
         raw_probe_json: None,
-        histogram: None,
         content_identifier: None,
         embedded_video_offset: None,
         embedded_video_length: None,
@@ -257,6 +256,7 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
             (14, "0014_stack_covers".to_string()),
             (15, "0015_purge_claim".to_string()),
             (16, "0016_ai_skipped_assets".to_string()),
+            (17, "0017_drop_asset_histograms".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

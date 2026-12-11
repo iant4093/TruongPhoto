@@ -130,6 +130,7 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (14, "0014_stack_covers".to_string()),
             (15, "0015_purge_claim".to_string()),
             (16, "0016_ai_skipped_assets".to_string()),
+            (17, "0017_drop_asset_histograms".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

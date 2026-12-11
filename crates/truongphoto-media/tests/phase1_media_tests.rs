@@ -6,8 +6,9 @@ use std::path::Path;
 use tempfile::TempDir;
 use truongphoto_media::{
     decode_image_to_srgb, extract_livp_entry_bytes, extract_metadata, generate_thumb_and_histogram,
-    inspect_livp, parse_android_motion_photo, parse_apple_makernote_content_id,
-    parse_isobmff_content_id_bytes, resolve_volume_identity, video_capabilities,
+    histogram_from_file, inspect_livp, parse_android_motion_photo,
+    parse_apple_makernote_content_id, parse_isobmff_content_id_bytes, resolve_volume_identity,
+    video_capabilities,
 };
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -347,8 +348,9 @@ fn synthetic_jpeg_exif_tokyo_geocoding_orientation_thumb_and_histogram() {
     assert_eq!(thumb.width, 480);
     assert_eq!(thumb.height, 640);
     assert!(thumb.thumb_bytes_len > 0);
-    assert!(thumb.histogram.luma.iter().any(|&v| v > 0));
-    assert!(thumb.histogram.r.iter().any(|&v| v > 0));
+    let histogram = histogram_from_file(&thumb_path).expect("histogram from thumbnail");
+    assert!(histogram.luma.iter().any(|&v| v > 0));
+    assert!(histogram.r.iter().any(|&v| v > 0));
 
     let webp_bytes = std::fs::read(&thumb_path).unwrap();
     assert!(webp_bytes.starts_with(b"RIFF"));
