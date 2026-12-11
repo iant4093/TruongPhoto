@@ -1,3 +1,4 @@
+use super::coordinator::VisionRequeue;
 use crate::error::AppError;
 use crate::ingest::cache_mgr::safe_join_no_symlinks;
 use crate::state::AppState;
@@ -656,6 +657,26 @@ async fn promote_staging_tier_if_active_unused(
     Ok(true)
 }
 
+/// Opens `tier`'s Smart Search vector index. The first time in this process, vector files left
+/// from an earlier switch away from the tier (they can't be deleted while open on Windows) are
+/// deleted first when the database has no embeddings for it, so stale vectors don't crowd new
+/// ones out of search.
+async fn open_vision_index(
+    state: &Arc<AppState>,
+    tier: AiTier,
+) -> Result<Arc<HybridVectorIndex>, anyhow::Error> {
+    if !state.ai.is_vision_index_open(tier) {
+        let has_rows = state
+            .db
+            .read(move |conn| repo::ai::tier_has_vision_embeddings(conn, tier))
+            .await?;
+        if !has_rows {
+            state.ai.discard_vision_index(tier);
+        }
+    }
+    Ok(state.ai.vision_index(tier)?)
+}
+
 async fn process_staging_tier_batch(
     state: &Arc<AppState>,
     active_tier: AiTier,
@@ -688,7 +709,7 @@ async fn process_staging_tier_batch(
     let mut engine_unavailable = false;
 
     if !asset_ids.is_empty() {
-        let staging_idx = state.ai.vision_index(staging_tier)?;
+        let staging_idx = open_vision_index(state, staging_tier).await?;
         let pipeline = Arc::clone(state.ai.pipeline());
 
         for asset_id in asset_ids {
@@ -949,46 +970,24 @@ async fn discard_old_vision_tier(state: &Arc<AppState>, old_tier: AiTier) {
     }
 }
 
-/// When the vision model was last found missing. Photos analysed for faces and text without a
-/// vision embedding then are sent back for one once it works again (checked after a while, or
-/// as soon as a model is installed).
-static VISION_MISSING_SINCE: parking_lot::Mutex<Option<std::time::Instant>> =
-    parking_lot::Mutex::new(None);
-const VISION_RECHECK: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Photos sent back for a Smart Search embedding at a time (see `VisionRequeue`).
+const VISION_REQUEUE_CHUNK: usize = 256;
 
-/// Forgets that the vision model was missing (a model was just installed).
-pub(crate) fn clear_vision_missing() {
-    *VISION_MISSING_SINCE.lock() = None;
-}
-
-/// `true` once, when the vision model was found missing long enough ago to try it again.
-fn vision_recheck_due() -> bool {
-    let mut since = VISION_MISSING_SINCE.lock();
-    match *since {
-        Some(at) if at.elapsed() >= VISION_RECHECK => {
-            *since = None;
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Sends photos analysed without an `active_tier` vision embedding back for one, once per tier
-/// (again after a vision model is installed or failed for a while). Keeps the Stage 2 queue a
-/// plain `ai_stage` lookup instead of checking every photo for an embedding.
+/// Sends a chunk of photos analysed without an `active_tier` vision embedding back for one when
+/// due (see `VisionRequeue`). Keeps the Stage 2 queue a plain `ai_stage` lookup instead of
+/// checking every photo for an embedding.
 async fn requeue_missing_vision_if_due(
     state: &Arc<AppState>,
     active_tier: AiTier,
 ) -> Result<(), anyhow::Error> {
-    if vision_recheck_due() {
-        *state.ai.vision_requeued_for.lock() = None;
-    }
-    if *state.ai.vision_requeued_for.lock() == Some(active_tier) {
+    if !state.ai.vision_requeue.lock().due_for(active_tier) {
         return Ok(());
     }
     let requeued = state
         .db
-        .write(move |conn| repo::ai::requeue_assets_missing_vision(conn, active_tier))
+        .write(move |conn| {
+            repo::ai::requeue_assets_missing_vision(conn, active_tier, VISION_REQUEUE_CHUNK)
+        })
         .await?;
     if requeued > 0 {
         tracing::info!(
@@ -997,7 +996,14 @@ async fn requeue_missing_vision_if_due(
             "photos queued again for a Smart Search embedding"
         );
     }
-    *state.ai.vision_requeued_for.lock() = Some(active_tier);
+    *state.ai.vision_requeue.lock() = if requeued > 0 {
+        VisionRequeue::Sent {
+            tier: active_tier,
+            vision_worked: false,
+        }
+    } else {
+        VisionRequeue::Stopped(active_tier)
+    };
     Ok(())
 }
 
@@ -1049,7 +1055,7 @@ async fn process_active_stage2_batch(
             .collect(),
     ));
 
-    let vision_idx = state.ai.vision_index(active_tier)?;
+    let vision_idx = open_vision_index(state, active_tier).await?;
     let faces_idx = Arc::clone(state.ai.faces_index());
     let total_pending = queue_stats.pending_assets;
     let mut processed = 0usize;
@@ -1241,12 +1247,10 @@ async fn process_active_stage2_batch(
         // don't spin re-decoding the same batch every 15s (installing a Vision model later resets
         // or triggers staging re-index).
         let mark_stage2 = data.vision_ok || data.faces_engine_ok || data.ocr_engine_ok;
-        if data.vision_ok {
-            *VISION_MISSING_SINCE.lock() = None;
-        } else {
-            *VISION_MISSING_SINCE.lock() = Some(std::time::Instant::now());
-        }
         let vision_reused = data.vision_reused;
+        if !vision_reused {
+            state.ai.vision_requeue.lock().note_vision(data.vision_ok);
+        }
         let min_vision_vid = u32::try_from(vision_idx.flat_count()).unwrap_or(u32::MAX);
         let min_face_vid = u32::try_from(faces_idx.flat_count()).unwrap_or(u32::MAX);
         let mut local_centroids = if !data.faces.is_empty() {
@@ -1516,9 +1520,10 @@ const CLUSTERING_PAIRWISE_MAX_FACES: usize = 3000;
 /// clustering over any remaining unassigned faces in `faces_index`.
 ///
 /// Only unassigned faces added since the last run in this process are matched against known
-/// people again (the first run after start matches all of them), and a run is skipped when the
-/// unassigned faces are the ones the last run left.
+/// people again (the first run after start, and the first after people changed, matches all of
+/// them), and a run is skipped when the unassigned faces are the ones the last run left.
 pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesResponse, AppError> {
+    let generation = state.ai.people_generation();
     let mark = *state.ai.face_grouping_mark.lock();
     let matched_through = mark.map(|m| m.matched_through);
     let (unassigned, existing_centroids_raw, owners) = state
@@ -1564,11 +1569,9 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
         .collect();
 
     let faces_idx = Arc::clone(state.ai.faces_index());
-    let unassigned_vids: Vec<u32> = unassigned.iter().map(|&(_, vid, _, _)| vid).collect();
-    let (matched_existing, matched_vids, cluster_inputs, vid_to_face_id) =
+    let (matched_existing, cluster_inputs, vid_to_face_id) =
         tokio::task::spawn_blocking(move || {
             let mut matched_existing: Vec<(String, String)> = Vec::new();
-            let mut matched_vids: Vec<u32> = Vec::new();
             let mut nodes = Vec::with_capacity(unassigned.len());
             let mut vid_to_face_id = HashMap::with_capacity(unassigned.len());
 
@@ -1625,7 +1628,6 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
                                 .or_default()
                                 .insert(pid.clone());
                             matched_existing.push((face_id, pid));
-                            matched_vids.push(vid);
                             continue;
                         }
                     }
@@ -1657,7 +1659,7 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             } else {
                 Vec::new()
             };
-            (matched_existing, matched_vids, clusters, vid_to_face_id)
+            (matched_existing, clusters, vid_to_face_id)
         })
         .await
         .map_err(|e| AppError::internal(format!("Face clustering worker panicked: {e}")))?;
@@ -1665,11 +1667,9 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
     let mut prepared_clusters: Vec<(Vec<String>, Vec<u8>)> =
         Vec::with_capacity(cluster_inputs.len());
     let mut faces_assigned = matched_existing.len() as u64;
-    let mut grouped_vids: HashSet<u32> = HashSet::new();
 
     for cluster_vids in cluster_inputs {
         let mut face_ids = Vec::with_capacity(cluster_vids.len());
-        let mut member_vids = Vec::with_capacity(cluster_vids.len());
         let mut sum: Vec<f32> = Vec::new();
         for vid in cluster_vids {
             let vec = state.ai.faces_index().flat().get_f32(vid);
@@ -1681,34 +1681,24 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
                     *acc += v;
                 }
                 face_ids.push(fid.clone());
-                member_vids.push(vid);
             }
         }
         if face_ids.len() < 2 || sum.is_empty() {
             continue;
         }
         faces_assigned += face_ids.len() as u64;
-        grouped_vids.extend(member_vids);
         let centroid = l2_normalize(&sum);
         let blob = encode_centroid_le(&centroid);
         prepared_clusters.push((face_ids, blob));
     }
 
-    // What this run leaves unassigned, so an unchanged set isn't grouped again for nothing.
-    let next_mark = {
-        let assigned: HashSet<u32> = matched_vids.into_iter().chain(grouped_vids).collect();
-        super::coordinator::FaceGroupingMark {
-            matched_through: max_vid,
-            leftover: super::coordinator::face_set_fingerprint(
-                unassigned_vids
-                    .into_iter()
-                    .filter(|vid| !assigned.contains(vid)),
-            ),
-        }
-    };
-
     if matched_existing.is_empty() && prepared_clusters.is_empty() {
-        *state.ai.face_grouping_mark.lock() = Some(next_mark);
+        // Nothing matched or grouped: the same unassigned faces would find nothing next time.
+        let next_mark = super::coordinator::FaceGroupingMark {
+            matched_through: max_vid,
+            leftover: input_fingerprint,
+        };
+        state.ai.set_face_grouping_mark(generation, Some(next_mark));
         return Ok(ClusterFacesResponse::default());
     }
 
@@ -1744,7 +1734,9 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
             Ok(())
         })
         .await?;
-    *state.ai.face_grouping_mark.lock() = Some(next_mark);
+    // People changed (new groups, faces added to people): faces this run left may now match
+    // them, so the next run compares every unassigned face again.
+    state.ai.people_changed();
 
     // New groups often turn out to be another angle of someone already known. Only new groups
     // can create new duplicates, so the all-pairs check is skipped when none were made, and

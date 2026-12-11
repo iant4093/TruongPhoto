@@ -1,6 +1,7 @@
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -82,6 +83,48 @@ pub fn face_set_fingerprint(vids: impl IntoIterator<Item = u32>) -> (u64, u64, u
     })
 }
 
+/// Where sending analysed photos without a Smart Search embedding back for one stands. They go
+/// back a chunk at a time, the next only once the vision model worked, so a vision model that
+/// fails at run time doesn't send the whole library through analysis again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionRequeue {
+    /// The next batch sends a chunk back (at start, after a model install).
+    Due,
+    /// A chunk was sent back for this tier; the next goes once the vision model worked.
+    Sent { tier: AiTier, vision_worked: bool },
+    /// Nothing left for this tier, or the vision model failed: wait for an install, a tier
+    /// change or a restart.
+    Stopped(AiTier),
+}
+
+impl VisionRequeue {
+    /// Whether another chunk should be sent back for `active_tier` now.
+    pub fn due_for(self, active_tier: AiTier) -> bool {
+        match self {
+            Self::Due => true,
+            Self::Sent {
+                tier,
+                vision_worked,
+            } => tier != active_tier || vision_worked,
+            Self::Stopped(tier) => tier != active_tier,
+        }
+    }
+
+    /// Notes whether the vision model worked on a photo while a chunk is out.
+    pub fn note_vision(&mut self, worked: bool) {
+        if let Self::Sent { tier, .. } = *self {
+            *self = if worked {
+                Self::Sent {
+                    tier,
+                    vision_worked: true,
+                }
+            } else {
+                Self::Stopped(tier)
+            };
+        }
+    }
+}
+
 fn tier_index_name(tier: AiTier) -> &'static str {
     match tier {
         AiTier::Tier1 => "vision_tier1",
@@ -104,9 +147,11 @@ pub struct AiCoordinator {
     queue_stats_memo: Mutex<QueueStatsMemo>,
     /// Where face grouping left off (`None` until the first run in this process).
     pub face_grouping_mark: Mutex<Option<FaceGroupingMark>>,
-    /// The vision tier whose missing embeddings were last sent back for analysis (`None`: due,
-    /// e.g. at start or after a vision model was installed).
-    pub vision_requeued_for: Mutex<Option<AiTier>>,
+    /// Bumped whenever people change (see `people_changed`), so a grouping run that started
+    /// before the change doesn't store a mark that ignores it.
+    people_generation: AtomicU64,
+    /// Sending photos without a Smart Search embedding back for one (see `VisionRequeue`).
+    pub vision_requeue: Mutex<VisionRequeue>,
     pub wake: Arc<Notify>,
     pub worker_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -138,7 +183,8 @@ impl AiCoordinator {
             decode_backoff: Mutex::new(HashMap::new()),
             queue_stats_memo: Mutex::new(None),
             face_grouping_mark: Mutex::new(None),
-            vision_requeued_for: Mutex::new(None),
+            people_generation: AtomicU64::new(0),
+            vision_requeue: Mutex::new(VisionRequeue::Due),
             wake: Arc::new(Notify::new()),
             worker_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -184,6 +230,11 @@ impl AiCoordinator {
         Ok(opened)
     }
 
+    /// Whether `tier`'s vector index is open in this process.
+    pub fn is_vision_index_open(&self, tier: AiTier) -> bool {
+        self.vision_indices.read().contains_key(&tier)
+    }
+
     /// Closes `tier`'s vector index and deletes its files (after a Smart Search quality switch
     /// has moved every photo to another tier). A file still in use is left for a later switch
     /// to overwrite.
@@ -199,6 +250,27 @@ impl AiCoordinator {
                     tracing::warn!(path = %path.display(), error = %err, "could not delete old vector index file");
                 }
             }
+        }
+    }
+
+    /// People were created, merged, renamed, hidden or had faces moved: the next face grouping
+    /// run compares every unassigned face with the people again.
+    pub fn people_changed(&self) {
+        self.people_generation.fetch_add(1, Ordering::AcqRel);
+        *self.face_grouping_mark.lock() = None;
+    }
+
+    /// The people generation a face grouping run starts at (see `set_face_grouping_mark`).
+    pub fn people_generation(&self) -> u64 {
+        self.people_generation.load(Ordering::Acquire)
+    }
+
+    /// Stores where a face grouping run that started at `generation` left off, unless people
+    /// changed while it ran.
+    pub fn set_face_grouping_mark(&self, generation: u64, mark: Option<FaceGroupingMark>) {
+        let mut guard = self.face_grouping_mark.lock();
+        if self.people_generation.load(Ordering::Acquire) == generation {
+            *guard = mark;
         }
     }
 
@@ -385,5 +457,51 @@ mod tests {
             t - Duration::from_secs(4000) + Duration::from_secs(3600)
         );
         assert_eq!(record_failure(&mut map, "a", t, true), 1);
+    }
+
+    #[test]
+    fn vision_requeue_waits_for_a_working_vision_model() {
+        let t2 = AiTier::Tier2;
+        let mut state = VisionRequeue::Due;
+        assert!(state.due_for(t2));
+        state = VisionRequeue::Sent {
+            tier: t2,
+            vision_worked: false,
+        };
+        // A chunk is out: the next waits until the vision model worked once.
+        assert!(!state.due_for(t2));
+        state.note_vision(true);
+        assert!(state.due_for(t2));
+        // The vision model failed: stop until an install, a tier change or a restart.
+        state.note_vision(false);
+        assert_eq!(state, VisionRequeue::Stopped(t2));
+        assert!(!state.due_for(t2));
+        assert!(state.due_for(AiTier::Tier3));
+        // Results seen when no chunk is out change nothing.
+        state.note_vision(true);
+        assert_eq!(state, VisionRequeue::Stopped(t2));
+    }
+
+    #[test]
+    fn people_changes_reset_face_grouping() {
+        let tmp = std::env::temp_dir().join(format!("tp-coord-{}", std::process::id()));
+        let ai = AiCoordinator::new(
+            tmp.join("vectors"),
+            tmp.join("models"),
+            Arc::new(AiPipeline::deterministic_test()),
+        );
+        let mark = FaceGroupingMark {
+            matched_through: 7,
+            leftover: (1, 2, 7),
+        };
+        let generation = ai.people_generation();
+        ai.set_face_grouping_mark(generation, Some(mark));
+        assert_eq!(*ai.face_grouping_mark.lock(), Some(mark));
+        ai.people_changed();
+        assert_eq!(*ai.face_grouping_mark.lock(), None);
+        // A run that started before the change doesn't store its stale mark.
+        ai.set_face_grouping_mark(generation, Some(mark));
+        assert_eq!(*ai.face_grouping_mark.lock(), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -512,20 +512,30 @@ pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<V
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Sends analysed photos (`ai_stage = 2`) that have no `tier` vision embedding back through
-/// Stage 2 (`ai_stage = 1`), e.g. once a vision model is installed or the tier changed; faces
-/// and text already found are kept and not computed again. Returns how many were requeued.
-pub fn requeue_assets_missing_vision(conn: &Connection, tier: AiTier) -> DbResult<u64> {
+/// Sends up to `limit` analysed photos (`ai_stage = 2`) that have no `tier` vision embedding
+/// back through Stage 2 (`ai_stage = 1`), e.g. once a vision model is installed or the tier
+/// changed; faces and text already found are kept and not computed again. Returns how many were
+/// requeued.
+pub fn requeue_assets_missing_vision(
+    conn: &Connection,
+    tier: AiTier,
+    limit: usize,
+) -> DbResult<u64> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     let updated = conn.execute(
         "UPDATE assets
          SET ai_stage = 1
-         WHERE deleted_at_ms IS NULL
-           AND ai_stage = 2
-           AND NOT EXISTS (
-               SELECT 1 FROM vision_embeddings ve
-               WHERE ve.model_tier = ?1 AND ve.asset_id = assets.id
-           )",
-        params![tier.as_str()],
+         WHERE id IN (
+             SELECT a.id FROM assets a
+             WHERE a.deleted_at_ms IS NULL
+               AND a.ai_stage = 2
+               AND NOT EXISTS (
+                   SELECT 1 FROM vision_embeddings ve
+                   WHERE ve.model_tier = ?1 AND ve.asset_id = a.id
+               )
+             LIMIT ?2
+         )",
+        params![tier.as_str(), limit_i64],
     )?;
     Ok(u64::try_from(updated).unwrap_or(0))
 }

@@ -266,10 +266,15 @@ async fn stage2_queue_by_ai_stage_matches_the_old_embedding_check() {
             vec!["new"]
         );
 
-        // Vision model usable: photos analysed without its embedding come back once requeued.
+        // Vision model usable: photos analysed without its embedding come back once requeued,
+        // a chunk at a time.
         assert_eq!(
-            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2)?,
-            6
+            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2, 4)?,
+            4
+        );
+        assert_eq!(
+            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2, 4)?,
+            2
         );
         assert_eq!(
             repo::ai::list_assets_needing_stage2(conn, 100)?,
@@ -283,7 +288,7 @@ async fn stage2_queue_by_ai_stage_matches_the_old_embedding_check() {
         assert_eq!((stats.pending_assets, stats.indexed_assets), (4, 2));
         // Nothing more to requeue.
         assert_eq!(
-            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2)?,
+            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2, 4)?,
             0
         );
         Ok(())
