@@ -1265,18 +1265,17 @@ async fn process_candidate_file(
             thumb_rel.clone(),
         )
     });
-    let (thumb_rel_path, thumb_ready, histogram, thumb_w, thumb_h, dhash64) = match thumb_res {
+    let (thumb_rel_path, thumb_ready, thumb_w, thumb_h, dhash64) = match thumb_res {
         Ok(gen_thumb) => (
             Some(thumb_rel),
             true,
-            Some(gen_thumb.histogram),
             Some(gen_thumb.width),
             Some(gen_thumb.height),
             Some(gen_thumb.dhash64),
         ),
         Err(err) => {
             tracing::debug!(path = %cand.abs_path.display(), error = %err, "thumbnail generation skipped");
-            (None, false, None, None, None, None)
+            (None, false, None, None, None)
         }
     };
 
@@ -1316,7 +1315,6 @@ async fn process_candidate_file(
         raw_exif_json: None,
         video_meta: meta.video_meta,
         raw_probe_json: None,
-        histogram,
         content_identifier: meta.content_identifier,
         embedded_video_offset: meta.embedded_video_offset,
         embedded_video_length: meta.embedded_video_length,
@@ -1460,7 +1458,22 @@ pub async fn backfill_exif_and_stacks(
         .await
         .map_err(|e| e.to_string())?;
 
-    if !force && candidates.is_empty() {
+    // Photos already in stacks that only lack a dHash change nothing unless one is computed now.
+    let needs_stack_roles = force || candidates.iter().any(|c| c.needs_stack_role);
+    let mut updates = Vec::new();
+    if !candidates.is_empty() {
+        tracing::info!(
+            count = candidates.len(),
+            force,
+            "running EXIF & universal stack backfill"
+        );
+        updates = read_backfill_updates(&state, candidates, thumbs_dir).await?;
+        if state.shutdown_token.is_cancelled() {
+            return Ok(repo::stacks::StackReconcileReport::default());
+        }
+    }
+
+    if !needs_stack_roles && updates.iter().all(|u| u.dhash64.is_none()) {
         // EXIF is already complete; only re-run the (DB-only) reconciliation when stack role
         // rules changed since this library was last reconciled.
         let outdated = state
@@ -1484,14 +1497,35 @@ pub async fn backfill_exif_and_stacks(
         return Ok(report);
     }
 
+    let report = state
+        .db
+        .write(move |conn| repo::stacks::apply_backfill_and_reconcile(conn, &updates))
+        .await
+        .map_err(|e| e.to_string())?;
+
     tracing::info!(
-        count = candidates.len(),
-        force,
-        "running EXIF & universal stack backfill"
+        scanned = report.scanned_photos,
+        stacked = report.stacked_assets,
+        groups = report.stack_groups,
+        "universal EXIF stack reconciliation finished"
     );
 
+    let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+        folder_id: "all".to_string(),
+        action: "stacks_reconciled".to_string(),
+    });
+
+    Ok(report)
+}
+
+/// Re-reads EXIF (and a dHash from the thumbnail where missing) for backfill `candidates`.
+async fn read_backfill_updates(
+    state: &Arc<AppState>,
+    candidates: Vec<repo::stacks::BackfillCandidateRow>,
+    thumbs_dir: PathBuf,
+) -> Result<Vec<repo::stacks::BackfillUpdateRow>, String> {
     let shutdown = state.shutdown_token.clone();
-    let updates: Vec<repo::stacks::BackfillUpdateRow> = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let mut out = Vec::with_capacity(candidates.len());
         for cand in candidates {
             if shutdown.is_cancelled() {
@@ -1541,31 +1575,7 @@ pub async fn backfill_exif_and_stacks(
         out
     })
     .await
-    .map_err(|e| e.to_string())?;
-
-    if state.shutdown_token.is_cancelled() {
-        return Ok(repo::stacks::StackReconcileReport::default());
-    }
-
-    let report = state
-        .db
-        .write(move |conn| repo::stacks::apply_backfill_and_reconcile(conn, &updates))
-        .await
-        .map_err(|e| e.to_string())?;
-
-    tracing::info!(
-        scanned = report.scanned_photos,
-        stacked = report.stacked_assets,
-        groups = report.stack_groups,
-        "universal EXIF stack reconciliation finished"
-    );
-
-    let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
-        folder_id: "all".to_string(),
-        action: "stacks_reconciled".to_string(),
-    });
-
-    Ok(report)
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

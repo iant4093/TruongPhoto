@@ -382,6 +382,7 @@ pub(crate) async fn auto_merge_people(state: &Arc<AppState>) -> Result<u64, AppE
             merged = total,
             "merged people who are clearly the same person"
         );
+        state.ai.people_changed();
     }
     Ok(total)
 }

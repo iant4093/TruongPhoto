@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Play, X } from 'lucide-react';
 import { getOnThisDay, mediaThumbUrl } from '../lib/api';
+import { observeAssetsTrashed } from '../lib/assetPatches';
 import { plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { OnThisDayYear } from '../types/api';
@@ -17,6 +18,19 @@ function readHiddenToday(): boolean {
   } catch {
     return false;
   }
+}
+
+/** `years` without the trashed photos (a year left with none goes); `years` itself if none shown. */
+export function dropTrashedFromYears(years: OnThisDayYear[], trashedIds: string[]): OnThisDayYear[] {
+  const trashed = new Set(trashedIds);
+  if (!years.some((y) => y.items.some((a) => trashed.has(a.id)))) return years;
+  return years
+    .map((y) => {
+      const items = y.items.filter((a) => !trashed.has(a.id));
+      const removed = y.items.length - items.length;
+      return removed === 0 ? y : { ...y, items, total: Math.max(items.length, y.total - removed) };
+    })
+    .filter((y) => y.items.length > 0);
 }
 
 /** "On this day" memories: photos from today's date in earlier years, above the timeline. */
@@ -43,6 +57,12 @@ export const OnThisDay: React.FC = () => {
       cancelled = true;
     };
   }, [hidden, libraryRevision]);
+
+  // Photos trashed in place (the timeline doesn't reload for them) leave here too.
+  useEffect(
+    () => observeAssetsTrashed((ids) => setYears((prev) => dropTrashedFromYears(prev, ids))),
+    [],
+  );
 
   if (hidden || years.length === 0) return null;
 

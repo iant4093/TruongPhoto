@@ -291,7 +291,35 @@ pub async fn get_asset_detail(
         })
         .await?
         .ok_or_else(|| AppError::not_found("Asset not found."))?;
-    Ok(Json(detail))
+    Ok(Json(with_histogram(&state, detail).await))
+}
+
+/// Fills in the detail panel's histogram from the asset's 400 px thumbnail (histograms are not
+/// stored); left empty when there is no thumbnail yet.
+async fn with_histogram(state: &Arc<AppState>, mut detail: AssetDetail) -> AssetDetail {
+    if detail.histogram.is_some() || !detail.summary.thumb_ready {
+        return detail;
+    }
+    let Some(rel) = detail.summary.thumb_rel_path.clone() else {
+        return detail;
+    };
+    let default_paths = state.default_paths.clone();
+    let Ok(settings) = state
+        .db
+        .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
+        .await
+    else {
+        return detail;
+    };
+    let thumbs_dir = std::path::PathBuf::from(settings.thumbnails_dir);
+    detail.histogram = tokio::task::spawn_blocking(move || {
+        crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel)
+            .and_then(|path| truongphoto_media::histogram_from_file(&path))
+    })
+    .await
+    .ok()
+    .flatten();
+    detail
 }
 
 /// `PATCH /api/assets/{id}/favorite` (RequireContributor + folder ACL).
@@ -373,7 +401,7 @@ pub async fn update_overrides(
         })
         .await?;
 
-    Ok(Json(detail))
+    Ok(Json(with_histogram(&state, detail).await))
 }
 
 /// `POST /api/assets/{id}/tags` (RequireContributor + folder ACL).

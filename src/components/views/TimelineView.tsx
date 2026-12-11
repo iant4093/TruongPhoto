@@ -13,12 +13,19 @@ import {
   Heart,
 } from 'lucide-react';
 import {
+  applyTimelinePlaceholders,
   getTimelineLayout,
   getTimelinePlaceholders,
+  layoutMatchesAssets,
   listFolderSubfolders,
   timelineLayoutToAssets,
 } from '../../lib/api';
-import { readCachedLayout, writeCachedLayout } from '../../lib/layoutCache';
+import {
+  cachedLayoutHolds,
+  noteCachedLayout,
+  readCachedLayout,
+  writeCachedLayout,
+} from '../../lib/layoutCache';
 import { patchFavoritesList, type DroppedFavorite } from '../../lib/assetPatches';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { plural } from '../../lib/format';
@@ -35,7 +42,6 @@ let lastTimeline: {
   revision: number;
   items: AssetSummary[];
   total: number;
-  placeholders: Map<string, { hash: string | null; v?: number }>;
 } | null = null;
 
 const timelineCacheKey = (userId: string | null, params: object) =>
@@ -82,11 +88,13 @@ export const TimelineView: React.FC = () => {
 
   const seqRef = useRef(0);
   const hasLoadedOnceRef = useRef(Boolean(remembered));
-  // Blurred placeholders already received, by tile id and thumbnail version: a refresh that
-  // only changed favourites or removed photos needs no new placeholders.
-  const knownPlaceholdersRef = useRef(
-    remembered?.placeholders ?? new Map<string, { hash: string | null; v?: number }>(),
-  );
+  // The tiles on screen, kept current as soon as they are set (not only after the next render).
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const showItems = useCallback((next: AssetSummary[]) => {
+    itemsRef.current = next;
+    setItems(next);
+  }, []);
   const pickerRef = useRef<HTMLDivElement | null>(null);
 
   const selectedFolder = useMemo(
@@ -188,7 +196,8 @@ export const TimelineView: React.FC = () => {
       void readCachedLayout(cacheKey).then((cached) => {
         if (!cached || seq !== seqRef.current || hasLoadedOnceRef.current) return;
         const assets = timelineLayoutToAssets(cached);
-        setItems(assets);
+        noteCachedLayout(cacheKey, assets);
+        showItems(assets);
         setTotalCount(cached.total_count);
         setLoading(false);
       });
@@ -197,51 +206,47 @@ export const TimelineView: React.FC = () => {
       const layout = await getTimelineLayout(params);
       if (seq !== seqRef.current) return;
       hasLoadedOnceRef.current = true;
-      const fresh = timelineLayoutToAssets(layout);
-      const known = knownPlaceholdersRef.current;
-      const allKnown =
-        known.size > 0 &&
-        fresh.every((a) => {
-          const k = known.get(a.id);
-          return k !== undefined && k.hash !== null && k.v === a.thumb_v;
-        });
-      const withKnown = fresh.map((a) =>
-        a.placeholder_hash ? a : { ...a, placeholder_hash: known.get(a.id)?.hash ?? null },
-      );
-      // Keep the blurred previews already on screen until the fresh ones arrive.
-      setItems((prev) => {
-        if (prev.length === 0) return withKnown;
-        const onScreen = new Map(prev.map((a) => [a.id, a.placeholder_hash]));
-        return withKnown.map((a) =>
-          a.placeholder_hash ? a : { ...a, placeholder_hash: onScreen.get(a.id) ?? null },
-        );
-      });
+      const onScreen = itemsRef.current;
+      // Nothing changed (the usual case at startup, drawn from the cache): leave the timeline be.
+      const unchanged = layoutMatchesAssets(layout, onScreen);
+      // Blurred placeholders already on screen are kept for the same photo and thumbnail.
+      const assets = unchanged ? onScreen : timelineLayoutToAssets(layout, onScreen);
+      if (!unchanged) showItems(assets);
       setTotalCount(layout.total_count);
-      if (allKnown) {
+      // Written once per refresh, with the placeholders when they come. `shown` is given when the
+      // tiles are exactly what is written; then nothing is written if the cache holds them.
+      const saveLayout = (shown: AssetSummary[] | null, hashes?: (string | null)[]) => {
+        if (shown && cachedLayoutHolds(cacheKey, shown)) return;
+        const placeholder_hashes = hashes ?? assets.map((a) => a.placeholder_hash ?? null);
+        void writeCachedLayout(cacheKey, { ...layout, placeholder_hashes }, shown ?? undefined);
+      };
+      if (assets.every((a) => a.placeholder_hash)) {
         // Only favourites changed or photos were removed: every placeholder is already here.
-        void writeCachedLayout(cacheKey, {
-          ...layout,
-          placeholder_hashes: withKnown.map((a) => a.placeholder_hash ?? null),
-        });
-      } else {
-        void writeCachedLayout(cacheKey, layout);
-        // Blurred placeholders come separately so the timeline can draw first.
-        void getTimelinePlaceholders(params)
-          .then((ph) => {
-            if (seq !== seqRef.current || !ph || ph.ids_fingerprint !== layout.ids_fingerprint) return;
-            if (!Array.isArray(ph.hashes) || ph.hashes.length !== layout.ids.length) return;
-            const next = new Map<string, { hash: string | null; v?: number }>();
-            fresh.forEach((a, i) => next.set(a.id, { hash: ph.hashes[i] ?? null, v: a.thumb_v }));
-            knownPlaceholdersRef.current = next;
-            setItems((prev) =>
-              prev.length === ph.hashes.length
-                ? prev.map((a, i) => ({ ...a, placeholder_hash: ph.hashes[i] ?? null }))
-                : prev,
-            );
-            void writeCachedLayout(cacheKey, { ...layout, placeholder_hashes: ph.hashes });
-          })
-          .catch(() => {});
+        saveLayout(assets);
+        return;
       }
+      // Blurred placeholders come separately so the timeline can draw first.
+      void getTimelinePlaceholders(params)
+        .then((ph) => {
+          if (seq !== seqRef.current) return;
+          if (
+            !ph ||
+            ph.ids_fingerprint !== layout.ids_fingerprint ||
+            !Array.isArray(ph.hashes) ||
+            ph.hashes.length !== layout.ids.length
+          ) {
+            saveLayout(assets);
+            return;
+          }
+          const current = itemsRef.current;
+          const shown = applyTimelinePlaceholders(current, layout.ids, ph.hashes);
+          if (shown !== current) showItems(shown);
+          // Tiles changed on screen meanwhile (a favourite, a trashed photo) are not what is cached.
+          saveLayout(current === assets ? shown : null, ph.hashes);
+        })
+        .catch(() => {
+          if (seq === seqRef.current) saveLayout(assets);
+        });
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));
@@ -250,7 +255,7 @@ export const TimelineView: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [collapseStacks, favoritesOnly, selectedFolderId, selectedPathPrefix, userId]);
+  }, [collapseStacks, favoritesOnly, selectedFolderId, selectedPathPrefix, showItems, userId]);
 
   useEffect(() => {
     void loadInitial();
@@ -270,14 +275,11 @@ export const TimelineView: React.FC = () => {
       revision: libraryRevision,
       items,
       total: totalCount,
-      placeholders: knownPlaceholdersRef.current,
     };
   }, [error, items, libraryRevision, loading, totalCount, viewKey]);
 
   // With the heart filter on, unfavourited photos leave the list and favouriting one again
   // puts it back.
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
   const droppedRef = useRef(new Map<string, DroppedFavorite>());
   useEffect(() => {
     droppedRef.current.clear();
@@ -285,11 +287,12 @@ export const TimelineView: React.FC = () => {
   const handleAssetUpdated = useCallback(
     (assetId: string, patch: Partial<AssetSummary>) => {
       if (!favoritesOnly) {
-        setItems((prev) =>
-          prev.some((a) => a.id === assetId)
-            ? prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a))
-            : prev,
-        );
+        const prev = itemsRef.current;
+        const index = prev.findIndex((a) => a.id === assetId);
+        if (index < 0) return;
+        const next = prev.slice();
+        next[index] = { ...prev[index], ...patch };
+        showItems(next);
         return;
       }
       const result = patchFavoritesList(itemsRef.current, droppedRef.current, assetId, patch);
@@ -298,20 +301,42 @@ export const TimelineView: React.FC = () => {
         return;
       }
       if (result.items === itemsRef.current) return;
-      itemsRef.current = result.items;
-      setItems(result.items);
+      showItems(result.items);
       if (result.countDelta !== 0) {
         setTotalCount((prev) => Math.max(0, prev + result.countDelta));
       }
     },
-    [favoritesOnly, loadInitial],
+    [favoritesOnly, loadInitial, showItems],
   );
 
-  const handleAssetsTrashed = useCallback((assetIds: string[]) => {
-    const removed = new Set(assetIds);
-    setItems((prev) => prev.filter((a) => !removed.has(a.id)));
-    setTotalCount((prev) => Math.max(0, prev - assetIds.length));
-  }, []);
+  // Several photos changed at once (bulk favourite): one update instead of one per photo.
+  const handleAssetsUpdated = useCallback(
+    (assetIds: string[], patch: Partial<AssetSummary>) => {
+      if (favoritesOnly) {
+        for (const id of assetIds) handleAssetUpdated(id, patch);
+        return;
+      }
+      const wanted = new Set(assetIds);
+      const prev = itemsRef.current;
+      let changed = false;
+      const next = prev.map((a) => {
+        if (!wanted.has(a.id)) return a;
+        changed = true;
+        return { ...a, ...patch };
+      });
+      if (changed) showItems(next);
+    },
+    [favoritesOnly, handleAssetUpdated, showItems],
+  );
+
+  const handleAssetsTrashed = useCallback(
+    (assetIds: string[]) => {
+      const removed = new Set(assetIds);
+      showItems(itemsRef.current.filter((a) => !removed.has(a.id)));
+      setTotalCount((prev) => Math.max(0, prev - assetIds.length));
+    },
+    [showItems],
+  );
 
   const activeScopeLabel = useMemo(() => {
     if (!selectedFolder) return 'All Folders';
@@ -604,6 +629,7 @@ export const TimelineView: React.FC = () => {
           stacksCollapsed={collapseStacks}
           showScrollDate
           onAssetUpdated={handleAssetUpdated}
+          onAssetsUpdated={handleAssetsUpdated}
           onAssetsTrashed={handleAssetsTrashed}
         />
       ) : favoritesOnly ? (

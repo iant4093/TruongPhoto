@@ -73,28 +73,49 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     const hlsUrl = playback.hls_url;
     const canPlayNativeHls = video.canPlayType('application/vnd.apple.mpegurl') !== '';
-    // hls.js is preferred wherever it runs (Media Source Extensions, or Safari's
-    // ManagedMediaSource): it keeps waiting while the server converts a long video, where
-    // Safari's built-in player gives up. The built-in player is the fallback.
+    // Apple devices (Safari, iPhone, the macOS app) get the built-in HLS player, because only
+    // it can be sent to a TV with AirPlay; hls.js streams can't. Everywhere else hls.js plays it.
+    const airPlayCapable =
+      typeof window !== 'undefined' && 'WebKitPlaybackTargetAvailabilityEvent' in window;
     const mseAvailable =
       typeof window !== 'undefined' && ('MediaSource' in window || 'ManagedMediaSource' in window);
 
-    if (canPlayNativeHls && !mseAvailable) {
-      if (targetTimestampSec !== null) {
-        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-      }
-      video.src = hlsUrl;
-      if (video.readyState >= 1) {
-        seekToInitial();
-      }
-      if (autoPlay) {
-        void video.play().catch(() => {});
-      }
+    if (canPlayNativeHls && (airPlayCapable || !mseAvailable)) {
+      // The first play of a long video waits while the server converts it, and the built-in
+      // player gives up on a slow playlist. Wait for the playlist here first (the server keeps
+      // converting between tries), then hand the ready playlist to the player.
+      const abort = new AbortController();
+      let cancelled = false;
+      const startNative = () => {
+        if (cancelled) return;
+        if (targetTimestampSec !== null) {
+          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+        }
+        video.src = hlsUrl;
+        if (autoPlay) {
+          void video.play().catch(() => {});
+        }
+      };
+      const waitForPlaylist = async () => {
+        const deadline = Date.now() + 20 * 60 * 1000;
+        while (!cancelled && Date.now() < deadline) {
+          try {
+            const res = await fetch(hlsUrl, { credentials: 'include', signal: abort.signal });
+            // Only a dropped or timed-out wait is tried again; any other answer (a failed
+            // conversion included, which a retry would only start over) goes to the player.
+            if (res.status !== 502 && res.status !== 503 && res.status !== 504) return;
+          } catch {
+            if (cancelled) return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      };
+      void waitForPlaylist().then(startNative);
       return () => {
+        cancelled = true;
+        abort.abort();
         video.removeEventListener('loadedmetadata', onLoadedMetadata);
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
+        releaseVideoMedia();
       };
     }
 
@@ -216,6 +237,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       poster={posterUrl}
       controls
       playsInline
+      x-webkit-airplay="allow"
       autoPlay={autoPlay}
       className={className}
     />

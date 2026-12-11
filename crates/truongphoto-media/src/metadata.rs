@@ -651,7 +651,7 @@ fn entry_as_f64(exif: &Exif, tag: ExifTag) -> Option<f64> {
     }
 }
 
-fn entry_as_u32(exif: &Exif, tag: ExifTag) -> Option<u32> {
+pub(crate) fn entry_as_u32(exif: &Exif, tag: ExifTag) -> Option<u32> {
     match exif.get(tag)? {
         EntryValue::U8(v) => Some(*v as u32),
         EntryValue::U16(v) => Some(*v as u32),

@@ -191,9 +191,25 @@ impl HybridVectorIndex {
 
     /// Marks `vector_id` deleted in the persistent `.tombstones.roar` bitmap.
     pub fn mark_deleted(&self, vector_id: u32) -> Result<(), AiError> {
+        self.mark_deleted_many([vector_id])
+    }
+
+    /// Marks every id in `vector_ids` deleted, writing the tombstone file once.
+    pub fn mark_deleted_many(
+        &self,
+        vector_ids: impl IntoIterator<Item = u32>,
+    ) -> Result<(), AiError> {
+        let ids: Vec<u32> = vector_ids.into_iter().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
         {
             let mut tombstones = self.tombstones.write();
-            if tombstones.insert(vector_id) {
+            let mut changed = false;
+            for &id in &ids {
+                changed |= tombstones.insert(id);
+            }
+            if changed {
                 persist_tombstones(&self.tombstone_path, &tombstones)?;
             }
         }
@@ -201,8 +217,10 @@ impl HybridVectorIndex {
         {
             let delta = self.delta.write();
             let mut delta_ids = self.delta_ids.write();
-            if delta_ids.remove(vector_id) {
-                let _ = delta.remove(vector_id as u64);
+            for id in ids {
+                if delta_ids.remove(id) {
+                    let _ = delta.remove(id as u64);
+                }
             }
         }
         Ok(())
@@ -248,16 +266,18 @@ impl HybridVectorIndex {
                 }
             }
         } else {
-            active_ids
-                .par_iter()
-                .try_for_each(|&id| -> Result<(), AiError> {
-                    if let Some(vec_f32) = self.flat.get_f32(id) {
-                        rebuilt
-                            .add(id as u64, &vec_f32)
-                            .map_err(|e| AiError::VectorIndex(format!("rebuild add {id}: {e}")))?;
-                    }
-                    Ok(())
-                })?;
+            crate::ort_runtime::run_on_background_pool(|| {
+                active_ids
+                    .par_iter()
+                    .try_for_each(|&id| -> Result<(), AiError> {
+                        if let Some(vec_f32) = self.flat.get_f32(id) {
+                            rebuilt.add(id as u64, &vec_f32).map_err(|e| {
+                                AiError::VectorIndex(format!("rebuild add {id}: {e}"))
+                            })?;
+                        }
+                        Ok(())
+                    })
+            })?;
         }
 
         let unique_suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -410,15 +430,36 @@ impl HybridVectorIndex {
             return Ok((Vec::new(), PlannerMode::ExactSimd));
         }
 
-        let hnsw_ready = self.base.read().as_ref().is_some_and(|b| b.size() > 0)
-            || self.delta_len() as u64 >= self.flat.count();
-
-        if effective.len() <= EXACT_SCAN_THRESHOLD || !hnsw_ready {
+        if effective.len() <= EXACT_SCAN_THRESHOLD || !self.hnsw_ready() {
             let hits = self.flat.exact_top_k(query, &effective, k);
             Ok((hits, PlannerMode::ExactSimd))
         } else {
             let hits = self.search_hnsw(query, allowed, k)?;
             Ok((hits, PlannerMode::Hnsw))
+        }
+    }
+}
+
+impl HybridVectorIndex {
+    /// Whether the HNSW graphs (base + delta) cover every stored vector.
+    fn hnsw_ready(&self) -> bool {
+        self.base.read().as_ref().is_some_and(|b| b.size() > 0)
+            || self.delta_len() as u64 >= self.flat.count()
+    }
+
+    /// Nearest neighbours among `allowed` through HNSW whenever it covers every vector, however
+    /// few ids are allowed (approximate, but no full scan per query); otherwise an exact scan.
+    /// For many queries over the same large set, such as building a neighbour graph.
+    pub fn search_approx(
+        &self,
+        query: &[f32],
+        allowed: &RoaringBitmap,
+        k: usize,
+    ) -> Result<Vec<(u32, f32)>, AiError> {
+        if self.hnsw_ready() {
+            self.search_hnsw(query, allowed, k)
+        } else {
+            Ok(self.search_exact(query, allowed, k))
         }
     }
 }

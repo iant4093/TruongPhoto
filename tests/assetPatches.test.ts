@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assetsTrashedRevision,
+  noteAssetsTrashed,
+  observeAssetsTrashed,
   patchFavoritesList,
   publishAssetsTrashed,
   subscribeAssetsTrashed,
   type DroppedFavorite,
 } from '../src/lib/assetPatches';
 import { patchAffectsSearch } from '../src/components/SearchResultsView';
+import { dropTrashedFromYears } from '../src/components/OnThisDay';
 import type { AssetSummary } from '../src/types/api';
 
 const asset = (id: string): AssetSummary =>
@@ -63,5 +67,29 @@ describe('publishAssetsTrashed', () => {
     offOwner();
     offOther();
     expect(publishAssetsTrashed(['c'])).toBe(false);
+  });
+});
+
+describe('photos trashed in place', () => {
+  it('reach the lists outside the grids from a grid and from the viewer', () => {
+    const heard: string[][] = [];
+    const before = assetsTrashedRevision();
+    const stop = observeAssetsTrashed((ids) => heard.push(ids));
+    noteAssetsTrashed(['a']);
+    publishAssetsTrashed(['b']);
+    stop();
+    noteAssetsTrashed(['c']);
+    expect(heard).toEqual([['a'], ['b']]);
+    expect(assetsTrashedRevision()).toBe(before + 3);
+  });
+
+  it('leave On This Day, and a year left empty goes', () => {
+    const years = [
+      { year: 2024, years_ago: 1, total: 2, items: [asset('a'), asset('b')] },
+      { year: 2023, years_ago: 2, total: 1, items: [asset('c')] },
+    ];
+    expect(dropTrashedFromYears(years, ['x'])).toBe(years);
+    const next = dropTrashedFromYears(years, ['a', 'c']);
+    expect(next).toEqual([{ year: 2024, years_ago: 1, total: 1, items: [asset('b')] }]);
   });
 });

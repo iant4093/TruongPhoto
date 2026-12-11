@@ -127,15 +127,18 @@ pub(crate) async fn reap_cleanup_artifacts(
         return;
     }
     let _ = tokio::task::spawn_blocking(move || {
+        // One tombstone file write per index, not one per vector.
+        let mut vision_by_tier: std::collections::HashMap<_, Vec<u32>> =
+            std::collections::HashMap::new();
         for (tier, vid) in artifacts.vision_vids {
+            vision_by_tier.entry(tier).or_default().push(vid);
+        }
+        for (tier, vids) in vision_by_tier {
             if let Ok(idx) = ai.vision_index(tier) {
-                let _ = idx.mark_deleted(vid);
+                let _ = idx.mark_deleted_many(vids);
             }
         }
-        let faces = ai.faces_index();
-        for fvid in artifacts.face_vids {
-            let _ = faces.mark_deleted(fvid);
-        }
+        let _ = ai.faces_index().mark_deleted_many(artifacts.face_vids);
         for rel in artifacts.thumb_rel_paths {
             if let Some(p) = safe_join_relative(&thumbnails_dir, &rel) {
                 let _ = std::fs::remove_file(p);

@@ -22,6 +22,9 @@ const BATCH: usize = 16;
 const PREVIEW_PREWARM_COUNT: usize = 400;
 /// Average colours are read from existing 400 px thumbnails on the app drive: cheap, so larger.
 const COLOUR_BATCH: usize = 1024;
+/// While the library is unchanged an idle pass would find nothing, so it is skipped; one still
+/// runs this often in case cached previews were cleared on disk.
+const UNCHANGED_RECHECK_PASSES: u32 = 15;
 
 /// Spawns the low-priority thumbnail backfill loop. Generates one thumbnail at a time, so
 /// on-demand requests for tiles on screen always get a decode slot first.
@@ -51,29 +54,72 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
                 return;
             }
         };
+        // Library generation at the end of the last pass that found nothing to do.
+        let mut idle_at_generation: Option<u64> = None;
+        let mut skipped_passes = 0u32;
         loop {
+            if idle_at_generation == Some(state.db.any_generation())
+                && skipped_passes < UNCHANGED_RECHECK_PASSES
+            {
+                skipped_passes += 1;
+                tokio::select! {
+                    _ = state.shutdown_token.cancelled() => return,
+                    _ = tokio::time::sleep(IDLE_INTERVAL) => {}
+                }
+                continue;
+            }
+            skipped_passes = 0;
+            let generation_before = state.db.any_generation();
+            let mut found_work = false;
             match colour_pass(&state, &colour_pool, &mut colour_failed).await {
-                Ok(n) if n > 0 => tracing::info!(n, "placeholder colour backfill pass finished"),
+                Ok(n) if n > 0 => {
+                    found_work = true;
+                    tracing::info!(n, "placeholder colour backfill pass finished");
+                }
                 Ok(_) => {}
-                Err(err) => tracing::warn!(error = %err, "placeholder colour backfill failed"),
+                Err(err) => {
+                    found_work = true;
+                    tracing::warn!(error = %err, "placeholder colour backfill failed");
+                }
             }
             match backfill_pass(&state, &mut failed).await {
                 Ok(generated) if generated > 0 => {
+                    found_work = true;
                     tracing::info!(generated, "background thumbnail backfill pass finished");
                 }
                 Ok(_) => {}
-                Err(err) => tracing::warn!(error = %err, "background thumbnail backfill failed"),
+                Err(err) => {
+                    found_work = true;
+                    tracing::warn!(error = %err, "background thumbnail backfill failed");
+                }
             }
             match preview_prewarm_pass(&state, &mut preview_failed).await {
-                Ok(n) if n > 0 => tracing::info!(n, "viewer previews prepared in the background"),
+                Ok(n) if n > 0 => {
+                    found_work = true;
+                    tracing::info!(n, "viewer previews prepared in the background");
+                }
                 Ok(_) => {}
-                Err(err) => tracing::warn!(error = %err, "preview prewarm failed"),
+                Err(err) => {
+                    found_work = true;
+                    tracing::warn!(error = %err, "preview prewarm failed");
+                }
             }
             match face_cover_prewarm_pass(&state, &mut face_failed).await {
-                Ok(n) if n > 0 => tracing::info!(n, "people avatars prepared in the background"),
+                Ok(n) if n > 0 => {
+                    found_work = true;
+                    tracing::info!(n, "people avatars prepared in the background");
+                }
                 Ok(_) => {}
-                Err(err) => tracing::warn!(error = %err, "people avatar prewarm failed"),
+                Err(err) => {
+                    found_work = true;
+                    tracing::warn!(error = %err, "people avatar prewarm failed");
+                }
             }
+            // A paused pass may have stopped early, so only a complete empty pass counts.
+            let complete = !found_work
+                && !should_pause(&state)
+                && state.db.any_generation() == generation_before;
+            idle_at_generation = complete.then_some(generation_before);
             tokio::select! {
                 _ = state.shutdown_token.cancelled() => return,
                 _ = tokio::time::sleep(IDLE_INTERVAL) => {}

@@ -5,9 +5,9 @@ use base64::Engine as _;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use truongphoto_core::models::{
-    AssetDetail, AssetFileView, AssetKind, AssetSummary, FileRole, FolderRecord, Histogram256,
-    PhotoMetaView, PlaybackInfo, PlaybackMode, TimelineBucket, TimelineLayoutResponse,
-    UpdateOverridesRequest, UserOverridesView, VideoMetaView, HISTOGRAM_BINS,
+    AssetDetail, AssetFileView, AssetKind, AssetSummary, FileRole, FolderRecord, PhotoMetaView,
+    PlaybackInfo, PlaybackMode, TimelineBucket, TimelineLayoutResponse, UpdateOverridesRequest,
+    UserOverridesView, VideoMetaView,
 };
 use truongphoto_core::rbac::RbacScope;
 
@@ -277,47 +277,6 @@ fn load_user_overrides(conn: &Connection, asset_id: &str) -> DbResult<Option<Use
         )
         .optional()?;
     Ok(row)
-}
-
-struct RawHistogramBlobs {
-    r: Vec<u8>,
-    g: Vec<u8>,
-    b: Vec<u8>,
-    luma: Vec<u8>,
-}
-
-fn load_histogram(conn: &Connection, asset_id: &str) -> DbResult<Option<Histogram256>> {
-    let row: Option<RawHistogramBlobs> = conn
-        .query_row(
-            "SELECT r_bins, g_bins, b_bins, luma_bins
-             FROM asset_histograms
-             WHERE asset_id = ?1",
-            params![asset_id],
-            |row| {
-                Ok(RawHistogramBlobs {
-                    r: row.get(0)?,
-                    g: row.get(1)?,
-                    b: row.get(2)?,
-                    luma: row.get(3)?,
-                })
-            },
-        )
-        .optional()?;
-
-    let Some(blobs) = row else {
-        return Ok(None);
-    };
-
-    let (Some(r), Some(g), Some(b), Some(luma)) = (
-        Histogram256::decode_bins_le(&blobs.r),
-        Histogram256::decode_bins_le(&blobs.g),
-        Histogram256::decode_bins_le(&blobs.b),
-        Histogram256::decode_bins_le(&blobs.luma),
-    ) else {
-        return Ok(None);
-    };
-
-    Ok(Some(Histogram256 { r, g, b, luma }))
 }
 
 fn is_raw_extension(ext: &str) -> bool {
@@ -1171,7 +1130,6 @@ pub fn get_asset_detail_for_user(
     let video_meta = load_video_meta(conn, asset_id)?;
     let overrides = load_user_overrides(conn, asset_id)?;
     let tags = tags::list_active_tags(conn, asset_id)?;
-    let histogram = load_histogram(conn, asset_id)?;
 
     let album_ids = match caller {
         Some((user_id, role)) if role != truongphoto_core::Role::Admin => {
@@ -1217,7 +1175,8 @@ pub fn get_asset_detail_for_user(
         video_meta,
         overrides,
         tags,
-        histogram,
+        // Computed from the thumbnail by the detail endpoint when asked for.
+        histogram: None,
         album_ids,
         playback,
         stack_members,
@@ -1439,43 +1398,6 @@ pub fn upsert_user_overrides(
     })?;
 
     Ok(Some(()))
-}
-
-/// Inserts or updates the 256-bin RGB + Luma histogram for `asset_id`.
-pub fn upsert_asset_histogram(
-    conn: &Connection,
-    asset_id: &str,
-    hist: &Histogram256,
-) -> DbResult<()> {
-    if hist.r.len() != HISTOGRAM_BINS
-        || hist.g.len() != HISTOGRAM_BINS
-        || hist.b.len() != HISTOGRAM_BINS
-        || hist.luma.len() != HISTOGRAM_BINS
-    {
-        return Err(DbError::InvalidArgument(format!(
-            "histogram channels must each contain {HISTOGRAM_BINS} bins"
-        )));
-    }
-
-    let r_blob = Histogram256::encode_bins_le(&hist.r);
-    let g_blob = Histogram256::encode_bins_le(&hist.g);
-    let b_blob = Histogram256::encode_bins_le(&hist.b);
-    let luma_blob = Histogram256::encode_bins_le(&hist.luma);
-    let ts = now_ms();
-
-    conn.execute(
-        "INSERT INTO asset_histograms (
-            asset_id, r_bins, g_bins, b_bins, luma_bins, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(asset_id) DO UPDATE SET
-            r_bins = excluded.r_bins,
-            g_bins = excluded.g_bins,
-            b_bins = excluded.b_bins,
-            luma_bins = excluded.luma_bins,
-            updated_at_ms = excluded.updated_at_ms",
-        params![asset_id, r_blob, g_blob, b_blob, luma_blob, ts],
-    )?;
-    Ok(())
 }
 
 fn push_unique_id_placeholders(ids: &[String], params: &mut Vec<Value>) -> Option<String> {

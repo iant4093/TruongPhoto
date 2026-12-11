@@ -16,6 +16,51 @@ use truongphoto_db::repo;
 
 const BACKUP_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+/// Library database and the write generation at the start of this process's last scheduled
+/// backup (writes in this process may not show in file times yet on some systems).
+static LAST_BACKUP_GENERATION: parking_lot::Mutex<Option<(PathBuf, u64)>> =
+    parking_lot::Mutex::new(None);
+
+/// Start time of a `library-YYYYMMDD-HHMMSS-mmm.db` snapshot, from its name.
+fn snapshot_started_ms(filename: &str) -> Option<i64> {
+    let stamp = filename.strip_prefix("library-")?.strip_suffix(".db")?;
+    let started = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S-%3f").ok()?;
+    Some(started.and_utc().timestamp_millis())
+}
+
+fn modified_ms(path: &Path) -> Option<i64> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            i64::try_from(modified.as_millis()).ok()
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// True when the library has not changed since `latest` was taken, so another copy would be
+/// identical. Any doubt (unreadable times, unknown snapshot name) counts as changed.
+fn library_unchanged_since(db_path: &Path, generation: u64, latest: &BackupSnapshotView) -> bool {
+    let recorded = match &*LAST_BACKUP_GENERATION.lock() {
+        Some((path, recorded)) if path == db_path => *recorded,
+        _ => 0,
+    };
+    if generation != recorded {
+        return false;
+    }
+    let Some(started_ms) = snapshot_started_ms(&latest.filename) else {
+        return false;
+    };
+    let mut wal = db_path.as_os_str().to_owned();
+    wal.push("-wal");
+    let (Some(db_ms), Some(wal_ms)) = (modified_ms(db_path), modified_ms(Path::new(&wal))) else {
+        return false;
+    };
+    // Margin for file systems that store times in 2-second steps.
+    db_ms.max(wal_ms) < started_ms.saturating_sub(5_000)
+}
+
 /// Scans `backup_dir` for `library-*.db` snapshots and returns them sorted newest-first.
 pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
     let Ok(entries) = std::fs::read_dir(backup_dir) else {
@@ -94,14 +139,27 @@ pub async fn run_scheduled_backup_check(
         .saturating_mul(1_000);
     let now_ms = Utc::now().timestamp_millis();
 
+    let db_path = state.db.db_path().to_path_buf();
+    let generation = state.db.any_generation();
     if let Some(latest) = existing.first() {
         if now_ms.saturating_sub(latest.created_at_ms) < interval_ms {
+            return Ok(None);
+        }
+        let check_path = db_path.clone();
+        let latest = latest.clone();
+        let unchanged = tokio::task::spawn_blocking(move || {
+            library_unchanged_since(&check_path, generation, &latest)
+        })
+        .await
+        .unwrap_or(false);
+        if unchanged {
             return Ok(None);
         }
     }
 
     let keep_count = usize::try_from(settings.backup_keep_count.max(1)).unwrap_or(7);
     let result = state.db.backup_to_dir(&backup_dir, keep_count).await?;
+    *LAST_BACKUP_GENERATION.lock() = Some((db_path, generation));
 
     let filename = result
         .path
@@ -160,4 +218,61 @@ pub fn spawn_backup_scheduler(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_named_at(ms: i64) -> BackupSnapshotView {
+        let at = chrono::DateTime::from_timestamp_millis(ms).expect("valid time");
+        BackupSnapshotView {
+            filename: format!("library-{}.db", at.format("%Y%m%d-%H%M%S-%3f")),
+            path: String::new(),
+            size_bytes: 1,
+            created_at_ms: ms,
+        }
+    }
+
+    #[test]
+    fn unchanged_library_is_not_backed_up_again() {
+        let dir = std::env::temp_dir().join(format!("tp-backup-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("library.db");
+        std::fs::write(&db_path, b"db").expect("db file");
+        let now_ms = Utc::now().timestamp_millis();
+
+        assert_eq!(
+            snapshot_started_ms(&snapshot_named_at(now_ms).filename),
+            Some(now_ms)
+        );
+        // Taken after the last change: nothing new to copy.
+        assert!(library_unchanged_since(
+            &db_path,
+            0,
+            &snapshot_named_at(now_ms + 60_000)
+        ));
+        // Taken before the last change, or with writes in this process since: back up.
+        assert!(!library_unchanged_since(
+            &db_path,
+            0,
+            &snapshot_named_at(now_ms - 60_000)
+        ));
+        assert!(!library_unchanged_since(
+            &db_path,
+            3,
+            &snapshot_named_at(now_ms + 60_000)
+        ));
+        std::fs::write(dir.join("library.db-wal"), b"wal").expect("wal file");
+        assert!(library_unchanged_since(
+            &db_path,
+            0,
+            &snapshot_named_at(now_ms + 60_000)
+        ));
+        let mut unknown = snapshot_named_at(now_ms + 60_000);
+        unknown.filename = "library-renamed.db".to_string();
+        assert!(!library_unchanged_since(&db_path, 0, &unknown));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -308,8 +308,8 @@ async fn run_model_download(
                 message: Some(format!("Installed {}", spec.name)),
             });
             state.ai.clear_runtime_caches();
-            // Photos held back only because the vision model was missing can go now.
-            crate::ai::worker::clear_vision_missing();
+            // Photos analysed while the vision model was missing get their embedding now.
+            *state.ai.vision_requeue.lock() = crate::ai::coordinator::VisionRequeue::Due;
             state.ai.notify_work();
         }
         Err(AiError::Cancelled) => {

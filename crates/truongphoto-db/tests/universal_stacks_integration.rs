@@ -137,7 +137,6 @@ fn ingest_photo(
         raw_exif_json: None,
         video_meta: None,
         raw_probe_json: None,
-        histogram: None,
         content_identifier: None,
         embedded_video_offset: None,
         embedded_video_length: None,
@@ -1148,4 +1147,58 @@ async fn stack_covers_follow_trash_hide_and_restore() {
     assert_eq!(layout.ids_fingerprint, fingerprint);
     assert_eq!(hashes.len(), layout.ids.len());
     assert!(layout.placeholder_hashes.is_empty());
+}
+
+#[tokio::test]
+async fn backfill_skips_photos_whose_thumbnail_failed() {
+    let (_dir, db) = setup_db();
+    db.write(|conn| {
+        add_folder(conn, "f1", "Photos", "/photos");
+        let ts = 1_781_000_000_000i64;
+        let mut ids = Vec::new();
+        for (i, name) in ["ok.jpg", "no_thumb.jpg", "no_dhash.jpg"]
+            .iter()
+            .enumerate()
+        {
+            let t = ts + i as i64 * 60_000;
+            ids.push(ingest_photo(
+                conn,
+                "f1",
+                name,
+                "jpg",
+                t,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                4000,
+                3000,
+                t,
+                Some(7),
+            ));
+        }
+        reconcile_all_stacks(conn)?;
+        conn.execute(
+            "UPDATE assets SET dhash64 = NULL, thumb_ready = 0, thumb_rel_path = NULL
+             WHERE id = ?1",
+            [&ids[1]],
+        )?;
+        conn.execute("UPDATE assets SET dhash64 = NULL WHERE id = ?1", [&ids[2]])?;
+
+        // Only the photo that has a thumbnail to compute a dHash from is worth a pass.
+        let candidates = truongphoto_db::repo::stacks::list_backfill_candidates(conn, false)?;
+        let found: Vec<(&str, bool)> = candidates
+            .iter()
+            .map(|c| (c.asset_id.as_str(), c.needs_stack_role))
+            .collect();
+        assert_eq!(found, vec![(ids[2].as_str(), false)]);
+        Ok(())
+    })
+    .await
+    .expect("backfill candidates");
 }

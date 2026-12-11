@@ -21,6 +21,7 @@ import {
   replaceAlbumShares,
   updateAlbum,
 } from '../../lib/api';
+import { observeAssetsTrashed } from '../../lib/assetPatches';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatRelativeTime, plural } from '../../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
@@ -141,6 +142,8 @@ export const AlbumsView: React.FC = () => {
   useEffect(() => {
     void loadList();
   }, [loadList, libraryRevision]);
+  // Photos trashed in place (an album's grid, the viewer) change counts and covers.
+  useEffect(() => observeAssetsTrashed(() => void loadList()), [loadList]);
 
   useEffect(() => {
     if (selectedAlbumId) {
