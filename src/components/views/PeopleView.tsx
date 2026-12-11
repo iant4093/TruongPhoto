@@ -24,6 +24,7 @@ import {
   triggerFaceClustering,
   updatePerson,
 } from '../../lib/api';
+import { assetsTrashedRevision, observeAssetsTrashed } from '../../lib/assetPatches';
 import { plural } from '../../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { useCleanupTab } from '../../store/cleanupTab';
@@ -516,7 +517,12 @@ const MIN_PERSON_FACES = 3;
 const PEOPLE_PAGE = 300;
 
 /** The people list as last shown, so coming back to People draws instantly while it refreshes. */
-let lastPeople: { key: string; revision: number; items: PersonSummary[] } | null = null;
+let lastPeople: {
+  key: string;
+  revision: number;
+  trashRevision: number;
+  items: PersonSummary[];
+} | null = null;
 
 export const PeopleView: React.FC = () => {
   const user = useAppStore((s) => s.user);
@@ -529,7 +535,8 @@ export const PeopleView: React.FC = () => {
   // otherwise show stale groups that then reshuffle).
   const [remembered] = useState(() =>
     lastPeople?.key === `${user?.id ?? ''}|false` &&
-    lastPeople.revision === useAppStore.getState().libraryRevision
+    lastPeople.revision === useAppStore.getState().libraryRevision &&
+    lastPeople.trashRevision === assetsTrashedRevision()
       ? lastPeople
       : null,
   );
@@ -578,6 +585,7 @@ export const PeopleView: React.FC = () => {
         lastPeople = {
           key: `${user?.id ?? ''}|${String(isAdmin && includeHidden)}`,
           revision: useAppStore.getState().libraryRevision,
+          trashRevision: assetsTrashedRevision(),
           items: res.items,
         };
       } catch (err) {
@@ -595,6 +603,8 @@ export const PeopleView: React.FC = () => {
   useEffect(() => {
     void load(showHidden);
   }, [load, showHidden, libraryRevision]);
+  // Photos trashed in place (a person's grid, the viewer) change counts and covers.
+  useEffect(() => observeAssetsTrashed(() => void load(showHidden)), [load, showHidden]);
 
   // "These look like the same person" suggestions (admins only, since merging is admin-only).
   const [suggestions, setSuggestions] = useState<PersonMergeSuggestion[]>([]);

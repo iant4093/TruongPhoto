@@ -35,7 +35,11 @@ import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
 import { openContextMenu } from './ContextMenu';
-import { subscribeAssetPatches, subscribeAssetsTrashed } from '../lib/assetPatches';
+import {
+  noteAssetsTrashed,
+  subscribeAssetPatches,
+  subscribeAssetsTrashed,
+} from '../lib/assetPatches';
 
 const HEADER_ROW_HEIGHT = 42;
 const ROW_GAP = 4;
@@ -809,6 +813,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       !stacksCollapsed &&
       assetsRef.current.some((a) => trashed.has(a.id) && (a.stack_count ?? 1) > 1);
     onAssetsTrashed?.(ids);
+    noteAssetsTrashed(ids);
     if (!onAssetsTrashed || keepsOtherVersions || useAppStore.getState().searchActive) {
       bumpLibraryRevision();
     }

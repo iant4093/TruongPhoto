@@ -40,11 +40,40 @@ export function subscribeAssetsTrashed(listener: AssetsTrashedListener): () => v
  * took them out; when not (search results, strips, other lists), the caller reloads instead.
  */
 export function publishAssetsTrashed(assetIds: string[]): boolean {
+  noteAssetsTrashed(assetIds);
   let handled = false;
   for (const listener of Array.from(trashedListeners)) {
     if (listener(assetIds)) handled = true;
   }
   return handled;
+}
+
+type TrashObserver = (assetIds: string[]) => void;
+
+const trashObservers = new Set<TrashObserver>();
+let trashRevision = 0;
+
+/**
+ * Lets lists outside the grids (On This Day, People, Albums) hear that photos were trashed in
+ * place, from a grid or the viewer, when the library revision isn't bumped for it.
+ */
+export function observeAssetsTrashed(observer: TrashObserver): () => void {
+  trashObservers.add(observer);
+  return () => {
+    trashObservers.delete(observer);
+  };
+}
+
+/** Tells the lists that photos were trashed (`publishAssetsTrashed` does this too). */
+export function noteAssetsTrashed(assetIds: string[]): void {
+  if (assetIds.length === 0) return;
+  trashRevision += 1;
+  for (const observer of Array.from(trashObservers)) observer(assetIds);
+}
+
+/** Counts trashes so far, for lists remembered while not shown. */
+export function assetsTrashedRevision(): number {
+  return trashRevision;
 }
 
 /** A photo a favourites-only list dropped when it was unfavourited, and where it stood. */
