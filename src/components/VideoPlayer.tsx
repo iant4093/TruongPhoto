@@ -101,7 +101,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         while (!cancelled && Date.now() < deadline) {
           try {
             const res = await fetch(hlsUrl, { credentials: 'include', signal: abort.signal });
-            if (res.ok || (res.status >= 400 && res.status < 500)) return;
+            // Only a dropped or timed-out wait is tried again; any other answer (a failed
+            // conversion included, which a retry would only start over) goes to the player.
+            if (res.status !== 502 && res.status !== 503 && res.status !== 504) return;
           } catch {
             if (cancelled) return;
           }
