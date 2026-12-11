@@ -267,14 +267,15 @@ async fn stage2_queue_by_ai_stage_matches_the_old_embedding_check() {
         );
 
         // Vision model usable: photos analysed without its embedding come back once requeued,
-        // a chunk at a time.
+        // a chunk at a time, and only those the queue will pick up (not hidden, missing,
+        // skipped or offline ones, which would hold the next chunk back forever).
         assert_eq!(
-            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2, 4)?,
-            4
+            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2, 2)?,
+            2
         );
         assert_eq!(
-            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2, 4)?,
-            2
+            repo::ai::requeue_assets_missing_vision(conn, AiTier::Tier2, 2)?,
+            1
         );
         assert_eq!(
             repo::ai::list_assets_needing_stage2(conn, 100)?,

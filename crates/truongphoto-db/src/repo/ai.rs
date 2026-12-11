@@ -512,7 +512,8 @@ pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<V
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Sends up to `limit` analysed photos (`ai_stage = 2`) that have no `tier` vision embedding
+/// Sends up to `limit` analysed photos (`ai_stage = 2`) that have no `tier` vision embedding,
+/// limited to the photos [`list_assets_needing_stage2`] would pick up (visible, online, not skipped),
 /// back through Stage 2 (`ai_stage = 1`), e.g. once a vision model is installed or the tier
 /// changed; faces and text already found are kept and not computed again. Returns how many were
 /// requeued.
@@ -527,8 +528,16 @@ pub fn requeue_assets_missing_vision(
          SET ai_stage = 1
          WHERE id IN (
              SELECT a.id FROM assets a
+             JOIN folders f ON f.id = a.folder_id
              WHERE a.deleted_at_ms IS NULL
                AND a.ai_stage = 2
+               AND a.is_hidden = 0
+               AND f.is_offline = 0
+               AND EXISTS (
+                   SELECT 1 FROM asset_files af
+                   WHERE af.asset_id = a.id AND af.is_missing = 0
+               )
+               AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
                AND NOT EXISTS (
                    SELECT 1 FROM vision_embeddings ve
                    WHERE ve.model_tier = ?1 AND ve.asset_id = a.id
