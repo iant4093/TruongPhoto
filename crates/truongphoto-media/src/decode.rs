@@ -292,9 +292,26 @@ fn decode_via_ffmpeg_png_max_edge(
             "ffmpeg PNG fallback output too large".to_string(),
         ));
     }
-    let dyn_img = image::load_from_memory(&out.stdout)
-        .map_err(|e| MediaError::Decode(format!("ffmpeg PNG fallback decode failed: {e}")))?;
-    Ok(composite_to_rgb(dyn_img))
+    decode_png_bytes_to_srgb(&out.stdout)
+}
+
+/// Decodes ffmpeg's PNG output, converting it to sRGB with the colour profile ffmpeg carried
+/// over from the source (iPhone HEICs are Display P3). HEIC and AVIF are decoded this way on
+/// Windows; without it their colours come out duller than on a Mac, where sips converts them.
+fn decode_png_bytes_to_srgb(png: &[u8]) -> Result<RgbImage, MediaError> {
+    let decode_err = |e: image::ImageError| {
+        MediaError::Decode(format!("ffmpeg PNG fallback decode failed: {e}"))
+    };
+    let mut decoder = ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png)
+        .into_decoder()
+        .map_err(decode_err)?;
+    let icc = decoder.icc_profile().ok().flatten();
+    let dyn_img = DynamicImage::from_decoder(decoder).map_err(decode_err)?;
+    let mut rgb = composite_to_rgb(dyn_img);
+    if let Some(icc_bytes) = icc.as_deref() {
+        let _ = bake_icc_to_srgb(rgb.as_mut(), icc_bytes);
+    }
+    Ok(rgb)
 }
 
 pub(crate) fn decode_jpeg_bytes_with_exif_and_icc(
@@ -752,6 +769,30 @@ pub fn full_size_jpeg(src: &Path) -> Result<Vec<u8>, MediaError> {
 mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
+
+    #[test]
+    fn ffmpeg_png_output_is_converted_from_its_colour_profile() {
+        use image::ImageEncoder;
+        let png_with = |icc: Option<Vec<u8>>| {
+            let pixels = [200u8, 100, 50].repeat(4 * 4);
+            let mut out = Vec::new();
+            let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+            if let Some(icc) = icc {
+                enc.set_icc_profile(icc).expect("PNG takes an ICC profile");
+            }
+            enc.write_image(&pixels, 4, 4, image::ExtendedColorType::Rgb8)
+                .expect("encode PNG");
+            out
+        };
+        let plain = decode_png_bytes_to_srgb(&png_with(None)).expect("decode");
+        assert_eq!(plain.get_pixel(0, 0).0, [200, 100, 50]);
+
+        let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let converted = decode_png_bytes_to_srgb(&png_with(Some(p3))).expect("decode");
+        let [r, g, b] = converted.get_pixel(0, 0).0;
+        // Display P3 orange is more saturated than the same numbers in sRGB.
+        assert!(r > 200 && g < 100 && b < 50, "{r} {g} {b}");
+    }
 
     #[test]
     fn reduced_decode_reports_the_full_size() {

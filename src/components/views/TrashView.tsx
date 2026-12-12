@@ -6,7 +6,7 @@ import {
   purgeTrashAssets,
   restoreTrashAssets,
 } from '../../lib/api';
-import { formatDateTime, plural } from '../../lib/format';
+import { formatDateTime, plural, systemTrashName } from '../../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary } from '../../types/api';
@@ -26,6 +26,7 @@ function computeDaysLeft(deletedAtMs: number | null): number {
 export const TrashView: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const folders = useAppStore((s) => s.folders);
+  const serverPlatform = useAppStore((s) => s.systemInfo?.platform);
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
 
@@ -109,7 +110,7 @@ export const TrashView: React.FC = () => {
     const parts: string[] = [];
     if (diskDeleteFolders.length > 0) {
       parts.push(
-        `Allow Disk Deletion is ON for ${diskDeleteFolders.join(', ')}: original files will be moved to OS Trash / deleted from disk.`,
+        `Allow Disk Deletion is ON for ${diskDeleteFolders.join(', ')}: original files will be moved to ${systemTrashName(serverPlatform)}.`,
       );
     }
     if (dbOnlyFolders.length > 0) {

@@ -300,6 +300,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .shadow(true)
         .center()
         .theme(Some(tauri::Theme::Dark))
+        // Photos dragged onto the window are uploaded by the page's own drop handler. Tauri's
+        // handler would take the drop first (always on Windows), so the page never got the files.
+        .disable_drag_drop_handler()
         .on_download(move |webview, event| match event {
             tauri::webview::DownloadEvent::Requested { url, destination } => {
                 if !tray::is_allowed_navigation_url(&url, bound_port) {
