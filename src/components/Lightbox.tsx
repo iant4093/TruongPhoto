@@ -820,24 +820,19 @@ export const Lightbox: React.FC = () => {
   const primaryFile =
     activeDetail?.files.find((f) => f.file_role === 'primary') ?? activeDetail?.files[0];
   const primaryExt = primaryFile?.rel_path.split('.').pop()?.toLowerCase() ?? '';
-  const browserNativeOriginal = ['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif'].includes(primaryExt);
+  const browserNativeOriginal = ['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'bmp'].includes(
+    primaryExt,
+  );
 
+  // Zooming shows the original when the browser can draw it; anything else (RAW, HEIC, TIFF,
+  // JPEG XL, Live Photo bundles) comes back from the server as a full-resolution JPEG.
   const fullResUrl = useMemo(() => {
     if (!displayedAssetId || isVideo) return null;
-    if (rawDemosaic) return mediaOriginalUrl(displayedAssetId, { mode: 'raw_demosaic' });
-    if (browserNativeOriginal) return mediaOriginalUrl(displayedAssetId);
-    if (
-      hasRaw ||
-      primaryExt === 'heic' ||
-      primaryExt === 'heif' ||
-      primaryExt === 'tif' ||
-      primaryExt === 'tiff' ||
-      primaryExt === 'jxl'
-    ) {
+    if (rawDemosaic || (primaryExt !== '' && !browserNativeOriginal)) {
       return mediaOriginalUrl(displayedAssetId, { mode: 'raw_demosaic' });
     }
     return mediaOriginalUrl(displayedAssetId);
-  }, [browserNativeOriginal, displayedAssetId, hasRaw, isVideo, primaryExt, rawDemosaic]);
+  }, [browserNativeOriginal, displayedAssetId, isVideo, primaryExt, rawDemosaic]);
 
   // Zero-flash stacked hi-res / RAW overlay:
   // Keeps the base preview <img> untouched underneath; mounts the overlay <img> at opacity 0
@@ -1756,11 +1751,14 @@ export const Lightbox: React.FC = () => {
               <div
                 className="lightbox-zoom-surface"
                 style={{
-                  transform: `translate3d(${effectivePan.x}px, ${effectivePan.y}px, 0) scale(${effectiveZoom})`,
+                  // A 2D transform, and `will-change` only while moving: once still, the surface
+                  // is redrawn at its zoomed size so the full-resolution image shows sharp. A 3D
+                  // transform or a lasting `will-change` keeps a 1x bitmap stretched instead.
+                  transform: `translate(${effectivePan.x}px, ${effectivePan.y}px) scale(${effectiveZoom})`,
                   transition: animateZoom
                     ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
                     : 'none',
-                  willChange: zoomMoving || animateZoom ? 'transform' : 'auto',
+                  willChange: zoomMoving ? 'transform' : 'auto',
                 }}
               >
                 {/* Instant cached grid thumbnail underlay stays mounted until preview fade finishes */}
