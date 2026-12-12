@@ -427,7 +427,6 @@ pub fn run() {
             Some(vec![AUTOSTART_ARG]),
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .plugin(navigation_guard_plugin())
         // Tauri runs setup later and turns an error into a panic (an instant, silent exit in
         // release builds), so report it here, stop anything already started, and exit.
