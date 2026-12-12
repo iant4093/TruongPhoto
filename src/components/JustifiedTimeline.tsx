@@ -35,6 +35,7 @@ import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
 import { openContextMenu } from './ContextMenu';
+import { setViewerThumbHint } from './lightbox/lightboxCache';
 import {
   noteAssetsTrashed,
   subscribeAssetPatches,
@@ -433,9 +434,12 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     [],
   );
   const openViewer = useCallback(
-    (assetId: string) => {
+    (asset: AssetSummary) => {
       viewerIdsRef.current = allAssetIds;
-      openLightbox(assetId, allAssetIds);
+      // The viewer starts from the thumbnail this grid already shows, so its first frame is
+      // the photo at full size instead of an empty frame while another copy downloads.
+      setViewerThumbHint(asset.id, mediaThumbUrl(asset.id, asset.thumb_v));
+      openLightbox(asset.id, allAssetIds);
     },
     [allAssetIds, openLightbox],
   );
@@ -956,7 +960,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         return;
       }
       selectAsset(asset.id);
-      openViewer(asset.id);
+      openViewer(asset);
     },
     contextMenu: (e, asset, isSelected) => {
       // On coarse-pointer touch browsers (Android Chrome / mobile Safari), prevent the
@@ -972,7 +976,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           icon: <Eye size={14} />,
           onSelect: () => {
             selectAsset(asset.id);
-            openViewer(asset.id);
+            openViewer(asset);
           },
         },
         {
@@ -1035,7 +1039,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         selectAsset(asset.id);
-        openViewer(asset.id);
+        openViewer(asset);
       }
     },
     toggleSelect: (e, asset) => {
