@@ -233,11 +233,11 @@ fn append_deterministic_filters(
             params.push(Value::Text(trimmed.to_string()));
             if is_admin {
                 where_clauses.push(format!(
-                    "EXISTS (SELECT 1 FROM faces f WHERE f.asset_id = v.id AND f.person_id = ?{idx})"
+                    "v.id IN (SELECT f.asset_id FROM faces f WHERE f.person_id = ?{idx})"
                 ));
             } else {
                 where_clauses.push(format!(
-                    "EXISTS (SELECT 1 FROM faces f JOIN people p ON p.id = f.person_id WHERE f.asset_id = v.id AND f.person_id = ?{idx} AND p.is_hidden = 0)"
+                    "v.id IN (SELECT f.asset_id FROM faces f JOIN people p ON p.id = f.person_id WHERE f.person_id = ?{idx} AND p.is_hidden = 0)"
                 ));
             }
         }

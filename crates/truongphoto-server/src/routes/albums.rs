@@ -88,14 +88,21 @@ pub struct SharesResponse {
 pub async fn list_albums(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<AlbumListResponse>, AppError> {
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, AppError> {
+    // Counting every album's photos takes a while with thousands of albums: a client that
+    // already has the current list gets `304 Not Modified`.
+    let etag = super::etag::library_etag(&state, &rbac, "albums", "", false);
+    if super::etag::is_fresh(&headers, &etag) {
+        return Ok(super::etag::not_modified(&etag));
+    }
     let scope = rbac.scope;
     let user_id = rbac.auth.user.id;
     let items = state
         .db
         .read(move |conn| repo::albums::list_albums(conn, &user_id, &scope))
         .await?;
-    Ok(Json(AlbumListResponse { items }))
+    Ok(super::etag::tagged_json(AlbumListResponse { items }, &etag))
 }
 
 /// `POST /api/albums` (RequireContributor).

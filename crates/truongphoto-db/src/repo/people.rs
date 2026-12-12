@@ -197,11 +197,10 @@ pub fn list_person_assets(
         "v.deleted_at_ms IS NULL
          AND v.is_hidden = 0
          AND {rbac_clause}
-         AND EXISTS (
-             SELECT 1
+         AND v.id IN (
+             SELECT f.asset_id
              FROM faces f
-             WHERE f.asset_id = v.id
-               AND f.person_id = ?1
+             WHERE f.person_id = ?1
          )"
     );
 
