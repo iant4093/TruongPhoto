@@ -10,6 +10,7 @@ import {
 import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import { copyToClipboard } from '../lib/tauri';
+import { Dropdown } from './Dropdown';
 
 /**
  * Preference for a network address guests can reach: home routers (192.168.x, except
@@ -167,21 +168,15 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
             </button>
           </div>
           {bases.length > 1 && (
-            <label className="row" style={{ gap: 6, fontSize: 12 }}>
+            <div className="row" style={{ gap: 6, fontSize: 12 }}>
               <span className="workspace-label">Network address</span>
-              <select
-                className="text-input"
+              <Dropdown
+                label="Network address for the link"
                 value={base}
-                aria-label="Network address for the link"
-                onChange={(e) => setChosenBase(e.target.value)}
-              >
-                {bases.map((b) => (
-                  <option key={b} value={b}>
-                    {b.replace(/^https?:\/\//, '')}
-                  </option>
-                ))}
-              </select>
-            </label>
+                options={bases.map((b) => [b, b.replace(/^https?:\/\//, '')] as const)}
+                onChange={setChosenBase}
+              />
+            </div>
           )}
           {expiresAt !== null && expiresAt <= Date.now() && (
             <div className="error-banner" role="status">
@@ -189,32 +184,38 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
             </div>
           )}
           <div className="row" style={{ gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
-            <label className="row" style={{ gap: 6 }}>
+            <div className="row" style={{ gap: 6 }}>
               <span className="workspace-label">Link works</span>
-              <select
-                className="text-input"
-                aria-label="Link expiry"
+              <Dropdown
+                label="Link expiry"
                 disabled={busy}
                 value={expiresAt === null ? 'never' : 'custom'}
-                onChange={(e) => {
-                  const days = Number(e.target.value);
+                options={[
+                  ['never', 'until you stop it'],
+                  ...(expiresAt !== null
+                    ? [
+                        [
+                          'custom',
+                          `${expiresAt <= Date.now() ? 'expired on ' : 'until '}${new Date(
+                            expiresAt,
+                          ).toLocaleDateString(undefined, {
+                            dateStyle: 'medium',
+                          })}`,
+                        ] as const,
+                      ]
+                    : []),
+                  ['1', 'for 1 day'],
+                  ['7', 'for 7 days'],
+                  ['30', 'for 30 days'],
+                ]}
+                onChange={(choice) => {
+                  if (choice === 'custom') return;
                   const next =
-                    e.target.value === 'never' ? null : Date.now() + days * 24 * 60 * 60 * 1000;
+                    choice === 'never' ? null : Date.now() + Number(choice) * 24 * 60 * 60 * 1000;
                   void saveSettings(next, allowDownload);
                 }}
-              >
-                <option value="never">until you stop it</option>
-                {expiresAt !== null && (
-                  <option value="custom">
-                    {expiresAt <= Date.now() ? 'expired on ' : 'until '}
-                    {new Date(expiresAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
-                  </option>
-                )}
-                <option value="1">for 1 day</option>
-                <option value="7">for 7 days</option>
-                <option value="30">for 30 days</option>
-              </select>
-            </label>
+              />
+            </div>
             <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
               <input
                 type="checkbox"
