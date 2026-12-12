@@ -3357,7 +3357,6 @@ input[type='number'].text-input { width: 90px; }
   width: 100%;
   height: 100%;
   padding: 0;
-  will-change: transform, opacity;
 }
 
 .lightbox-zoom-surface {
@@ -3451,11 +3450,11 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .lightbox-media-frame.is-nav-next {
-  animation: tp-lightbox-next 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: tp-lightbox-next 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .lightbox-media-frame.is-nav-prev {
-  animation: tp-lightbox-prev 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: tp-lightbox-prev 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .lightbox-media-frame.is-exiting-next {
@@ -3469,7 +3468,7 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .lightbox-media-frame.is-nav-fade {
-  animation: tp-lightbox-fade 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: tp-lightbox-fade 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .lightbox-nav-btn {
