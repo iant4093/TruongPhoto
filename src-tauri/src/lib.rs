@@ -364,6 +364,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
+            // Save now as well: an update or a shutdown can end the app without an exit event.
+            if !main_win.is_fullscreen().unwrap_or(false) {
+                let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
+                    main_win.app_handle(),
+                    WINDOW_STATE,
+                );
+            }
             #[cfg(target_os = "macos")]
             if main_win.is_fullscreen().unwrap_or(false) {
                 let _ = main_win.set_fullscreen(false);
@@ -408,6 +415,12 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::Pat
     first
 }
 
+/// What the main window keeps between launches: size, position and maximized.
+pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
+    tauri_plugin_window_state::StateFlags::SIZE
+        .union(tauri_plugin_window_state::StateFlags::POSITION)
+        .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
+
 /// Boots the TruongPhoto Tauri v2 desktop application and embedded Axum server.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -427,6 +440,12 @@ pub fn run() {
             Some(vec![AUTOSTART_ARG]),
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(WINDOW_STATE)
+                .with_filter(|label| label == "main")
+                .build(),
+        )
         .plugin(navigation_guard_plugin())
         // Tauri runs setup later and turns an error into a panic (an instant, silent exit in
         // release builds), so report it here, stop anything already started, and exit.
