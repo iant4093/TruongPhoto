@@ -43,6 +43,9 @@ pub struct AssetsQueryParams {
     pub limit: Option<usize>,
     #[serde(default)]
     pub collapse_stacks: Option<bool>,
+    /// Only photos with a face of this person (the person's page).
+    #[serde(default)]
+    pub person_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -143,12 +146,39 @@ pub struct ShareableUsersResponse {
     pub items: Vec<ShareableUser>,
 }
 
+/// A person filter is only served for a person the caller may see (hidden people are
+/// admin-only), like `GET /api/people/{id}/assets`.
+async fn ensure_person_visible(
+    state: &Arc<AppState>,
+    rbac: &RbacContext,
+    person_id: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(person_id) = person_id.map(str::to_owned) else {
+        return Ok(());
+    };
+    let scope = rbac.scope.clone();
+    let is_admin = rbac.auth.user.role.is_admin();
+    state
+        .db
+        .read(move |conn| {
+            let person = repo::people::get_person_by_id(conn, &scope, &person_id)?;
+            if person.is_some_and(|p| is_admin || !p.is_hidden) {
+                Ok(())
+            } else {
+                Err(DbError::NotFound("Person not found.".to_string()))
+            }
+        })
+        .await?;
+    Ok(())
+}
+
 /// `GET /api/assets` (Authenticated + RbacContext).
 pub async fn list_assets(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     Query(params): Query<AssetsQueryParams>,
 ) -> Result<Json<AssetListResponse>, AppError> {
+    ensure_person_visible(&state, &rbac, params.person_id.as_deref()).await?;
     let scope = rbac.scope;
     let query = repo::assets::AssetListQuery {
         folder_id: params.folder_id,
@@ -158,6 +188,7 @@ pub async fn list_assets(
         cursor: params.cursor,
         limit: params.limit.unwrap_or(100),
         collapse_stacks: params.collapse_stacks.unwrap_or(true),
+        person_id: params.person_id.clone(),
     };
 
     let (items, next_cursor, total_count) = state
@@ -186,8 +217,10 @@ pub async fn list_asset_layout(
         &rbac,
         "layout",
         raw_query.as_deref().unwrap_or(""),
-        false,
+        // Faces are assigned to people by AI passes.
+        params.person_id.is_some(),
     );
+    ensure_person_visible(&state, &rbac, params.person_id.as_deref()).await?;
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }
@@ -200,6 +233,7 @@ pub async fn list_asset_layout(
         cursor: None,
         limit: 0,
         collapse_stacks: params.collapse_stacks.unwrap_or(true),
+        person_id: params.person_id.clone(),
     };
     let layout = state
         .db
@@ -222,8 +256,10 @@ pub async fn list_asset_layout_placeholders(
         &rbac,
         "placeholders",
         raw_query.as_deref().unwrap_or(""),
-        false,
+        // Faces are assigned to people by AI passes.
+        params.person_id.is_some(),
     );
+    ensure_person_visible(&state, &rbac, params.person_id.as_deref()).await?;
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }
@@ -236,6 +272,7 @@ pub async fn list_asset_layout_placeholders(
         cursor: None,
         limit: 0,
         collapse_stacks: params.collapse_stacks.unwrap_or(true),
+        person_id: params.person_id.clone(),
     };
     let (ids_fingerprint, hashes) = state
         .db

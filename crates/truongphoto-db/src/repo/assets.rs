@@ -26,6 +26,8 @@ pub struct AssetListQuery {
     pub limit: usize,
     /// When `true` (default), collapses multi-version stacks to their top-ranked visible cover.
     pub collapse_stacks: bool,
+    /// Only photos with a face of this person (the person's page).
+    pub person_id: Option<String>,
 }
 
 impl Default for AssetListQuery {
@@ -38,6 +40,7 @@ impl Default for AssetListQuery {
             cursor: None,
             limit: DEFAULT_LIMIT,
             collapse_stacks: true,
+            person_id: None,
         }
     }
 }
@@ -577,6 +580,14 @@ pub(crate) fn build_asset_list_filter(
         let idx = base_params.len() + 1;
         base_params.push(Value::Integer(before_ms));
         where_clauses.push(format!("a.capture_at_ms <= ?{idx}"));
+    }
+
+    if let Some(person_id) = &query.person_id {
+        let idx = base_params.len() + 1;
+        base_params.push(Value::Text(person_id.clone()));
+        where_clauses.push(format!(
+            "a.id IN (SELECT f.asset_id FROM faces f WHERE f.person_id = ?{idx})"
+        ));
     }
 
     if query.collapse_stacks {

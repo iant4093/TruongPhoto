@@ -767,6 +767,17 @@ async fn people_merge_reassignment_clustering_and_cover_invariant() {
                     repo::people::list_person_assets(conn, &scope, "p-alice", None, 10)?;
                 assert!(next.is_none());
                 assert_eq!(total, 1);
+                // The person's page layout lists the same photos, all at once.
+                let person_query = repo::assets::AssetListQuery {
+                    person_id: Some("p-alice".to_string()),
+                    ..Default::default()
+                };
+                let layout = repo::assets::list_timeline_layout(conn, &scope, &person_query)?;
+                assert_eq!(layout.total_count, 1);
+                assert_eq!(layout.ids, vec!["a1".to_string()]);
+                let admin_layout =
+                    repo::assets::list_timeline_layout(conn, &RbacScope::AdminAll, &person_query)?;
+                assert_eq!(admin_layout.ids, vec!["b1".to_string(), "a1".to_string()]);
                 let ok_thumb = repo::ai::get_face_with_asset_for_thumb(conn, &scope, "f-a1")?;
                 let denied_thumb = repo::ai::get_face_with_asset_for_thumb(conn, &scope, "f-b1")?;
                 Ok((vis, with_hidden, alice, assets, ok_thumb, denied_thumb))

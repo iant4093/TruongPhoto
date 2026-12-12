@@ -363,6 +363,7 @@ export const getTimelineLayout = (
   if (params.collapse_stacks !== undefined) {
     query.set('collapse_stacks', String(params.collapse_stacks));
   }
+  if (params.person_id) query.set('person_id', params.person_id);
   const qs = query.toString();
   return request<TimelineLayoutResponse>(
     qs ? `/api/assets/layout?${qs}` : '/api/assets/layout',
@@ -382,6 +383,7 @@ export const getTimelinePlaceholders = (
   if (params.collapse_stacks !== undefined) {
     query.set('collapse_stacks', String(params.collapse_stacks));
   }
+  if (params.person_id) query.set('person_id', params.person_id);
   const qs = query.toString();
   return request<TimelinePlaceholdersResponse>(
     qs ? `/api/assets/layout/placeholders?${qs}` : '/api/assets/layout/placeholders',
