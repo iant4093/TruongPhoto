@@ -27,7 +27,7 @@ import {
   sameLayoutGeometry,
   type JustifiedRow,
 } from '../lib/justifiedLayout';
-import { hasCachedThumbHash, thumbHashDataUrl } from '../lib/thumbhash';
+import { thumbHashDataUrl } from '../lib/thumbhash';
 import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
 import { plural } from '../lib/format';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
@@ -35,6 +35,7 @@ import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
 import { openContextMenu } from './ContextMenu';
+import { setViewerThumbHint } from './lightbox/lightboxCache';
 import {
   noteAssetsTrashed,
   subscribeAssetPatches,
@@ -96,14 +97,11 @@ function placeholderColor(rgb: number | null | undefined): string | undefined {
 }
 
 /**
- * Blurred ThumbHash preview behind a tile. Decoding is skipped while flinging past tiles (the
- * average colour shows instead) unless it is already cached.
+ * Blurred ThumbHash preview behind a tile, also while flinging past tiles: it is decoded in well
+ * under a tenth of a millisecond, so fast scrolling shows blurred photos instead of empty tiles.
  */
-function placeholderImageStyle(
-  hash: string | null | undefined,
-  allowDecode: boolean,
-): React.CSSProperties {
-  if (!hash || !allowDecode) return {};
+function placeholderImageStyle(hash: string | null | undefined): React.CSSProperties {
+  if (!hash) return {};
   const url = thumbHashDataUrl(hash);
   return url ? { backgroundImage: `url(${url})`, backgroundSize: '100% 100%' } : {};
 }
@@ -194,10 +192,7 @@ const TimelineTile = React.memo(function TimelineTile({
         width,
         height,
         backgroundColor: placeholderColor(asset.placeholder_rgb),
-        ...placeholderImageStyle(
-          asset.placeholder_hash,
-          !flinging || hasCachedThumbHash(asset.placeholder_hash),
-        ),
+        ...placeholderImageStyle(asset.placeholder_hash),
       }}
       aria-label={asset.title || `${asset.kind} item`}
       onTouchStart={(e) => handlers.touchStart(e, asset)}
@@ -439,9 +434,12 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     [],
   );
   const openViewer = useCallback(
-    (assetId: string) => {
+    (asset: AssetSummary) => {
       viewerIdsRef.current = allAssetIds;
-      openLightbox(assetId, allAssetIds);
+      // The viewer starts from the thumbnail this grid already shows, so its first frame is
+      // the photo at full size instead of an empty frame while another copy downloads.
+      setViewerThumbHint(asset.id, mediaThumbUrl(asset.id, asset.thumb_v));
+      openLightbox(asset.id, allAssetIds);
     },
     [allAssetIds, openLightbox],
   );
@@ -962,7 +960,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         return;
       }
       selectAsset(asset.id);
-      openViewer(asset.id);
+      openViewer(asset);
     },
     contextMenu: (e, asset, isSelected) => {
       // On coarse-pointer touch browsers (Android Chrome / mobile Safari), prevent the
@@ -978,7 +976,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           icon: <Eye size={14} />,
           onSelect: () => {
             selectAsset(asset.id);
-            openViewer(asset.id);
+            openViewer(asset);
           },
         },
         {
@@ -1041,7 +1039,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         selectAsset(asset.id);
-        openViewer(asset.id);
+        openViewer(asset);
       }
     },
     toggleSelect: (e, asset) => {

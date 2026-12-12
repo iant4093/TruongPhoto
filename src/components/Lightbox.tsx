@@ -47,6 +47,7 @@ import {
   sizedPreviewUrl,
   SLIDE_TRANSITION_MS,
   touchDistance,
+  viewerThumbUrl,
 } from './lightbox/lightboxCache';
 import { AssetInspector } from './AssetInspector';
 import { LightboxActionsMenu } from './lightbox/LightboxActionsMenu';
@@ -57,6 +58,33 @@ import { WindowsCaptionButtons, isWindowsPlatform } from './WindowControls';
 const showWindowsCaption = isTauri() && isWindowsPlatform();
 const ZERO_PAN = { x: 0, y: 0 };
 const INFO_SHEET_EXIT_MS = 220;
+
+/**
+ * Size of the photo drawn inside an image box that fills the stage (`object-fit: contain`),
+ * ignoring the zoom transform. Falls back to the box before the image has loaded.
+ */
+function fittedImageSize(img: HTMLImageElement): { width: number; height: number } {
+  const boxW = img.offsetWidth;
+  const boxH = img.offsetHeight;
+  const nw = img.naturalWidth;
+  const nh = img.naturalHeight;
+  if (!nw || !nh || !boxW || !boxH) return { width: boxW, height: boxH };
+  const scale = Math.min(boxW / nw, boxH / nh);
+  return { width: nw * scale, height: nh * scale };
+}
+
+/** Whether a point (at 1x zoom) falls on the photo rather than the bars beside it. */
+function isOverFittedImage(img: HTMLImageElement, clientX: number, clientY: number): boolean {
+  const rect = img.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return true;
+  const shown = fittedImageSize(img);
+  if (!shown.width || !shown.height) return true;
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  return (
+    Math.abs(clientX - cx) <= shown.width / 2 + 1 && Math.abs(clientY - cy) <= shown.height / 2 + 1
+  );
+}
 
 export { clearLightboxCaches };
 
@@ -276,7 +304,7 @@ export const Lightbox: React.FC = () => {
           key: `${lightboxAssetId}-${slideSeqRef.current}`,
           assetId: lightboxAssetId,
           previewUrl: curPreview,
-          thumbUrl: mediaThumbUrl(lightboxAssetId),
+          thumbUrl: viewerThumbUrl(lightboxAssetId),
           dir,
         });
         if (exitingTimerRef.current !== null) {
@@ -536,8 +564,9 @@ export const Lightbox: React.FC = () => {
     const stage = stageRef.current;
     const img = imgRef.current;
     if (!stage || !img) return { x, y };
-    const maxX = Math.max(0, (img.offsetWidth * targetZoom - stage.clientWidth) / 2 + 48);
-    const maxY = Math.max(0, (img.offsetHeight * targetZoom - stage.clientHeight) / 2 + 48);
+    const shown = fittedImageSize(img);
+    const maxX = Math.max(0, (shown.width * targetZoom - stage.clientWidth) / 2 + 48);
+    const maxY = Math.max(0, (shown.height * targetZoom - stage.clientHeight) / 2 + 48);
     return {
       x: Math.max(-maxX, Math.min(maxX, x)),
       y: Math.max(-maxY, Math.min(maxY, y)),
@@ -1003,7 +1032,7 @@ export const Lightbox: React.FC = () => {
     '\u00A0';
 
   const previewUrl = previewUrlFor(activeDetail?.playback.preview_url, displayedAssetId);
-  const thumbUrl = mediaThumbUrl(displayedAssetId);
+  const thumbUrl = viewerThumbUrl(displayedAssetId);
   const previewIsReady = previewLoadedUrl === previewUrl || decodedUrlSet.has(previewUrl);
   const showUnderlay = !previewIsReady || underlayDismissedUrl !== previewUrl;
   const effectiveZoom = mediaStateAssetId === displayedAssetId ? zoom : 1;
@@ -1250,6 +1279,8 @@ export const Lightbox: React.FC = () => {
       gestureRef.current.didDrag = false;
       return;
     }
+    // The image box fills the stage; a click on the empty bars beside the photo doesn't zoom.
+    if (zoom <= 1.02 && !isOverFittedImage(e.currentTarget, e.clientX, e.clientY)) return;
     setAnimateZoom(true);
     if (zoom > 1.02) {
       setZoom(1);
@@ -1769,6 +1800,7 @@ export const Lightbox: React.FC = () => {
                     alt=""
                     aria-hidden="true"
                     draggable={false}
+                    decoding="sync"
                   />
                 )}
 
@@ -1926,9 +1958,9 @@ export const Lightbox: React.FC = () => {
               <>
                 {stackMembers.length > 1 && (
                   <div className="lightbox-stack-inspector-card">
-                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-                      <span className="row" style={{ gap: 6, fontSize: 12, fontWeight: 600 }}>
-                        <Layers size={13} />
+                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                      <span className="row workspace-label" style={{ gap: 6 }}>
+                        <Layers size={12} />
                         <span>Stacked Versions ({stackMembers.length})</span>
                       </span>
                       <span className="view-subtitle" style={{ marginTop: 0, fontSize: 11 }}>

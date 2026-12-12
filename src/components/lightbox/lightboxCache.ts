@@ -3,7 +3,7 @@
  * in-memory caches of asset details and decoded previews that make switching photos instant.
  */
 import type React from 'react';
-import { mediaPreviewUrl } from '../../lib/api';
+import { mediaPreviewUrl, mediaThumbUrl } from '../../lib/api';
 import { isTauri } from '../../lib/tauri';
 import type { AssetDetail, StackMemberView } from '../../types/api';
 
@@ -49,6 +49,21 @@ export function sizedPreviewUrl(url: string): string {
 /** Preview URL of an asset for this screen size. */
 export function previewUrlFor(serverUrl: string | null | undefined, assetId: string): string {
   return sizedPreviewUrl(serverUrl ?? mediaPreviewUrl(assetId));
+}
+
+let viewerThumbHint: { id: string; url: string } | null = null;
+
+/**
+ * Remembers the thumbnail URL the grid shows for the photo being opened. That copy is already in
+ * the browser's cache, so the viewer's first frame can show it at once.
+ */
+export function setViewerThumbHint(id: string, url: string): void {
+  viewerThumbHint = { id, url };
+}
+
+/** Thumbnail URL the viewer shows under a photo's preview until the preview is ready. */
+export function viewerThumbUrl(id: string): string {
+  return viewerThumbHint?.id === id ? viewerThumbHint.url : mediaThumbUrl(id);
 }
 
 export function canUseNativeWebShare(): boolean {
@@ -115,6 +130,7 @@ export function clearLightboxCaches(): void {
   detailCache.clear();
   previewImageCache.clear();
   decodedUrlSet.clear();
+  viewerThumbHint = null;
 }
 
 export function touchDistance(a: React.Touch, b: React.Touch): number {
