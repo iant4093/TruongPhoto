@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowLeft,
   Check,
@@ -266,6 +274,44 @@ const Lookalikes: React.FC<{
   );
 };
 
+/**
+ * The person page's name box. Keeps its own text so typing doesn't redraw the page (and its
+ * photo grid, which can hold thousands of photos).
+ */
+const PersonNameForm: React.FC<{
+  person: PersonSummary;
+  saving: boolean;
+  onSave: (name: string) => void;
+}> = ({ person, saving, onSave }) => {
+  const [nameInput, setNameInput] = useState(person.name ?? '');
+  useEffect(() => {
+    setNameInput(person.name ?? '');
+  }, [person.id, person.name]);
+  return (
+    <form
+      className="row"
+      style={{ gap: 6 }}
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSave(nameInput);
+      }}
+    >
+      <input
+        aria-label="Person name"
+        className="text-input"
+        style={{ width: 170 }}
+        type="text"
+        placeholder="Enter name…"
+        value={nameInput}
+        onChange={(e) => setNameInput(e.target.value)}
+      />
+      <button type="submit" className="button button-primary" disabled={saving}>
+        Save
+      </button>
+    </form>
+  );
+};
+
 const PersonDetail: React.FC<PersonDetailProps> = ({
   person,
   isAdmin,
@@ -287,12 +333,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   const loadedCountRef = useRef(0);
   loadedCountRef.current = assets.length;
 
-  const [nameInput, setNameInput] = useState(person.name ?? '');
   const [savingMeta, setSavingMeta] = useState(false);
-
-  useEffect(() => {
-    setNameInput(person.name ?? '');
-  }, [person.id, person.name]);
 
   const loadAssets = useCallback(async () => {
     const seq = ++seqRef.current;
@@ -360,8 +401,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
     setTotalCount((prev) => Math.max(0, prev - trashedIds.length));
   }, []);
 
-  const handleSaveName = async (event: React.FormEvent) => {
-    event.preventDefault();
+  const handleSaveName = async (nameInput: string) => {
     if (!isAdmin) return;
     setSavingMeta(true);
     try {
@@ -429,20 +469,11 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 
         {isAdmin && (
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <form className="row" style={{ gap: 6 }} onSubmit={(e) => void handleSaveName(e)}>
-              <input
-                aria-label="Person name"
-                className="text-input"
-                style={{ width: 170 }}
-                type="text"
-                placeholder="Enter name…"
-                value={nameInput}
-                onChange={(e) => setNameInput(e.target.value)}
-              />
-              <button type="submit" className="button button-primary" disabled={savingMeta}>
-                Save
-              </button>
-            </form>
+            <PersonNameForm
+              person={person}
+              saving={savingMeta}
+              onSave={(name) => void handleSaveName(name)}
+            />
 
             <button
               type="button"
@@ -511,6 +542,234 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   );
 };
 
+/** Card event handlers; stable across renders (they read the People view's latest state). */
+interface PersonCardHandlers {
+  open: (personId: string) => void;
+  toggleMerge: (personId: string) => void;
+  startRename: (person: PersonSummary) => void;
+  cancelRename: () => void;
+  setRenameText: (text: string) => void;
+  submitRename: (event: React.FormEvent, personId: string) => void;
+  toggleFlag: (person: PersonSummary, field: 'is_pinned' | 'is_hidden') => Promise<void>;
+}
+
+interface PersonCardProps {
+  person: PersonSummary;
+  isAdmin: boolean;
+  mergeMode: boolean;
+  isMergeSelected: boolean;
+  isRenaming: boolean;
+  /** The rename box's text; only the card being renamed gets it (others get ''). */
+  renameText: string;
+  savingRename: boolean;
+  handlers: PersonCardHandlers;
+}
+
+/**
+ * One person in the People grid; re-renders only when its own props change, so typing a new
+ * name or ticking one card doesn't redraw the hundreds of others.
+ */
+const PersonCard = React.memo(function PersonCard({
+  person,
+  isAdmin,
+  mergeMode,
+  isMergeSelected,
+  isRenaming,
+  renameText,
+  savingRename,
+  handlers,
+}: PersonCardProps) {
+  const label = person.name || 'Unnamed';
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      className={`person-card${isMergeSelected ? ' is-selected' : ''}`}
+      data-person-id={person.id}
+      aria-label={label}
+      aria-pressed={mergeMode ? isMergeSelected : undefined}
+      onClick={() => {
+        if (mergeMode) {
+          handlers.toggleMerge(person.id);
+        } else if (!isRenaming) {
+          handlers.open(person.id);
+        }
+      }}
+      onContextMenu={(e) =>
+        openContextMenu(e, [
+          {
+            id: 'person-open',
+            label: 'View Photos',
+            icon: <Eye size={14} />,
+            onSelect: () => handlers.open(person.id),
+          },
+          ...(isAdmin
+            ? [
+                {
+                  id: 'person-rename',
+                  label: 'Rename Person',
+                  icon: <Pencil size={14} />,
+                  onSelect: () => handlers.startRename(person),
+                },
+                {
+                  id: 'person-pin',
+                  label: person.is_pinned ? 'Unpin Person' : 'Pin to Top',
+                  icon: <Pin size={14} />,
+                  onSelect: () => handlers.toggleFlag(person, 'is_pinned'),
+                },
+                {
+                  id: 'person-hide',
+                  label: person.is_hidden ? 'Unhide Person' : 'Hide Person',
+                  icon: person.is_hidden ? <Eye size={14} /> : <EyeOff size={14} />,
+                  onSelect: () => handlers.toggleFlag(person, 'is_hidden'),
+                },
+              ]
+            : []),
+        ])
+      }
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          if (mergeMode) handlers.toggleMerge(person.id);
+          else if (!isRenaming) handlers.open(person.id);
+        }
+      }}
+    >
+      <PersonAvatar person={person} />
+
+      {isRenaming ? (
+        <form
+          className="stack"
+          style={{ width: '100%' }}
+          onClick={(e) => e.stopPropagation()}
+          onSubmit={(e) => handlers.submitRename(e, person.id)}
+        >
+          <input
+            aria-label={`Rename ${label}`}
+            className="text-input"
+            type="text"
+            value={renameText}
+            autoFocus
+            onChange={(e) => handlers.setRenameText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                handlers.cancelRename();
+              }
+            }}
+          />
+          <div className="row" style={{ justifyContent: 'center', gap: 6 }}>
+            <button
+              type="submit"
+              className="button button-primary"
+              disabled={savingRename}
+              aria-label="Save name"
+            >
+              <Check size={12} />
+              <span>Save</span>
+            </button>
+            <button
+              type="button"
+              className="button"
+              aria-label="Cancel rename"
+              onClick={(e) => {
+                e.stopPropagation();
+                handlers.cancelRename();
+              }}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </form>
+      ) : (
+        <strong style={{ fontSize: 13 }}>{label}</strong>
+      )}
+
+      <div className="view-subtitle" style={{ marginTop: 0 }}>
+        {plural(person.face_count, 'face')}
+      </div>
+
+      <div className="row" style={{ gap: 4, flexWrap: 'wrap', justifyContent: 'center' }}>
+        {person.is_pinned && <Badge tone="info">Pinned</Badge>}
+        {person.is_hidden && <Badge tone="warn">Hidden</Badge>}
+      </div>
+
+      {isAdmin && !mergeMode && !isRenaming && (
+        <div
+          className="row"
+          style={{ gap: 4, marginTop: 2, flexWrap: 'wrap', justifyContent: 'center' }}
+        >
+          <button
+            type="button"
+            className="button button-quiet"
+            style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
+            onClick={(e) => {
+              e.stopPropagation();
+              handlers.startRename(person);
+            }}
+          >
+            <Pencil size={11} />
+            <span>Rename</span>
+          </button>
+          <button
+            type="button"
+            className="button button-quiet"
+            style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
+            aria-label={person.is_pinned ? `Unpin ${label}` : `Pin ${label}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handlers.toggleFlag(person, 'is_pinned');
+            }}
+          >
+            <Pin size={11} />
+          </button>
+          <button
+            type="button"
+            className="button button-quiet"
+            style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
+            aria-label={person.is_hidden ? `Unhide ${label}` : `Hide ${label}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handlers.toggleFlag(person, 'is_hidden');
+            }}
+          >
+            {person.is_hidden ? <Eye size={11} /> : <EyeOff size={11} />}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
+
+/**
+ * `next`, reusing the objects (and the whole array) of `prev` that didn't change, so a refresh
+ * that finds nothing new doesn't redraw every person card.
+ */
+export function reuseUnchangedPeople(
+  prev: PersonSummary[],
+  next: PersonSummary[],
+): PersonSummary[] {
+  if (prev.length === 0) return next;
+  const byId = new Map(prev.map((p) => [p.id, p]));
+  let allSame = prev.length === next.length;
+  const merged = next.map((p, i) => {
+    const old = byId.get(p.id);
+    const same =
+      old !== undefined &&
+      Object.keys(old).length === Object.keys(p).length &&
+      (Object.keys(p) as Array<keyof PersonSummary>).every((k) => old[k] === p[k]);
+    if (!same || prev[i] !== old) allSame = false;
+    return same ? old : p;
+  });
+  return allSame ? prev : merged;
+}
+
+/** The grid card of a person, for querySelector. */
+const personCardSelector = (personId: string) =>
+  `[data-person-id="${personId.replace(/["\\]/g, '\\$&')}"]`;
+
 /** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
 const MIN_PERSON_FACES = 3;
 /** People cards drawn at first, and added with each "Show more". */
@@ -560,8 +819,14 @@ export const PeopleView: React.FC = () => {
   const mergeSelectedSet = useMemo(() => new Set(mergeSelectedIds), [mergeSelectedIds]);
   // Cards drawn at once (a big library has thousands of people); more with "Show more".
   const [shownCards, setShownCards] = useState(PEOPLE_PAGE);
-  // Where the People grid was scrolled to when a person was opened.
-  const gridScrollRef = useRef(0);
+  // Where the People grid was scrolled to when a person was opened, and where that person's
+  // card sat on screen (cards off screen are drawn as placeholders of about the right height, so
+  // the card itself is the exact place to come back to).
+  const gridScrollRef = useRef<{ top: number; personId: string | null; offset: number }>({
+    top: 0,
+    personId: null,
+    offset: 0,
+  });
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
   const [merging, setMerging] = useState(false);
 
@@ -569,6 +834,8 @@ export const PeopleView: React.FC = () => {
   const [clustering, setClustering] = useState(false);
   const listSeqRef = useRef(0);
   const hasLoadedOnceRef = useRef(Boolean(remembered));
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   const load = useCallback(
     async (includeHidden = showHidden) => {
@@ -581,12 +848,14 @@ export const PeopleView: React.FC = () => {
         const res = await listPeople(isAdmin && includeHidden ? { include_hidden: true } : undefined);
         if (seq !== listSeqRef.current) return;
         hasLoadedOnceRef.current = true;
-        setItems(res.items);
+        // Unchanged people keep their objects, so their cards aren't redrawn by a refresh.
+        const nextItems = reuseUnchangedPeople(itemsRef.current, res.items);
+        setItems(nextItems);
         lastPeople = {
           key: `${user?.id ?? ''}|${String(isAdmin && includeHidden)}`,
           revision: useAppStore.getState().libraryRevision,
           trashRevision: assetsTrashedRevision(),
-          items: res.items,
+          items: nextItems,
         };
       } catch (err) {
         if (seq !== listSeqRef.current) return;
@@ -648,10 +917,32 @@ export const PeopleView: React.FC = () => {
   // A person's page opens at the top; "Back to People" returns to where the grid was.
   useLayoutEffect(() => {
     const viewport = document.querySelector('.content-viewport');
-    if (viewport) viewport.scrollTop = selectedPersonId ? 0 : gridScrollRef.current;
+    if (!viewport) return;
+    if (selectedPersonId) {
+      viewport.scrollTop = 0;
+      return;
+    }
+    const saved = gridScrollRef.current;
+    viewport.scrollTop = saved.top;
+    const card = saved.personId
+      ? viewport.querySelector(personCardSelector(saved.personId))
+      : null;
+    if (card) {
+      const offset = card.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      if (Math.abs(offset - saved.offset) >= 1) viewport.scrollTop += offset - saved.offset;
+    }
   }, [selectedPersonId]);
   const openPerson = (personId: string) => {
-    gridScrollRef.current = document.querySelector('.content-viewport')?.scrollTop ?? 0;
+    const viewport = document.querySelector('.content-viewport');
+    const card = viewport?.querySelector(personCardSelector(personId));
+    gridScrollRef.current = {
+      top: viewport?.scrollTop ?? 0,
+      personId: card ? personId : null,
+      offset:
+        card && viewport
+          ? card.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+          : 0,
+    };
     setSelectedPersonId(personId);
   };
 
@@ -702,6 +993,42 @@ export const PeopleView: React.FC = () => {
       setSelectedPersonSnapshot((prev) => (prev?.id === updated.id ? updated : prev));
     },
     [showHidden],
+  );
+
+  // Filtering redraws cards, so it trails the search box while typing instead of holding it up.
+  const deferredSearch = useDeferredValue(searchQuery).trim();
+  const query = deferredSearch.toLowerCase();
+  // Unnamed groups with only a couple of faces are mostly the same people seen from another
+  // angle or in poor light; keep them out of the way unless asked for (or searched by name).
+  const { visible, smallGroupCount } = useMemo(() => {
+    const isSmallGroup = (p: PersonSummary) => !p.name && p.face_count < MIN_PERSON_FACES;
+    const small = items.filter(isSmallGroup).length;
+    const shown = query
+      ? items.filter((p) => (p.name ?? 'Unnamed').toLowerCase().includes(query))
+      : showSmallGroups || mergeMode || small === 0
+        ? items
+        : items.filter((p) => !isSmallGroup(p));
+    return { visible: shown, smallGroupCount: small };
+  }, [items, query, showSmallGroups, mergeMode]);
+  const matchCount = useMemo(
+    () => new Set(suggestions.map((s) => s.keep.id)).size,
+    [suggestions],
+  );
+
+  // Card handlers read the latest state through a ref, so cards keep the same handlers and
+  // only redraw when their own person, selection or rename state changes.
+  const cardHandlersRef = useRef<PersonCardHandlers | null>(null);
+  const cardHandlers = useMemo<PersonCardHandlers>(
+    () => ({
+      open: (personId) => cardHandlersRef.current!.open(personId),
+      toggleMerge: (personId) => cardHandlersRef.current!.toggleMerge(personId),
+      startRename: (person) => cardHandlersRef.current!.startRename(person),
+      cancelRename: () => cardHandlersRef.current!.cancelRename(),
+      setRenameText: (text) => cardHandlersRef.current!.setRenameText(text),
+      submitRename: (event, personId) => cardHandlersRef.current!.submitRename(event, personId),
+      toggleFlag: (person, field) => cardHandlersRef.current!.toggleFlag(person, field),
+    }),
+    [],
   );
 
   if (selectedPerson) {
@@ -817,12 +1144,7 @@ export const PeopleView: React.FC = () => {
     }
   };
 
-  const handleCardToggleFlag = async (
-    event: React.MouseEvent,
-    person: PersonSummary,
-    field: 'is_pinned' | 'is_hidden',
-  ) => {
-    event.stopPropagation();
+  const handleCardToggleFlag = async (person: PersonSummary, field: 'is_pinned' | 'is_hidden') => {
     if (!isAdmin) return;
     try {
       const updated = await updatePerson(person.id, { [field]: !person[field] });
@@ -832,16 +1154,18 @@ export const PeopleView: React.FC = () => {
     }
   };
 
-  const query = searchQuery.trim().toLowerCase();
-  // Unnamed groups with only a couple of faces are mostly the same people seen from another
-  // angle or in poor light; keep them out of the way unless asked for (or searched by name).
-  const isSmallGroup = (p: (typeof items)[number]) => !p.name && p.face_count < MIN_PERSON_FACES;
-  const smallGroupCount = items.filter(isSmallGroup).length;
-  const visible = query
-    ? items.filter((p) => (p.name ?? 'Unnamed').toLowerCase().includes(query))
-    : showSmallGroups || mergeMode
-      ? items
-      : items.filter((p) => !isSmallGroup(p));
+  cardHandlersRef.current = {
+    open: openPerson,
+    toggleMerge: toggleMergeSelect,
+    startRename: (person) => {
+      setRenamingId(person.id);
+      setRenameText(person.name ?? '');
+    },
+    cancelRename: () => setRenamingId(null),
+    setRenameText,
+    submitRename: (event, personId) => void handleInlineRenameSubmit(event, personId),
+    toggleFlag: handleCardToggleFlag,
+  };
 
   return (
     <div>
@@ -869,7 +1193,7 @@ export const PeopleView: React.FC = () => {
                 >
                   <Users size={14} />
                   <span>
-                    {plural(new Set(suggestions.map((s) => s.keep.id)).size, 'match', 'matches')} to
+                    {plural(matchCount, 'match', 'matches')} to
                     check
                   </span>
                 </button>
@@ -1010,187 +1334,21 @@ export const PeopleView: React.FC = () => {
         </div>
       ) : visible.length > 0 ? (
         <>
-        <div className="people-grid">
+        <div className={`people-grid${isAdmin && !mergeMode ? ' has-card-actions' : ''}`}>
           {visible.slice(0, shownCards).map((person) => {
-            const isMergeSelected = mergeMode && mergeSelectedSet.has(person.id);
             const isRenaming = isAdmin && renamingId === person.id;
-
             return (
-              <div
+              <PersonCard
                 key={person.id}
-                role="button"
-                tabIndex={0}
-                className={`person-card${isMergeSelected ? ' is-selected' : ''}`}
-                aria-label={person.name || 'Unnamed'}
-                aria-pressed={mergeMode ? isMergeSelected : undefined}
-                onClick={() => {
-                  if (mergeMode) {
-                    toggleMergeSelect(person.id);
-                  } else if (!isRenaming) {
-                    openPerson(person.id);
-                  }
-                }}
-                onContextMenu={(e) =>
-                  openContextMenu(e, [
-                    {
-                      id: 'person-open',
-                      label: 'View Photos',
-                      icon: <Eye size={14} />,
-                      onSelect: () => openPerson(person.id),
-                    },
-                    ...(isAdmin
-                      ? [
-                          {
-                            id: 'person-rename',
-                            label: 'Rename Person',
-                            icon: <Pencil size={14} />,
-                            onSelect: () => {
-                              setRenamingId(person.id);
-                              setRenameText(person.name || '');
-                            },
-                          },
-                          {
-                            id: 'person-pin',
-                            label: person.is_pinned ? 'Unpin Person' : 'Pin to Top',
-                            icon: <Pin size={14} />,
-                            onSelect: async () => {
-                              try {
-                                const updated = await updatePerson(person.id, {
-                                  is_pinned: !person.is_pinned,
-                                });
-                                handlePersonUpdated(updated);
-                              } catch (err) {
-                                notifyError(err, 'Could not update person');
-                              }
-                            },
-                          },
-                          {
-                            id: 'person-hide',
-                            label: person.is_hidden ? 'Unhide Person' : 'Hide Person',
-                            icon: person.is_hidden ? <Eye size={14} /> : <EyeOff size={14} />,
-                            onSelect: async () => {
-                              try {
-                                const updated = await updatePerson(person.id, {
-                                  is_hidden: !person.is_hidden,
-                                });
-                                handlePersonUpdated(updated);
-                              } catch (err) {
-                                notifyError(err, 'Could not update person');
-                              }
-                            },
-                          },
-                        ]
-                      : []),
-                  ])
-                }
-                onKeyDown={(e) => {
-                  if (e.target !== e.currentTarget) return;
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    if (mergeMode) toggleMergeSelect(person.id);
-                    else if (!isRenaming) openPerson(person.id);
-                  }
-                }}
-              >
-                <PersonAvatar person={person} />
-
-                {isRenaming ? (
-                  <form
-                    className="stack"
-                    style={{ width: '100%' }}
-                    onClick={(e) => e.stopPropagation()}
-                    onSubmit={(e) => void handleInlineRenameSubmit(e, person.id)}
-                  >
-                    <input
-                      aria-label={`Rename ${person.name || 'Unnamed'}`}
-                      className="text-input"
-                      type="text"
-                      value={renameText}
-                      autoFocus
-                      onChange={(e) => setRenameText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Escape') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setRenamingId(null);
-                        }
-                      }}
-                    />
-                    <div className="row" style={{ justifyContent: 'center', gap: 6 }}>
-                      <button
-                        type="submit"
-                        className="button button-primary"
-                        disabled={savingRename}
-                        aria-label="Save name"
-                      >
-                        <Check size={12} />
-                        <span>Save</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="button"
-                        aria-label="Cancel rename"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setRenamingId(null);
-                        }}
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <strong style={{ fontSize: 13 }}>{person.name || 'Unnamed'}</strong>
-                )}
-
-                <div className="view-subtitle" style={{ marginTop: 0 }}>
-                  {plural(person.face_count, 'face')}
-                </div>
-
-                <div className="row" style={{ gap: 4, flexWrap: 'wrap', justifyContent: 'center' }}>
-                  {person.is_pinned && <Badge tone="info">Pinned</Badge>}
-                  {person.is_hidden && <Badge tone="warn">Hidden</Badge>}
-                </div>
-
-                {isAdmin && !mergeMode && !isRenaming && (
-                  <div
-                    className="row"
-                    style={{ gap: 4, marginTop: 2, flexWrap: 'wrap', justifyContent: 'center' }}
-                  >
-                    <button
-                      type="button"
-                      className="button button-quiet"
-                      style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setRenamingId(person.id);
-                        setRenameText(person.name ?? '');
-                      }}
-                    >
-                      <Pencil size={11} />
-                      <span>Rename</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="button button-quiet"
-                      style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
-                      aria-label={person.is_pinned ? `Unpin ${person.name || 'Unnamed'}` : `Pin ${person.name || 'Unnamed'}`}
-                      onClick={(e) => void handleCardToggleFlag(e, person, 'is_pinned')}
-                    >
-                      <Pin size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="button button-quiet"
-                      style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
-                      aria-label={person.is_hidden ? `Unhide ${person.name || 'Unnamed'}` : `Hide ${person.name || 'Unnamed'}`}
-                      onClick={(e) => void handleCardToggleFlag(e, person, 'is_hidden')}
-                    >
-                      {person.is_hidden ? <Eye size={11} /> : <EyeOff size={11} />}
-                    </button>
-                  </div>
-                )}
-              </div>
+                person={person}
+                isAdmin={isAdmin}
+                mergeMode={mergeMode}
+                isMergeSelected={mergeMode && mergeSelectedSet.has(person.id)}
+                isRenaming={isRenaming}
+                renameText={isRenaming ? renameText : ''}
+                savingRename={isRenaming && savingRename}
+                handlers={cardHandlers}
+              />
             );
           })}
         </div>
@@ -1205,10 +1363,10 @@ export const PeopleView: React.FC = () => {
           </button>
         )}
         </>
-      ) : items.length > 0 && searchQuery.trim() ? (
+      ) : items.length > 0 && deferredSearch ? (
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}
-          title={`No people match "${searchQuery.trim()}"`}
+          title={`No people match "${deferredSearch}"`}
           description="Try a different name or clear the search box to see everyone."
         />
       ) : (
