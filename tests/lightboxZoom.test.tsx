@@ -2,6 +2,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Lightbox } from '../src/components/Lightbox';
+import { setViewerThumbHint } from '../src/components/lightbox/lightboxCache';
 import { useAppStore } from '../src/store/useAppStore';
 import type { AssetDetail } from '../src/types/api';
 
@@ -72,7 +73,7 @@ function photoDetail(id: string, fileName: string, ext: string): AssetDetail {
   };
 }
 
-async function openAndZoom(detail: AssetDetail) {
+async function openViewer(detail: AssetDetail) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL) => {
@@ -87,9 +88,56 @@ async function openAndZoom(detail: AssetDetail) {
   });
   const { container } = render(<Lightbox />);
   const img = await screen.findByAltText('Zoom Photo');
+  return { container, img: img as HTMLImageElement };
+}
+
+async function openAndZoom(detail: AssetDetail) {
+  const { container, img } = await openViewer(detail);
   fireEvent.click(img);
   return container;
 }
+
+/** Lays the preview out as a 1000x500 box holding a 400x500 photo (bars on both sides). */
+function layOutPortraitPreview(img: HTMLImageElement) {
+  const define = (name: string, value: number) =>
+    Object.defineProperty(img, name, { configurable: true, get: () => value });
+  define('offsetWidth', 1000);
+  define('offsetHeight', 500);
+  define('naturalWidth', 400);
+  define('naturalHeight', 500);
+  img.getBoundingClientRect = () =>
+    ({ left: 0, top: 0, right: 1000, bottom: 500, width: 1000, height: 500, x: 0, y: 0 }) as DOMRect;
+}
+
+describe('Lightbox open', () => {
+  beforeEach(() => {
+    useAppStore.getState().resetForTest();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('starts from the thumbnail the grid already shows', async () => {
+    setViewerThumbHint('asset-open', '/api/media/asset-open/thumb?v=7');
+    const { container } = await openViewer(photoDetail('asset-open', 'IMG_0003.JPG', 'jpeg'));
+    const underlay = container.querySelector('.lightbox-media-underlay');
+    expect(underlay?.getAttribute('src')).toBe('/api/media/asset-open/thumb?v=7');
+  });
+
+  it('zooms only when the click lands on the photo, not the bars beside it', async () => {
+    const { container, img } = await openViewer(photoDetail('asset-bars', 'IMG_0004.JPG', 'jpeg'));
+    layOutPortraitPreview(img);
+    const surface = container.querySelector<HTMLElement>('.lightbox-zoom-surface')!;
+
+    fireEvent.click(img, { clientX: 60, clientY: 250 });
+    expect(surface.style.transform).toContain('scale(1)');
+
+    fireEvent.click(img, { clientX: 520, clientY: 250 });
+    expect(surface.style.transform).toContain('scale(2.25)');
+  });
+});
 
 describe('Lightbox zoom', () => {
   beforeEach(() => {
