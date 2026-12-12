@@ -401,7 +401,8 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // '/' focuses Omnibar when not typing in a control; Cmd/Ctrl+K jumps to Ask AI workspace.
+  // '/' focuses Omnibar when not typing in a control; Cmd/Ctrl+K jumps to Ask AI workspace;
+  // Cmd+comma (Mac) or Ctrl+comma (Windows) opens Settings, like other desktop apps.
   useEffect(() => {
     if (!authenticated) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -411,6 +412,17 @@ export const App: React.FC = () => {
         state.uploadModalOpen ||
         document.querySelector('[aria-modal="true"]') !== null
       ) {
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !event.repeat &&
+        event.key === ','
+      ) {
+        event.preventDefault();
+        setActiveNav('settings');
         return;
       }
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
