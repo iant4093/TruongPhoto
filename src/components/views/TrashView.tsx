@@ -14,6 +14,8 @@ import { openContextMenu } from '../ContextMenu';
 import { EmptyState, Thumb, ViewHeader } from '../ui';
 
 const MS_PER_DAY = 86_400_000;
+/** Cards drawn at a time: tens of thousands of trashed photos would freeze the page. */
+const TRASH_PAGE = 300;
 
 function computeDaysLeft(deletedAtMs: number | null): number {
   if (!deletedAtMs || !Number.isFinite(deletedAtMs)) return 30;
@@ -36,6 +38,7 @@ export const TrashView: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [shownCount, setShownCount] = useState(TRASH_PAGE);
   const seqRef = useRef(0);
   const loadedOnceRef = useRef(false);
 
@@ -260,8 +263,9 @@ export const TrashView: React.FC = () => {
           Loading trash…
         </div>
       ) : items.length > 0 ? (
+        <>
         <div className="library-grid-shell">
-          {items.map((asset) => {
+          {items.slice(0, shownCount).map((asset) => {
             const isSelected = selectedIds.has(asset.id);
             const daysLeft = computeDaysLeft(asset.deleted_at_ms);
             const folder = folderById.get(asset.folder_id);
@@ -386,6 +390,17 @@ export const TrashView: React.FC = () => {
             );
           })}
         </div>
+        {items.length > shownCount && (
+          <button
+            type="button"
+            className="button"
+            style={{ marginTop: 12 }}
+            onClick={() => setShownCount((n) => n + TRASH_PAGE)}
+          >
+            Show more ({(items.length - shownCount).toLocaleString()} more)
+          </button>
+        )}
+        </>
       ) : (
         <EmptyState
           icon={<Trash2 size={28} strokeWidth={1.3} />}
