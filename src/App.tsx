@@ -15,7 +15,8 @@ import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowCon
 import { PinGateView } from './components/views/PinGateView';
 import { TimelineView } from './components/views/TimelineView';
 import { lazyPage } from './lib/lazyPage';
-import { isTauri } from './lib/tauri';
+import { UpdateNotice } from './components/UpdateNotice';
+import { checkNativeUpdater, isTauri } from './lib/tauri';
 import { notifyError, notifySuccess } from './store/feedback';
 import { useAppStore } from './store/useAppStore';
 import type { NavTab } from './types/api';
@@ -744,6 +745,13 @@ export const App: React.FC = () => {
       </div>
 
       <MobileTabBar />
+      <UpdateNotice
+        appName="TruongPhoto"
+        enabled={isTauri() && user?.role === 'admin'}
+        hidden={activeNav === 'settings'}
+        check={async () => (await checkNativeUpdater())?.version ?? null}
+        onView={() => setActiveNav('settings')}
+      />
     </div>
   );
 };

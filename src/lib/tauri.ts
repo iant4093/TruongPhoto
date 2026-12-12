@@ -154,9 +154,3 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
   return ok;
 }
-
-export async function restartApp(): Promise<void> {
-  assertTauri();
-  const { relaunch } = await import('@tauri-apps/plugin-process');
-  await relaunch();
-}

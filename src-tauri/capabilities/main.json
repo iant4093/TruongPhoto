@@ -23,8 +23,6 @@
     "core:window:allow-set-focus",
     "dialog:allow-open",
     "autostart:default",
-    "updater:default",
-    "process:allow-restart",
     "shell:allow-open",
     "allow-get-desktop-bootstrap",
     "allow-get-power-state",

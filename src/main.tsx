@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ensureWindowStateWatcher } from './components/WindowControls';
 import { PublicAlbumView, sharedAlbumTokenFromPath } from './components/views/PublicAlbumView';
 import { isTauri } from './lib/tauri';
@@ -21,6 +22,8 @@ const sharedAlbumToken = sharedAlbumTokenFromPath(window.location.pathname);
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
-    {sharedAlbumToken ? <PublicAlbumView token={sharedAlbumToken} /> : <App />}
+    <ErrorBoundary>
+      {sharedAlbumToken ? <PublicAlbumView token={sharedAlbumToken} /> : <App />}
+    </ErrorBoundary>
   </React.StrictMode>,
 );
