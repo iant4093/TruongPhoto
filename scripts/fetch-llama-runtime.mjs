@@ -3,6 +3,7 @@
 // Vulkan on Windows x64) into `src-tauri/resources/llama/` for bundling inside installers.
 
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -10,6 +11,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   rmSync,
   symlinkSync,
@@ -19,6 +21,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const LLAMA_TAG = 'b12596';
+// SHA-256 of each pinned release archive; update together with LLAMA_TAG.
+const ARCHIVE_SHA256 = {
+  [`llama-${LLAMA_TAG}-bin-macos-arm64.tar.gz`]:
+    'fb051ccc7fac9c0b2c2b1006848eaebc60aeed94cdc097ec8ff99cf35af6b066',
+  [`llama-${LLAMA_TAG}-bin-win-vulkan-x64.zip`]:
+    '355a1d3d7b3ec95ba1d9c5c1061461d35eb3e16df667ff09ee16840829fcd8c8',
+};
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const destDir = join(root, 'src-tauri', 'resources', 'llama');
 mkdirSync(destDir, { recursive: true });
@@ -56,6 +65,12 @@ try {
   });
   if (dl.status !== 0) {
     throw new Error(`curl exited with status ${dl.status}`);
+  }
+  const digest = createHash('sha256').update(readFileSync(archivePath)).digest('hex');
+  if (digest !== ARCHIVE_SHA256[archiveName]) {
+    throw new Error(
+      `SHA-256 mismatch for ${url}: expected ${ARCHIVE_SHA256[archiveName]}, got ${digest}`,
+    );
   }
 
   const extractDir = join(workDir, 'extract');

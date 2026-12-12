@@ -95,24 +95,12 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             brew install ffmpeg
           else
-            # Install FFmpeg from GitHub (BtbN/FFmpeg-Builds) to avoid flaky Chocolatey 503/504 outages.
-            FFMPEG_DIR="$RUNNER_TEMP/ffmpeg"
-            mkdir -p "$FFMPEG_DIR"
-            if curl -fsSL --retry 3 --retry-delay 3 \
-              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" \
-              -o "$FFMPEG_DIR/ffmpeg.zip"; then
-              if command -v unzip >/dev/null 2>&1; then
-                unzip -qo "$FFMPEG_DIR/ffmpeg.zip" -d "$FFMPEG_DIR"
-              else
-                # Some Windows runner images ship Git Bash without unzip.
-                powershell -NoProfile -Command "Expand-Archive -Force -Path '$(cygpath -w "$FFMPEG_DIR/ffmpeg.zip")' -DestinationPath '$(cygpath -w "$FFMPEG_DIR")'"
-              fi
-              FFMPEG_BIN=$(find "$FFMPEG_DIR" -type f -name "ffmpeg.exe" -exec dirname {} \; | head -n 1)
-              cygpath -w "$FFMPEG_BIN" >> "$GITHUB_PATH"
-              export PATH="$FFMPEG_BIN:$PATH"
-            else
-              choco install ffmpeg --no-progress -y
-            fi
+            # Same pinned, SHA-256-verified LGPL build the Windows installer bundles (ffmpeg.exe,
+            # ffprobe.exe and DLLs). Staged now so the installer step below reuses it.
+            node scripts/fetch-ffmpeg-runtime.mjs
+            FFMPEG_BIN="$PWD/src-tauri/resources/ffmpeg"
+            cygpath -w "$FFMPEG_BIN" >> "$GITHUB_PATH"
+            export PATH="$FFMPEG_BIN:$PATH"
           fi
           ffmpeg -version | head -n 1
 
