@@ -255,6 +255,8 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
         .build()
         .map_err(|err| tracing::warn!("tray popover build failed: {err}"))
         .ok()?;
+    #[cfg(target_os = "macos")]
+    float_over_full_screen_apps(&window);
     let handle = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
@@ -275,6 +277,35 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
         }
     });
     Some(window)
+}
+
+/// Lets the popover open on whichever Space is active, including another app's full-screen Space
+/// (without this macOS shows it on the desktop Space only), above that app's windows, and keeps it
+/// out of Mission Control and the Cmd-` window cycle like a menu.
+#[cfg(target_os = "macos")]
+fn float_over_full_screen_apps(window: &WebviewWindow) {
+    use objc2_app_kit::{NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior};
+
+    let popover = window.clone();
+    // Tray events already run on the main thread, where this runs synchronously before `show()`.
+    let _ = window.run_on_main_thread(move || {
+        let Ok(ptr) = popover.ns_window() else {
+            return;
+        };
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ns_window` returns this window's live `NSWindow`, and we are on the main thread.
+        let ns_window = unsafe { &*ptr.cast::<NSWindow>() };
+        ns_window.setCollectionBehavior(
+            ns_window.collectionBehavior()
+                | NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Transient
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        ns_window.setLevel(NSStatusWindowLevel);
+    });
 }
 
 /// Hides the popover and closes it once it remains hidden for [`POPOVER_IDLE_CLOSE`].
