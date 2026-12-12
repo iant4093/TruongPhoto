@@ -494,7 +494,7 @@ pub async fn purge_assets_inner(
                     .write_bookkeeping(move |conn| repo::assets::mark_purge_partial(conn, &aid))
                     .await;
                 report.partial_errors.push(format!(
-                    "Photo {} was only partly moved to the Recycle Bin; it stays in Trash",
+                    "Photo {} was only partly moved to {SYSTEM_TRASH}; it stays in Trash",
                     candidate.asset_id
                 ));
             }
@@ -698,6 +698,13 @@ async fn overlapping_folder_ids(db: &DbHandle) -> Option<HashSet<String>> {
     Some(out)
 }
 
+/// What the system trash that emptied photos go to is called on this computer.
+pub(crate) const SYSTEM_TRASH: &str = if cfg!(target_os = "macos") {
+    "the Mac's Trash"
+} else {
+    "the Recycle Bin"
+};
+
 /// Moves `path` to the system Recycle Bin / Trash. Never deletes permanently: if the system
 /// trash can't take the file, it stays where it is and the error is reported.
 fn delete_physical_file(path: &Path) -> std::io::Result<bool> {
@@ -740,7 +747,7 @@ fn delete_physical_file(path: &Path) -> std::io::Result<bool> {
                     return Ok(false);
                 }
                 last_err = Some(std::io::Error::other(format!(
-                    "couldn't be moved to the Recycle Bin (network shares and some USB drives don't have one), so it was kept: {e}"
+                    "couldn't be moved to {SYSTEM_TRASH} (network shares and some USB drives don't have one), so it was kept: {e}"
                 )));
                 if attempt + 1 < attempts {
                     std::thread::sleep(Duration::from_millis(80 * (attempt as u64 + 1)));
@@ -748,5 +755,6 @@ fn delete_physical_file(path: &Path) -> std::io::Result<bool> {
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("failed to move file to Recycle Bin")))
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other(format!("failed to move file to {SYSTEM_TRASH}"))))
 }

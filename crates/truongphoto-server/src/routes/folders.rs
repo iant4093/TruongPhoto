@@ -464,8 +464,9 @@ pub(crate) fn storage_dir_problem(
         ));
     }
     if is_uploads && !dir.join(UPLOADS_MARKER).exists() {
+        let system_trash = crate::ingest::trash_gc::SYSTEM_TRASH;
         return Some(format!(
-            "The {label} already has files in it. Choose a new or empty folder: files there are moved to the Recycle Bin when Trash is emptied."
+            "The {label} already has files in it. Choose a new or empty folder: files there are moved to {system_trash} when Trash is emptied."
         ));
     }
     None

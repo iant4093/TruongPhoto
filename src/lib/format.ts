@@ -104,3 +104,10 @@ export function toAssetUrl(pathOrUrl: string | null | undefined): string | null 
   }
   return pathOrUrl;
 }
+
+/** What the library computer's own trash is called (`platform` is the server's OS). */
+export function systemTrashName(platform: string | null | undefined): string {
+  if (platform === 'macos') return "the Mac's Trash";
+  if (platform === 'windows') return 'the Recycle Bin';
+  return "the computer's trash";
+}

@@ -35,7 +35,7 @@ import {
   updateFolder,
   updateServerPin,
 } from '../../lib/api';
-import { formatBytes, formatDateTime, plural } from '../../lib/format';
+import { formatBytes, formatDateTime, plural, systemTrashName } from '../../lib/format';
 import {
   checkNativeUpdater,
   copyToClipboard,
@@ -321,7 +321,7 @@ export const SettingsView: React.FC = () => {
       const ok = await confirmAction(
         `Let TruongPhoto delete files in "${folder.name}"?`,
         'Allow deleting files',
-        'When Trash is emptied (by you, or automatically after 30 days), the original files from this folder are moved to the Recycle Bin. With this off, only the library entries are removed and your files stay where they are.',
+        `When Trash is emptied (by you, or automatically after 30 days), the original files from this folder are moved to ${systemTrashName(systemInfo?.platform)}. With this off, only the library entries are removed and your files stay where they are.`,
       );
       if (!ok) return;
     }
