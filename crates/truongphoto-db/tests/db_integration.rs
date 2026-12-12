@@ -87,7 +87,7 @@ async fn idempotent_migrations_on_reopen() {
         )
         .await
         .expect("query schema_migrations");
-    assert_eq!(count1, 17);
+    assert_eq!(count1, 18);
     assert!(db1.db_size_bytes() > 0);
     db1.shutdown().await.expect("shutdown db1");
 
@@ -98,8 +98,32 @@ async fn idempotent_migrations_on_reopen() {
         )
         .await
         .expect("query schema_migrations after reopen");
-    assert_eq!(count2, 17);
+    assert_eq!(count2, 18);
     db2.shutdown().await.expect("shutdown db2");
+}
+
+/// Deleting a photo looks up its search embeddings by photo alone (and the foreign key cascade
+/// does too): that must use an index, not read every embedding in the library.
+#[tokio::test]
+async fn vision_embeddings_are_found_by_asset_without_a_table_scan() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).expect("open db");
+    let plan: Vec<String> = db
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "EXPLAIN QUERY PLAN SELECT model_tier, vector_id FROM vision_embeddings WHERE asset_id = ?1",
+            )?;
+            let rows = stmt.query_map(["a1"], |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .expect("query plan");
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_vision_embeddings_asset_id")),
+        "unexpected plan: {plan:?}"
+    );
+    db.shutdown().await.expect("shutdown db");
 }
 
 #[tokio::test]
