@@ -165,6 +165,8 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
                 }
             },
             move || {
+                // Downloaded: the copy that starts after the install opens its window.
+                crate::post_update::mark(&finish_app);
                 let _ = finish_app.emit(
                     "desktop-update-progress",
                     serde_json::json!({
@@ -177,6 +179,7 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
         )
         .await
         .map_err(|e| {
+            crate::post_update::clear(&app);
             // The server and database were already stopped for the installer (which then failed
             // to start, e.g. blocked by antivirus): restart rather than stay open, unusable.
             if stopped_for_install.load(std::sync::atomic::Ordering::SeqCst) {

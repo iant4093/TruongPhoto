@@ -2,6 +2,7 @@
 //! clean server/DB shutdown, and capability/ACL parity verification tests.
 
 pub mod commands;
+pub mod post_update;
 pub mod power;
 pub mod tray;
 
@@ -262,7 +263,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let autostart_launch = std::env::args().any(|arg| arg == AUTOSTART_ARG);
+    // After an in-app update the window opens even if the old copy was started at login.
+    let autostart_launch =
+        !post_update::take(app.handle()) && std::env::args().any(|arg| arg == AUTOSTART_ARG);
     let main_url = {
         #[cfg(debug_assertions)]
         {
