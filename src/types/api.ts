@@ -392,6 +392,8 @@ export interface ListAssetsParams {
   cursor?: string;
   limit?: number;
   collapse_stacks?: boolean;
+  /** Only photos with a face of this person (a person's page). */
+  person_id?: string;
 }
 
 /** Compact, column-oriented index of every timeline tile (`GET /api/assets/layout`). */

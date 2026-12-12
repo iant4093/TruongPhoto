@@ -23,12 +23,16 @@ import {
 } from 'lucide-react';
 import {
   dismissMergeSuggestion,
+  applyTimelinePlaceholders,
   faceThumbUrl,
   getMergeSuggestions,
   getPersonLookalikes,
+  getTimelineLayout,
+  getTimelinePlaceholders,
+  layoutMatchesAssets,
   listPeople,
-  listPersonAssets,
   mergePeople,
+  timelineLayoutToAssets,
   triggerFaceClustering,
   updatePerson,
 } from '../../lib/api';
@@ -322,36 +326,51 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   const libraryRevision = useAppStore((s) => s.libraryRevision);
   const [assets, setAssets] = useState<AssetSummary[]>([]);
   const [totalCount, setTotalCount] = useState(0);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [loadMoreError, setLoadMoreError] = useState(false);
   const seqRef = useRef(0);
   const loadedPersonIdRef = useRef<string | null>(null);
-  // How many photos are on screen, so a refresh reloads all of them (not just the first page).
-  const loadedCountRef = useRef(0);
-  loadedCountRef.current = assets.length;
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
 
   const [savingMeta, setSavingMeta] = useState(false);
 
+  // The whole list's layout comes at once, like the main timeline, so the scroll bar has its
+  // final size from the start and can be dragged anywhere; thumbnails still load on screen.
   const loadAssets = useCallback(async () => {
     const seq = ++seqRef.current;
     const samePerson = loadedPersonIdRef.current === person.id;
     if (!samePerson) {
       setLoading(true);
     }
-    setLoadingMore(false);
     setError(null);
-    setLoadMoreError(false);
-    const limit = samePerson ? Math.min(Math.max(120, loadedCountRef.current), 500) : 120;
+    const params = { person_id: person.id, collapse_stacks: false };
     try {
-      const assetsRes = await listPersonAssets(person.id, { limit });
+      const layout = await getTimelineLayout(params);
       if (seq !== seqRef.current) return;
       loadedPersonIdRef.current = person.id;
-      setAssets(assetsRes.items);
-      setNextCursor(assetsRes.next_cursor);
-      setTotalCount(assetsRes.total_count);
+      const onScreen = samePerson ? assetsRef.current : [];
+      const next = layoutMatchesAssets(layout, onScreen)
+        ? onScreen
+        : timelineLayoutToAssets(layout, onScreen);
+      setAssets(next);
+      setTotalCount(layout.total_count);
+      if (next.every((a) => a.placeholder_hash)) return;
+      // Blurred placeholders come separately so the photos can draw first.
+      void getTimelinePlaceholders(params)
+        .then((ph) => {
+          if (
+            seq !== seqRef.current ||
+            !ph ||
+            ph.ids_fingerprint !== layout.ids_fingerprint ||
+            !Array.isArray(ph.hashes) ||
+            ph.hashes.length !== layout.ids.length
+          ) {
+            return;
+          }
+          setAssets((current) => applyTimelinePlaceholders(current, layout.ids, ph.hashes));
+        })
+        .catch(() => {});
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));
@@ -365,31 +384,6 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   useEffect(() => {
     void loadAssets();
   }, [loadAssets, libraryRevision]);
-
-  const handleLoadMore = useCallback(async () => {
-    if (!nextCursor || loadingMore) return;
-    const seq = seqRef.current;
-    setLoadingMore(true);
-    setLoadMoreError(false);
-    try {
-      const res = await listPersonAssets(person.id, { cursor: nextCursor, limit: 120 });
-      if (seq !== seqRef.current) return;
-      setAssets((prev) => {
-        const seen = new Set(prev.map((a) => a.id));
-        return [...prev, ...res.items.filter((a) => !seen.has(a.id))];
-      });
-      setNextCursor(res.next_cursor);
-      setTotalCount(res.total_count);
-    } catch (err) {
-      if (seq !== seqRef.current) return;
-      setLoadMoreError(true);
-      notifyError(err, 'Could not load more photos');
-    } finally {
-      if (seq === seqRef.current) {
-        setLoadingMore(false);
-      }
-    }
-  }, [loadingMore, nextCursor, person.id]);
 
   // Stable, so the grid doesn't re-subscribe to viewer edits on every render.
   const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
@@ -524,10 +518,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
       ) : assets.length > 0 ? (
         <JustifiedTimeline
           assets={assets}
-          hasMore={nextCursor !== null && !loadMoreError}
-          loadingMore={loadingMore}
-          loadMoreError={loadMoreError}
-          onLoadMore={handleLoadMore}
+          hasMore={false}
           onAssetUpdated={handleAssetUpdated}
           onAssetsTrashed={handleAssetsTrashed}
         />
