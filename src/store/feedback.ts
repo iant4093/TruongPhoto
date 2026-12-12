@@ -1,5 +1,5 @@
-// One place for "something happened" feedback: toasts / sidebar status banner
-// and a promise-based confirm dialog for destructive actions.
+// One place for "something happened" feedback: toasts / sidebar status banner (optional Undo)
+// and a promise-based confirm dialog. Shared with the other desktop apps (TruongTemplate).
 import { create } from 'zustand';
 
 export type ToastTone = 'info' | 'success' | 'error';
@@ -17,12 +17,17 @@ export interface ConfirmRequest {
   title: string;
   message?: string;
   confirmLabel: string;
+  /** Red button for removing or deleting; plain primary button otherwise. */
+  tone: 'danger' | 'primary';
   resolve: (ok: boolean) => void;
 }
 
 /** How long a toast stays: errors get longer so they can be read. */
 export const TOAST_MS = 4000;
 export const TOAST_ERROR_MS = 8000;
+
+/** Shown when fetch() fails outright (no connection to the TruongPhoto server). */
+const OFFLINE_TEXT: string | null = "Can't reach TruongPhoto. Check the connection and try again.";
 
 interface FeedbackState {
   toasts: Toast[];
@@ -43,7 +48,9 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
   push: (toastItem) => {
     const id = nextId++;
     set((state) => ({
-      toasts: [...state.toasts, { ...toastItem, tone: toastItem.tone ?? 'info', id }].slice(-MAX_TOASTS),
+      toasts: [...state.toasts, { ...toastItem, tone: toastItem.tone ?? 'info', id }].slice(
+        -MAX_TOASTS,
+      ),
     }));
     return id;
   },
@@ -70,8 +77,8 @@ export const useFeedbackStore = useFeedback;
 
 const errorText = (err: unknown): string => {
   // fetch() failing outright ("Failed to fetch" / Safari's "Load failed") means no connection.
-  if (err instanceof TypeError && /fetch|load failed|network/i.test(err.message)) {
-    return "Can't reach TruongPhoto. Check the connection and try again.";
+  if (OFFLINE_TEXT && err instanceof TypeError && /fetch|load failed|network/i.test(err.message)) {
+    return OFFLINE_TEXT;
   }
   return err instanceof Error ? err.message : String(err);
 };
@@ -104,9 +111,10 @@ export const toast = {
   error: notifyError,
 };
 
-/** Ask before a destructive action. Resolves false when the user cancels. */
+/** Ask before an action. Resolves false when the user cancels. */
 export const confirmAction = (
   title: string,
   confirmLabel: string,
   message?: string,
-): Promise<boolean> => useFeedback.getState().ask({ title, confirmLabel, message });
+  tone: ConfirmRequest['tone'] = 'danger',
+): Promise<boolean> => useFeedback.getState().ask({ title, confirmLabel, message, tone });
