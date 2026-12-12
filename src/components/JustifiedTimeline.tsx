@@ -27,7 +27,7 @@ import {
   sameLayoutGeometry,
   type JustifiedRow,
 } from '../lib/justifiedLayout';
-import { hasCachedThumbHash, thumbHashDataUrl } from '../lib/thumbhash';
+import { thumbHashDataUrl } from '../lib/thumbhash';
 import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
 import { plural } from '../lib/format';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
@@ -96,14 +96,11 @@ function placeholderColor(rgb: number | null | undefined): string | undefined {
 }
 
 /**
- * Blurred ThumbHash preview behind a tile. Decoding is skipped while flinging past tiles (the
- * average colour shows instead) unless it is already cached.
+ * Blurred ThumbHash preview behind a tile, also while flinging past tiles: it is decoded in well
+ * under a tenth of a millisecond, so fast scrolling shows blurred photos instead of empty tiles.
  */
-function placeholderImageStyle(
-  hash: string | null | undefined,
-  allowDecode: boolean,
-): React.CSSProperties {
-  if (!hash || !allowDecode) return {};
+function placeholderImageStyle(hash: string | null | undefined): React.CSSProperties {
+  if (!hash) return {};
   const url = thumbHashDataUrl(hash);
   return url ? { backgroundImage: `url(${url})`, backgroundSize: '100% 100%' } : {};
 }
@@ -194,10 +191,7 @@ const TimelineTile = React.memo(function TimelineTile({
         width,
         height,
         backgroundColor: placeholderColor(asset.placeholder_rgb),
-        ...placeholderImageStyle(
-          asset.placeholder_hash,
-          !flinging || hasCachedThumbHash(asset.placeholder_hash),
-        ),
+        ...placeholderImageStyle(asset.placeholder_hash),
       }}
       aria-label={asset.title || `${asset.kind} item`}
       onTouchStart={(e) => handlers.touchStart(e, asset)}

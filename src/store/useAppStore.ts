@@ -241,6 +241,15 @@ let wsClient: WsClient | null = null;
 /** Set when the live connection drops, so the next `connected` catches up on what was missed. */
 let wsMissedEvents = false;
 let folderChangedTimer: ReturnType<typeof setTimeout> | null = null;
+/** When the open page last reloaded for folder changes. */
+let folderChangedReloadAt = 0;
+/** A burst is answered after this long... */
+const FOLDER_CHANGED_DELAY_MS = 1500;
+/**
+ * ...and, while changes keep coming (a long scan or import), at most this often: reloading a
+ * 70,000-photo timeline every second and a half made scrolling it stutter during scans.
+ */
+const FOLDER_CHANGED_MIN_INTERVAL_MS = 8000;
 let searchSeq = 0;
 let chatSeq = 0;
 let chatAbortController: AbortController | null = null;
@@ -1160,12 +1169,18 @@ export const useAppStore = create<AppState>((set, get) => {
           // Scans and drive changes often arrive in bursts: reload the open page once for
           // the whole burst instead of once per message.
           if (folderChangedTimer === null) {
+            const sinceLast = Date.now() - folderChangedReloadAt;
+            const delay = Math.max(
+              FOLDER_CHANGED_DELAY_MS,
+              FOLDER_CHANGED_MIN_INTERVAL_MS - sinceLast,
+            );
             folderChangedTimer = setTimeout(() => {
               folderChangedTimer = null;
+              folderChangedReloadAt = Date.now();
               set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
               void get().refreshFolders().catch(() => {});
               void get().refreshSystemInfo().catch(() => {});
-            }, 1500);
+            }, delay);
           }
           break;
         case 'job_progress':

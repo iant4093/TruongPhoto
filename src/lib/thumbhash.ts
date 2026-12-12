@@ -102,9 +102,94 @@ export function thumbHashToRgba(
   return { w, h, rgba };
 }
 
+let crcTable: Uint32Array | null = null;
+
+function crc32(bytes: Uint8Array, start: number, end: number): number {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n += 1) {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = start; i < end; i += 1) crc = crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Small opaque RGBA pixels as a PNG data URL, written directly (uncompressed) instead of through
+ * a canvas: a canvas and its PNG encoder cost far more per tile, enough to make fast scrolling
+ * drop frames and show empty tiles (most of all in Safari's engine on the Mac).
+ */
+export function rgbaToPngDataUrl(w: number, h: number, rgba: Uint8ClampedArray): string {
+  const row = 1 + w * 3;
+  const rawLen = row * h;
+  if (rawLen > 0xffff) throw new Error('placeholder too large');
+  // signature + IHDR (25) + IDAT (12 + zlib 2 + block 5 + raw + adler 4) + IEND (12)
+  const idatLen = 2 + 5 + rawLen + 4;
+  const out = new Uint8Array(8 + 25 + 12 + idatLen + 12);
+  let o = 0;
+  const u32 = (v: number) => {
+    out[o] = v >>> 24;
+    out[o + 1] = (v >>> 16) & 255;
+    out[o + 2] = (v >>> 8) & 255;
+    out[o + 3] = v & 255;
+    o += 4;
+  };
+  out.set([137, 80, 78, 71, 13, 10, 26, 10], 0);
+  o = 8;
+  // IHDR: 8-bit RGB, no interlace.
+  u32(13);
+  const ihdrStart = o;
+  out.set([73, 72, 68, 82], o);
+  o += 4;
+  u32(w);
+  u32(h);
+  out.set([8, 2, 0, 0, 0], o);
+  o += 5;
+  u32(crc32(out, ihdrStart, o));
+  // IDAT: zlib stream with one stored deflate block.
+  u32(idatLen);
+  const idatStart = o;
+  out.set([73, 68, 65, 84, 0x78, 0x01, 1, rawLen & 255, rawLen >>> 8, ~rawLen & 255, (~rawLen >>> 8) & 255], o);
+  o += 11;
+  let a = 1;
+  let b = 0;
+  for (let y = 0; y < h; y += 1) {
+    out[o] = 0; // filter: none
+    o += 1;
+    a = (a + 0) % 65521;
+    b = (b + a) % 65521;
+    for (let x = 0, i = y * w * 4; x < w; x += 1, i += 4) {
+      for (let c = 0; c < 3; c += 1) {
+        const v = rgba[i + c];
+        out[o] = v;
+        o += 1;
+        a = (a + v) % 65521;
+        b = (b + a) % 65521;
+      }
+    }
+  }
+  u32(((b << 16) | a) >>> 0);
+  u32(crc32(out, idatStart, o));
+  // IEND
+  u32(0);
+  const iendStart = o;
+  out.set([73, 69, 78, 68], o);
+  o += 4;
+  u32(crc32(out, iendStart, o));
+  let binary = '';
+  for (let i = 0; i < out.length; i += 0x2000) {
+    binary += String.fromCharCode.apply(null, out.subarray(i, i + 0x2000) as unknown as number[]);
+  }
+  return `data:image/png;base64,${btoa(binary)}`;
+}
+
 /**
  * Data URL of the blurred placeholder for a base64 ThumbHash, or `undefined` when it cannot be
- * decoded (no canvas, malformed hash). Results are cached.
+ * decoded (malformed hash). Results are cached.
  */
 export function thumbHashDataUrl(hashBase64: string | null | undefined): string | undefined {
   if (!hashBase64) return undefined;
@@ -113,14 +198,11 @@ export function thumbHashDataUrl(hashBase64: string | null | undefined): string 
   let url = '';
   const bytes = base64ToBytes(hashBase64);
   const decoded = bytes ? thumbHashToRgba(bytes) : null;
-  if (decoded && typeof document !== 'undefined') {
-    const canvas = document.createElement('canvas');
-    canvas.width = decoded.w;
-    canvas.height = decoded.h;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.putImageData(new ImageData(decoded.rgba, decoded.w, decoded.h), 0, 0);
-      url = canvas.toDataURL();
+  if (decoded) {
+    try {
+      url = rgbaToPngDataUrl(decoded.w, decoded.h, decoded.rgba);
+    } catch {
+      url = '';
     }
   }
   if (cache.size >= CACHE_LIMIT) {
@@ -131,7 +213,3 @@ export function thumbHashDataUrl(hashBase64: string | null | undefined): string 
   return url || undefined;
 }
 
-/** Whether a decoded placeholder for this hash is already cached (cheap to show while flinging). */
-export function hasCachedThumbHash(hashBase64: string | null | undefined): boolean {
-  return Boolean(hashBase64 && cache.has(hashBase64));
-}

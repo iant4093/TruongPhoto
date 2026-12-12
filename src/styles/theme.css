@@ -4060,11 +4060,9 @@ input[type="search"]::-webkit-search-decoration {
 }
 
 .lightbox-stack-inspector-card {
-  margin-bottom: 14px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.03);
+  margin: 16px 16px 0;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .lightbox-stack-member-row {

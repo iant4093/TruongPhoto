@@ -1926,9 +1926,9 @@ export const Lightbox: React.FC = () => {
               <>
                 {stackMembers.length > 1 && (
                   <div className="lightbox-stack-inspector-card">
-                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-                      <span className="row" style={{ gap: 6, fontSize: 12, fontWeight: 600 }}>
-                        <Layers size={13} />
+                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                      <span className="row workspace-label" style={{ gap: 6 }}>
+                        <Layers size={12} />
                         <span>Stacked Versions ({stackMembers.length})</span>
                       </span>
                       <span className="view-subtitle" style={{ marginTop: 0, fontSize: 11 }}>
