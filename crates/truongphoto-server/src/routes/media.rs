@@ -27,8 +27,8 @@ use truongphoto_core::{
 };
 use truongphoto_db::repo;
 use truongphoto_media::{
-    classify::is_raw_extension,
-    decode::{generate_preview_webp, generate_thumb_and_histogram},
+    classify::{classify_extension, is_raw_extension, MediaCategory},
+    decode::{full_size_jpeg, generate_preview_webp, generate_thumb_and_histogram},
     metadata::{extract_livp_entry_bytes, inspect_livp},
     raw::demosaic_raw_to_jpeg,
     video::{transcode_live_clip_to_mp4, transcode_to_hls, video_capabilities},
@@ -817,6 +817,20 @@ pub(crate) async fn original_response(
                 files
                     .iter()
                     .find(|f| is_raw_extension(&f.extension) && !f.is_missing)
+            });
+        // Without a RAW, the viewer asks for this to zoom into a still browsers can't show
+        // (HEIC, TIFF, JPEG XL): it gets a full-resolution JPEG of the primary photo.
+        let is_raw = raw_file.is_some();
+        let raw_file = raw_file
+            .or_else(|| {
+                files.iter().find(|f| {
+                    f.file_role == FileRole::Primary
+                        && !f.is_missing
+                        && matches!(
+                            classify_extension(&f.extension),
+                            Some(MediaCategory::Photo | MediaCategory::Livp)
+                        )
+                })
             })
             .ok_or_else(|| AppError::not_found("No RAW file available for asset."))?;
 
@@ -825,9 +839,23 @@ pub(crate) async fn original_response(
         let p0 = asset_prefix(&asset_id);
         let rel_dir = format!("raw/{p0}/{asset_id}");
         let entry_dir = cache_dir.join(&rel_dir);
-        let jpeg_path = entry_dir.join("demosaic.jpg");
-        let decoder_path = entry_dir.join("decoder.txt");
-        let cache_key = format!("raw_full:{asset_id}");
+        // RAW and full-size (HEIC, TIFF, ...) conversions keep separate files and cache keys, so a
+        // RAW that joins the photo later isn't served the earlier non-RAW conversion.
+        let (jpeg_name, decoder_name_file, cache_key) = if is_raw {
+            (
+                "demosaic.jpg",
+                "decoder.txt",
+                format!("raw_full:{asset_id}"),
+            )
+        } else {
+            (
+                "full.jpg",
+                "full-decoder.txt",
+                format!("full_jpeg:{asset_id}"),
+            )
+        };
+        let jpeg_path = entry_dir.join(jpeg_name);
+        let decoder_path = entry_dir.join(decoder_name_file);
 
         let decoder_name = if jpeg_path.is_file() {
             state.cache_mgr.touch_throttled(&cache_key).await;
@@ -846,7 +874,11 @@ pub(crate) async fn original_response(
                 let jpeg_clone = jpeg_path.clone();
                 let dec_clone = decoder_path.clone();
                 let (bytes_len, decoder_str) = tokio::task::spawn_blocking(move || {
-                    let (jpeg_bytes, backend) = demosaic_raw_to_jpeg(&src_path)?;
+                    let (jpeg_bytes, backend) = if is_raw {
+                        demosaic_raw_to_jpeg(&src_path)?
+                    } else {
+                        (full_size_jpeg(&src_path)?, "full_decode")
+                    };
                     // Write metadata sidecar BEFORE the primary artifact so any concurrent reader
                     // observing `demosaic.jpg` always finds the matching `decoder.txt`.
                     atomic_write_bytes_sync(&dec_clone, backend.as_bytes())?;
@@ -886,7 +918,12 @@ pub(crate) async fn original_response(
         let meta = tokio::fs::metadata(&jpeg_path)
             .await
             .map_err(|e| AppError::internal(format!("Failed to stat demosaiced JPEG: {e}")))?;
-        let etag = format!("\"{asset_id}-raw-{}\"", meta.len());
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis());
+        let etag = format!("\"{asset_id}-raw-{}-{modified_ms}\"", meta.len());
         let dl_name = if want_download {
             let raw_stem = Path::new(&raw_file.rel_path)
                 .file_stem()
@@ -904,7 +941,8 @@ pub(crate) async fn original_response(
                 slice_len: meta.len(),
                 content_type: "image/jpeg",
                 etag: &etag,
-                cache_control: Some("private, max-age=86400"),
+                // Revalidate (cheap 304) so an edited original never shows a day-old conversion.
+                cache_control: Some("private, no-cache"),
                 download_filename: dl_name.as_deref(),
                 extra_header: Some(("X-TruongPhoto-Decoder", decoder_name.trim())),
             },

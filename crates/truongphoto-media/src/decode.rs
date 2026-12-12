@@ -732,6 +732,22 @@ pub fn generate_preview_webp(
     Ok(webp_bytes.len() as u64)
 }
 
+/// Converts a still that browsers can't show (HEIC, TIFF, JPEG XL, ...) to a JPEG at its full
+/// resolution, oriented and in sRGB, for zooming in the viewer.
+pub fn full_size_jpeg(src: &Path) -> Result<Vec<u8>, MediaError> {
+    let rgb = decode_image_to_srgb(src)?;
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 92)
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| MediaError::Decode(format!("full-size JPEG encode failed: {e}")))?;
+    Ok(jpeg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +846,21 @@ mod tests {
         // Without fallback orientation, landscape stays 40x20
         let decoded_no_fb = decode_jpeg_bytes_with_exif_and_icc(&jpeg, None).expect("decode jpeg");
         assert_eq!(decoded_no_fb.dimensions(), (40, 20));
+    }
+
+    #[test]
+    fn full_size_jpeg_keeps_the_original_resolution() {
+        // Larger than the 2048 px viewer preview, so a capped conversion would show here.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src = dir.path().join("scan.tiff");
+        RgbImage::from_fn(3000, 2000, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 7])
+        })
+        .save(&src)
+        .expect("write tiff");
+        let jpeg = full_size_jpeg(&src).expect("convert");
+        let decoded = image::load_from_memory(&jpeg).expect("decode jpeg");
+        assert_eq!((decoded.width(), decoded.height()), (3000, 2000));
     }
 
     #[test]

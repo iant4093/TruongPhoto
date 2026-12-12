@@ -20,8 +20,8 @@ pub use classify::{
 pub use color::{average_rgb, bake_icc_to_srgb, composite_to_rgb, compute_histogram};
 pub use decode::{
     compute_dhash64, compute_dhash64_from_file, decode_image_to_srgb, dhash_hamming_distance,
-    encode_webp_resized, generate_preview_webp, generate_thumb_and_histogram, histogram_from_file,
-    sharpness_score, thumb_stats_from_file, GeneratedThumb, ThumbStats,
+    encode_webp_resized, full_size_jpeg, generate_preview_webp, generate_thumb_and_histogram,
+    histogram_from_file, sharpness_score, thumb_stats_from_file, GeneratedThumb, ThumbStats,
 };
 pub use geocode::{reverse_geocode, GeoLocation};
 pub use metadata::{

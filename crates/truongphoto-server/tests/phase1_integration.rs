@@ -1005,6 +1005,21 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
         .contains("attachment"));
     assert!(demosaic_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
 
+    // 5d'. A still without a RAW (HEIC/TIFF in real use) zooms into a full-size JPEG, not a 404.
+    let (s, hdrs, full_bytes) = app
+        .send_raw(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/media/{png_id}/original?mode=raw_demosaic"),
+            &[&contrib_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(hdrs.get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+    let full = image::load_from_memory(&full_bytes).expect("full-size jpeg");
+    assert_eq!((full.width(), full.height()), (320, 240));
+
     // 5e. /live-video on Motion Photo & Apple Live Photo
     let (s, _, mp_vid_bytes) = app
         .send_raw(TestHarness::req_json(

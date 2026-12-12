@@ -95,6 +95,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0017_drop_asset_histograms",
         sql: include_str!("../migrations/0017_drop_asset_histograms.sql"),
     },
+    Migration {
+        version: 18,
+        name: "0018_vision_embeddings_asset_index",
+        sql: include_str!("../migrations/0018_vision_embeddings_asset_index.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.
