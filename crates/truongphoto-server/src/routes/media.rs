@@ -839,9 +839,23 @@ pub(crate) async fn original_response(
         let p0 = asset_prefix(&asset_id);
         let rel_dir = format!("raw/{p0}/{asset_id}");
         let entry_dir = cache_dir.join(&rel_dir);
-        let jpeg_path = entry_dir.join("demosaic.jpg");
-        let decoder_path = entry_dir.join("decoder.txt");
-        let cache_key = format!("raw_full:{asset_id}");
+        // RAW and full-size (HEIC, TIFF, ...) conversions keep separate files and cache keys, so a
+        // RAW that joins the photo later isn't served the earlier non-RAW conversion.
+        let (jpeg_name, decoder_name_file, cache_key) = if is_raw {
+            (
+                "demosaic.jpg",
+                "decoder.txt",
+                format!("raw_full:{asset_id}"),
+            )
+        } else {
+            (
+                "full.jpg",
+                "full-decoder.txt",
+                format!("full_jpeg:{asset_id}"),
+            )
+        };
+        let jpeg_path = entry_dir.join(jpeg_name);
+        let decoder_path = entry_dir.join(decoder_name_file);
 
         let decoder_name = if jpeg_path.is_file() {
             state.cache_mgr.touch_throttled(&cache_key).await;
@@ -904,7 +918,12 @@ pub(crate) async fn original_response(
         let meta = tokio::fs::metadata(&jpeg_path)
             .await
             .map_err(|e| AppError::internal(format!("Failed to stat demosaiced JPEG: {e}")))?;
-        let etag = format!("\"{asset_id}-raw-{}\"", meta.len());
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis());
+        let etag = format!("\"{asset_id}-raw-{}-{modified_ms}\"", meta.len());
         let dl_name = if want_download {
             let raw_stem = Path::new(&raw_file.rel_path)
                 .file_stem()
@@ -922,7 +941,8 @@ pub(crate) async fn original_response(
                 slice_len: meta.len(),
                 content_type: "image/jpeg",
                 etag: &etag,
-                cache_control: Some("private, max-age=86400"),
+                // Revalidate (cheap 304) so an edited original never shows a day-old conversion.
+                cache_control: Some("private, no-cache"),
                 download_filename: dl_name.as_deref(),
                 extra_header: Some(("X-TruongPhoto-Decoder", decoder_name.trim())),
             },
