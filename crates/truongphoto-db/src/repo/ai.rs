@@ -492,7 +492,42 @@ pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<V
         return Ok(Vec::new());
     }
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare_cached(
+    // The worker asks every few seconds even when everything is analysed. Walking the timeline
+    // newest-first to find the few waiting photos reads the whole library each time, so first
+    // count what is waiting (a short range of the `ai_stage` index) and, when that is little,
+    // start from those photos instead.
+    let waiting: i64 = conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1
+                 FROM assets a INDEXED BY idx_assets_ai_stage
+                 WHERE a.deleted_at_ms IS NULL
+                   AND a.ai_stage < 2
+                   AND a.is_hidden = 0
+                   AND a.folder_id IN (SELECT id FROM folders WHERE is_offline = 0)
+                   AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
+                 LIMIT ?1
+             )",
+        )?
+        .query_row(params![FEW_WAITING_FOR_STAGE2 + 1], |row| row.get(0))?;
+    if waiting == 0 {
+        return Ok(Vec::new());
+    }
+    let sql = if waiting <= FEW_WAITING_FOR_STAGE2 {
+        "SELECT a.id
+         FROM assets a INDEXED BY idx_assets_ai_stage
+         WHERE a.deleted_at_ms IS NULL
+           AND a.ai_stage < 2
+           AND a.is_hidden = 0
+           AND a.folder_id IN (SELECT id FROM folders WHERE is_offline = 0)
+           AND EXISTS (
+               SELECT 1 FROM asset_files af
+               WHERE af.asset_id = a.id AND af.is_missing = 0
+           )
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
+         ORDER BY a.capture_at_ms DESC, a.id DESC
+         LIMIT ?1"
+    } else {
         "SELECT a.id
          FROM assets a
          JOIN folders f ON f.id = a.folder_id
@@ -506,11 +541,16 @@ pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<V
            )
            AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
          ORDER BY a.capture_at_ms DESC, a.id DESC
-         LIMIT ?1",
-    )?;
+         LIMIT ?1"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params![limit_i64], |row| row.get::<_, String>(0))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
+
+/// Up to this many photos waiting for Stage 2, the queue is read from the `ai_stage` index and
+/// sorted (a few milliseconds); beyond it, walking the timeline newest-first finds a batch sooner.
+const FEW_WAITING_FOR_STAGE2: i64 = 10_000;
 
 /// Sends up to `limit` analysed photos (`ai_stage = 2`) that have no `tier` vision embedding,
 /// limited to the photos [`list_assets_needing_stage2`] would pick up (visible, online, not skipped),
