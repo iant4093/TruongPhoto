@@ -22,13 +22,13 @@ pub struct VideoCapabilities {
 
 static VIDEO_CAPS: OnceLock<VideoCapabilities> = OnceLock::new();
 
-/// Prevents flashing black console windows when spawning external CLI tools on Windows.
+/// Prevents flashing black console windows when spawning external CLI tools on Windows, and
+/// starts them below normal priority when called from background work.
 pub fn hide_console_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(truongphoto_core::process::helper_creation_flags());
     }
     #[cfg(not(windows))]
     {

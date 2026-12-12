@@ -823,13 +823,13 @@ async fn backup_history_system_info_and_scheduler_check() {
 #[test]
 fn compute_throttle_status_priorities() {
     let normal_power = PowerState::default();
-    let t = compute_throttle_status(&normal_power, 25.0, true, 80);
+    let t = compute_throttle_status(&normal_power, 25.0, true, 80, false);
     assert!(!t.active);
     assert!(t.reason.is_none());
     assert!(!t.on_battery);
 
     // high_cpu at threshold
-    let t = compute_throttle_status(&normal_power, 80.0, true, 80);
+    let t = compute_throttle_status(&normal_power, 80.0, true, 80, false);
     assert!(t.active);
     assert_eq!(t.reason.as_deref(), Some("high_cpu"));
 
@@ -838,13 +838,13 @@ fn compute_throttle_status_priorities() {
         on_battery: true,
         ..Default::default()
     };
-    let t = compute_throttle_status(&battery_power, 95.0, true, 80);
+    let t = compute_throttle_status(&battery_power, 95.0, true, 80, false);
     assert!(t.active);
     assert_eq!(t.reason.as_deref(), Some("battery"));
     assert!(t.on_battery);
 
     // battery ignored when pause_on_battery = false, falls back to high_cpu
-    let t = compute_throttle_status(&battery_power, 95.0, false, 80);
+    let t = compute_throttle_status(&battery_power, 95.0, false, 80, false);
     assert!(t.active);
     assert_eq!(t.reason.as_deref(), Some("high_cpu"));
 
@@ -854,7 +854,16 @@ fn compute_throttle_status_priorities() {
         on_battery: true,
         ..Default::default()
     };
-    let t = compute_throttle_status(&sleep_power, 99.0, true, 80);
+    let t = compute_throttle_status(&sleep_power, 99.0, true, 80, true);
     assert!(t.active);
     assert_eq!(t.reason.as_deref(), Some("sleep"));
+
+    // A full-screen app outranks high CPU, but not battery
+    let t = compute_throttle_status(&normal_power, 95.0, true, 80, true);
+    assert!(t.active);
+    assert_eq!(t.reason.as_deref(), Some("fullscreen"));
+    let t = compute_throttle_status(&normal_power, 10.0, true, 80, true);
+    assert_eq!(t.reason.as_deref(), Some("fullscreen"));
+    let t = compute_throttle_status(&battery_power, 10.0, true, 80, true);
+    assert_eq!(t.reason.as_deref(), Some("battery"));
 }

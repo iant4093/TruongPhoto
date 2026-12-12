@@ -9,13 +9,15 @@ use truongphoto_db::repo;
 
 const LOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Computes unified sleep, battery, and high-CPU throttle state with priority:
-/// `sleep` > `battery` > `high_cpu` > inactive.
+/// Computes unified sleep, battery, full-screen and high-CPU throttle state with priority:
+/// `sleep` > `battery` > `fullscreen` > `high_cpu` > inactive. `fullscreen` means a full-screen
+/// game, video or presentation has the screen (Windows only).
 pub fn compute_throttle_status(
     power: &PowerState,
     cpu_usage_percent: f32,
     pause_on_battery: bool,
     cpu_throttle_percent: u8,
+    fullscreen: bool,
 ) -> ThrottleStatus {
     let clamped_cpu = if cpu_usage_percent.is_finite() {
         cpu_usage_percent.clamp(0.0, 100.0)
@@ -28,6 +30,8 @@ pub fn compute_throttle_status(
         Some("sleep".to_string())
     } else if power.on_battery && pause_on_battery {
         Some("battery".to_string())
+    } else if fullscreen {
+        Some("fullscreen".to_string())
     } else if clamped_cpu >= threshold {
         Some("high_cpu".to_string())
     } else {
@@ -59,6 +63,7 @@ pub fn spawn_load_monitor(
 
         let mut power_rx = state.power_rx.clone();
         let mut last_cpu: f32 = 0.0;
+        let mut fullscreen = false;
 
         loop {
             let refresh_cpu = tokio::select! {
@@ -75,6 +80,7 @@ pub fn spawn_load_monitor(
             if refresh_cpu {
                 sys.refresh_cpu_usage();
                 last_cpu = sys.global_cpu_usage();
+                fullscreen = truongphoto_core::process::fullscreen_app_running();
             }
 
             let power = *power_rx.borrow_and_update();
@@ -90,6 +96,7 @@ pub fn spawn_load_monitor(
                 last_cpu,
                 settings.pause_on_battery,
                 settings.cpu_throttle_percent,
+                fullscreen,
             );
 
             let mut transition = false;

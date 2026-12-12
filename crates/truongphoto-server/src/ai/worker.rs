@@ -85,6 +85,8 @@ const STAGE2_FALLBACK_POLL: Duration = Duration::from_secs(15);
 const CLUSTERING_EVERY_PHOTOS: usize = 1000;
 const CLUSTERING_EVERY: Duration = Duration::from_secs(300);
 const ORT_EVICT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// Idle time after which AI models are unloaded while a full-screen app runs.
+const FULLSCREEN_UNLOAD_SECS: u64 = 30;
 
 type PersonCentroidCache = Arc<Mutex<Vec<(String, u64, Vec<f32>)>>>;
 
@@ -144,6 +146,7 @@ async fn nearest_faces(
     let n = queries.len();
     let idx = Arc::clone(faces_idx);
     let hits: Vec<Vec<(u32, f32)>> = tokio::task::spawn_blocking(move || {
+        let _background = truongphoto_core::process::background_priority();
         let count = u32::try_from(idx.flat_count()).unwrap_or(u32::MAX);
         let mut all = roaring::RoaringBitmap::new();
         all.insert_range(0..count);
@@ -458,7 +461,12 @@ fn is_paused_by_power_or_throttle(state: &AppState) -> bool {
         return true;
     }
     let throttle = state.throttle_rx.borrow();
-    throttle.active && matches!(throttle.reason.as_deref(), Some("sleep") | Some("battery"))
+    // A full-screen game or video pauses AI work: it uses the same GPU and memory.
+    throttle.active
+        && matches!(
+            throttle.reason.as_deref(),
+            Some("sleep") | Some("battery") | Some("fullscreen")
+        )
 }
 
 async fn backoff_if_high_cpu(state: &AppState) -> bool {
@@ -758,6 +766,7 @@ async fn process_staging_tier_batch(
                 EngineUnavailable,
             }
             let inferred = tokio::task::spawn_blocking(move || {
+                let _background = truongphoto_core::process::background_priority();
                 let frames = match decode_frames_for_asset(
                     kind,
                     &src_path,
@@ -1868,6 +1877,20 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                         .read(|conn| Ok(repo::ai::get_ai_index_state(conn)?.idle_unload_secs))
                         .await
                         .unwrap_or(300);
+                    // While a full-screen game or video runs, AI is paused: give its GPU memory
+                    // back after a short grace period instead of the usual idle wait.
+                    let fullscreen = {
+                        let throttle = evict_state.throttle_rx.borrow();
+                        throttle.active && throttle.reason.as_deref() == Some("fullscreen")
+                    };
+                    let idle_unload_secs = if fullscreen {
+                        match idle_unload_secs {
+                            0 => FULLSCREEN_UNLOAD_SECS,
+                            secs => secs.min(FULLSCREEN_UNLOAD_SECS),
+                        }
+                    } else {
+                        idle_unload_secs
+                    };
                     if idle_unload_secs > 0 {
                         let max_idle = Duration::from_secs(idle_unload_secs);
                         let evicted = evict_state

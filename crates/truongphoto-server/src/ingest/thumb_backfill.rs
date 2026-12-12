@@ -46,6 +46,7 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
         let colour_pool = match rayon::ThreadPoolBuilder::new()
             .num_threads(colour_threads)
             .thread_name(|i| format!("tp-colour-{i}"))
+            .start_handler(|_| truongphoto_core::process::make_current_thread_background())
             .build()
         {
             Ok(pool) => Arc::new(pool),
@@ -315,9 +316,19 @@ async fn face_cover_prewarm_pass(
     Ok(built)
 }
 
+/// This catch-up work can wait: it pauses on battery, while asleep, and while the computer is
+/// busy (high CPU, or a full-screen game or video).
 fn should_pause(state: &AppState) -> bool {
     let power = *state.power_rx.borrow();
-    power.sleeping || power.on_battery
+    if power.sleeping || power.on_battery {
+        return true;
+    }
+    let throttle = state.throttle_rx.borrow();
+    throttle.active
+        && matches!(
+            throttle.reason.as_deref(),
+            Some("high_cpu") | Some("fullscreen")
+        )
 }
 
 async fn backfill_pass(
