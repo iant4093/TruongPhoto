@@ -1033,6 +1033,16 @@ input[type='number'].text-input { width: 90px; }
   text-align: center;
   cursor: pointer;
   transition: border-color 120ms ease-out, background 120ms ease-out;
+  /* Cards off screen skip layout and paint (a library can have thousands of people). The
+     placeholder height matches a card without badges, so the grid's height and scrollbar stay
+     right; once drawn, a card's real height is remembered. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 176px;
+}
+
+/* Admin cards have a row of Rename / Pin / Hide buttons. */
+.people-grid.has-card-actions .person-card {
+  contain-intrinsic-size: auto 212px;
 }
 
 .person-card:hover {
