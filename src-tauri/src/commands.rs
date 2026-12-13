@@ -106,17 +106,55 @@ pub async fn check_update_feed(app: tauri::AppHandle) -> Result<UpdateFeedStatus
 /// and SQLite WAL shutdown before Windows NSIS (or macOS/Linux relaunch) terminates the process.
 #[tauri::command]
 pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri::Manager;
+    install_update(app, false).await
+}
+
+/// Held while an install runs, from Settings or automatic, so two never overlap.
+struct InstallLock;
+
+static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl InstallLock {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        INSTALLING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        INSTALLING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
+/// An automatic update checks that it can finish on its own before downloading, checks again
+/// that nothing started meanwhile before stopping anything, and reopens the app as it was.
+pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use tauri::{Emitter, Manager};
     use tauri_plugin_updater::UpdaterExt;
+
+    let _install_lock = InstallLock::acquire().ok_or("An update is already being installed.")?;
+    let auto_updater = app
+        .try_state::<Arc<crate::auto_update::AutoUpdater>>()
+        .map(|s| Arc::clone(s.inner()));
+    if auto {
+        crate::auto_update::can_install_unattended(&app)?;
+    }
 
     let exit_handle = app.clone();
     // Set once the embedded server and database have been stopped for the installer.
-    let stopped_for_install = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopped_flag = std::sync::Arc::clone(&stopped_for_install);
+    let stopped_for_install = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped_flag = Arc::clone(&stopped_for_install);
     let updater = app
         .updater_builder()
         .on_before_exit(move || {
-            stopped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            stopped_flag.store(true, Ordering::SeqCst);
             if let Some(coord) = exit_handle.try_state::<crate::ShutdownCoordinator>() {
                 coord.shutdown_blocking();
             }
@@ -133,10 +171,6 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
         return Err("No update available.".to_string());
     };
 
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
-    use tauri::Emitter;
-
     let downloaded = Arc::new(AtomicU64::new(0));
     let last_emitted = Arc::new(AtomicU64::new(0));
     let progress_app = app.clone();
@@ -144,8 +178,9 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
     let dl_counter = Arc::clone(&downloaded);
     let emit_counter = Arc::clone(&last_emitted);
 
-    update
-        .download_and_install(
+    // Download and verify first: a failed download leaves the app running as it was.
+    let bytes = update
+        .download(
             move |chunk_len, content_length| {
                 let total_dl =
                     dl_counter.fetch_add(chunk_len as u64, Ordering::Relaxed) + chunk_len as u64;
@@ -165,8 +200,6 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
                 }
             },
             move || {
-                // Downloaded: the copy that starts after the install opens its window.
-                crate::post_update::mark(&finish_app);
                 let _ = finish_app.emit(
                     "desktop-update-progress",
                     serde_json::json!({
@@ -178,20 +211,37 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
             },
         )
         .await
-        .map_err(|e| {
-            crate::post_update::clear(&app);
-            // The server and database were already stopped for the installer (which then failed
-            // to start, e.g. blocked by antivirus): restart rather than stay open, unusable.
-            if stopped_for_install.load(std::sync::atomic::Ordering::SeqCst) {
-                app.restart();
-            }
-            format!("Failed to install update: {e}")
-        })?;
+        .map_err(|e| format!("Failed to download update: {e}"))?;
+
+    let hidden = if auto {
+        // Something may have started during the download.
+        if let Some(reason) = match &auto_updater {
+            Some(au) => au.blocker(&app).await,
+            None => None,
+        } {
+            return Err(format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX));
+        }
+        Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
+    } else {
+        None
+    };
+    // The copy that starts after the install opens the way this update asks.
+    crate::post_update::mark(&app, hidden);
+
+    if let Err(e) = update.install(bytes) {
+        crate::post_update::clear(&app);
+        // The server and database were already stopped for the installer (which then failed
+        // to start, e.g. blocked by antivirus): restart rather than stay open, unusable.
+        if stopped_for_install.load(Ordering::SeqCst) {
+            app.restart();
+        }
+        return Err(format!("Failed to install update: {e}"));
+    }
 
     if let Some(coord) = app.try_state::<crate::ShutdownCoordinator>() {
         coord.shutdown().await;
     }
-    relaunch_after_update(&app);
+    relaunch_after_update(&app, auto);
 }
 
 /// Restarts the app after installing an update without spawning a duplicate macOS Dock icon.
@@ -200,7 +250,10 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
 /// exits, causing macOS Dock to create a second tile while the pinned tile is still held by the
 /// exiting PID. On macOS we wait for this PID to exit first, refresh LaunchServices, and open
 /// the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
-fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
+/// `background` keeps the new copy from coming to the front (an automatic update).
+fn relaunch_after_update(app: &tauri::AppHandle, background: bool) -> ! {
+    #[cfg(not(target_os = "macos"))]
+    let _ = background;
     #[cfg(target_os = "macos")]
     {
         use tauri::Manager;
@@ -215,13 +268,14 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                 sleep 0.05; i=$((i + 1)); \
                               done; \
                               /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              /usr/bin/open \"$app\"";
+                              if [ \"$3\" = 1 ]; then /usr/bin/open -g \"$app\"; else /usr/bin/open \"$app\"; fi";
                 let spawned = Command::new("/bin/sh")
                     .arg("-c")
                     .arg(script)
                     .arg("--")
                     .arg(&pid)
                     .arg(&bundle_root)
+                    .arg(if background { "1" } else { "0" })
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

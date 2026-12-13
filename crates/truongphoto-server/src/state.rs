@@ -28,6 +28,8 @@ pub struct ProcessUsage {
 /// Shared application state injected into every Axum route and extractor.
 pub struct AppState {
     pub db: DbHandle,
+    /// Upload requests being received right now (an automatic update waits for them).
+    pub uploads_in_flight: std::sync::atomic::AtomicUsize,
     pub config: ServerConfig,
     pub default_paths: StoragePaths,
     pub started_at: Instant,
@@ -77,6 +79,7 @@ impl AppState {
 
         Self {
             db,
+            uploads_in_flight: std::sync::atomic::AtomicUsize::new(0),
             config,
             default_paths,
             started_at: Instant::now(),

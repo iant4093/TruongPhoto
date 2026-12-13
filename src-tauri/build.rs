@@ -10,6 +10,9 @@ const APP_COMMANDS: &[&str] = &[
     "quit_app",
     "check_update_feed",
     "install_native_update",
+    "get_auto_update",
+    "set_auto_update",
+    "set_auto_update_busy",
 ];
 
 fn attributes() -> tauri_build::Attributes {
