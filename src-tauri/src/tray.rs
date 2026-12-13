@@ -1,4 +1,4 @@
-//! System tray icon, context menu, and lazy `360x440` popover window.
+//! System tray icon, context menu, and lazy `360x480` popover window.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{
@@ -15,7 +15,7 @@ use crate::commands::DesktopAppState;
 const POPOVER_LABEL: &str = "tray-popover";
 /// Popover size in logical points.
 const POPOVER_WIDTH: f64 = 360.0;
-const POPOVER_HEIGHT: f64 = 440.0;
+const POPOVER_HEIGHT: f64 = 480.0;
 
 /// A hidden popover is closed after this duration so its WebView reclaims memory when unused.
 const POPOVER_IDLE_CLOSE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -542,7 +542,7 @@ mod tests {
         let work = IRect::new(0.0, 0.0, 2560.0, 1392.0);
         let icon = IRect::new(2300.0, 1400.0, 24.0, 24.0);
         let (x, y) = place_popover(icon, SIZE, MON, work, 6.0);
-        assert_eq!(y, 1392 - 440 - 6);
+        assert_eq!(y, 1392 - 480 - 6);
         assert_eq!(x, 2312 - 180);
     }
 
@@ -559,7 +559,7 @@ mod tests {
         let icon = IRect::new(20.0, 1300.0, 24.0, 24.0);
         let (x, y) = place_popover(icon, SIZE, MON, left, 6.0);
         assert_eq!(x, 68);
-        assert_eq!(y, 1440 - 440 - 6);
+        assert_eq!(y, 1440 - 480 - 6);
 
         let right = IRect::new(0.0, 0.0, 2498.0, 1440.0);
         let icon = IRect::new(2516.0, 700.0, 24.0, 24.0);

@@ -1634,10 +1634,16 @@ input[type='number'].text-input { width: 90px; }
   border-radius: 10px;
 }
 
+/* The scroll bar sits in the card's padding, never over text or on the card's edge
+   (template desktop-shell/mini-view). */
 .tray-card-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  margin-right: -8px;
+  padding-right: 8px;
   display: flex;
   flex-direction: column;
   gap: 10px;
