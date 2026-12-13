@@ -1634,12 +1634,13 @@ input[type='number'].text-input { width: 90px; }
   border-radius: 10px;
 }
 
-/* The scroll bar sits in the card's padding, never over text or on the card's edge
+/* Everything fits without scrolling; only the QR code or an error makes the body scroll. The
+   scroll bar then sits in the card's padding, never over text or on the card's edge
    (template desktop-shell/mini-view). */
 .tray-card-scroll {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
+  overflow-y: hidden;
   overflow-x: hidden;
   overscroll-behavior: contain;
   margin-right: -8px;
@@ -1647,6 +1648,10 @@ input[type='number'].text-input { width: 90px; }
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.tray-card-scroll.is-scrollable {
+  overflow-y: auto;
 }
 
 .tray-actions-row {
