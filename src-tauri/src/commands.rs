@@ -109,6 +109,27 @@ pub async fn install_native_update(app: tauri::AppHandle) -> Result<(), String> 
     install_update(app, false).await
 }
 
+/// Held while an install runs, from Settings or automatic, so two never overlap.
+struct InstallLock;
+
+static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl InstallLock {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        INSTALLING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        INSTALLING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
 /// An automatic update checks that it can finish on its own before downloading, checks again
 /// that nothing started meanwhile before stopping anything, and reopens the app as it was.
@@ -118,16 +139,10 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
     use tauri::{Emitter, Manager};
     use tauri_plugin_updater::UpdaterExt;
 
+    let _install_lock = InstallLock::acquire().ok_or("An update is already being installed.")?;
     let auto_updater = app
         .try_state::<Arc<crate::auto_update::AutoUpdater>>()
         .map(|s| Arc::clone(s.inner()));
-    let _install_guard = match &auto_updater {
-        Some(au) => Some(
-            au.begin_install()
-                .ok_or("An update is already being installed.")?,
-        ),
-        None => None,
-    };
     if auto {
         crate::auto_update::can_install_unattended(&app)?;
     }
