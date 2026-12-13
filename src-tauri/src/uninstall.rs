@@ -8,7 +8,9 @@
 //! single-instance hand-off happens.
 //!
 //! - Always: undo everything the app registered with the system (login items, helpers it
-//!   started, handlers, drivers), so nothing keeps running or points at a removed app.
+//!   started, handlers, drivers), so nothing keeps running or points at a removed app, and clear
+//!   logs and temporary caches, which rebuild by themselves ([`clear_rebuildable`]). Data that
+//!   takes long to rebuild (thumbnails, face and search data, downloaded models) stays.
 //! - With `--delete-data`: also remove what the app keeps outside its identifier-named folders
 //!   (the uninstaller and the launcher remove those), and sign-ins it saved elsewhere.
 //! - Never: the user's own files (photos, clips, exports, synced folders), even with
@@ -197,24 +199,60 @@ pub fn remove_saved_secret(service: &str, account: &str) {
     let _ = (service, account);
 }
 
+/// Clears what an app rebuilds by itself, for every uninstall: the WebView's HTTP, code and GPU
+/// caches (not its storage, which can hold settings) and, on Mac, `~/Library/Caches/<id>` and
+/// `~/Library/Logs/<id>`. Pass the app's `identifier`.
+pub fn clear_rebuildable(identifier: &str) {
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let webview = std::path::PathBuf::from(local)
+            .join(identifier)
+            .join("EBWebView");
+        for dir in ["GrShaderCache", "ShaderCache", "GraphiteDawnCache"] {
+            remove_dir_keeping(&webview.join(dir), &[]);
+        }
+        for dir in [
+            "Cache",
+            "Code Cache",
+            "GPUCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+        ] {
+            remove_dir_keeping(&webview.join("Default").join(dir), &[]);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let library = std::path::PathBuf::from(home).join("Library");
+        remove_dir_keeping(&library.join("Caches").join(identifier), &[]);
+        remove_dir_keeping(&library.join("Logs").join(identifier), &[]);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = identifier;
+}
+
 // ---------------------------------------------------------------------------------------------
 // TruongPhoto
 
 /// The uninstall clean-up for TruongPhoto.
 pub fn run(cleanup: Cleanup) {
+    clear_rebuildable("com.iantruong.truongphoto");
     // Start at login (tauri-plugin-autostart, named after productName).
     #[cfg(target_os = "windows")]
     remove_run_value("TruongPhoto");
     #[cfg(target_os = "macos")]
     remove_launch_agent("TruongPhoto");
 
+    // Video transcodes and other caches the library rebuilds, and the startup log. Thumbnails,
+    // face and search data and models stay: rebuilding them takes hours on a big library.
+    let data_dir = truongphoto_core::config::StoragePaths::default_data_dir();
+    remove_dir_keeping(&data_dir.join("cache"), &[]);
+    let _ = std::fs::remove_file(data_dir.join("startup-error.log"));
+
     if cleanup.delete_data {
-        // Library database, thumbnails, caches, backups, maps and models. Photos uploaded from
-        // the phone (`uploads`) are the user's own and stay.
-        remove_dir_keeping(
-            &truongphoto_core::config::StoragePaths::default_data_dir(),
-            &["uploads"],
-        );
+        // Library database, thumbnails, backups, maps and models. Photos uploaded from the
+        // phone (`uploads`) are the user's own and stay.
+        remove_dir_keeping(&data_dir, &["uploads"]);
     }
 }
 
