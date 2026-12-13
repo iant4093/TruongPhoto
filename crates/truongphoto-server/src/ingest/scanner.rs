@@ -372,7 +372,7 @@ async fn wait_while_sleeping_or_cancelled(state: &AppState) -> bool {
             continue;
         }
 
-        if throttle.active && throttle.reason.as_deref() == Some("high_cpu") {
+        if is_busy_throttle(&throttle) {
             tokio::select! {
                 _ = state.shutdown_token.cancelled() => return false,
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
@@ -383,9 +383,18 @@ async fn wait_while_sleeping_or_cancelled(state: &AppState) -> bool {
     }
 }
 
+/// The computer is busy (high CPU, or a full-screen game or video): scan one file at a time.
+fn is_busy_throttle(throttle: &truongphoto_core::ThrottleStatus) -> bool {
+    throttle.active
+        && matches!(
+            throttle.reason.as_deref(),
+            Some("high_cpu") | Some("fullscreen")
+        )
+}
+
 fn target_worker_concurrency(state: &AppState, power: PowerState) -> usize {
     let throttle = state.throttle_rx.borrow().clone();
-    if power.on_battery || (throttle.active && throttle.reason.as_deref() == Some("high_cpu")) {
+    if power.on_battery || is_busy_throttle(&throttle) {
         1
     } else {
         state.hardware.cpu_cores.clamp(1, 4)
@@ -427,6 +436,7 @@ async fn run_folder_scan(
     // The index moves into the walk and back (no copy of a possibly 100k-entry map).
     let (candidates, seen_rel_paths, walk_had_errors, existing_index) =
         tokio::task::spawn_blocking(move || {
+            let _background = truongphoto_core::process::background_priority();
             let (c, seen, errs) = walk_folder_candidates(&root_path, &existing_index, &skip_dirs);
             (c, seen, errs, existing_index)
         })
@@ -1119,8 +1129,11 @@ async fn process_candidate_file(
     use_batched_write: bool,
 ) -> Result<Option<String>, anyhow::Error> {
     let abs_for_hash = cand.abs_path.clone();
-    let partial_blake3 =
-        tokio::task::spawn_blocking(move || partial_blake3_path(&abs_for_hash)).await??;
+    let partial_blake3 = tokio::task::spawn_blocking(move || {
+        let _background = truongphoto_core::process::background_priority();
+        partial_blake3_path(&abs_for_hash)
+    })
+    .await??;
 
     // A different file saved where a deleted photo was, before the deleted photo's grace period
     // ran out, is a new photo: remove the old one now (as the end of its grace period would)
@@ -1244,6 +1257,7 @@ async fn process_candidate_file(
     let abs_for_media = cand.abs_path.clone();
     let thumb_out = thumb_abs.clone();
     let (meta, thumb_res) = tokio::task::spawn_blocking(move || {
+        let _background = truongphoto_core::process::background_priority();
         let meta = extract_metadata(&abs_for_media);
         let thumb = generate_thumb_and_histogram(&abs_for_media, &thumb_out);
         (meta, thumb)
@@ -1529,6 +1543,7 @@ async fn read_backfill_updates(
 ) -> Result<Vec<repo::stacks::BackfillUpdateRow>, String> {
     let shutdown = state.shutdown_token.clone();
     tokio::task::spawn_blocking(move || {
+        let _background = truongphoto_core::process::background_priority();
         let mut out = Vec::with_capacity(candidates.len());
         for cand in candidates {
             if shutdown.is_cancelled() {

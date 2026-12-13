@@ -52,6 +52,108 @@ pub fn assign_to_kill_on_close_job(child: &Child) {
 #[cfg(not(target_os = "windows"))]
 pub fn assign_to_kill_on_close_job(_child: &Child) {}
 
+thread_local! {
+    static BACKGROUND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, the calling thread runs at background priority: on Windows its CPU, disk and
+/// memory priority all drop, so library scans, thumbnails and AI indexing give way to games and
+/// whatever else the user is doing, and helper tools it starts (ffmpeg, ffprobe) run below
+/// normal priority too. Nests; a no-op for the OS outside Windows.
+#[must_use = "the thread goes back to normal priority when this is dropped"]
+pub struct BackgroundPriority {
+    #[cfg(target_os = "windows")]
+    entered: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// Puts the calling thread at background priority until the returned guard drops.
+pub fn background_priority() -> BackgroundPriority {
+    BACKGROUND_DEPTH.with(|d| d.set(d.get() + 1));
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        // Fails when the thread is already in background mode (an outer guard): leave it to that one.
+        let entered =
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
+        BackgroundPriority {
+            entered,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        BackgroundPriority {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for BackgroundPriority {
+    fn drop(&mut self) {
+        BACKGROUND_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        #[cfg(target_os = "windows")]
+        if self.entered {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+    }
+}
+
+/// Keeps the calling thread at background priority for the rest of its life (for threads that
+/// only ever do background work, such as the thumbnail and AI helper pools).
+pub fn make_current_thread_background() {
+    std::mem::forget(background_priority());
+}
+
+/// Whether the calling thread is doing background work (inside [`background_priority`]).
+pub fn current_thread_is_background() -> bool {
+    BACKGROUND_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Windows process-creation flags for a helper tool: no console window, and below-normal
+/// priority when started from background work.
+#[cfg(target_os = "windows")]
+pub fn helper_creation_flags() -> u32 {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    if current_thread_is_background() {
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    } else {
+        CREATE_NO_WINDOW
+    }
+}
+
+/// Whether a full-screen game, video or presentation has the screen (Windows' own "busy"
+/// state, the one it uses to hold back notifications). Always `false` elsewhere.
+pub fn fullscreen_app_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Shell::{
+            SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+        };
+        match unsafe { SHQueryUserNotificationState() } {
+            Ok(state) => {
+                state == QUNS_BUSY
+                    || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                    || state == QUNS_PRESENTATION_MODE
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Spawns `cmd` with piped stdout/stderr, assigns it to the Windows kill-on-close Job Object,
 /// drains pipes without deadlock, and terminates the child if it exceeds `timeout`.
 pub fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
@@ -305,6 +407,20 @@ fn strip_windows_verbatim(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_priority_nests_and_restores() {
+        assert!(!super::current_thread_is_background());
+        {
+            let _outer = super::background_priority();
+            assert!(super::current_thread_is_background());
+            {
+                let _inner = super::background_priority();
+                assert!(super::current_thread_is_background());
+            }
+            assert!(super::current_thread_is_background());
+        }
+        assert!(!super::current_thread_is_background());
+    }
 
     #[test]
     fn comparable_path_keeps_paths_on_missing_drives_and_folders_intact() {

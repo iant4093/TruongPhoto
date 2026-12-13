@@ -46,6 +46,8 @@ function resolvePowerBadge(
         return { label: 'Sleeping', tone: 'warn' };
       case 'battery':
         return { label: 'Paused (Battery)', tone: 'warn' };
+      case 'fullscreen':
+        return { label: 'Paused (Full-screen app)', tone: 'warn' };
       case 'high_cpu':
         return { label: 'Throttled (High CPU)', tone: 'warn' };
       default:

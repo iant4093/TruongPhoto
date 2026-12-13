@@ -41,6 +41,8 @@ function formatThrottlePillLabel(throttle: ThrottleStatus): string {
   switch (throttle.reason) {
     case 'battery':
       return 'Paused · Battery';
+    case 'fullscreen':
+      return 'Paused · Full screen';
     case 'high_cpu':
       return 'Throttled · CPU';
     case 'sleep':

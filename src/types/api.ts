@@ -1162,7 +1162,7 @@ export interface MapPointsResponse {
 
 // Phase 4 Tailscale, Rolling Backups & Throttling DTOs matching crates/truongphoto-core/src/models.rs
 
-export type ThrottleReason = 'sleep' | 'battery' | 'high_cpu';
+export type ThrottleReason = 'sleep' | 'battery' | 'fullscreen' | 'high_cpu';
 
 export interface ThrottleStatus {
   active: boolean;

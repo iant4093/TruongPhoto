@@ -118,6 +118,7 @@ pub fn run_on_background_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         rayon::ThreadPoolBuilder::new()
             .num_threads(intra_op_threads(cores))
             .thread_name(|i| format!("tp-ai-bg-{i}"))
+            .start_handler(|_| truongphoto_core::process::make_current_thread_background())
             .build()
             .map_err(|err| tracing::warn!(error = %err, "could not start AI background pool"))
             .ok()
@@ -125,6 +126,44 @@ pub fn run_on_background_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     match pool {
         Some(pool) => pool.install(f),
         None => f(),
+    }
+}
+
+/// Starts ONNX Runtime's worker threads at background priority (Windows), so AI indexing gives
+/// way to games and other apps instead of competing with them for the CPU.
+#[cfg(target_os = "windows")]
+struct BackgroundThreads;
+
+#[cfg(target_os = "windows")]
+impl ort::environment::ThreadManager for BackgroundThreads {
+    type Thread = std::thread::JoinHandle<()>;
+
+    fn create(&self, work: impl FnOnce() + Send + 'static) -> ort::Result<Self::Thread> {
+        std::thread::Builder::new()
+            .name("tp-ort".into())
+            .spawn(move || {
+                truongphoto_core::process::make_current_thread_background();
+                work();
+            })
+            .map_err(|e| ort::Error::new(e.to_string()))
+    }
+
+    fn join(thread: Self::Thread) -> ort::Result<()> {
+        let _ = thread.join();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn with_background_threads(
+    builder: ort::session::builder::SessionBuilder,
+) -> ort::session::builder::SessionBuilder {
+    match builder.with_thread_manager(BackgroundThreads) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not lower ONNX Runtime thread priority");
+            e.recover()
+        }
     }
 }
 
@@ -380,6 +419,11 @@ impl OrtRuntimeManager {
                 .with_inter_threads(1)
                 .map_err(|e| AiError::Ort(e.to_string()))?;
 
+            #[cfg(target_os = "windows")]
+            {
+                hw_builder = with_background_threads(hw_builder);
+            }
+
             let mut ep_registered = true;
 
             #[cfg(target_os = "macos")]
@@ -457,6 +501,10 @@ impl OrtRuntimeManager {
             .map_err(|e| AiError::Ort(e.to_string()))?
             .with_inter_threads(1)
             .map_err(|e| AiError::Ort(e.to_string()))?;
+        #[cfg(target_os = "windows")]
+        {
+            cpu_builder = with_background_threads(cpu_builder);
+        }
 
         let sess = cpu_builder
             .commit_from_file(model_path)
