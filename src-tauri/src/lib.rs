@@ -1,6 +1,7 @@
 //! Tauri v2 desktop wrapper bootstrap, window lifecycle, navigation guard,
 //! clean server/DB shutdown, and capability/ACL parity verification tests.
 
+pub mod auto_update;
 pub mod commands;
 pub mod post_update;
 pub mod power;
@@ -251,6 +252,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let app_state =
         commands::DesktopAppState::new(bootstrap, bound_port, power_rx, Some(shutdown_tx));
+    let server_state = Arc::clone(server_handle.state());
     let shutdown_coord = ShutdownCoordinator::new(power_monitor, server_handle, db);
 
     app.manage(app_state);
@@ -263,9 +265,30 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // After an in-app update the window opens even if the old copy was started at login.
-    let autostart_launch =
-        !post_update::take(app.handle()) && std::env::args().any(|arg| arg == AUTOSTART_ARG);
+    let auto_updater = auto_update::AutoUpdater::load(
+        &app.path()
+            .app_local_data_dir()
+            .unwrap_or_else(|_| paths.data_dir.clone()),
+    );
+    app.manage(Arc::clone(&auto_updater));
+    auto_update::start(
+        app.handle(),
+        auto_updater,
+        auto_update::busy_check(move |_app| {
+            let state = Arc::clone(&server_state);
+            async move { photo_busy_reason(&state).await }
+        }),
+        auto_update::installer(|app| commands::install_update(app, true)),
+    );
+
+    // After an update the user started, the window opens even if the old copy was started at
+    // login; after an automatic one it comes back as it was.
+    let relaunch = post_update::take(app.handle());
+    let autostart_launch = match relaunch {
+        Some(post_update::Relaunch::Hidden) => true,
+        Some(_) => false,
+        None => std::env::args().any(|arg| arg == AUTOSTART_ARG),
+    };
     let main_url = {
         #[cfg(debug_assertions)]
         {
@@ -384,6 +407,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     if autostart_launch {
         let _ = window.hide();
+    } else if relaunch == Some(post_update::Relaunch::Background) {
+        let _ = window.show();
     } else {
         tray::show_main_window(app.handle());
     }
@@ -391,6 +416,24 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     tray::setup_system_tray(app.handle())?;
 
     Ok(())
+}
+
+/// What an automatic update must not cut short: imports, scans and other library jobs (a
+/// restart cancels them), and uploads from any device.
+async fn photo_busy_reason(state: &truongphoto_server::state::AppState) -> Option<String> {
+    if state
+        .uploads_in_flight
+        .load(std::sync::atomic::Ordering::Relaxed)
+        > 0
+    {
+        return Some("Photos are uploading".into());
+    }
+    let active = state
+        .db
+        .read(truongphoto_db::repo::jobs::count_active_jobs)
+        .await
+        .unwrap_or(0);
+    (active > 0).then(|| "Photos are being imported or scanned".into())
 }
 
 fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf {
@@ -469,6 +512,9 @@ pub fn run() {
             commands::quit_app,
             commands::check_update_feed,
             commands::install_native_update,
+            auto_update::get_auto_update,
+            auto_update::set_auto_update,
+            auto_update::set_auto_update_busy,
         ])
         .build(context);
 
@@ -619,7 +665,7 @@ mod tests {
     #[test]
     fn app_acl_manifest_and_main_capability_match_registered_handlers() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 6);
+        assert_eq!(registered.len(), 9);
         assert_eq!(manifest_commands(), registered);
 
         let granted = granted_app_commands(include_str!("../capabilities/main.json"));

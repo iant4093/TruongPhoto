@@ -35,6 +35,12 @@ import {
   updateFolder,
   updateServerPin,
 } from '../../lib/api';
+import {
+  AUTO_UPDATE_LABEL,
+  autoUpdateDescription,
+  describeAutoUpdate,
+  useAutoUpdate,
+} from '../../lib/autoUpdate';
 import { formatBytes, formatDateTime, plural, systemTrashName } from '../../lib/format';
 import {
   checkNativeUpdater,
@@ -144,6 +150,8 @@ export const SettingsView: React.FC = () => {
   const [nativeUpdate, setNativeUpdate] = useState<NativeDesktopUpdate | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
+  const autoUpdate = useAutoUpdate(notifyError);
+  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
 
   // Storage & Backup state
   const [uploadsDir, setUploadsDir] = useState(adminSettings?.managed_uploads_dir ?? '');
@@ -1790,6 +1798,23 @@ export const SettingsView: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {isTauri() && (
+              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+                <ToggleRow
+                  label={AUTO_UPDATE_LABEL}
+                  description={autoUpdateDescription('TruongPhoto')}
+                  checked={autoUpdate.status?.enabled ?? false}
+                  disabled={!autoUpdate.status}
+                  onChange={(next) => void autoUpdate.setEnabled(next)}
+                />
+                {autoUpdateLine && (
+                  <div className="view-subtitle" style={{ marginTop: 4 }} role="status">
+                    {autoUpdateLine}
+                  </div>
+                )}
+              </div>
+            )}
 
             {(updateResult || nativeUpdate) && (
               <div className="update-result-box" role="status">

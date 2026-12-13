@@ -25,6 +25,7 @@ pub async fn upload_files(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<UploadResponse>), AppError> {
+    let _in_flight = UploadInFlight::new(&state);
     let default_paths = state.default_paths.clone();
     let settings = state
         .db
@@ -436,6 +437,26 @@ fn sanitize_upload_filename(raw: &str) -> String {
         format!("file_{trimmed}")
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Counts this request in `AppState::uploads_in_flight` until it ends, however it ends.
+struct UploadInFlight(Arc<AppState>);
+
+impl UploadInFlight {
+    fn new(state: &Arc<AppState>) -> Self {
+        state
+            .uploads_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for UploadInFlight {
+    fn drop(&mut self) {
+        self.0
+            .uploads_in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
