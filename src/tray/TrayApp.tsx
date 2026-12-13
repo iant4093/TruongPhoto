@@ -246,7 +246,7 @@ export const TrayApp: React.FC = () => {
   // The QR code doesn't fit beside everything else, so the body only scrolls while it (or an
   // error) is shown, and opening it scrolls it into view.
   useEffect(() => {
-    if (qrOpen) qrBoxRef.current?.scrollIntoView({ block: 'nearest' });
+    if (qrOpen) qrBoxRef.current?.scrollIntoView?.({ block: 'nearest' });
   }, [qrOpen, selectedQrUrl]);
 
   const handleCopy = async (url: string) => {
