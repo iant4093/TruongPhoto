@@ -220,9 +220,12 @@ jobs:
             const signed = entries.filter(([, file]) =>
               fs.existsSync(`release-assets/${file}`) && fs.existsSync(`release-assets/${file}.sig`)
             );
-            if (signed.length === 0) {
-              console.log("No updater .sig files present (TAURI_SIGNING_PRIVATE_KEY unset); skipping latest.json.");
-              process.exit(0);
+            if (signed.length !== entries.length) {
+              const missing = entries
+                .filter(([, file]) => !fs.existsSync(`release-assets/${file}`) || !fs.existsSync(`release-assets/${file}.sig`))
+                .map(([p, f]) => `${p} (${f})`);
+              console.error("Refusing to publish release with missing updater artifacts/signatures:", missing.join(", "));
+              process.exit(1);
             }
             const platforms = Object.fromEntries(
               signed.map(([platform, file]) => {
