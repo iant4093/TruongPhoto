@@ -79,6 +79,7 @@ export const TrayApp: React.FC = () => {
   const [selectedQrUrl, setSelectedQrUrl] = useState<string | null>(null);
   const [togglingAi, setTogglingAi] = useState(false);
   const wsRef = useRef<WsClient | null>(null);
+  const qrBoxRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -242,6 +243,12 @@ export const TrayApp: React.FC = () => {
     };
   }, [loadTrayState, disconnectLiveSocket]);
 
+  // The QR code doesn't fit beside everything else, so the body only scrolls while it (or an
+  // error) is shown, and opening it scrolls it into view.
+  useEffect(() => {
+    if (qrOpen) qrBoxRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [qrOpen, selectedQrUrl]);
+
   const handleCopy = async (url: string) => {
     try {
       await navigator.clipboard?.writeText(url);
@@ -319,7 +326,7 @@ export const TrayApp: React.FC = () => {
       </div>
 
       <div className="card tray-card" style={{ overflow: 'hidden', minHeight: 0 }}>
-        <div className="tray-card-scroll">
+        <div className={`tray-card-scroll${qrOpen || error ? ' is-scrollable' : ''}`}>
         <div className="property-field" style={{ marginBottom: 0 }}>
           <div className="property-row">
             <span>Assets</span>
@@ -443,7 +450,7 @@ export const TrayApp: React.FC = () => {
             </div>
 
             {qrOpen && activeQrUrl && (
-              <div className="tray-qr-box">
+              <div className="tray-qr-box" ref={qrBoxRef}>
                 <img
                   className="qr-image"
                   src={systemQrUrl(activeQrUrl)}
