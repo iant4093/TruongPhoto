@@ -1,4 +1,6 @@
 import React from 'react';
+import { logError } from '../lib/appShell';
+import { forgetLastPage } from '../lib/lastPage';
 
 interface State {
   failed: boolean;
@@ -10,6 +12,12 @@ export class PageErrorBoundary extends React.Component<{ children: React.ReactNo
 
   static getDerivedStateFromError(): State {
     return { failed: true };
+  }
+
+  componentDidCatch(error: unknown) {
+    logError('page', error);
+    // Don't reopen on the page that failed.
+    forgetLastPage();
   }
 
   render() {

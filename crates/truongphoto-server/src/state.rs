@@ -116,8 +116,8 @@ impl AppState {
 
     /// Replaces the AI pipeline (e.g. injecting `AiPipeline::deterministic_test()` for offline tests).
     pub fn with_ai_pipeline(mut self, pipeline: AiPipeline) -> Self {
-        let vectors_dir = self.default_paths.data_dir.join("vectors");
-        let models_dir = self.default_paths.data_dir.join("models");
+        let vectors_dir = self.default_paths.vectors_dir.clone();
+        let models_dir = self.default_paths.models_dir.clone();
         self.ai = Arc::new(AiCoordinator::new(
             vectors_dir,
             models_dir,

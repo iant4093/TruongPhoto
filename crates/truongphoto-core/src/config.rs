@@ -46,9 +46,14 @@ impl FromStr for MapTileMode {
     }
 }
 
-/// Resolved filesystem layout under a TruongPhoto data directory.
+/// Resolved filesystem layout under the TruongPhoto folder (`data_dir`).
+///
+/// The shared layout of the Truong apps keeps the library and everything that can't be rebuilt
+/// quickly in `data`, caches (thumbnails included) in `cache` and the error log in `logs`. Older
+/// versions kept it all at the top of the folder; [`crate::layout`] moves it once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoragePaths {
+    /// The TruongPhoto folder itself.
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub managed_uploads_dir: PathBuf,
@@ -56,6 +61,12 @@ pub struct StoragePaths {
     pub cache_dir: PathBuf,
     pub backup_dir: PathBuf,
     pub map_pmtiles_dir: PathBuf,
+    /// Downloaded AI models.
+    pub models_dir: PathBuf,
+    /// Search and face vector indexes.
+    pub vectors_dir: PathBuf,
+    /// The error log (`errors.log`).
+    pub logs_dir: PathBuf,
 }
 
 /// JSON DTO of default storage paths returned by `GET /api/setup/status`.
@@ -109,22 +120,47 @@ impl StoragePaths {
         PathBuf::from(".truongphoto")
     }
 
-    /// Derives all standard subdirectories and SQLite database path from `data_dir`.
+    /// The layout `data_dir` uses: the shared one, unless it still holds a library in the old
+    /// layout (a move that couldn't run yet, see [`crate::layout::move_to_shared_layout`]).
     pub fn from_data_dir(data_dir: PathBuf) -> Self {
-        let db_path = data_dir.join("library.db");
-        let managed_uploads_dir = data_dir.join("uploads");
-        let thumbnails_dir = data_dir.join("thumbnails");
+        if crate::layout::is_legacy_layout(&data_dir) {
+            Self::legacy(data_dir)
+        } else {
+            Self::shared(data_dir)
+        }
+    }
+
+    /// The shared layout: `data`, `cache` and `logs` inside the TruongPhoto folder.
+    pub fn shared(data_dir: PathBuf) -> Self {
+        let data = data_dir.join("data");
         let cache_dir = data_dir.join("cache");
-        let backup_dir = data_dir.join("backups");
-        let map_pmtiles_dir = data_dir.join("maps");
         Self {
-            data_dir,
-            db_path,
-            managed_uploads_dir,
-            thumbnails_dir,
+            db_path: data.join("library.db"),
+            managed_uploads_dir: data.join("uploads"),
+            thumbnails_dir: cache_dir.join("thumbnails"),
+            backup_dir: data.join("backups"),
+            map_pmtiles_dir: data.join("maps"),
+            models_dir: data.join("models"),
+            vectors_dir: data.join("vectors"),
+            logs_dir: data_dir.join("logs"),
             cache_dir,
-            backup_dir,
-            map_pmtiles_dir,
+            data_dir,
+        }
+    }
+
+    /// The layout of versions before the shared one: everything at the top of the folder.
+    pub fn legacy(data_dir: PathBuf) -> Self {
+        Self {
+            db_path: data_dir.join("library.db"),
+            managed_uploads_dir: data_dir.join("uploads"),
+            thumbnails_dir: data_dir.join("thumbnails"),
+            cache_dir: data_dir.join("cache"),
+            backup_dir: data_dir.join("backups"),
+            map_pmtiles_dir: data_dir.join("maps"),
+            models_dir: data_dir.join("models"),
+            vectors_dir: data_dir.join("vectors"),
+            logs_dir: data_dir.join("logs"),
+            data_dir,
         }
     }
 
@@ -146,6 +182,9 @@ impl StoragePaths {
         std::fs::create_dir_all(&self.cache_dir)?;
         std::fs::create_dir_all(&self.backup_dir)?;
         std::fs::create_dir_all(&self.map_pmtiles_dir)?;
+        if let Some(parent) = self.db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         Ok(())
     }
 }
@@ -361,12 +400,15 @@ mod tests {
         let base = PathBuf::from("/tmp/tp-test-data");
         let paths = StoragePaths::from_data_dir(base.clone());
         assert_eq!(paths.data_dir, base);
-        assert_eq!(paths.db_path, base.join("library.db"));
-        assert_eq!(paths.managed_uploads_dir, base.join("uploads"));
-        assert_eq!(paths.thumbnails_dir, base.join("thumbnails"));
+        assert_eq!(paths.db_path, base.join("data").join("library.db"));
+        assert_eq!(paths.managed_uploads_dir, base.join("data").join("uploads"));
+        assert_eq!(paths.thumbnails_dir, base.join("cache").join("thumbnails"));
         assert_eq!(paths.cache_dir, base.join("cache"));
-        assert_eq!(paths.backup_dir, base.join("backups"));
-        assert_eq!(paths.map_pmtiles_dir, base.join("maps"));
+        assert_eq!(paths.backup_dir, base.join("data").join("backups"));
+        assert_eq!(paths.map_pmtiles_dir, base.join("data").join("maps"));
+        assert_eq!(paths.models_dir, base.join("data").join("models"));
+        assert_eq!(paths.vectors_dir, base.join("data").join("vectors"));
+        assert_eq!(paths.logs_dir, base.join("logs"));
     }
 
     #[test]
@@ -380,6 +422,7 @@ mod tests {
         assert_eq!(
             settings.map_pmtiles_dir,
             PathBuf::from("/tmp/tp-settings")
+                .join("data")
                 .join("maps")
                 .to_string_lossy()
         );

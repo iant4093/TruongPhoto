@@ -1,23 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import { Play, X } from 'lucide-react';
 import { getOnThisDay, mediaThumbUrl } from '../lib/api';
+import { getSetting, setSetting } from '../lib/appSettings';
 import { observeAssetsTrashed } from '../lib/assetPatches';
 import { plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { OnThisDayYear } from '../types/api';
 import { playSlideshow } from './Slideshow';
 
-const DISMISS_KEY = 'tp.onThisDay.hiddenDate';
+/** In settings.json; the old web view key is brought over once in main.tsx. */
+export const DISMISS_KEY = 'ui.onThisDay.hiddenDate';
 
 const localDateKey = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
 function readHiddenToday(): boolean {
-  try {
-    return localStorage.getItem(DISMISS_KEY) === localDateKey(new Date());
-  } catch {
-    return false;
-  }
+  return getSetting<string | null>(DISMISS_KEY, null) === localDateKey(new Date());
 }
 
 /** `years` without the trashed photos (a year left with none goes); `years` itself if none shown. */
@@ -96,11 +94,7 @@ export const OnThisDay: React.FC = () => {
           aria-label="Hide On this day until tomorrow"
           title="Hide until tomorrow"
           onClick={() => {
-            try {
-              localStorage.setItem(DISMISS_KEY, localDateKey(new Date()));
-            } catch {
-              // Storage unavailable: hide for this session only.
-            }
+            setSetting(DISMISS_KEY, localDateKey(new Date()));
             setHidden(true);
           }}
         >

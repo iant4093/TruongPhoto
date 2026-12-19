@@ -210,13 +210,7 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open_main" => show_main_window(app),
             "copy_local_url" => copy_text_to_clipboard(local_url_for_app(app)),
-            "quit" => {
-                if let Some(state) = app.try_state::<DesktopAppState>() {
-                    state.trigger_shutdown();
-                } else {
-                    app.exit(0);
-                }
-            }
+            "quit" => crate::quit::ask_to_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

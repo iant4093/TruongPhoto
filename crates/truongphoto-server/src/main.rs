@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use truongphoto_core::{PowerState, ServerConfig, StoragePaths};
-use truongphoto_db::DbHandle;
 use truongphoto_server::start_server;
 
 #[tokio::main]
@@ -19,6 +18,8 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(StoragePaths::default_data_dir);
 
+    let library = truongphoto_db::open_library(data_dir.clone()).await?;
+    let db = library.db;
     let mut config = ServerConfig::from_data_dir(data_dir);
     if let Ok(host) = std::env::var("TP_BIND_HOST") {
         let trimmed = host.trim();
@@ -32,7 +33,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let db = DbHandle::open(&config.db_path)?;
     let (_power_tx, power_rx) = watch::channel(PowerState::default());
 
     let server = start_server(config, db.clone(), power_rx).await?;
