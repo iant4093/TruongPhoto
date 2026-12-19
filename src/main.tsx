@@ -9,9 +9,11 @@ import { isTauri } from './lib/tauri';
 import './styles/theme.css';
 import './styles/motion.css';
 import { installMotion } from './lib/motion';
+import { installAppShell } from './lib/appShell';
 import './blockPrint';
 
 installMotion({ imageFade: false });
+installAppShell({ appName: 'TruongPhoto', main: true });
 
 if (isTauri()) {
   const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
