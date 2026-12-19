@@ -28,6 +28,11 @@ const WIN_BUILD_TAG = 'autobuild-2026-11-29-12-41';
 const WIN_ARCHIVE = 'ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip';
 const WIN_SHA256 = '5f152750d3d12fe64f80c370be7b20846f5fb1f623e5fd114f3529fd21b31361';
 const WIN_URL = `https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${WIN_BUILD_TAG}/${WIN_ARCHIVE}`;
+// FFmpeg-Builds deletes dated autobuilds after a few weeks. When the pinned one is gone, use the
+// same 9.1 LGPL build from its rolling `latest` release, checked against that release's own
+// checksums file, so Windows builds keep working until the pin is moved.
+const WIN_LATEST_BASE = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest';
+const WIN_LATEST_ARCHIVE = 'ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip';
 
 const SRC_VERSION = '9.1';
 const SRC_ARCHIVE = `ffmpeg-${SRC_VERSION}.tar.xz`;
@@ -80,13 +85,33 @@ const download = (url, dest, sha256) => {
   }
 };
 
+/** The pinned Windows build, or the rolling `latest` one once the pinned build is deleted. */
+const downloadWindowsBuild = (dest) => {
+  try {
+    download(WIN_URL, dest, WIN_SHA256);
+    return;
+  } catch (err) {
+    console.warn(`[ffmpeg-runtime] Pinned build unavailable (${err.message}); using ${WIN_LATEST_ARCHIVE}`);
+  }
+  const sums = join(workDir, 'checksums.sha256');
+  run('curl', ['-fSL', '--retry', '3', '-o', sums, `${WIN_LATEST_BASE}/checksums.sha256`]);
+  const line = readFileSync(sums, 'utf8')
+    .split('\n')
+    .map((l) => l.trim().split(/\s+/))
+    .find((parts) => parts[1]?.replace(/^\*/, '') === WIN_LATEST_ARCHIVE);
+  if (!line || !/^[0-9a-f]{64}$/.test(line[0])) {
+    throw new Error(`No checksum for ${WIN_LATEST_ARCHIVE}`);
+  }
+  download(`${WIN_LATEST_BASE}/${WIN_LATEST_ARCHIVE}`, dest, line[0]);
+};
+
 const workDir = join(tmpdir(), `truongphoto-ffmpeg-${Date.now()}`);
 mkdirSync(workDir, { recursive: true });
 
 try {
   if (isWin) {
     const archivePath = join(workDir, WIN_ARCHIVE);
-    download(WIN_URL, archivePath, WIN_SHA256);
+    downloadWindowsBuild(archivePath);
     const extractDir = join(workDir, 'extract');
     mkdirSync(extractDir, { recursive: true });
     run('powershell', [
