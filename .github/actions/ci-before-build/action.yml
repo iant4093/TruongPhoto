@@ -1,0 +1,17 @@
+name: "TruongPhoto: Bundled runtimes"
+description: "Bundled runtimes, run by the shared CI workflow (ci-before-build)."
+runs:
+  using: composite
+  steps:
+    - name: Cache bundled ffmpeg (macOS source build)
+      if: runner.os == 'macOS'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: src-tauri/resources/ffmpeg
+        key: ffmpeg-9.1-macos-arm64-lgpl-static-v1-${{ hashFiles('scripts/fetch-ffmpeg-runtime.mjs') }}
+    - name: Stage bundled llama, ffmpeg and basemap
+      shell: bash
+      run: |
+        node scripts/fetch-llama-runtime.mjs
+        node scripts/fetch-ffmpeg-runtime.mjs
+        node scripts/fetch-basemap.mjs
