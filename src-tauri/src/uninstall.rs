@@ -251,12 +251,51 @@ pub fn run(cleanup: Cleanup) {
     let _ = std::fs::remove_file(data_dir.join("startup-error.log"));
 
     if cleanup.delete_data {
-        // Library database, thumbnails, backups, maps and models. Photos uploaded from the
-        // phone are the user's own and stay: `data/uploads`, or `uploads` in the layout of
-        // versions before 1.0.
-        remove_dir_keeping(&data_dir.join("data"), &["uploads"]);
-        remove_dir_keeping(&data_dir, &["uploads", "data"]);
+        delete_app_data(&data_dir);
     }
+}
+
+/// What TruongPhoto keeps in its folder, in the shared layout and in the layout before it.
+/// Nothing else in the folder is touched: on Windows it is also where the app is installed.
+const APP_DATA_ENTRIES: &[&str] = &[
+    "settings.json",
+    "auto_update.json",
+    "data",
+    "cache",
+    "logs",
+    "backups",
+    // The layout before 1.0.
+    "library.db",
+    "library.db-wal",
+    "library.db-shm",
+    "thumbnails",
+    "maps",
+    "vectors",
+    "models",
+    "startup-error.log",
+    // Written last by the folder move, so it goes last.
+    "layout.json",
+];
+
+/// Uninstall with "delete data": the library database, thumbnails, backups, maps, models and
+/// settings go. Photos uploaded from the phone are the user's own and stay (`data/uploads`, or
+/// `uploads` in the layout before 1.0), and so does everything else in the folder.
+fn delete_app_data(root: &Path) {
+    for name in APP_DATA_ENTRIES {
+        let path = root.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if *name == "data" {
+            remove_dir_keeping(&path, &["uploads"]);
+        } else if meta.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    // Only when nothing else (the installed app, kept photos) is left in it.
+    let _ = std::fs::remove_dir(root);
 }
 
 #[cfg(test)]
@@ -298,20 +337,47 @@ mod tests {
     }
 
     #[test]
-    fn keeps_uploads_in_the_shared_layout() {
+    fn delete_data_keeps_uploads_and_the_installed_app() {
         let root = std::env::temp_dir().join(format!("uninstall-shared-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("data/uploads/2026")).unwrap();
         std::fs::write(root.join("data/uploads/2026/a.jpg"), b"x").unwrap();
         std::fs::write(root.join("data/library.db"), b"x").unwrap();
         std::fs::create_dir_all(root.join("cache/thumbnails")).unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::write(root.join("settings.json"), b"{}").unwrap();
-        remove_dir_keeping(&root.join("data"), &["uploads"]);
-        remove_dir_keeping(&root, &["uploads", "data"]);
+        std::fs::write(root.join("layout.json"), b"{}").unwrap();
+        std::fs::write(root.join("auto_update.json"), b"{}").unwrap();
+        // Windows installs the app in the same folder.
+        std::fs::write(root.join("TruongPhoto.exe"), b"app").unwrap();
+        std::fs::create_dir_all(root.join("resources")).unwrap();
+        delete_app_data(&root);
         assert!(root.join("data/uploads/2026/a.jpg").is_file());
-        assert!(!root.join("data/library.db").exists());
-        assert!(!root.join("cache").exists());
-        assert!(!root.join("settings.json").exists());
+        assert!(root.join("TruongPhoto.exe").is_file());
+        assert!(root.join("resources").is_dir());
+        for gone in [
+            "data/library.db",
+            "cache",
+            "logs",
+            "settings.json",
+            "layout.json",
+            "auto_update.json",
+        ] {
+            assert!(!root.join(gone).exists(), "{gone} left behind");
+        }
+
+        // The layout before 1.0: the phone's uploads stay, the folder goes once empty.
         let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("thumbnails")).unwrap();
+        std::fs::write(root.join("library.db"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("uploads")).unwrap();
+        std::fs::write(root.join("uploads/b.jpg"), b"x").unwrap();
+        delete_app_data(&root);
+        assert!(root.join("uploads/b.jpg").is_file());
+        assert!(!root.join("library.db").exists());
+        assert!(!root.join("thumbnails").exists());
+        std::fs::remove_dir_all(root.join("uploads")).unwrap();
+        delete_app_data(&root);
+        assert!(!root.exists());
     }
 }
