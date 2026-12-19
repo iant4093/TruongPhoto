@@ -183,10 +183,20 @@ export const AiModelsPanel: React.FC = () => {
   useEffect(() => {
     if (!anyDownloading && !activeIndexing) return;
     const intervalMs = anyDownloading ? 2000 : 4000;
+    // Nobody sees the numbers while the window is hidden: skip those polls, and catch up once
+    // it is shown again.
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void refreshAiDashboard().catch(() => {});
     }, intervalMs);
-    return () => window.clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void refreshAiDashboard().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [activeIndexing, anyDownloading, refreshAiDashboard]);
 
   const setModelBusy = (id: string, busy: boolean) => {

@@ -90,11 +90,22 @@ export const SlideshowHost: React.FC = () => {
     };
   }, [count, ids, index]);
 
+  // Held while the window is hidden (closed to the tray, a phone tab in the background), so
+  // photos aren't loaded for nobody and the show carries on where it was left.
+  const [pageHidden, setPageHidden] = useState(() => document.hidden);
   useEffect(() => {
-    if (count === 0 || !playing || !shown) return;
+    if (count === 0) return;
+    const onVisibilityChange = () => setPageHidden(document.hidden);
+    onVisibilityChange();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [count]);
+
+  useEffect(() => {
+    if (count === 0 || !playing || !shown || pageHidden) return;
     const t = window.setTimeout(() => step(1), SLIDE_SECONDS * 1000);
     return () => window.clearTimeout(t);
-  }, [count, playing, shown, step]);
+  }, [count, playing, shown, step, pageHidden]);
 
   const close = useCallback(() => {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
