@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   FolderHeart,
@@ -156,10 +156,15 @@ export const AlbumsView: React.FC = () => {
     }
   }, [selectedAlbumId, loadDetail, libraryRevision]);
 
-  // Reset scroll position when drilling into or leaving an album
-  useEffect(() => {
+  // An album opens at the top; Back returns to where the album list was scrolled.
+  const listScrollTopRef = useRef(0);
+  const openAlbum = (albumId: string) => {
+    listScrollTopRef.current = document.querySelector('.content-viewport')?.scrollTop ?? 0;
+    setSelectedAlbumId(albumId);
+  };
+  useLayoutEffect(() => {
     const viewport = document.querySelector('.content-viewport');
-    if (viewport) viewport.scrollTop = 0;
+    if (viewport) viewport.scrollTop = selectedAlbumId ? 0 : listScrollTopRef.current;
   }, [selectedAlbumId]);
 
   const modalBusyRef = useRef(false);
@@ -764,7 +769,7 @@ export const AlbumsView: React.FC = () => {
               key={album.id}
               type="button"
               className="album-card"
-              onClick={() => setSelectedAlbumId(album.id)}
+              onClick={() => openAlbum(album.id)}
               onContextMenu={(e) => {
                 const canDelete = user?.role === 'admin' || album.owner_user_id === user?.id;
                 openContextMenu(e, [
@@ -772,7 +777,7 @@ export const AlbumsView: React.FC = () => {
                     id: 'alb-open',
                     label: 'Open Album',
                     icon: <FolderHeart size={14} />,
-                    onSelect: () => setSelectedAlbumId(album.id),
+                    onSelect: () => openAlbum(album.id),
                   },
                   ...(canDelete
                     ? [

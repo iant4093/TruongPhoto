@@ -536,12 +536,15 @@ describe('AlbumsView CRUD & Share', () => {
       user: sampleContributor,
     });
 
-    render(
+    const { container } = render(
       <>
         <FeedbackHost />
-        <AlbumsView />
+        <div className="content-viewport">
+          <AlbumsView />
+        </div>
       </>,
     );
+    const viewport = container.querySelector('.content-viewport') as HTMLElement;
 
     // 1. Create Album
     const newAlbumBtns = await screen.findAllByRole('button', { name: /New Album/i });
@@ -555,9 +558,11 @@ describe('AlbumsView CRUD & Share', () => {
 
     // 2. Open Album Detail
     const albumCard = await screen.findByRole('button', { name: /Kyoto Trip/i });
+    viewport.scrollTop = 300;
     await act(async () => {
       fireEvent.click(albumCard);
     });
+    expect(viewport.scrollTop).toBe(0);
 
     const shareBtn = await screen.findByRole('button', { name: 'Share' });
     expect(screen.getByText('Back to Albums')).toBeTruthy();
@@ -576,6 +581,12 @@ describe('AlbumsView CRUD & Share', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save Shares' }));
     });
     expect(screen.queryByRole('dialog', { name: 'Share album' })).toBeNull();
+
+    // 4. Back returns to where the album list was scrolled
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Back to Albums/i }));
+    });
+    expect(viewport.scrollTop).toBe(300);
   });
 });
 
