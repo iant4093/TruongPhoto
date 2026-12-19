@@ -66,6 +66,26 @@ const AGREEMENT_COMPETITOR_SIMILARITY: f32 = 0.35;
 static SUGGESTIONS_MEMO: std::sync::LazyLock<MemoMap<PersonMergeSuggestionsResponse>> =
     std::sync::LazyLock::new(Default::default);
 
+/// How long the people graph is reused while photos are being analysed. New faces arrive every
+/// few seconds then, and rebuilding the graph reads every face in the library (seconds of work
+/// and a burst of memory on a large library), so suggestions may lag new faces by this much.
+/// Any other change (a merge, a rename, a dismissed pair, photos added or trashed) rebuilds it.
+const GRAPH_REUSE_WHILE_ANALYSING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The last people graph built, with the library state it was read at.
+struct CachedGraph {
+    serial: u64,
+    write_generation: u64,
+    ai_generation: u64,
+    people_generation: u64,
+    built: std::time::Instant,
+    graph: Arc<PeopleGraph>,
+}
+
+static GRAPH_CACHE: parking_lot::Mutex<Option<CachedGraph>> = parking_lot::Mutex::new(None);
+/// One build at a time: opening People and a person together shares a single build.
+static GRAPH_BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Everything the people matchers need, read once: unhidden people with an average face, a
 /// sample of each person's faces, who appears together in photos, and "not the same" answers.
 struct PeopleGraph {
@@ -86,6 +106,47 @@ struct PeopleGraph {
 }
 
 impl PeopleGraph {
+    /// The current graph, shared: reused while the people and photos it was read from are
+    /// unchanged (see [`GRAPH_REUSE_WHILE_ANALYSING`]). Returns it with a serial number that
+    /// changes whenever it was rebuilt.
+    async fn shared(state: &AppState) -> Result<(Arc<Self>, u64), AppError> {
+        let fresh = |cache: &Option<CachedGraph>, write: u64, ai: u64, people: u64| {
+            cache.as_ref().and_then(|c| {
+                (c.write_generation == write
+                    && c.people_generation == people
+                    && (c.ai_generation == ai || c.built.elapsed() < GRAPH_REUSE_WHILE_ANALYSING))
+                    .then(|| (Arc::clone(&c.graph), c.serial))
+            })
+        };
+        let generations = || {
+            let write = state.db.write_generation();
+            let ai = state.db.any_generation().wrapping_sub(write);
+            (write, ai, state.ai.people_generation())
+        };
+        let (write, ai, people) = generations();
+        if let Some(hit) = fresh(&GRAPH_CACHE.lock(), write, ai, people) {
+            return Ok(hit);
+        }
+        let _build = GRAPH_BUILD.lock().await;
+        // Read before the build, so a change made while it runs makes the next call rebuild.
+        let (write, ai, people) = generations();
+        if let Some(hit) = fresh(&GRAPH_CACHE.lock(), write, ai, people) {
+            return Ok(hit);
+        }
+        let graph = Arc::new(Self::load(state).await?);
+        let mut cache = GRAPH_CACHE.lock();
+        let serial = cache.as_ref().map_or(1, |c| c.serial.wrapping_add(1));
+        *cache = Some(CachedGraph {
+            serial,
+            write_generation: write,
+            ai_generation: ai,
+            people_generation: people,
+            built: std::time::Instant::now(),
+            graph: Arc::clone(&graph),
+        });
+        Ok((graph, serial))
+    }
+
     async fn load(state: &AppState) -> Result<Self, AppError> {
         let (people, centroids, dismissed, samples, shared, owners, unassigned) = state
             .db
@@ -315,43 +376,15 @@ pub async fn list_merge_suggestions(
     RequireAdmin(_auth): RequireAdmin,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
-    let generation = state.db.any_generation();
+    let (graph, generation) = PeopleGraph::shared(&state).await?;
     if let Some(hit) = memo_get(&SUGGESTIONS_MEMO, "admin", generation) {
         return Ok(Json(hit));
     }
-    let graph = PeopleGraph::load(&state).await?;
     let faces = Arc::clone(state.ai.faces_index());
+    // On the small background pool: comparing every pair of people is seconds of work on a big
+    // library and shouldn't take over every core while the app is in use.
     let items = tokio::task::spawn_blocking(move || {
-        let mut agreement = Agreement::new(&graph, &faces);
-        let mut out = Vec::new();
-        for (i, j, similarity) in graph.similar_pairs(MERGE_SUGGESTION_MIN_SIMILARITY) {
-            let (a, b) = (&graph.people[i], &graph.people[j]);
-            let shared = graph.shared_photos(i, j);
-            // Seen together in more than a stray photo or two: certainly two people.
-            if !graph.shared_ok(i, j) || !graph.may_be_same(i, j) {
-                continue;
-            }
-            let named = a.name.is_some() || b.name.is_some();
-            if !named && a.face_count.max(b.face_count) < SUGGESTION_MIN_FACES {
-                continue;
-            }
-            let confidence = agreement.between(i, j);
-            if confidence < SUGGESTION_MIN_CONFIDENCE && similarity < SUGGESTION_ALWAYS_SIMILARITY {
-                continue;
-            }
-            let (keep, merge) = if keep_first(a, b) { (a, b) } else { (b, a) };
-            out.push(PersonMergeSuggestion {
-                keep: keep.clone(),
-                merge: merge.clone(),
-                similarity,
-                // One shared photo may be a stray face, but never pre-select such a pair.
-                confidence: if shared > 0 { 0.0 } else { confidence },
-            });
-            if out.len() >= MAX_MERGE_SUGGESTIONS {
-                break;
-            }
-        }
-        out
+        truongphoto_ai::run_on_background_pool(|| merge_suggestions(&graph, &faces))
     })
     .await
     .map_err(|e| AppError::internal(format!("Merge suggestion worker panicked: {e}")))?;
@@ -364,6 +397,40 @@ pub async fn list_merge_suggestions(
         response.clone(),
     );
     Ok(Json(response))
+}
+
+/// People who may be the same person, most alike first.
+fn merge_suggestions(graph: &PeopleGraph, faces: &HybridVectorIndex) -> Vec<PersonMergeSuggestion> {
+    let mut agreement = Agreement::new(graph, faces);
+    let mut out = Vec::new();
+    for (i, j, similarity) in graph.similar_pairs(MERGE_SUGGESTION_MIN_SIMILARITY) {
+        let (a, b) = (&graph.people[i], &graph.people[j]);
+        let shared = graph.shared_photos(i, j);
+        // Seen together in more than a stray photo or two: certainly two people.
+        if !graph.shared_ok(i, j) || !graph.may_be_same(i, j) {
+            continue;
+        }
+        let named = a.name.is_some() || b.name.is_some();
+        if !named && a.face_count.max(b.face_count) < SUGGESTION_MIN_FACES {
+            continue;
+        }
+        let confidence = agreement.between(i, j);
+        if confidence < SUGGESTION_MIN_CONFIDENCE && similarity < SUGGESTION_ALWAYS_SIMILARITY {
+            continue;
+        }
+        let (keep, merge) = if keep_first(a, b) { (a, b) } else { (b, a) };
+        out.push(PersonMergeSuggestion {
+            keep: keep.clone(),
+            merge: merge.clone(),
+            similarity,
+            // One shared photo may be a stray face, but never pre-select such a pair.
+            confidence: if shared > 0 { 0.0 } else { confidence },
+        });
+        if out.len() >= MAX_MERGE_SUGGESTIONS {
+            break;
+        }
+    }
+    out
 }
 
 /// Merges people who are clearly the same person (see [`plan_auto_merges`]). Returns how many
@@ -604,7 +671,7 @@ pub async fn person_lookalikes(
     State(state): State<Arc<AppState>>,
     AxumPath(person_id): AxumPath<String>,
 ) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
-    let graph = PeopleGraph::load(&state).await?;
+    let (graph, _) = PeopleGraph::shared(&state).await?;
     let faces = Arc::clone(state.ai.faces_index());
     let items = tokio::task::spawn_blocking(move || {
         let Some(t) = graph.people.iter().position(|p| p.id == person_id) else {

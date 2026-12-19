@@ -126,6 +126,15 @@ export function preloadPreviewUrl(url: string): void {
   }
 }
 
+/**
+ * Lets go of the decoded neighbour previews once the viewer closes: each is a full screen-size
+ * picture held in memory, and they would otherwise stay until the viewer is opened again.
+ */
+export function releasePreloadedPreviews(): void {
+  previewImageCache.clear();
+  decodedUrlSet.clear();
+}
+
 export function clearLightboxCaches(): void {
   detailCache.clear();
   previewImageCache.clear();

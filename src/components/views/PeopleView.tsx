@@ -21,6 +21,7 @@ import {
   X,
   MoreHorizontal,
 } from 'lucide-react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   dismissMergeSuggestion,
   applyTimelinePlaceholders,
@@ -734,6 +735,126 @@ const PersonCard = React.memo(function PersonCard({
   );
 });
 
+/** Smallest card width, and the gap between cards (as in the stylesheet). */
+const CARD_MIN_WIDTH = 168;
+const CARD_MIN_WIDTH_NARROW = 136;
+const CARD_GAP = 14;
+/** Card height without badges; admin cards have a row of Rename / Pin / Hide buttons. */
+const CARD_HEIGHT = 176;
+const CARD_HEIGHT_WITH_ACTIONS = 212;
+/** Rows drawn when the scroll area has no size yet. */
+const FALLBACK_ROWS = 20;
+
+/** Cards across for a grid `width` px wide (the stylesheet's `auto-fill` rule). */
+export function peopleGridColumns(width: number, narrow: boolean): number {
+  const min = narrow ? CARD_MIN_WIDTH_NARROW : CARD_MIN_WIDTH;
+  return Math.max(1, Math.floor((width + CARD_GAP) / (min + CARD_GAP)));
+}
+
+/**
+ * The People grid, drawn a row at a time as it scrolls into view: a library can have thousands
+ * of people, and drawing every card (with its face picture) made the page slow and heavy.
+ */
+const PeopleGrid: React.FC<{
+  people: PersonSummary[];
+  withActions: boolean;
+  renderCard: (person: PersonSummary) => React.ReactNode;
+}> = ({ people, withActions, renderCard }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(960);
+  const [narrow, setNarrow] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches === true,
+  );
+  const getScrollElement = useCallback((): HTMLElement | null => {
+    const el = containerRef.current;
+    if (!el) return null;
+    return (el.closest('.content-viewport') as HTMLElement | null) ?? el;
+  }, []);
+
+  // Width (for the number of columns) and the distance from the top of the scroll area.
+  const [scrollMargin, setScrollMargin] = useState(0);
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const scroller = getScrollElement();
+    const measure = () => {
+      if (el.clientWidth > 0) setWidth(el.clientWidth);
+      setNarrow(window.matchMedia?.('(max-width: 767px)').matches === true);
+      if (scroller && scroller !== el) {
+        const offset =
+          el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+        setScrollMargin((prev) => (Math.abs(prev - offset) > 0.5 ? Math.max(0, offset) : prev));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    if (el.parentElement) observer.observe(el.parentElement);
+    return () => observer.disconnect();
+  }, [getScrollElement]);
+
+  const columns = peopleGridColumns(width, narrow);
+  const rowCount = Math.ceil(people.length / columns);
+  const rowHeight = (withActions ? CARD_HEIGHT_WITH_ACTIONS : CARD_HEIGHT) + CARD_GAP;
+  const virtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement,
+    scrollMargin,
+    estimateSize: () => rowHeight,
+    overscan: 3,
+    initialRect: { width: 960, height: 800 },
+  });
+  useLayoutEffect(() => {
+    virtualizer.measure();
+  }, [virtualizer, columns, rowHeight]);
+
+  const rowsOnScreen = virtualizer.getVirtualItems();
+  // Before the scroll area has a size (as in tests), the first rows are drawn in place.
+  if (rowsOnScreen.length === 0 && rowCount > 0) {
+    return (
+      <div ref={containerRef} className="people-grid-virtual">
+        {Array.from({ length: Math.min(rowCount, FALLBACK_ROWS) }, (_, index) => (
+          <div
+            key={index}
+            className="people-grid-row"
+            style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
+          >
+            {people.slice(index * columns, (index + 1) * columns).map(renderCard)}
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      className="people-grid-virtual"
+      style={{ height: virtualizer.getTotalSize(), position: 'relative' }}
+    >
+      {rowsOnScreen.map((row) => (
+        <div
+          key={row.key}
+          data-index={row.index}
+          ref={virtualizer.measureElement}
+          className="people-grid-row"
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            transform: `translateY(${row.start - scrollMargin}px)`,
+            gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+          }}
+        >
+          {people.slice(row.index * columns, (row.index + 1) * columns).map(renderCard)}
+        </div>
+      ))}
+    </div>
+  );
+};
+
 /**
  * `next`, reusing the objects (and the whole array) of `prev` that didn't change, so a refresh
  * that finds nothing new doesn't redraw every person card.
@@ -763,8 +884,6 @@ const personCardSelector = (personId: string) =>
 
 /** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
 const MIN_PERSON_FACES = 3;
-/** People cards drawn at first, and added with each "Show more". */
-const PEOPLE_PAGE = 300;
 
 /** The people list as last shown, so coming back to People draws instantly while it refreshes. */
 let lastPeople: {
@@ -808,11 +927,9 @@ export const PeopleView: React.FC = () => {
   const [mergeMode, setMergeMode] = useState(false);
   const [mergeSelectedIds, setMergeSelectedIds] = useState<string[]>([]);
   const mergeSelectedSet = useMemo(() => new Set(mergeSelectedIds), [mergeSelectedIds]);
-  // Cards drawn at once (a big library has thousands of people); more with "Show more".
-  const [shownCards, setShownCards] = useState(PEOPLE_PAGE);
   // Where the People grid was scrolled to when a person was opened, and where that person's
-  // card sat on screen (cards off screen are drawn as placeholders of about the right height, so
-  // the card itself is the exact place to come back to).
+  // card sat on screen (rows are drawn as they scroll into view and first placed at about the
+  // right height, so the card itself is the exact place to come back to).
   const gridScrollRef = useRef<{ top: number; personId: string | null; offset: number }>({
     top: 0,
     personId: null,
@@ -1158,6 +1275,23 @@ export const PeopleView: React.FC = () => {
     toggleFlag: handleCardToggleFlag,
   };
 
+  const renderCard = (person: PersonSummary) => {
+    const isRenaming = isAdmin && renamingId === person.id;
+    return (
+      <PersonCard
+        key={person.id}
+        person={person}
+        isAdmin={isAdmin}
+        mergeMode={mergeMode}
+        isMergeSelected={mergeMode && mergeSelectedSet.has(person.id)}
+        isRenaming={isRenaming}
+        renameText={isRenaming ? renameText : ''}
+        savingRename={isRenaming && savingRename}
+        handlers={cardHandlers}
+      />
+    );
+  };
+
   return (
     <div>
       <ViewHeader
@@ -1324,36 +1458,11 @@ export const PeopleView: React.FC = () => {
           Loading people…
         </div>
       ) : visible.length > 0 ? (
-        <>
-        <div className={`people-grid${isAdmin && !mergeMode ? ' has-card-actions' : ''}`}>
-          {visible.slice(0, shownCards).map((person) => {
-            const isRenaming = isAdmin && renamingId === person.id;
-            return (
-              <PersonCard
-                key={person.id}
-                person={person}
-                isAdmin={isAdmin}
-                mergeMode={mergeMode}
-                isMergeSelected={mergeMode && mergeSelectedSet.has(person.id)}
-                isRenaming={isRenaming}
-                renameText={isRenaming ? renameText : ''}
-                savingRename={isRenaming && savingRename}
-                handlers={cardHandlers}
-              />
-            );
-          })}
-        </div>
-        {visible.length > shownCards && (
-          <button
-            type="button"
-            className="button"
-            style={{ marginTop: 12 }}
-            onClick={() => setShownCards((n) => n + PEOPLE_PAGE)}
-          >
-            Show more ({(visible.length - shownCards).toLocaleString()} more)
-          </button>
-        )}
-        </>
+        <PeopleGrid
+          people={visible}
+          withActions={isAdmin && !mergeMode}
+          renderCard={renderCard}
+        />
       ) : items.length > 0 && deferredSearch ? (
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}

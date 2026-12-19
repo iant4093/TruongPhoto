@@ -901,3 +901,71 @@ async fn insert_ai_tags_ignoring_rejected_never_overwrites_rejected_tags() {
 
     db.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn shared_photo_counts_between_people() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).expect("open db");
+
+    db.write(move |conn| {
+        seed_folder(conn, "fA", "Family", "/tmp/fA");
+        for (id, at) in [("a1", 1000), ("a2", 2000), ("a3", 3000), ("a4", 4000)] {
+            seed_asset_with_file(
+                conn,
+                id,
+                "fA",
+                AssetKind::Photo,
+                at,
+                false,
+                &format!("{id}.jpg"),
+            );
+        }
+        conn.execute("UPDATE assets SET is_hidden = 1 WHERE id = 'a3'", [])?;
+        conn.execute("UPDATE assets SET deleted_at_ms = 5000 WHERE id = 'a4'", [])?;
+        conn.execute(
+            "INSERT INTO people (id, name, is_hidden, is_pinned, created_at_ms, updated_at_ms)
+             VALUES ('p1', NULL, 0, 0, 1, 1), ('p2', NULL, 0, 0, 1, 1), ('p3', NULL, 0, 0, 1, 1)",
+            [],
+        )?;
+        let faces = [
+            ("f1", "a1", "p1"),
+            ("f2", "a1", "p1"),
+            ("f3", "a1", "p2"),
+            ("f4", "a2", "p2"),
+            ("f5", "a2", "p1"),
+            ("f6", "a2", "p3"),
+            ("f7", "a3", "p1"),
+            ("f8", "a3", "p2"),
+            ("f9", "a4", "p2"),
+            ("f10", "a4", "p3"),
+        ];
+        for (i, (face, asset, person)) in faces.iter().enumerate() {
+            repo::ai::insert_face_with_embedding(
+                conn,
+                face,
+                asset,
+                Some(person),
+                (0.1, 0.1, 0.2, 0.2),
+                0.9,
+                i as u32,
+                "auto",
+                1000,
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("seed");
+
+    let shared = db
+        .read(repo::people::count_shared_photos_between_people)
+        .await
+        .expect("count shared");
+    // Hidden and trashed photos don't count; two faces of one person in a photo count once.
+    assert_eq!(shared.len(), 3);
+    assert_eq!(shared.get(&("p1".to_string(), "p2".to_string())), Some(&2));
+    assert_eq!(shared.get(&("p1".to_string(), "p3".to_string())), Some(&1));
+    assert_eq!(shared.get(&("p2".to_string(), "p3".to_string())), Some(&1));
+
+    db.shutdown().await.expect("shutdown");
+}

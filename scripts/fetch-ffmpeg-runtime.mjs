@@ -3,6 +3,8 @@
 // make video thumbnails, keyframes and HLS streams without the user installing anything.
 //
 // - Windows x64: pinned BtbN FFmpeg-Builds "lgpl-shared" release (ffmpeg.exe, ffprobe.exe, DLLs).
+//   Its daily autobuilds are deleted after a few weeks, so CI caches the staged files; when a
+//   download fails with 404, pin a newer autobuild here (and its SHA-256 from checksums.sha256).
 // - macOS arm64: builds the pinned FFmpeg source release as a static LGPL binary with
 //   VideoToolbox/AudioToolbox (no GPL or third-party libraries). Needs Xcode command line tools;
 //   CI caches the result.
@@ -24,9 +26,9 @@ import { cpus, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const WIN_BUILD_TAG = 'autobuild-2026-11-29-12-41';
-const WIN_ARCHIVE = 'ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip';
-const WIN_SHA256 = '5f152750d3d12fe64f80c370be7b20846f5fb1f623e5fd114f3529fd21b31361';
+const WIN_BUILD_TAG = 'autobuild-2026-12-18-12-47';
+const WIN_ARCHIVE = 'ffmpeg-n9.1-55-g7b14643730-win64-lgpl-shared-9.1.zip';
+const WIN_SHA256 = 'df8dc661e5fcfe83ded255c2bd48114db3491e12c10553f54761ea18eebcbc6f';
 const WIN_URL = `https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${WIN_BUILD_TAG}/${WIN_ARCHIVE}`;
 // FFmpeg-Builds deletes dated autobuilds after a few weeks. When the pinned one is gone, use the
 // same 9.1 LGPL build from its rolling `latest` release, checked against that release's own

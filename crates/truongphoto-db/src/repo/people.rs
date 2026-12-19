@@ -850,24 +850,66 @@ pub fn sample_face_vector_ids_by_person(
 pub fn count_shared_photos_between_people(
     conn: &Connection,
 ) -> DbResult<std::collections::HashMap<(String, String), u32>> {
+    use std::collections::HashMap;
+    // Grouped here rather than with a self-join in SQL: one pass over the faces in photo order
+    // is several times faster on a large library (a self-join pairs every face with every other
+    // face of the same photo before grouping).
     let mut stmt = conn.prepare(
-        "SELECT f1.person_id, f2.person_id, COUNT(DISTINCT f1.asset_id)
-         FROM faces f1
-         JOIN faces f2 ON f2.asset_id = f1.asset_id AND f2.person_id > f1.person_id
-         JOIN assets a ON a.id = f1.asset_id
-         WHERE f1.person_id IS NOT NULL
+        "SELECT f.asset_id, f.person_id
+         FROM faces f
+         JOIN assets a ON a.id = f.asset_id
+         WHERE f.person_id IS NOT NULL
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
-         GROUP BY f1.person_id, f2.person_id",
+         ORDER BY f.asset_id",
     )?;
-    let rows = stmt.query_map([], |row| {
-        let n: i64 = row.get(2)?;
-        Ok((
-            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-            u32::try_from(n).unwrap_or(u32::MAX),
-        ))
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut rows = stmt.query([])?;
+    let mut person_ids: Vec<String> = Vec::new();
+    let mut index_of: HashMap<String, u32> = HashMap::new();
+    let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut current_asset: Option<String> = None;
+    let mut in_photo: Vec<u32> = Vec::new();
+    let mut count_photo = |in_photo: &mut Vec<u32>| {
+        in_photo.sort_unstable();
+        in_photo.dedup();
+        for (i, &a) in in_photo.iter().enumerate() {
+            for &b in &in_photo[i + 1..] {
+                *pairs.entry((a, b)).or_default() += 1;
+            }
+        }
+        in_photo.clear();
+    };
+    while let Some(row) = rows.next()? {
+        let asset_id = row.get_ref(0)?.as_str().map_err(|e| to_sql_err(e, 0))?;
+        if current_asset.as_deref() != Some(asset_id) {
+            count_photo(&mut in_photo);
+            current_asset = Some(asset_id.to_string());
+        }
+        let person_id = row.get_ref(1)?.as_str().map_err(|e| to_sql_err(e, 1))?;
+        let index = match index_of.get(person_id) {
+            Some(&index) => index,
+            None => {
+                let index = u32::try_from(person_ids.len()).unwrap_or(u32::MAX);
+                person_ids.push(person_id.to_string());
+                index_of.insert(person_id.to_string(), index);
+                index
+            }
+        };
+        in_photo.push(index);
+    }
+    count_photo(&mut in_photo);
+    Ok(pairs
+        .into_iter()
+        .map(|((a, b), n)| {
+            let (a, b) = (&person_ids[a as usize], &person_ids[b as usize]);
+            let key = if a < b {
+                (a.clone(), b.clone())
+            } else {
+                (b.clone(), a.clone())
+            };
+            (key, n)
+        })
+        .collect())
 }
 
 /// Like [`list_face_vector_ids_for_person`], with each face's quality (`None` for faces from
