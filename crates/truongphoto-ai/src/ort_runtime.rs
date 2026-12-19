@@ -268,16 +268,25 @@ impl OrtRuntimeManager {
         self.hw_ep_failed.store(false, Ordering::Release);
     }
 
-    /// Evicts any cached ONNX Runtime session idle for at least `max_idle`.
+    /// Evicts any cached ONNX Runtime session idle for at least `max_idle`. A session that had
+    /// fallen back to the CPU tries the graphics chip again when it is next loaded (it may have
+    /// been out of memory or busy with a game then).
     pub fn evict_idle_sessions(&self, max_idle: Duration) -> usize {
-        let slots: Vec<Arc<Mutex<Option<CachedSession>>>> =
-            self.sessions.lock().values().cloned().collect();
+        let slots: Vec<(SessionKey, Arc<Mutex<Option<CachedSession>>>)> = self
+            .sessions
+            .lock()
+            .iter()
+            .map(|(key, slot)| (*key, Arc::clone(slot)))
+            .collect();
         let now = Instant::now();
         let mut evicted = 0usize;
-        for slot in slots {
+        for (key, slot) in slots {
             let mut guard = slot.lock();
             if let Some(cached) = guard.as_ref() {
                 if now.saturating_duration_since(cached.last_used) >= max_idle {
+                    if cached.is_cpu {
+                        self.cpu_fallback_keys.lock().remove(&key);
+                    }
                     *guard = None;
                     evicted += 1;
                 }

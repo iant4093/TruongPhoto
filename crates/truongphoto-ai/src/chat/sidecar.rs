@@ -27,14 +27,107 @@ struct SidecarProcess {
     has_mmproj: bool,
     child: Child,
     last_used: Instant,
+    pid_file: PathBuf,
 }
 
 impl Drop for SidecarProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.pid_file);
     }
 }
+
+/// File in the models folder naming the running `llama-server` (its process id and program),
+/// so one left running after a crash or force quit is stopped on the next start. Windows needs
+/// none: its kill-on-close job stops the server with the app.
+const SIDECAR_PID_FILE: &str = "llama-server.pid";
+
+fn record_sidecar_pid(pid_file: &Path, child: &Child, bin_path: &Path) {
+    if cfg!(unix) {
+        let _ = std::fs::write(
+            pid_file,
+            format!("{}\n{}\n", child.id(), bin_path.display()),
+        );
+    }
+}
+
+/// Stops a `llama-server` that an earlier run of the app left behind, named by `pid_file`: only
+/// when that process is still running the very program the app started then.
+fn stop_orphaned_sidecar(pid_file: &Path) {
+    let Ok(text) = std::fs::read_to_string(pid_file) else {
+        return;
+    };
+    let _ = std::fs::remove_file(pid_file);
+    let mut lines = text.lines();
+    let Some(pid) = lines
+        .next()
+        .and_then(|l| l.trim().parse::<i32>().ok())
+        .filter(|&pid| pid > 1 && pid != std::process::id() as i32)
+    else {
+        return;
+    };
+    let Some(Ok(expected)) = lines
+        .next()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(std::fs::canonicalize)
+    else {
+        return;
+    };
+    let Some(running) = process_executable(pid) else {
+        return;
+    };
+    if std::fs::canonicalize(&running).unwrap_or(running) == expected {
+        tracing::info!(
+            pid,
+            "stopping a llama-server left running by an earlier session"
+        );
+        kill_process(pid);
+    }
+}
+
+/// The program file a running process was started from.
+#[cfg(target_os = "macos")]
+fn process_executable(pid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
+    }
+    // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN).
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: the buffer is writable for the length passed; the call writes at most that much.
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&n| n > 0 && n <= buf.len())?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+}
+
+#[cfg(target_os = "linux")]
+fn process_executable(pid: i32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_executable(_pid: i32) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+fn kill_process(pid: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // SAFETY: plain integers; `pid` was checked to be the app's own llama-server.
+    unsafe {
+        let _ = kill(pid, SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process(_pid: i32) {}
 
 struct InFlightGuard<'a>(&'a AtomicUsize);
 
@@ -72,8 +165,10 @@ impl std::fmt::Debug for SidecarLlamaRouter {
 
 impl SidecarLlamaRouter {
     pub fn new(models_dir: impl Into<PathBuf>) -> Self {
+        let models_dir = models_dir.into();
+        stop_orphaned_sidecar(&models_dir.join(SIDECAR_PID_FILE));
         Self {
-            models_dir: models_dir.into(),
+            models_dir,
             classic: ClassicChatRouter::new(),
             process: Mutex::new(None),
             loaded: AtomicBool::new(false),
@@ -188,6 +283,8 @@ impl SidecarLlamaRouter {
             )
         })?;
         truongphoto_core::process::assign_to_kill_on_close_job(&child);
+        let pid_file = self.models_dir.join(SIDECAR_PID_FILE);
+        record_sidecar_pid(&pid_file, &child, bin_path);
 
         // Drain stderr continuously into a small bounded ring buffer so the pipe never stalls
         // and startup failures include actionable Vulkan/CUDA/GGUF diagnostics.
@@ -224,6 +321,7 @@ impl SidecarLlamaRouter {
         {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_file(&pid_file);
             let raw_stderr = {
                 let q = stderr_tail.lock();
                 q.iter().cloned().collect::<Vec<_>>().join(" ; ")
@@ -243,6 +341,7 @@ impl SidecarLlamaRouter {
             has_mmproj: mmproj_path.is_some(),
             child,
             last_used: Instant::now(),
+            pid_file,
         })
     }
 
@@ -717,6 +816,11 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             return 0;
         };
         if Instant::now().saturating_duration_since(proc.last_used) >= max_idle {
+            // A GPU that was out of memory or busy (a game) may well be free by the next start:
+            // try it again then instead of staying on the CPU until the app restarts.
+            if proc.cpu_only {
+                self.cpu_fallback_tiers.lock().remove(&proc.tier);
+            }
             *guard = None;
             self.loaded.store(false, Ordering::Release);
             1
@@ -3109,6 +3213,33 @@ mod tests {
 
     fn fixed_now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_left_behind_server_is_stopped_only_when_it_runs_the_recorded_program() {
+        let Ok(sleep_bin) = std::fs::canonicalize("/bin/sleep") else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pid_file = dir.path().join(SIDECAR_PID_FILE);
+        let mut child = Command::new(&sleep_bin)
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+
+        // Another program under the recorded id: left alone.
+        std::fs::write(&pid_file, format!("{}\n/bin/true\n", child.id())).unwrap();
+        stop_orphaned_sidecar(&pid_file);
+        assert!(!pid_file.exists());
+        assert!(matches!(child.try_wait(), Ok(None)));
+
+        // The recorded program: stopped.
+        record_sidecar_pid(&pid_file, &child, &sleep_bin);
+        stop_orphaned_sidecar(&pid_file);
+        assert!(!pid_file.exists());
+        let status = child.wait().expect("wait");
+        assert!(!status.success());
     }
 
     #[test]
