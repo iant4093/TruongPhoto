@@ -597,9 +597,10 @@ mod tests {
             rebase_path("/home/u/TruongPhoto/uploads/", from, to).as_deref(),
             Some("/home/u/TruongPhoto/data/uploads")
         );
+        // Joined with the system's separator (a backslash on Windows).
         assert_eq!(
-            rebase_path("/home/u/TruongPhoto/uploads/Phone/2026", from, to).as_deref(),
-            Some("/home/u/TruongPhoto/data/uploads/Phone/2026")
+            rebase_path("/home/u/TruongPhoto/uploads/Phone/2026", from, to),
+            Some(to.join("Phone").join("2026").to_string_lossy().into_owned())
         );
         assert_eq!(
             rebase_path("/home/u/TruongPhoto/uploads-old", from, to),
