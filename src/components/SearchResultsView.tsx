@@ -200,6 +200,8 @@ export const SearchResultsView: React.FC = () => {
 
   // The list the viewer was opened with from these results, so Next can go past the loaded page.
   const viewerIdsRef = React.useRef<string[] | null>(null);
+  // The last "photo:results loaded" at which the viewer asked for the next page.
+  const lastLoadAttemptRef = React.useRef<string | null>(null);
   const handleOpenHit = (hit: SearchHit) => {
     viewerIdsRef.current = allHitIds;
     openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null);
@@ -236,6 +238,9 @@ export const SearchResultsView: React.FC = () => {
     useAppStore.setState({ lightboxAssetIds: next });
   }, [allHitIds, viewerShowsResults]);
   // Load the next page when the viewer gets within a few photos of the end of the results.
+  // A page that fails or adds nothing is asked for again only after the next step in the
+  // viewer, so a lost connection never turns into a request loop.
+  const loadedCount = allHitIds.length;
   React.useEffect(() => {
     if (!hasMore || searchLoading || searchLoadingMore) return;
     const check = (state: ReturnType<typeof useAppStore.getState>) => {
@@ -244,6 +249,9 @@ export const SearchResultsView: React.FC = () => {
       const ids = state.lightboxAssetIds;
       const idx = ids.lastIndexOf(currentId);
       if (idx >= 0 && idx >= ids.length - 1 - VIEWER_LOAD_MORE_THRESHOLD) {
+        const attempt = `${currentId}:${loadedCount}`;
+        if (lastLoadAttemptRef.current === attempt) return false;
+        lastLoadAttemptRef.current = attempt;
         void loadMoreSearch().catch(() => {});
         return true;
       }
@@ -255,7 +263,7 @@ export const SearchResultsView: React.FC = () => {
       if (requested || state.lightboxAssetId === prev.lightboxAssetId) return;
       requested = check(state);
     });
-  }, [hasMore, loadMoreSearch, searchLoading, searchLoadingMore, viewerShowsResults]);
+  }, [hasMore, loadMoreSearch, loadedCount, searchLoading, searchLoadingMore, viewerShowsResults]);
 
   return (
     <div>

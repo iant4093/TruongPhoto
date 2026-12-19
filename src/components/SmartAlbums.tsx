@@ -64,10 +64,23 @@ export const SaveSmartAlbumButton: React.FC = () => {
   );
 };
 
+/** The last list shown and whose it was, so coming back from an album draws it at once (Back
+ * keeps its place). */
+let lastSmartAlbums: { userId: string | null; items: SmartAlbumView[] } = {
+  userId: null,
+  items: [],
+};
+
 /** The user's smart albums (saved searches) on the Albums page. */
 export const SmartAlbumsSection: React.FC = () => {
   const runSearch = useAppStore((s) => s.runSearch);
-  const [items, setItems] = useState<SmartAlbumView[]>([]);
+  const userId = useAppStore((s) => s.user?.id ?? null);
+  const [items, setItems] = useState<SmartAlbumView[]>(() =>
+    lastSmartAlbums.userId === userId ? lastSmartAlbums.items : [],
+  );
+  useEffect(() => {
+    lastSmartAlbums = { userId, items };
+  }, [userId, items]);
 
   useEffect(() => {
     let cancelled = false;

@@ -352,6 +352,27 @@ pub fn chinese_whispers_cluster_with(
         })
         .collect();
 
+    // Faces in the same photo are different people, so they never take each other's label,
+    // also not through faces in other photos. Labels start unique and every change keeps that.
+    let photo_mates: Vec<Vec<usize>> = match photos {
+        Some(p) => {
+            let mut by_photo: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, photo) in p.iter().enumerate() {
+                by_photo.entry(photo.as_str()).or_default().push(i);
+            }
+            (0..n)
+                .map(|i| {
+                    by_photo[p[i].as_str()]
+                        .iter()
+                        .copied()
+                        .filter(|&j| j != i)
+                        .collect()
+                })
+                .collect()
+        }
+        None => vec![Vec::new(); n],
+    };
+
     let mut labels: Vec<usize> = (0..n).collect();
     let mut order: Vec<usize> = (0..n).collect();
     let mut rng = SplitMix64(seed);
@@ -371,6 +392,9 @@ pub fn chinese_whispers_cluster_with(
             let mut weights: HashMap<usize, f32> = HashMap::new();
             for &(v, w) in &adj[u] {
                 *weights.entry(labels[v]).or_insert(0.0) += w;
+            }
+            for &m in &photo_mates[u] {
+                weights.remove(&labels[m]);
             }
             let mut best_label = labels[u];
             let mut best_weight = f32::NEG_INFINITY;
@@ -445,6 +469,39 @@ mod photo_tests {
             ),
             vec![vec![1, 2]]
         );
+    }
+
+    #[test]
+    fn twins_in_one_photo_stay_apart_through_a_third_face() {
+        // A and B together in photo 1; C (alike to both) alone in photo 2. C may join one of
+        // them, never both.
+        let mut a = vec![0.0f32; 8];
+        a[0] = 1.0;
+        let mut b = a.clone();
+        b[1] = 0.05;
+        let mut c = a.clone();
+        c[1] = 0.025;
+        let nodes = vec![(1, a), (2, b), (3, c)];
+        let photos = vec![
+            "photo-1".to_string(),
+            "photo-1".to_string(),
+            "photo-2".to_string(),
+        ];
+        for seed in 0..20 {
+            let clusters = chinese_whispers_cluster_in_photos(
+                &nodes,
+                Some(&photos),
+                DEFAULT_CW_SIM_THRESHOLD,
+                2,
+                seed,
+            );
+            for cluster in &clusters {
+                assert!(
+                    !(cluster.contains(&1) && cluster.contains(&2)),
+                    "seed {seed}: {clusters:?}"
+                );
+            }
+        }
     }
 }
 

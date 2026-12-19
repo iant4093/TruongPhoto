@@ -1399,8 +1399,10 @@ export const Lightbox: React.FC = () => {
   };
 
   const handleMediaContextMenu = (e: React.MouseEvent) => {
-    // On touch screens a long press is hold-to-play for Live Photos, not a menu.
+    // On touch screens a long press is hold-to-play for Live Photos, not a menu; other photos
+    // keep the phone's own image menu.
     if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) {
+      if (!(hasLiveClip && !isVideo)) return;
       e.preventDefault();
       return;
     }
@@ -1762,7 +1764,7 @@ export const Lightbox: React.FC = () => {
       <div className="lightbox-body">
         <div
           ref={stageRef}
-          className={`lightbox-stage${isVideo ? ' is-video' : ''}`}
+          className={`lightbox-stage${isVideo ? ' is-video' : ''}${hasLiveClip && !isVideo ? ' is-live' : ''}`}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}

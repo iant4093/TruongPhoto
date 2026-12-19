@@ -188,6 +188,10 @@ export const ContextMenuHost: React.FC<{
     );
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
+    // The menu's keys are its own: Escape must not also close a viewer or dialog behind it.
+    if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key)) {
+      event.stopPropagation();
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       close();

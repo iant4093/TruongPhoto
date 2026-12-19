@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import type { PlaybackInfo } from '../types/api';
+import { isTauri } from '../lib/tauri';
 
 export interface VideoPlayerProps {
   playback: PlaybackInfo;
@@ -242,7 +243,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       };
       if (webkit.webkitCurrentPlaybackTargetIsWireless) return;
       if (webkit.webkitPresentationMode === 'picture-in-picture') return;
-      video.pause();
+      if (!isTauri()) {
+        video.pause();
+        return;
+      }
+      // The desktop window also counts as hidden when another window covers it (Mac) or it is
+      // minimized; only a window closed to the tray stops the sound.
+      void import('@tauri-apps/api/window')
+        .then(({ getCurrentWindow }) => getCurrentWindow().isVisible())
+        .then((visible) => {
+          if (!visible && document.hidden) video.pause();
+        })
+        .catch(() => {});
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
