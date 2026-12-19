@@ -1065,13 +1065,18 @@ pub async fn ingest_single_file(
     }
 
     let root_path = Path::new(&folder.root_path);
-    let (Ok(canon_root), Ok(canon_file)) = (
-        std::fs::canonicalize(root_path),
-        std::fs::canonicalize(abs_path),
-    ) else {
-        return Ok(None);
+    // Off the async threads: a sleeping drive can take seconds to answer.
+    let inside_root = {
+        let (root, file) = (root_path.to_path_buf(), abs_path.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            match (std::fs::canonicalize(&root), std::fs::canonicalize(&file)) {
+                (Ok(root), Ok(file)) => file.starts_with(root),
+                _ => false,
+            }
+        })
+        .await?
     };
-    if !canon_file.starts_with(&canon_root) {
+    if !inside_root {
         return Ok(None);
     }
 
@@ -1176,6 +1181,25 @@ async fn process_candidate_file(
     cand: CandidateFile,
     use_batched_write: bool,
 ) -> Result<Option<String>, anyhow::Error> {
+    // One import per file at a time: an upload and the watcher's event for the same new file
+    // would otherwise both decode it. The second one finds it recorded and stops here.
+    let _same_file = state
+        .cache_mgr
+        .singleflight_lock(&format!("ingest:{}:{}", folder.id, cand.rel_path))
+        .await;
+    {
+        let (fid, rel) = (folder.id.clone(), cand.rel_path.clone());
+        let recorded = state
+            .db
+            .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
+            .await?;
+        if let Some(ex) = recorded {
+            if !ex.is_missing && ex.file_size == cand.file_size && ex.mtime_ms == cand.mtime_ms {
+                return Ok(Some(ex.asset_id));
+            }
+        }
+    }
+
     let abs_for_hash = cand.abs_path.clone();
     let partial_blake3 = tokio::task::spawn_blocking(move || {
         let _background = truongphoto_core::process::background_priority();

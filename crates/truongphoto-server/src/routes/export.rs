@@ -146,35 +146,41 @@ pub async fn start_export(
     }
     // Never write into a library folder (not even to create the destination): the library
     // stays exactly as the user arranged it. Checked before anything is created on disk.
-    let checked = canonical_for_check(&dest);
     let folders = state
         .db
         .read(|conn| repo::folders::list_folders(conn, &RbacScope::AdminAll))
         .await?;
-    if folders
-        .iter()
-        .any(|f| checked.starts_with(canonical(Path::new(&f.root_path))))
-    {
-        return Err(AppError::validation(
-            "Choose a folder outside your photo library, so the library itself is not changed.",
-        ));
-    }
-    std::fs::create_dir_all(&dest)
-        .map_err(|e| AppError::validation(format!("Cannot use that folder: {e}")))?;
-    let dest = canonical(&dest);
-    if folders
-        .iter()
-        .any(|f| dest.starts_with(canonical(Path::new(&f.root_path))))
-    {
-        return Err(AppError::validation(
-            "Choose a folder outside your photo library, so the library itself is not changed.",
-        ));
-    }
+    // Paths are resolved off the request threads: a sleeping drive can take seconds to answer.
+    let dest = tokio::task::spawn_blocking(move || -> Result<PathBuf, AppError> {
+        let inside_library = |dir: &Path| {
+            folders
+                .iter()
+                .any(|f| dir.starts_with(canonical(Path::new(&f.root_path))))
+        };
+        let outside_only = || {
+            AppError::validation(
+                "Choose a folder outside your photo library, so the library itself is not changed.",
+            )
+        };
+        if inside_library(&canonical_for_check(&dest)) {
+            return Err(outside_only());
+        }
+        std::fs::create_dir_all(&dest)
+            .map_err(|e| AppError::validation(format!("Cannot use that folder: {e}")))?;
+        let dest = canonical(&dest);
+        if inside_library(&dest) {
+            return Err(outside_only());
+        }
+        Ok(dest)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Export check failed: {e}")))??;
 
-    // Resolve the files to copy up front so the response can report the total.
+    // Resolve the files to copy up front so the response can report the total: the records in
+    // the database read, the files on disk after it.
     let ids = req.asset_ids.clone();
     let include_raw = req.include_raw;
-    let sources: Vec<PathBuf> = state
+    let records = state
         .db
         .read(move |conn| {
             let mut out = Vec::new();
@@ -184,25 +190,34 @@ pub async fn start_export(
                 else {
                     continue;
                 };
-                for file in &files {
-                    let wanted = match file.file_role {
+                let wanted: Vec<_> = files
+                    .into_iter()
+                    .filter(|file| match file.file_role {
                         // A Live Photo's clip goes with its photo (same name, `.mov`), so
                         // Photos and other apps pair them again on import.
                         FileRole::Primary | FileRole::JpegCompanion | FileRole::LiveVideo => true,
                         FileRole::Raw => include_raw,
                         // Inside the primary file itself: nothing separate to copy.
                         FileRole::MotionEmbedded => false,
-                    };
-                    if wanted {
-                        if let Ok(path) = resolve_asset_file_path(&folder, file) {
-                            out.push(path);
-                        }
-                    }
-                }
+                    })
+                    .collect();
+                out.push((folder, wanted));
             }
             Ok(out)
         })
         .await?;
+    let sources: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+        records
+            .iter()
+            .flat_map(|(folder, files)| {
+                files
+                    .iter()
+                    .filter_map(move |file| resolve_asset_file_path(folder, file).ok())
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Export check failed: {e}")))?;
 
     let job_id = -Utc::now().timestamp_millis();
     let total = sources.len() as u64;

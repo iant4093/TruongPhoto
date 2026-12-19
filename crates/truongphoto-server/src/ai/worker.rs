@@ -222,6 +222,15 @@ fn resolve_source_path(folder: &FolderRecord, file: &AssetFileView) -> Option<Pa
     }
 }
 
+/// [`resolve_source_path`] off the async threads: a sleeping drive can take seconds to answer.
+async fn resolve_source_path_async(folder: &FolderRecord, file: &AssetFileView) -> Option<PathBuf> {
+    let (folder, file) = (folder.clone(), file.clone());
+    tokio::task::spawn_blocking(move || resolve_source_path(&folder, &file))
+        .await
+        .ok()
+        .flatten()
+}
+
 fn is_unavailable_engine_err(err: &AiError) -> bool {
     matches!(err, AiError::ModelNotInstalled(_) | AiError::Ort(_))
 }
@@ -750,7 +759,7 @@ async fn process_staging_tier_batch(
             let Some(src_file) = select_ai_source_file(&summary, &files) else {
                 continue;
             };
-            let Some(src_path) = resolve_source_path(&folder, src_file) else {
+            let Some(src_path) = resolve_source_path_async(&folder, src_file).await else {
                 // The file is unreachable right now (not a bad file): back off, never give up.
                 state.ai.record_unreachable(&asset_id);
                 continue;
@@ -1121,7 +1130,7 @@ async fn process_active_stage2_batch(
         let Some(src_file) = select_ai_source_file(&summary, &files) else {
             continue;
         };
-        let Some(src_path) = resolve_source_path(&folder, src_file) else {
+        let Some(src_path) = resolve_source_path_async(&folder, src_file).await else {
             // The file is unreachable right now (not a bad file): back off, never give up.
             state.ai.record_unreachable(&asset_id);
             continue;
