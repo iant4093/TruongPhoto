@@ -1033,6 +1033,9 @@ export const useAppStore = create<AppState>((set, get) => {
         wsClient.disconnect();
         wsClient = null;
       }
+      // A deliberate disconnect (sign-out) is not a dropped connection: the next sign-in
+      // loads everything anyway, so don't reload it all again when the socket connects.
+      wsMissedEvents = false;
       set({ wsConnected: false });
     },
 
