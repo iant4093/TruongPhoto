@@ -103,9 +103,15 @@ pub(crate) fn parse_pmset_on_battery(output: &str) -> bool {
     output.to_ascii_lowercase().contains("'battery power'")
 }
 
+/// Whether `pmset -g batt` lists a built-in battery (desktop Macs list none).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn parse_pmset_has_battery(output: &str) -> bool {
+    output.contains("InternalBattery")
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{parse_pmset_on_battery, PowerEvent, PowerSink};
+    use super::{parse_pmset_has_battery, parse_pmset_on_battery, PowerEvent, PowerSink};
     use block2::RcBlock;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -156,13 +162,12 @@ mod platform {
         }
     }
 
-    fn query_on_battery() -> Option<bool> {
+    fn query_pmset_batt() -> Option<String> {
         let output = Command::new("pmset").args(["-g", "batt"]).output().ok()?;
         if !output.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        Some(parse_pmset_on_battery(&text))
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     pub fn start(sink: Arc<PowerSink>, stop: Arc<AtomicBool>) {
@@ -228,9 +233,17 @@ mod platform {
             .name("tp-battery-poll".into())
             .spawn(move || {
                 let (lock, cv) = &*wake_sig;
+                let mut checked_for_battery = false;
                 while !stop.load(Ordering::Acquire) {
-                    if let Some(on_battery) = query_on_battery() {
-                        sink.emit(PowerEvent::BatteryChanged(on_battery));
+                    if let Some(text) = query_pmset_batt() {
+                        sink.emit(PowerEvent::BatteryChanged(parse_pmset_on_battery(&text)));
+                        // A desktop Mac has no battery and is always on AC: stop asking.
+                        if !checked_for_battery {
+                            checked_for_battery = true;
+                            if !parse_pmset_has_battery(&text) {
+                                return;
+                            }
+                        }
                     }
                     let Ok(mut guard) = lock.lock() else {
                         break;
@@ -554,5 +567,9 @@ mod tests {
         assert!(parse_pmset_on_battery(on_batt));
         assert!(!parse_pmset_on_battery(on_ac));
         assert!(!parse_pmset_on_battery(desktop_ac));
+
+        assert!(parse_pmset_has_battery(on_batt));
+        assert!(parse_pmset_has_battery(on_ac));
+        assert!(!parse_pmset_has_battery(desktop_ac));
     }
 }
