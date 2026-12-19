@@ -75,7 +75,17 @@ async fn open_and_adopt(root: &std::path::Path) -> DbResult<(DbHandle, StoragePa
     let paths = StoragePaths::from_data_dir(root.to_path_buf());
     paths.ensure_dirs()?;
     let db = DbHandle::open(&paths.db_path)?;
-    let moves = layout::moved_folders(root);
+    // Folder records are stored with links resolved (`/private/var/…` for `/var/…` on a Mac),
+    // so match the folder both as given and resolved.
+    let mut moves = layout::moved_folders(root);
+    if let Ok(resolved) = std::fs::canonicalize(root) {
+        let resolved = PathBuf::from(truongphoto_core::process::normalize_folder_path(
+            &resolved.to_string_lossy(),
+        ));
+        if resolved != root {
+            moves.extend(layout::moved_folders(&resolved));
+        }
+    }
     let checked = db
         .write(move |conn| {
             // Read first: a library that can't be read is put back before anything is changed.
