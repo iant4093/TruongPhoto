@@ -668,7 +668,7 @@ mod tests {
     #[test]
     fn app_acl_manifest_and_main_capability_match_registered_handlers() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 9);
+        assert_eq!(registered.len(), 11);
         assert_eq!(manifest_commands(), registered);
 
         let granted = granted_app_commands(include_str!("../capabilities/main.json"));
@@ -695,6 +695,7 @@ mod tests {
             "get_power_state",
             "show_main_window",
             "quit_app",
+            "get_theme",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))
