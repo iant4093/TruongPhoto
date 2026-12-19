@@ -189,7 +189,7 @@ export const SearchResultsView: React.FC = () => {
     [refreshResults],
   );
 
-  const hits = searchResponse?.items ?? [];
+  const hits = useMemo(() => searchResponse?.items ?? [], [searchResponse]);
   const totalCount = searchResponse?.total_count ?? 0;
   const hasMore = hits.length < totalCount;
   const allHitIds = useMemo(() => Array.from(new Set(hits.map((h) => h.asset.id))), [hits]);
