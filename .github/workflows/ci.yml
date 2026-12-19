@@ -7,6 +7,9 @@ on:
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  schedule:
+    # Monthly build of main, so a repo left alone still shows if it stops building.
+    - cron: "17 16 3 * *"
   workflow_dispatch:
     inputs:
       publish:
@@ -20,7 +23,8 @@ permissions:
 concurrency:
   # Publishing has its own group so a later merge never cancels a waiting release.
   group: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) && 'release-main' || format('ci-{0}', github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Newer commits replace older builds, on main too; a publish run is never cancelled.
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish) }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -59,6 +63,7 @@ jobs:
       contents: read
     outputs:
       run_id: ${{ steps.find.outputs.run_id }}
+      sha: ${{ steps.find.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +79,8 @@ jobs:
     # Skipped when publishing found a finished main build to reuse.
     if: ${{ !cancelled() && needs.checks.result == 'success' && needs.find-build.outputs.run_id == '' }}
     strategy:
-      fail-fast: false
+      # On PRs, a failed build stops the other one (often a Mac job still waiting for a runner).
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         include:
           - name: macOS
@@ -93,8 +99,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # v1
         with:
+          # Same version as rust-toolchain.toml.
+          toolchain: "1.94.0"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -223,10 +231,14 @@ jobs:
     permissions:
       actions: read
       contents: write
+    env:
+      # The commit being published: this one, or a newer main commit whose build replaced its build.
+      RELEASE_SHA: ${{ needs.find-build.outputs.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ env.RELEASE_SHA }}
           fetch-depth: 0 # full history + tags, for release notes since the previous release
       - name: Download installers from the main build
         if: needs.find-build.outputs.run_id != ''
@@ -278,12 +290,17 @@ jobs:
             cat release-notes.txt
             echo
             if [ -n "$prev" ]; then
-              echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_SHA::7}"
+              echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${RELEASE_SHA::7}"
             else
-              echo "Built from ${GITHUB_SHA::7}."
+              echo "Built from ${RELEASE_SHA::7}."
             fi
           } > release-body.md
           cat release-body.md
+
+      - name: Check update signatures
+        # A release signed with another key would be refused by every installed copy.
+        if: env.SKIP != '1'
+        run: node .github/scripts/verify-updater-sigs.mjs src-tauri/tauri.conf.json release-assets
 
       - name: Compose updater manifest and checksums
         if: env.SKIP != '1'
@@ -330,7 +347,34 @@ jobs:
         run: |
           gh release create "v${VERSION}" release-assets/* \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --target "$RELEASE_SHA" \
             --title "TruongPhoto ${VERSION}" \
             --notes-file release-body.md \
             --latest
+
+  automerge:
+    name: Merge passing grouped Dependabot update
+    needs: [checks, build]
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          # Only the grouped updates (monthly minor/patch, security fixes, GitHub Actions).
+          case "$BRANCH" in
+            dependabot/*/monthly-*|dependabot/*/security-*|dependabot/github_actions/actions-*) ;;
+            *) echo "Not a grouped update; leaving it open."; exit 0 ;;
+          esac
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" -f merge_method=squash -f sha="$HEAD_SHA"
+

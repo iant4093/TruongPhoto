@@ -267,7 +267,7 @@ export const InspectorDrawer: React.FC<{
                     {systemInfo?.hostname || 'TruongPhoto Server'}
                   </div>
                   <div className="view-subtitle" style={{ marginTop: 1, fontSize: 11 }}>
-                    v{systemInfo?.version ?? '0.1.0'} · {systemInfo?.platform ?? 'local'} /{' '}
+                    v{systemInfo?.version ?? '1.0.0'} · {systemInfo?.platform ?? 'local'} /{' '}
                     {systemInfo?.arch ?? ''}
                   </div>
                 </div>
