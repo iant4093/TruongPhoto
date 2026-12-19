@@ -203,9 +203,6 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           <div style={{ fontWeight: 500, color: 'var(--text-primary)' }}>
             Drop photos or videos here, or click to browse
           </div>
-          <div className="view-subtitle" style={{ marginTop: 0 }}>
-            Streams directly to Managed Uploads with automatic stacking and thumbnails.
-          </div>
           <input
             ref={fileInputRef}
             type="file"
@@ -220,10 +217,6 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           />
         </div>
 
-        <div className="view-subtitle" style={{ marginTop: 0 }}>
-          Note: Mobile Safari uploads the still frame for Live Photos; drop both still and `.mov`
-          files together on desktop for full Live Photo stacks.
-        </div>
 
         {(uploading || progress > 0) && (
           <div className="stack" style={{ gap: 6 }}>

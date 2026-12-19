@@ -313,11 +313,7 @@ export const ChatDrawer: React.FC = () => {
           {chatMessages.length === 0 ? (
             <div className="empty-state" style={{ marginTop: 12 }}>
               <MessageSquare size={24} strokeWidth={1.3} />
-              <div className="empty-state-title">Conversational Library Search</div>
-              <div className="empty-state-description">
-                Ask for moments, people, places, OCR text, or video timestamps and refine across
-                turns.
-              </div>
+              <div className="empty-state-title">Ask about your photos</div>
             </div>
           ) : (
             chatMessages.map((msg) => {

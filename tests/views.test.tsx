@@ -348,15 +348,15 @@ describe('SetupWizardView', () => {
 
     render(<SetupWizardView />);
 
-    // Step 1: Hardware Tier Review
-    expect(screen.getByText(/Hardware Tier Review/i)).toBeTruthy();
+    // Step 1: Smart features
+    expect(screen.getByText(/^Smart Features$/i)).toBeTruthy();
     expect(screen.getByText('32.00 GB')).toBeTruthy();
     expect(screen.getByText('tier2')).toBeTruthy();
     expect(screen.getByText('tier3')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
     // Step 2: Validation check on mismatched PIN
-    expect(screen.getByText(/Admin Profile & PINs/i)).toBeTruthy();
+    expect(screen.getByText(/Your Profile & PINs/i)).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Admin Username'), { target: { value: 'ian' } });
     fireEvent.change(screen.getByLabelText('Display Name'), { target: { value: 'Ian' } });
     fireEvent.change(screen.getByLabelText('4-Digit Profile PIN'), { target: { value: '1234' } });
@@ -371,7 +371,7 @@ describe('SetupWizardView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
 
     // Step 3: Default paths pre-filled + optional watched folder
-    expect(screen.getByText(/Storage Paths & Initial Folder/i)).toBeTruthy();
+    expect(screen.getByText(/^Photo Folder$/i)).toBeTruthy();
     expect((screen.getByLabelText('Managed Uploads Directory') as HTMLInputElement).value).toBe(
       '/data/uploads',
     );

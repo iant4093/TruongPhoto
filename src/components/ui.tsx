@@ -26,12 +26,11 @@ export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone }> = 
   children,
   tone = 'muted',
 }) => {
+  // Good states stay quiet; only problems and work in progress get a color.
   const toneClass =
     tone === 'warn'
       ? 'badge-warn'
-      : tone === 'ok'
-        ? 'badge-ok'
-        : tone === 'danger'
+      : tone === 'danger'
           ? 'badge-danger'
           : tone === 'info'
             ? 'badge-info'

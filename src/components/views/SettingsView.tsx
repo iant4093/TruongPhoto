@@ -763,11 +763,6 @@ export const SettingsView: React.FC = () => {
     <div className="settings-view">
       <ViewHeader
         title="Settings"
-        subtitle={
-          isAdmin
-            ? 'Manage watched folders, user permissions, network discovery, and backups.'
-            : 'View your active session and assigned folder access.'
-        }
       />
 
       {/* Account & Session — visible to ALL roles */}
@@ -1328,14 +1323,14 @@ export const SettingsView: React.FC = () => {
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
               <ToggleRow
                 label="mDNS Discovery (truongphoto.local)"
-                description="Advertise TruongPhoto over Bonjour / mDNS on your home network."
+                description="Lets phones on your Wi-Fi find TruongPhoto."
                 checked={adminSettings?.mdns_enabled ?? false}
                 disabled={!adminSettings}
                 onChange={(next) => void handleToggleSetting('mdns_enabled', next)}
               />
               <ToggleRow
                 label="Desktop PIN Lock"
-                description="Require the 6+4 PIN flow even when opening the desktop app locally."
+                description="Ask for PINs on this computer too."
                 checked={adminSettings?.desktop_pin_lock ?? false}
                 disabled={!adminSettings}
                 onChange={(next) => void handleToggleSetting('desktop_pin_lock', next)}
@@ -1344,7 +1339,7 @@ export const SettingsView: React.FC = () => {
               {isTauri() && (
                 <ToggleRow
                   label="Launch at Login"
-                  description="Start TruongPhoto automatically in the menu bar / system tray."
+
                   checked={autostartEnabled}
                   onChange={(next) => void handleToggleAutostart(next)}
                 />
@@ -1632,7 +1627,7 @@ export const SettingsView: React.FC = () => {
           >
             <ToggleRow
               label="Pause Indexing on Battery"
-              description="Automatically pause background media scanning and AI indexing when running on battery power."
+              description="Pauses scanning and AI on battery."
               checked={adminSettings?.pause_on_battery ?? true}
               disabled={!adminSettings}
               onChange={(next) => void handleToggleSetting('pause_on_battery', next)}

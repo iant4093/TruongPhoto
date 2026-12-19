@@ -513,7 +513,7 @@ export const AlbumsView: React.FC = () => {
               <EmptyState
                 icon={<FolderHeart size={28} strokeWidth={1.3} />}
                 title="This album is empty"
-                description="Select photos or videos in Timeline and choose Add to Album to populate this collection."
+                description="Add photos from the Timeline."
               />
             )}
           </>
@@ -825,13 +825,13 @@ export const AlbumsView: React.FC = () => {
         <EmptyState
           icon={<FolderHeart size={28} strokeWidth={1.3} />}
           title={`No albums match "${searchQuery.trim()}"`}
-          description="Try a different search term or clear the search box to see all albums."
+          description="Try another name."
         />
       ) : (
         <EmptyState
           icon={<FolderHeart size={28} strokeWidth={1.3} />}
           title="No albums yet"
-          description="Create personal or shared family albums to organize your favorite moments."
+
           actions={
             canCreate ? (
               <button

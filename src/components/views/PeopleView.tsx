@@ -526,7 +526,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}
           title="No visible assets for this person"
-          description="Assets containing this person appear here based on your folder access."
+
         />
       )}
     </div>
@@ -1358,13 +1358,13 @@ export const PeopleView: React.FC = () => {
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}
           title={`No people match "${deferredSearch}"`}
-          description="Try a different name or clear the search box to see everyone."
+          description="Try another name."
         />
       ) : (
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}
           title="No people clustered yet"
-          description="Faces detected in your allowed folders are grouped into people automatically."
+
           actions={
             isAdmin ? (
               <button

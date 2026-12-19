@@ -283,13 +283,8 @@ export const SetupWizardView: React.FC = () => {
           <div className="card card-body stack">
             <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: 16 }}>Smart Features &amp; Hardware Tier Review</h2>
-                <p className="view-subtitle" style={{ marginTop: 4 }}>
-                  All photo search, face recognition, and text scanning run 100% privately on your
-                  computer.
-                </p>
+                <h2 style={{ margin: 0, fontSize: 16 }}>Smart Features</h2>
               </div>
-              <Badge tone="ok">100% Offline</Badge>
             </div>
 
             <div className="setup-ai-box stack" style={{ gap: 12 }}>
@@ -315,10 +310,6 @@ export const SetupWizardView: React.FC = () => {
                       <strong style={{ fontSize: 13 }}>
                         Download Recommended AI Models automatically
                       </strong>
-                    </div>
-                    <div className="view-subtitle" style={{ marginTop: 3 }}>
-                      Starts downloading Smart Photo Search, Face Grouping, and Text Recognition in
-                      the background as soon as setup finishes.
                     </div>
                   </div>
                 </div>
@@ -371,8 +362,7 @@ export const SetupWizardView: React.FC = () => {
                       onChange={(e) => setIncludeChatModel(e.target.checked)}
                     />
                     <span>
-                      Also download Local AI Chat Assistant (~1.6–2.8 GB) — optional, built-in smart
-                      search rules already work without this download.
+                      Also download Ask AI (~1.6–2.8 GB, optional)
                     </span>
                   </label>
                 </div>
@@ -439,11 +429,7 @@ export const SetupWizardView: React.FC = () => {
 
         {step === 2 && (
           <form className="card card-body stack" onSubmit={handleStep2Next} noValidate>
-            <h2 style={{ margin: 0, fontSize: 16 }}>Admin Profile &amp; PINs</h2>
-            <p className="view-subtitle" style={{ marginTop: 0 }}>
-              Set your name, a 4-digit personal PIN, and a 6-digit Server PIN used when connecting
-              from your phone or another computer on Wi-Fi.
-            </p>
+            <h2 style={{ margin: 0, fontSize: 16 }}>Your Profile &amp; PINs</h2>
 
             <div className="row" style={{ alignItems: 'stretch', gap: 12, flexWrap: 'wrap' }}>
               <label className="settings-field" style={{ flex: 1, minWidth: 180 }}>
@@ -559,11 +545,7 @@ export const SetupWizardView: React.FC = () => {
 
         {step === 3 && (
           <form className="card card-body stack" onSubmit={(e) => void handleComplete(e)} noValidate>
-            <h2 style={{ margin: 0, fontSize: 16 }}>Storage Paths &amp; Initial Folder</h2>
-            <p className="view-subtitle" style={{ marginTop: 0 }}>
-              Choose a photo folder to scan right away. You can add more folders or upload directly
-              at any time.
-            </p>
+            <h2 style={{ margin: 0, fontSize: 16 }}>Photo Folder</h2>
 
             <div className="settings-field">
               <span>Photo Folder (Optional)</span>

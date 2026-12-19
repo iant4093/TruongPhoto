@@ -212,7 +212,6 @@ export const MemoriesView: React.FC = () => {
     <div>
       <ViewHeader
         title="Memories"
-        subtitle="Your year in photos, and trips found from when you took them."
       />
 
       {error && (
@@ -232,7 +231,7 @@ export const MemoriesView: React.FC = () => {
         <EmptyState
           icon={<CalendarHeart size={28} strokeWidth={1.3} />}
           title="No memories yet"
-          description="Once your library has photos, your year in review and trips appear here."
+
         />
       ) : (
         <>

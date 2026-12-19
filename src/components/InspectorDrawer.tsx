@@ -325,10 +325,7 @@ export const InspectorDrawer: React.FC<{
 
             {queue && (
               <div className="property-field" style={{ gap: 8 }}>
-                <div className="status-ai-explainer">
-                  Finds faces, text and scenes in your photos so you can search them. Runs in the
-                  background{aiState?.paused ? ' (paused)' : ''}.
-                </div>
+                {aiState?.paused && <div className="status-ai-explainer">Paused</div>}
                 <div className="property-row">
                   <span>Photos analyzed</span>
                   <span className="property-value">

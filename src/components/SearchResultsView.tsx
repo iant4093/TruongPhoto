@@ -287,7 +287,7 @@ export const SearchResultsView: React.FC = () => {
         <EmptyState
           icon={<Search size={28} strokeWidth={1.3} />}
           title="No matching photos or videos"
-          description="Try broadening your search terms, switching to Hybrid mode, or clearing active filters."
+          description="Try other words or clear the filters."
           actions={
             <button type="button" className="button" onClick={clearSearch}>
               Clear Search
