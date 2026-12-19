@@ -106,6 +106,8 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         .map(|s| Arc::clone(s.inner()));
     if auto {
         crate::auto_update::can_install_unattended(&app)?;
+    } else {
+        refuse_while_busy(&app).await?;
     }
 
     let exit_handle = app.clone();
@@ -185,6 +187,8 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         }
         Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
     } else {
+        // An upload or import may have started during the download.
+        refuse_while_busy(&app).await?;
         None
     };
     // The copy that starts after the install opens the way this update asks
@@ -227,6 +231,22 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
     }
     save_window_size(&app);
     crate::updater::relaunch_after_update(&app, auto);
+}
+
+/// An install from Settings waits until uploads and imports finish, since the restart would
+/// cut them off.
+async fn refuse_while_busy(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    let Some(state) = app
+        .try_state::<crate::ShutdownCoordinator>()
+        .and_then(|coord| coord.server_state())
+    else {
+        return Ok(());
+    };
+    match crate::photo_busy_reason(&state).await {
+        Some(reason) => Err(format!("{reason}. Install the update when they're done.")),
+        None => Ok(()),
+    }
 }
 
 /// Saves the window's size and position now: an update ends the process without the exit
