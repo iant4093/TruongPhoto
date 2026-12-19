@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, Link2, Link2Off } from 'lucide-react';
+import { Check, Copy, Link2, Link2Off } from 'lucide-react';
 import {
   createAlbumLink,
   deleteAlbumLink,
@@ -10,6 +10,7 @@ import {
 import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import { copyToClipboard } from '../lib/tauri';
+import { useDoneFlash } from '../lib/motion';
 import { Dropdown } from './Dropdown';
 
 /**
@@ -130,10 +131,13 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
     }
   };
 
+  const [copied, flashCopied] = useDoneFlash();
+
   const copy = async () => {
     if (!url) return;
     // Works over plain http too, where the browser has no clipboard API.
     if (await copyToClipboard(url)) {
+      flashCopied();
       notifySuccess('Link copied');
     } else {
       notifyError(new Error('Select the link and copy it by hand.'), 'Could not copy the link');
@@ -163,8 +167,8 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
               onFocus={(e) => e.currentTarget.select()}
             />
             <button type="button" className="button" onClick={() => void copy()}>
-              <Copy size={13} />
-              <span>Copy</span>
+              {copied ? <Check size={13} className="is-done" /> : <Copy size={13} />}
+              <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
           </div>
           {bases.length > 1 && (

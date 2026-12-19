@@ -20,6 +20,7 @@ import { checkNativeUpdater, isTauri } from './lib/tauri';
 import { notifyError, notifySuccess } from './store/feedback';
 import { useAppStore } from './store/useAppStore';
 import type { NavTab } from './types/api';
+import { SkeletonList } from './components/Skeleton';
 
 // Views other than the timeline load the first time they are opened, keeping start-up small.
 const AlbumsView = lazyPage(() =>
@@ -721,11 +722,7 @@ export const App: React.FC = () => {
               >
                 <PageErrorBoundary key={activeNav}>
                   <Suspense
-                    fallback={
-                      <div className="view-loading" role="status">
-                        Loading…
-                      </div>
-                    }
+                    fallback={<SkeletonList rows={6} />}
                   >
                     {renderActiveView()}
                   </Suspense>
