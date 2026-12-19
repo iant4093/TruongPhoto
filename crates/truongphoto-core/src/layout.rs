@@ -125,6 +125,27 @@ pub fn is_legacy_layout(root: &Path) -> bool {
     root.join("library.db").is_file() && !root.join("data").join("library.db").exists()
 }
 
+/// When `root` still uses the old layout but part of it already sits in the new one (a move cut
+/// short that couldn't be finished), the moved item that holds files while its old place is
+/// missing or empty. The old layout must not be opened then: its folders would be made again
+/// empty, and every photo in them would look deleted.
+pub fn half_moved_item(root: &Path) -> Option<PathBuf> {
+    if !is_legacy_layout(root) {
+        return None;
+    }
+    for (from, to) in FOLDER_MOVES {
+        let (from, to) = (root.join(from), root.join(to));
+        if to.is_dir() && !is_empty_dir(&to) && (!from.exists() || is_empty_dir(&from)) {
+            return Some(to);
+        }
+    }
+    let wal = root.join("data").join("library.db-wal");
+    if file_len(&wal) > 0 && !root.join("library.db-wal").exists() {
+        return Some(wal);
+    }
+    None
+}
+
 /// Moves `root` from the old layout to the shared one, once. Does nothing when it already uses the
 /// new layout (or holds no library yet). On any failure everything is put back and the app goes on
 /// with the old layout; the next start tries again.
@@ -138,10 +159,14 @@ pub fn move_to_shared_layout(root: &Path) -> Result<LayoutMove, LayoutMoveError>
     let thumbnails = root.join("thumbnails");
     let present = |rel: &str| root.join(rel).symlink_metadata().is_ok();
 
-    // Check every destination first: nothing is moved unless everything can be. The backups
-    // folder also gets the copy of the library made below.
+    // The old start-up error log joins the new error log when that already exists (it is made as
+    // soon as anything is logged, such as a move that couldn't run), so it never blocks the move.
+    merge_old_error_log(root);
+
+    // Check every destination first: nothing is moved unless everything can be. An item that
+    // isn't there (moved by a start that stopped partway, or never made) is skipped.
     for (from, to) in FOLDER_MOVES.iter().chain(DATABASE_MOVES) {
-        if !present(from) && *from != "backups" {
+        if !present(from) || (*from == OLD_ERROR_LOG && root.join(to).exists()) {
             continue;
         }
         let (from, to) = (root.join(from), root.join(to));
@@ -165,7 +190,9 @@ pub fn move_to_shared_layout(root: &Path) -> Result<LayoutMove, LayoutMoveError>
     report.uploads_files = count_files(&uploads) + count_files(&new_uploads);
     report.thumbnail_files = count_files(&thumbnails) + count_files(&new_thumbnails);
     let db_bytes = file_len(&root.join("library.db"));
-    let wal_bytes = file_len(&root.join("library.db-wal"));
+    // The write-ahead file may already be in `data` after a start that stopped between the two.
+    let wal_bytes = file_len(&root.join("library.db-wal"))
+        + file_len(&root.join("data").join("library.db-wal"));
 
     // A copy of the library from just before the move, kept for a month. Taken before anything
     // moves, so it is the library exactly as the previous version left it.
@@ -174,7 +201,7 @@ pub fn move_to_shared_layout(root: &Path) -> Result<LayoutMove, LayoutMoveError>
     let plan: Vec<(PathBuf, PathBuf)> = FOLDER_MOVES
         .iter()
         .chain(DATABASE_MOVES)
-        .filter(|(from, _)| present(from))
+        .filter(|(from, to)| present(from) && !(*from == OLD_ERROR_LOG && root.join(to).exists()))
         .map(|(from, to)| (root.join(from), root.join(to)))
         .collect();
     for (from, to) in plan {
@@ -341,12 +368,50 @@ fn undo_after(report: &LayoutMove, error: LayoutMoveError) -> LayoutMoveError {
     }
 }
 
+/// The error log of versions before the shared layout, moved to `logs/errors.log`.
+const OLD_ERROR_LOG: &str = "startup-error.log";
+
+/// When `logs/errors.log` already exists, adds the old start-up error log to its end and deletes
+/// the old file (best effort: a log that can't be merged stays where it is and is left alone).
+fn merge_old_error_log(root: &Path) {
+    let old = root.join(OLD_ERROR_LOG);
+    let new = root.join("logs").join("errors.log");
+    if !old.is_file() || !new.is_file() {
+        return;
+    }
+    let merged = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let text = std::fs::read(&old)?;
+        if !text.is_empty() {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&new)?;
+            file.write_all(&text)?;
+            if !text.ends_with(b"\n") {
+                file.write_all(b"\n")?;
+            }
+        }
+        Ok(())
+    })();
+    if merged.is_ok() {
+        let _ = std::fs::remove_file(&old);
+    }
+}
+
 fn keep_pre_move_copy(root: &Path, bytes: u64) -> bool {
     if bytes == 0 || bytes > PRE_MOVE_COPY_MAX_BYTES {
         return false;
     }
-    // Made under the old backups folder, so it moves into `data` with it.
-    let dir = root.join("backups").join("before-folder-move");
+    // Made under the old backups folder, so it moves into `data` with it. When that folder was
+    // already moved by a start that stopped partway, made in its new place instead.
+    let moved_backups = root.join("data").join("backups");
+    let dir = if !root.join("backups").exists() && moved_backups.is_dir() {
+        root.join(PRE_MOVE_COPY_DIR)
+    } else {
+        root.join("backups").join("before-folder-move")
+    };
+    if dir.join("library.db").is_file() && dir.starts_with(&moved_backups) {
+        // Kept by the start that began the move: that one is the library as it was before.
+        return true;
+    }
     let copy = || -> std::io::Result<()> {
         std::fs::create_dir_all(&dir)?;
         for name in ["library.db", "library.db-wal"] {
@@ -562,6 +627,61 @@ mod tests {
         assert_eq!(root.read("data/uploads/2026/12/IMG_9.jpg"), b"photo");
         assert_eq!(root.read("cache/thumbnails/ab/cd/9.webp"), b"thumb");
         assert_eq!(root.read("data/library.db"), b"sqlite library");
+    }
+
+    #[test]
+    fn a_move_cut_short_after_the_backups_moved_is_finished() {
+        let root = old_layout("resume-backups");
+        // The first start kept its copy in backups/, then stopped after uploads, backups and
+        // maps had moved.
+        assert!(keep_pre_move_copy(&root.0, 20));
+        std::fs::create_dir_all(root.0.join("data")).unwrap();
+        for (from, to) in [
+            ("uploads", "data/uploads"),
+            ("backups", "data/backups"),
+            ("maps", "data/maps"),
+        ] {
+            std::fs::rename(root.0.join(from), root.0.join(to)).unwrap();
+        }
+        assert!(half_moved_item(&root.0).is_some());
+
+        let report = move_to_shared_layout(&root.0).expect("finish the move");
+        assert!(report.kept_copy);
+        assert_eq!(report.uploads_files, 25);
+        assert!(!is_legacy_layout(&root.0));
+        assert!(half_moved_item(&root.0).is_none());
+        assert!(!root.0.join("backups").exists());
+        assert_eq!(root.read("data/backups/library-20261201.db"), b"snapshot");
+        assert_eq!(
+            root.read(&format!("{PRE_MOVE_COPY_DIR}/library.db")),
+            b"sqlite library"
+        );
+        assert_eq!(root.read("data/uploads/2026/12/IMG_9.jpg"), b"photo");
+        assert_eq!(root.read("data/maps/world.pmtiles"), b"map");
+        assert_eq!(root.read("data/library.db"), b"sqlite library");
+    }
+
+    #[test]
+    fn an_old_error_log_joins_the_new_one() {
+        let root = old_layout("error-log");
+        // Made by the new error log before the move could run.
+        root.write("logs/errors.log", b"[2] could not move\n");
+        move_to_shared_layout(&root.0).expect("move");
+        assert!(!root.0.join("startup-error.log").exists());
+        assert_eq!(
+            root.read("logs/errors.log"),
+            b"[2] could not move\n[1] failed\n"
+        );
+        assert_eq!(root.read("data/library.db"), b"sqlite library");
+    }
+
+    #[test]
+    fn a_stray_new_folder_is_not_a_half_move() {
+        let root = old_layout("stray");
+        root.write("data/uploads/other.jpg", b"someone else's");
+        assert!(half_moved_item(&root.0).is_none());
+        std::fs::remove_dir_all(root.0.join("uploads")).unwrap();
+        assert_eq!(half_moved_item(&root.0), Some(root.0.join("data/uploads")));
     }
 
     #[test]

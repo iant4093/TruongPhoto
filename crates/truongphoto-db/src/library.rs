@@ -22,11 +22,29 @@ pub struct OpenedLibrary {
 pub async fn open_library(root: PathBuf) -> DbResult<OpenedLibrary> {
     let (moved, mut move_error) = match layout::move_to_shared_layout(&root) {
         Ok(moved) => (moved, None),
+        Err(err @ layout::LayoutMoveError::UndoFailed { .. }) => {
+            // Part of the folder is in the new layout and part in the old: opening either would
+            // show photos as missing, so stop here (the desktop shows its start-up error).
+            tracing::error!(error = %err, "the TruongPhoto folder is half moved to the new layout");
+            return Err(half_moved_error(&err.to_string()));
+        }
         Err(err) => {
             tracing::error!(error = %err, "could not move the TruongPhoto folder to the new layout; using it as it is");
             (LayoutMove::default(), Some(err.to_string()))
         }
     };
+    if let Some(item) = layout::half_moved_item(&root) {
+        let detail = format!(
+            "{} is already in the new layout but the rest isn't ({})",
+            item.display(),
+            move_error.as_deref().unwrap_or("the move didn't finish")
+        );
+        tracing::error!(
+            detail,
+            "the TruongPhoto folder is half moved to the new layout"
+        );
+        return Err(half_moved_error(&detail));
+    }
     if !moved.is_empty() {
         tracing::info!(
             items = moved.moved.len(),
@@ -69,6 +87,13 @@ pub async fn open_library(root: PathBuf) -> DbResult<OpenedLibrary> {
         }
         Err(err) => Err(err),
     }
+}
+
+fn half_moved_error(detail: &str) -> crate::DbError {
+    crate::DbError::Io(std::io::Error::other(format!(
+        "the TruongPhoto folder was only partly moved to its new layout, so the library was not \
+         opened (nothing was deleted): {detail}"
+    )))
 }
 
 async fn open_and_adopt(root: &std::path::Path) -> DbResult<(DbHandle, StoragePaths)> {

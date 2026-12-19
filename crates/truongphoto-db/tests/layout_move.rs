@@ -275,3 +275,65 @@ async fn a_library_that_wont_open_after_the_move_is_put_back() {
     assert!(!root.join("data/uploads").exists());
     assert!(!root.join("layout.json").exists());
 }
+
+/// Moves `items` the way a start that stopped partway left them.
+fn cut_move_short(root: &Path, items: &[(&str, &str)]) {
+    for (from, to) in items {
+        let to = root.join(to);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::rename(root.join(from), to).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_move_cut_short_after_the_backups_moved_is_finished() {
+    let tmp = TempDir::new();
+    let root = tmp.0.join("TruongPhoto");
+    seed_old_library(&root).await;
+    std::fs::write(root.join("backups/library-20261201.db"), b"snapshot").unwrap();
+    cut_move_short(
+        &root,
+        &[
+            ("uploads", "data/uploads"),
+            ("backups", "data/backups"),
+            ("maps", "data/maps"),
+        ],
+    );
+
+    let opened = open_library(root.clone()).await.expect("open");
+    assert!(opened.move_error.is_none(), "{:?}", opened.move_error);
+    let new = StoragePaths::shared(root.clone());
+    assert_eq!(opened.paths, new);
+    assert!(!root.join("uploads").exists());
+    assert!(!root.join("backups").exists());
+    assert!(root.join("layout.json").is_file());
+    assert!(new.backup_dir.join("library-20261201.db").is_file());
+    let seen = read_back(&opened.db, &opened.paths).await;
+    assert_eq!(seen.photos, PHOTOS as i64);
+    let uploads_root = normalize_folder_path(&new.managed_uploads_dir.to_string_lossy());
+    assert_eq!(seen.folders[1].1, uploads_root);
+    for i in 0..PHOTOS {
+        let file = PathBuf::from(&uploads_root).join(format!("Phone/2026/IMG_{i:03}.jpg"));
+        assert!(file.is_file(), "{} missing", file.display());
+    }
+    opened.db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_half_moved_folder_that_cant_be_finished_is_not_opened() {
+    let tmp = TempDir::new();
+    let root = tmp.0.join("TruongPhoto");
+    seed_old_library(&root).await;
+    cut_move_short(&root, &[("uploads", "data/uploads")]);
+    // Something else blocks the rest of the move.
+    std::fs::create_dir_all(root.join("cache/thumbnails/zz")).unwrap();
+    std::fs::write(root.join("cache/thumbnails/zz/other.webp"), b"x").unwrap();
+
+    assert!(open_library(root.clone()).await.is_err());
+    // The old layout was not opened: no empty uploads folder was made in its place, and every
+    // photo is still where the move put it.
+    assert!(!root.join("uploads").exists());
+    assert!(root.join("library.db").is_file());
+    assert!(root.join("data/uploads/Phone/2026/IMG_000.jpg").is_file());
+    assert!(!root.join("layout.json").exists());
+}
