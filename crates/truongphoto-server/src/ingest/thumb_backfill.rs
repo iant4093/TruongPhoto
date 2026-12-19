@@ -55,6 +55,14 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
                 return;
             }
         };
+        // Whether this library's thumbnails folder was already cleared of unused thumbnails.
+        let mut swept = state
+            .db
+            .read(|conn| repo::settings::get_setting::<bool>(conn, UNUSED_THUMBS_SWEPT_KEY))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
         // Library generation at the end of the last pass that found nothing to do.
         let mut idle_at_generation: Option<u64> = None;
         let mut skipped_passes = 0u32;
@@ -121,6 +129,24 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
                 && !should_pause(&state)
                 && state.db.any_generation() == generation_before;
             idle_at_generation = complete.then_some(generation_before);
+            if complete && !swept {
+                // Once, when nothing else is waiting (it reads the whole thumbnails folder).
+                swept = true;
+                match sweep_unused_thumbnails(&state).await {
+                    Ok(removed) => {
+                        if removed > 0 {
+                            tracing::info!(removed, "deleted thumbnails no photo uses");
+                        }
+                        let _ = state
+                            .db
+                            .write_bookkeeping(|conn| {
+                                repo::settings::set_setting(conn, UNUSED_THUMBS_SWEPT_KEY, &true)
+                            })
+                            .await;
+                    }
+                    Err(err) => tracing::warn!(error = %err, "unused thumbnail sweep failed"),
+                }
+            }
             tokio::select! {
                 _ = state.shutdown_token.cancelled() => return,
                 _ = tokio::time::sleep(IDLE_INTERVAL) => {}
@@ -314,6 +340,85 @@ async fn face_cover_prewarm_pass(
         }
     }
     Ok(built)
+}
+
+/// Set once the thumbnails folder was cleared of thumbnails left by earlier versions.
+const UNUSED_THUMBS_SWEPT_KEY: &str = "unused_thumbnails_swept";
+/// A thumbnail this new may still be on its way into the library.
+const UNUSED_THUMB_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Deletes thumbnails no photo uses (left by earlier versions when a Live Photo video or RAW
+/// joined its still, or an edit replaced a photo). Only `xx/yy/*.webp` files older than an hour
+/// that no photo record names are removed; a photo whose thumbnail is missing gets a new one
+/// when shown, so nothing can be lost.
+async fn sweep_unused_thumbnails(state: &Arc<AppState>) -> anyhow::Result<usize> {
+    let default_paths = state.default_paths.clone();
+    // Read before the folder is walked: a thumbnail made after this read is too new to delete.
+    let (used, settings) = state
+        .db
+        .read(move |conn| {
+            let mut stmt =
+                conn.prepare("SELECT thumb_rel_path FROM assets WHERE thumb_rel_path IS NOT NULL")?;
+            let used = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
+            Ok((used, settings))
+        })
+        .await?;
+    let thumbs_dir = PathBuf::from(settings.thumbnails_dir);
+    let removed = tokio::task::spawn_blocking(move || {
+        let _background = truongphoto_core::process::background_priority();
+        let now = std::time::SystemTime::now();
+        let two_chars = |entry: &std::fs::DirEntry| {
+            entry.file_type().is_ok_and(|t| t.is_dir())
+                && entry.file_name().to_str().is_some_and(|n| n.len() == 2)
+        };
+        let mut removed = 0usize;
+        let Ok(level0) = std::fs::read_dir(&thumbs_dir) else {
+            return 0;
+        };
+        for d0 in level0.flatten().filter(two_chars) {
+            let Ok(level1) = std::fs::read_dir(d0.path()) else {
+                continue;
+            };
+            for d1 in level1.flatten().filter(two_chars) {
+                let Ok(files) = std::fs::read_dir(d1.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let name = file.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if !name.ends_with(".webp") {
+                        continue;
+                    }
+                    let rel = format!(
+                        "{}/{}/{name}",
+                        d0.file_name().to_string_lossy(),
+                        d1.file_name().to_string_lossy()
+                    );
+                    if used.contains(&rel) {
+                        continue;
+                    }
+                    let old_enough = file
+                        .metadata()
+                        .ok()
+                        .filter(std::fs::Metadata::is_file)
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| now.duration_since(t).ok())
+                        .is_some_and(|age| age >= UNUSED_THUMB_MIN_AGE);
+                    if old_enough && std::fs::remove_file(file.path()).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    })
+    .await?;
+    Ok(removed)
 }
 
 /// This catch-up work can wait: it pauses on battery, while asleep, and while the computer is

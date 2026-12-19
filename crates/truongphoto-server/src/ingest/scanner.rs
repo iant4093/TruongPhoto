@@ -1311,6 +1311,32 @@ async fn process_candidate_file(
         None => fallback_capture_time(&cand.rel_path, cand.mtime_ms),
     };
 
+    // Thumbnails this file may take the place of (an edit saved over a photo, a Live Photo video
+    // or RAW joining its still): compared after the write so unused ones are deleted from disk.
+    let own_thumb = thumb_rel_path.clone();
+    let thumbs_before = {
+        let (fid, rel, dir, stem) = (
+            folder.id.clone(),
+            cand.rel_path.clone(),
+            parent_dir.clone(),
+            lower_stem.clone(),
+        );
+        let cid = meta.content_identifier.clone();
+        state
+            .db
+            .read(move |conn| {
+                repo::ingest::thumbs_ingest_may_replace(
+                    conn,
+                    &fid,
+                    &rel,
+                    &dir,
+                    &stem,
+                    cid.as_deref(),
+                )
+            })
+            .await?
+    };
+
     let ingest_data = repo::ingest::IngestedFileData {
         asset_id_hint: Some(cand_id),
         folder_id: folder.id.clone(),
@@ -1345,7 +1371,7 @@ async fn process_candidate_file(
     let out_id = Arc::new(Mutex::new(None));
     let out_id_clone = out_id.clone();
 
-    if use_batched_write {
+    let written = if use_batched_write {
         state
             .db
             .write_batched(move |tx| {
@@ -1353,16 +1379,27 @@ async fn process_candidate_file(
                 *out_id_clone.lock() = Some(id);
                 Ok(())
             })
-            .await?;
+            .await
     } else {
-        let id = state
+        state
             .db
             .write(move |conn| repo::ingest::reconcile_ingested_file(conn, &ingest_data))
-            .await?;
-        *out_id.lock() = Some(id);
+            .await
+            .map(|id| *out_id.lock() = Some(id))
+    };
+    if let Err(err) = written {
+        if own_thumb.is_some() {
+            let _ = tokio::fs::remove_file(&thumb_abs).await;
+        }
+        return Err(err.into());
     }
 
     let final_id = out_id.lock().clone();
+    if let Err(err) =
+        remove_unused_thumbnails(state, thumbs_dir, &final_id, own_thumb, thumbs_before).await
+    {
+        tracing::debug!(error = %err, "could not check for unused thumbnails");
+    }
     // Only when this file's thumbnail became the asset's thumbnail (a stack companion may be
     // scanned without replacing it); otherwise the backfill reads the adopted thumbnail.
     if let (Some(id), Some((stats, rel))) = (final_id.clone(), placeholder) {
@@ -1407,6 +1444,57 @@ async fn process_candidate_file(
         }
     }
     Ok(final_id)
+}
+
+/// Deletes the thumbnails that no photo uses after a file was ingested: this file's own new one
+/// when its photo kept another, and the ones the write replaced (`before`, read just before it).
+async fn remove_unused_thumbnails(
+    state: &Arc<AppState>,
+    thumbs_dir: &Path,
+    final_id: &Option<String>,
+    own_thumb: Option<String>,
+    before: Vec<(String, String)>,
+) -> anyhow::Result<()> {
+    if own_thumb.is_none() && before.is_empty() {
+        return Ok(());
+    }
+    let mut ids: Vec<String> = before.iter().map(|(id, _)| id.clone()).collect();
+    ids.extend(final_id.iter().cloned());
+    let now: HashMap<String, Option<String>> = state
+        .db
+        .read(move |conn| repo::ingest::current_thumbs(conn, &ids))
+        .await?
+        .into_iter()
+        .collect();
+    let final_thumb = final_id
+        .as_ref()
+        .and_then(|id| now.get(id).cloned().flatten());
+    let mut unused: Vec<String> = Vec::new();
+    if let Some(own) = own_thumb {
+        if final_thumb.as_ref() != Some(&own) {
+            unused.push(own);
+        }
+    }
+    for (id, old) in before {
+        let still_used = now.get(&id).is_some_and(|t| t.as_ref() == Some(&old))
+            || final_thumb.as_ref() == Some(&old);
+        if !still_used && !unused.contains(&old) {
+            unused.push(old);
+        }
+    }
+    if unused.is_empty() {
+        return Ok(());
+    }
+    let thumbs_dir = thumbs_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for rel in unused {
+            if let Some(path) = crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 fn system_time_to_ms(time: Option<std::time::SystemTime>) -> i64 {

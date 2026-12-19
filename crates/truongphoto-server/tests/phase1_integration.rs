@@ -929,6 +929,33 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert!(!deletable_id.is_empty());
     assert!(!secret_id.is_empty());
 
+    // Every thumbnail on disk belongs to a photo: the one made for the second file of the RAW +
+    // JPG pair (and the Live Photo video's, if it got one) is deleted when it joins its stack.
+    let mut used: Vec<String> = app
+        .db
+        .read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT thumb_rel_path FROM assets WHERE thumb_rel_path IS NOT NULL")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    used.sort();
+    let mut on_disk: Vec<String> = walkdir::WalkDir::new(&app.thumbs_dir)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| {
+            let rel = e.path().strip_prefix(&app.thumbs_dir).ok()?;
+            Some(rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    on_disk.sort();
+    assert_eq!(on_disk, used, "thumbnails on disk vs. used by photos");
+
     // 5. Media Serving Verification
     // 5a. /thumb -> 200 image/webp (RIFF....WEBP)
     let (s, hdrs, thumb_bytes) = app
