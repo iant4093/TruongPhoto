@@ -127,30 +127,33 @@ mod platform {
         event: PowerEvent,
         wake_on_fire: bool,
     ) {
-        let name = NSString::from_str(name);
-        let block = RcBlock::new(move |_note: *mut AnyObject| {
-            sink.emit(event);
-            if wake_on_fire {
-                if let Some(sig) = WAKE_SIGNAL.lock().as_ref() {
-                    let (lock, cv) = &**sig;
-                    if let Ok(mut seq) = lock.lock() {
-                        *seq = seq.wrapping_add(1);
-                        cv.notify_all();
+        // SAFETY: the caller passes a valid notification center (see above).
+        unsafe {
+            let name = NSString::from_str(name);
+            let block = RcBlock::new(move |_note: *mut AnyObject| {
+                sink.emit(event);
+                if wake_on_fire {
+                    if let Some(sig) = WAKE_SIGNAL.lock().as_ref() {
+                        let (lock, cv) = &**sig;
+                        if let Ok(mut seq) = lock.lock() {
+                            *seq = seq.wrapping_add(1);
+                            cv.notify_all();
+                        }
                     }
                 }
-            }
-        });
-        let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
-        let nil: *mut AnyObject = std::ptr::null_mut();
-        let token: *mut AnyObject = msg_send![
-            center,
-            addObserverForName: &*name,
-            object: nil,
-            queue: queue,
-            usingBlock: &*block
-        ];
-        // Observers remain active for the lifetime of the desktop process.
-        let _: *mut AnyObject = msg_send![token, retain];
+            });
+            let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let token: *mut AnyObject = msg_send![
+                center,
+                addObserverForName: &*name,
+                object: nil,
+                queue: queue,
+                usingBlock: &*block
+            ];
+            // Observers remain active for the lifetime of the desktop process.
+            let _: *mut AnyObject = msg_send![token, retain];
+        }
     }
 
     fn query_on_battery() -> Option<bool> {
@@ -304,45 +307,49 @@ mod platform {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
-            WM_CLOSE => {
-                // Exit the GetMessageW loop first so WTS/power notifications unregister against a live HWND
-                // before DestroyWindow(hwnd) runs after the loop.
-                PostQuitMessage(0);
-                return LRESULT(0);
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                return LRESULT(0);
-            }
-            WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
-                WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => emit(PowerEvent::SessionLock),
-                WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => emit(PowerEvent::SessionUnlock),
-                _ => {}
-            },
-            WM_POWERBROADCAST => match wparam.0 as u32 {
-                PBT_APMSUSPEND => emit(PowerEvent::SystemSleep),
-                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
-                    emit(PowerEvent::SystemWake);
-                    query_and_emit_battery();
+        // SAFETY: called by Windows with a valid window and message parameters.
+        unsafe {
+            match msg {
+                WM_CLOSE => {
+                    // Exit the GetMessageW loop first so WTS/power notifications unregister against a live HWND
+                    // before DestroyWindow(hwnd) runs after the loop.
+                    PostQuitMessage(0);
+                    return LRESULT(0);
                 }
-                PBT_APMPOWERSTATUSCHANGE => query_and_emit_battery(),
-                PBT_POWERSETTINGCHANGE if lparam.0 != 0 => {
-                    let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
-                    if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting.DataLength >= 1
-                    {
-                        match setting.Data[0] {
-                            0 => emit(PowerEvent::DisplaySleep),
-                            1 => emit(PowerEvent::DisplayWake),
-                            _ => {}
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    return LRESULT(0);
+                }
+                WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
+                    WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => emit(PowerEvent::SessionLock),
+                    WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => emit(PowerEvent::SessionUnlock),
+                    _ => {}
+                },
+                WM_POWERBROADCAST => match wparam.0 as u32 {
+                    PBT_APMSUSPEND => emit(PowerEvent::SystemSleep),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        emit(PowerEvent::SystemWake);
+                        query_and_emit_battery();
+                    }
+                    PBT_APMPOWERSTATUSCHANGE => query_and_emit_battery(),
+                    PBT_POWERSETTINGCHANGE if lparam.0 != 0 => {
+                        let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
+                        if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE
+                            && setting.DataLength >= 1
+                        {
+                            match setting.Data[0] {
+                                0 => emit(PowerEvent::DisplaySleep),
+                                1 => emit(PowerEvent::DisplayWake),
+                                _ => {}
+                            }
                         }
                     }
-                }
+                    _ => {}
+                },
                 _ => {}
-            },
-            _ => {}
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
     pub fn stop() {
