@@ -11,6 +11,7 @@ pub const APP_VERSION: &str = match option_env!("TP_BUILD_VERSION") {
 pub mod config;
 pub mod error;
 pub mod fingerprint;
+pub mod layout;
 pub mod models;
 pub mod process;
 pub mod rbac;

@@ -152,6 +152,15 @@ impl AutoUpdater {
         })
     }
 
+    /// What quitting now would cut short: an update being installed, or what the window said
+    /// it is doing.
+    pub fn quit_blocker(&self) -> Option<String> {
+        if self.snapshot().state == "installing" {
+            return Some("An update is installing".into());
+        }
+        self.ui_busy.lock().ok().and_then(|hint| hint.clone())
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::SeqCst)
     }

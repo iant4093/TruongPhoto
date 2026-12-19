@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod error;
+pub mod library;
 pub mod migrations;
 pub mod rbac_sql;
 pub mod reader;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 pub use backup::BackupResult;
 pub use error::{DbError, DbResult};
+pub use library::{open_library, OpenedLibrary};
 pub use reader::ReadPool;
 pub use rusqlite;
 pub use writer::DbWriter;

@@ -159,9 +159,9 @@ pub struct AiCoordinator {
 impl AiCoordinator {
     /// Constructs an `AiCoordinator` backed by the production ONNX Runtime pipeline.
     pub fn production(paths: &StoragePaths) -> Self {
-        let models_dir = paths.data_dir.join("models");
+        let models_dir = paths.models_dir.clone();
         let coreml_cache_dir = paths.cache_dir.join("coreml");
-        let vectors_dir = paths.data_dir.join("vectors");
+        let vectors_dir = paths.vectors_dir.clone();
         let pipeline = Arc::new(AiPipeline::production(&models_dir, &coreml_cache_dir));
         Self::new(vectors_dir, models_dir, pipeline)
     }

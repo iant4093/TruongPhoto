@@ -22,6 +22,9 @@
     "allow-get-power-state",
     "allow-show-main-window",
     "allow-quit-app",
-    "allow-get-theme"
+    "allow-get-theme",
+    "allow-settings-all",
+    "allow-log-error",
+    "allow-request-quit"
   ]
 }

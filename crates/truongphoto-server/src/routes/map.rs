@@ -63,7 +63,7 @@ fn validate_bbox(min_lat: f64, max_lat: f64, min_lng: f64, max_lng: f64) -> Resu
 fn resolve_pmtiles_dir(state: &AppState, settings: &AppSettings) -> PathBuf {
     let trimmed = settings.map_pmtiles_dir.trim();
     if trimmed.is_empty() {
-        state.config.data_dir.join("maps")
+        state.default_paths.map_pmtiles_dir.clone()
     } else {
         PathBuf::from(trimmed)
     }

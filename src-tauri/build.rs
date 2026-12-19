@@ -4,8 +4,13 @@
 /// ACL manifest makes Tauri ACL-check custom commands so only windows granted `allow-<command>`
 /// in `capabilities/` (`main` and `tray-popover`) can invoke them.
 const APP_COMMANDS: &[&str] = &[
+    "settings_all",
+    "settings_set",
     "get_theme",
     "set_theme",
+    "log_error",
+    "recent_errors",
+    "request_quit",
     "about_info",
     "open_data_folder",
     "open_release_notes",

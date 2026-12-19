@@ -22,6 +22,7 @@ import { useAppStore } from './store/useAppStore';
 import type { NavTab } from './types/api';
 import { SkeletonList } from './components/Skeleton';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
+import { rememberPage } from './lib/lastPage';
 
 // Views other than the timeline load the first time they are opened, keeping start-up small.
 const AlbumsView = lazyPage(() =>
@@ -203,6 +204,10 @@ export const App: React.FC = () => {
   const bootstrap = useAppStore((s) => s.bootstrap);
   const logout = useAppStore((s) => s.logout);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
+  // Map is shown only once the library has a photo with a location.
+  const hasLocations = useAppStore((s) =>
+    s.systemInfo ? s.systemInfo.stats.has_locations === true : null,
+  );
   const selectAsset = useAppStore((s) => s.selectAsset);
   const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
   const toggleInspector = useAppStore((s) => s.toggleInspector);
@@ -244,6 +249,11 @@ export const App: React.FC = () => {
   const lastNonChatNavRef = useRef<NavTab>('timeline');
 
   useEffect(() => {
+    if (activeNav === 'map' && hasLocations === false) setActiveNav('timeline');
+  }, [activeNav, hasLocations, setActiveNav]);
+
+  useEffect(() => {
+    rememberPage(activeNav);
     if (prevNavRef.current !== activeNav) {
       if (prevNavRef.current !== 'chat') {
         lastNonChatNavRef.current = prevNavRef.current;
