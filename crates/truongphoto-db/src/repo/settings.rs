@@ -99,6 +99,17 @@ pub fn get_desktop_pin_lock(conn: &Connection) -> DbResult<bool> {
         .unwrap_or(false))
 }
 
+/// How long security/admin events are kept in `audit_log`.
+pub const AUDIT_LOG_KEEP_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+
+/// Deletes `audit_log` entries older than [`AUDIT_LOG_KEEP_MS`]. Returns how many went.
+pub fn prune_old_audit_log(conn: &Connection, now_ms: i64) -> DbResult<usize> {
+    Ok(conn.execute(
+        "DELETE FROM audit_log WHERE created_at_ms < ?1",
+        params![now_ms.saturating_sub(AUDIT_LOG_KEEP_MS)],
+    )?)
+}
+
 /// Appends a security/admin event to `audit_log` and returns its row ID.
 pub fn insert_audit_log(conn: &Connection, entry: &NewAuditLog<'_>) -> DbResult<i64> {
     let ts = now_ms();

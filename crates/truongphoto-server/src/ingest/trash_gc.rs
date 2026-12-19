@@ -608,6 +608,13 @@ pub fn spawn_trash_gc_task(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
                         .db
                         .write_bookkeeping(move |conn| repo::jobs::prune_old_jobs(conn, now_ms))
                         .await;
+                    // The security log keeps a year.
+                    let _ = state
+                        .db
+                        .write_bookkeeping(move |conn| {
+                            repo::settings::prune_old_audit_log(conn, now_ms)
+                        })
+                        .await;
                     crate::ingest::scanner::purge_stale_missing_files(&state).await;
                     // Keep query plans current as the library grows, and let the write-ahead
                     // log shrink back (it is capped by `journal_size_limit`).
