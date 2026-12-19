@@ -209,6 +209,8 @@ export const MapView: React.FC = () => {
 
   const [selectedCluster, setSelectedCluster] = useState<MapCluster | null>(null);
   const [stripAssets, setStripAssets] = useState<AssetSummary[]>([]);
+  // How many photos the place has in all; the strip shows only the first page of them.
+  const [stripTotal, setStripTotal] = useState(0);
   const [loadingStrip, setLoadingStrip] = useState(false);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
@@ -284,6 +286,7 @@ export const MapView: React.FC = () => {
       .then((res) => {
         if (seq === pointsSeqRef.current) {
           setStripAssets(res.items);
+          setStripTotal(res.total_count);
         }
       })
       .catch(() => {})
@@ -322,6 +325,7 @@ export const MapView: React.FC = () => {
       });
       if (seq !== pointsSeqRef.current) return;
       setStripAssets(res.items);
+      setStripTotal(res.total_count);
     } catch (err) {
       if (seq !== pointsSeqRef.current) return;
       notifyError(err, 'Could not load cluster photos');
@@ -671,6 +675,11 @@ export const MapView: React.FC = () => {
                   </button>
                 );
               })}
+            </div>
+          )}
+          {stripAssets.length > 0 && stripTotal > stripAssets.length && (
+            <div className="view-subtitle" style={{ marginTop: 6 }}>
+              Showing {stripAssets.length.toLocaleString()} of {plural(stripTotal, 'photo')}
             </div>
           )}
         </section>

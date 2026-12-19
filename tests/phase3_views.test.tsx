@@ -589,7 +589,7 @@ describe('MapView offline-first jsdom fallback & cluster strip', () => {
           return jsonResponse({ clusters: [tokyoCluster], total_in_view: 14 });
         }
         if (url.startsWith('/api/map/points?')) {
-          return jsonResponse({ items: [tokyoPhotoAsset, tokyoVideoAsset], total_count: 2 });
+          return jsonResponse({ items: [tokyoPhotoAsset, tokyoVideoAsset], total_count: 14 });
         }
         throw new Error(`Unexpected fetch: ${url}`);
       }),
@@ -646,6 +646,8 @@ describe('MapView offline-first jsdom fallback & cluster strip', () => {
     const strip = await screen.findByRole('region', { name: /Photos in Tokyo, Japan/i });
     expect(strip.classList.contains('map-photo-strip')).toBe(true);
     expect(requestedUrls.some((u) => u.startsWith('/api/map/points?'))).toBe(true);
+    // Only the first page of a place's photos is in the strip: say so.
+    expect(within(strip).getByText('Showing 2 of 14 photos')).toBeTruthy();
 
     // Clicking a photo in the strip opens Lightbox
     const thumbBtn = within(strip).getByRole('button', { name: /Open Tokyo Ramen Receipt/i });
