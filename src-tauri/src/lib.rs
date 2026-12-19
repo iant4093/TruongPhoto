@@ -1,6 +1,7 @@
 //! Tauri v2 desktop wrapper bootstrap, window lifecycle, navigation guard,
 //! clean server/DB shutdown, and capability/ACL parity verification tests.
 
+mod theme;
 pub mod auto_update;
 pub mod commands;
 pub mod post_update;
@@ -506,6 +507,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            theme::get_theme,
+            theme::set_theme,
             commands::get_desktop_bootstrap,
             commands::get_power_state,
             commands::show_main_window,
