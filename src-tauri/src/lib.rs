@@ -1,11 +1,11 @@
 //! Tauri v2 desktop wrapper bootstrap, window lifecycle, navigation guard,
 //! clean server/DB shutdown, and capability/ACL parity verification tests.
 
-mod theme;
 pub mod auto_update;
 pub mod commands;
 pub mod post_update;
 pub mod power;
+mod theme;
 pub mod tray;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
