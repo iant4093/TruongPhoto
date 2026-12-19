@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PeopleView, reuseUnchangedPeople } from '../src/components/views/PeopleView';
+import {
+  PeopleView,
+  peopleGridColumns,
+  reuseUnchangedPeople,
+} from '../src/components/views/PeopleView';
 import { useAppStore } from '../src/store/useAppStore';
 import type { PersonSummary, UserPublic } from '../src/types/api';
 
@@ -71,6 +75,15 @@ describe('reuseUnchangedPeople', () => {
   });
 });
 
+describe('peopleGridColumns', () => {
+  it('fits as many cards across as the stylesheet would', () => {
+    expect(peopleGridColumns(960, false)).toBe(5);
+    expect(peopleGridColumns(181, false)).toBe(1);
+    expect(peopleGridColumns(0, false)).toBe(1);
+    expect(peopleGridColumns(400, true)).toBe(2);
+  });
+});
+
 describe('People grid', () => {
   it('redraws only the card being renamed while typing its new name', async () => {
     const people = Array.from({ length: 40 }, (_, i) => person(i));
@@ -103,5 +116,26 @@ describe('People grid', () => {
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(screen.queryByLabelText('Rename Person 5')).toBeNull();
     expect(screen.getByText('Person 5')).toBeTruthy();
+  });
+
+  it('draws only the first rows of a very large grid, not every card', async () => {
+    const people = Array.from({ length: 3000 }, (_, i) => person(i));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith('/api/people/merge-suggestions')) return jsonResponse({ items: [] });
+        if (url.startsWith('/api/people')) return jsonResponse({ items: people });
+        return jsonResponse({});
+      }),
+    );
+    useAppStore.setState({ initialized: true, authenticated: true, user: admin });
+    const { container } = render(<PeopleView />);
+    await screen.findByText('Person 0');
+    const cards = container.querySelectorAll('.person-card').length;
+    expect(cards).toBeGreaterThan(0);
+    expect(cards).toBeLessThanOrEqual(100);
+    // No "Show more" paging: the whole list scrolls.
+    expect(screen.queryByText(/Show more/)).toBeNull();
   });
 });

@@ -41,6 +41,7 @@ import {
   formatStackVersionLabel,
   getCachedDetail,
   preloadPreviewUrl,
+  releasePreloadedPreviews,
   previewUrlFor,
   readIsMobileViewport,
   setCachedDetail,
@@ -259,6 +260,11 @@ export const Lightbox: React.FC = () => {
     dragging: false,
     didDrag: false,
   });
+
+  // Closing the viewer frees the neighbour previews it decoded ahead of time.
+  useEffect(() => {
+    if (!lightboxAssetId) releasePreloadedPreviews();
+  }, [lightboxAssetId]);
 
   // Clear caches when user signs out so another profile never sees stale details.
   useEffect(() => {
