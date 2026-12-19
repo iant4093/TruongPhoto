@@ -6,6 +6,7 @@ import { ensureWindowStateWatcher } from './components/WindowControls';
 import { PublicAlbumView, sharedAlbumTokenFromPath } from './components/views/PublicAlbumView';
 import { isTauri } from './lib/tauri';
 import './styles/theme.css';
+import './blockPrint';
 
 if (isTauri()) {
   const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
