@@ -886,6 +886,43 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
   });
 });
 
+describe('SearchResultsView viewer', () => {
+  it('loads the next page of results when the viewer nears the end', async () => {
+    const searchCalls: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/people') return jsonResponse({ items: samplePeople });
+        if (url === '/api/search') {
+          searchCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return jsonResponse({
+            ...sampleSearchResponse,
+            items: sampleSearchResponse.items.slice(1),
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      searchActive: true,
+      searchQuery: 'sunset',
+      searchResponse: { ...sampleSearchResponse, items: sampleSearchResponse.items.slice(0, 1) },
+    });
+    render(<SearchResultsView />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Open Beach Sunset Clip/i }));
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().lightboxAssetIds).toEqual(['asset-vid-24', 'asset-ocr-1']),
+    );
+    expect(searchCalls[0]?.offset).toBe(1);
+  });
+});
+
 describe('VideoPlayer', () => {
   it('pauses when the window is hidden', () => {
     const { container } = render(
