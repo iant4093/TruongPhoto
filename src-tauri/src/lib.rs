@@ -5,6 +5,7 @@ pub mod auto_update;
 pub mod commands;
 pub mod post_update;
 pub mod power;
+mod theme;
 pub mod tray;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -506,6 +507,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            theme::get_theme,
+            theme::set_theme,
             commands::get_desktop_bootstrap,
             commands::get_power_state,
             commands::show_main_window,
@@ -665,7 +668,7 @@ mod tests {
     #[test]
     fn app_acl_manifest_and_main_capability_match_registered_handlers() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 9);
+        assert_eq!(registered.len(), 11);
         assert_eq!(manifest_commands(), registered);
 
         let granted = granted_app_commands(include_str!("../capabilities/main.json"));
@@ -692,6 +695,7 @@ mod tests {
             "get_power_state",
             "show_main_window",
             "quit_app",
+            "get_theme",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))

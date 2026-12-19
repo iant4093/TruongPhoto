@@ -21,6 +21,7 @@
     "allow-get-desktop-bootstrap",
     "allow-get-power-state",
     "allow-show-main-window",
-    "allow-quit-app"
+    "allow-quit-app",
+    "allow-get-theme"
   ]
 }
