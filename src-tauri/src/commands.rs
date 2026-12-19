@@ -201,16 +201,25 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         let _ = std::fs::write(path, contents);
     }
 
+    let version = update.version.clone();
     if let Err(e) = update.install(bytes) {
         if let Some(path) = &marker {
             let _ = std::fs::remove_file(path);
         }
+        let error = format!("Failed to install update: {e}");
         // The server and database were already stopped for the installer (which then failed
         // to start, e.g. blocked by antivirus): restart rather than stay open, unusable.
         if stopped_for_install.load(Ordering::SeqCst) {
+            // The restart skips the automatic updater's own record of the failure, so note it
+            // here; otherwise it would try the same broken install again in a few minutes.
+            if auto {
+                if let Some(au) = &auto_updater {
+                    au.record_failure(&version, &error);
+                }
+            }
             app.restart();
         }
-        return Err(format!("Failed to install update: {e}"));
+        return Err(error);
     }
 
     if let Some(coord) = app.try_state::<crate::ShutdownCoordinator>() {
