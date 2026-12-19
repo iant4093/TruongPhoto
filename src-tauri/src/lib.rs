@@ -1,6 +1,7 @@
 //! Tauri v2 desktop wrapper bootstrap, window lifecycle, navigation guard,
 //! clean server/DB shutdown, and capability/ACL parity verification tests.
 
+mod about;
 pub mod auto_update;
 pub mod commands;
 pub mod post_update;
@@ -509,6 +510,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             theme::get_theme,
             theme::set_theme,
+            about::about_info,
+            about::open_data_folder,
+            about::open_release_notes,
+            about::take_version_change,
             commands::get_desktop_bootstrap,
             commands::get_power_state,
             commands::show_main_window,
@@ -668,7 +673,7 @@ mod tests {
     #[test]
     fn app_acl_manifest_and_main_capability_match_registered_handlers() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 11);
+        assert_eq!(registered.len(), 15);
         assert_eq!(manifest_commands(), registered);
 
         let granted = granted_app_commands(include_str!("../capabilities/main.json"));

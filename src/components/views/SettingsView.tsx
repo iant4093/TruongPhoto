@@ -70,6 +70,7 @@ import { AiModelsPanel } from '../AiModelsPanel';
 import { Dropdown } from '../Dropdown';
 import { Badge, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 import { ThemePicker } from '../../theme/ThemePicker';
+import { AboutCard } from '../AboutCard';
 
 const DIGIT_4 = /^\d{4}$/;
 const DIGIT_6 = /^\d{6}$/;
@@ -1922,6 +1923,9 @@ export const SettingsView: React.FC = () => {
               </div>
             )}
           </div>
+
+          <SectionTitle>About</SectionTitle>
+          <AboutCard onError={(err, title) => notifyError(err, title)} />
         </>
       )}
     </div>

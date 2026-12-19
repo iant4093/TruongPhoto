@@ -21,6 +21,7 @@ import { notifyError, notifySuccess } from './store/feedback';
 import { useAppStore } from './store/useAppStore';
 import type { NavTab } from './types/api';
 import { SkeletonList } from './components/Skeleton';
+import { WhatsNewNotice } from './components/WhatsNewNotice';
 
 // Views other than the timeline load the first time they are opened, keeping start-up small.
 const AlbumsView = lazyPage(() =>
@@ -754,6 +755,7 @@ export const App: React.FC = () => {
       </div>
 
       <MobileTabBar />
+      <WhatsNewNotice appName="TruongPhoto" />
       <UpdateNotice
         appName="TruongPhoto"
         enabled={isTauri() && user?.role === 'admin'}
