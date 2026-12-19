@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use truongphoto_core::{partial_blake3_path, FolderRecord, JobStatus, PowerState, WsServerEvent};
 use truongphoto_db::{repo, rusqlite::params};
 use truongphoto_media::{
@@ -38,6 +39,8 @@ pub struct ScanCoordinator {
     /// One folder scan at a time: scans are disk-bound, and several at once (all folders at
     /// startup, or "Scan all") would only make each other slower.
     one_at_a_time: Arc<tokio::sync::Semaphore>,
+    /// Stops a folder's running and queued scans when the folder is removed from the library.
+    cancels: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl Default for ScanCoordinator {
@@ -52,6 +55,25 @@ impl ScanCoordinator {
             folder_locks: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
             one_at_a_time: Arc::new(tokio::sync::Semaphore::new(1)),
+            cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The token that stops `folder_id`'s scans (a new one once the last was used).
+    fn cancel_token(&self, folder_id: &str) -> CancellationToken {
+        let mut map = self.cancels.lock();
+        let token = map.entry(folder_id.to_string()).or_default();
+        if token.is_cancelled() {
+            *token = CancellationToken::new();
+        }
+        token.clone()
+    }
+
+    /// Stops `folder_id`'s running scan at the next file and drops its queued ones (their jobs
+    /// end as cancelled), so removing the folder doesn't wait for a whole scan.
+    pub(crate) fn cancel_folder_scans(&self, folder_id: &str) {
+        if let Some(token) = self.cancels.lock().remove(folder_id) {
+            token.cancel();
         }
     }
 
@@ -109,20 +131,33 @@ impl ScanCoordinator {
 
         let job_id = job.id;
         let lock = self.folder_lock(&folder_id);
+        let cancel = self.cancel_token(&folder_id);
         let state_cloned = state.clone();
         self.waiting.lock().insert(folder_id.clone(), job_id);
 
         let one_at_a_time = Arc::clone(&self.one_at_a_time);
         tokio::spawn(async move {
-            let _guard = lock.lock().await;
-            let _turn = one_at_a_time.acquire_owned().await;
+            // A folder removed while this scan waits ends it here, without waiting for its turn.
+            let turn = tokio::select! {
+                guard = lock.lock() => {
+                    tokio::select! {
+                        turn = one_at_a_time.acquire_owned() => Some((guard, turn)),
+                        _ = cancel.cancelled() => None,
+                    }
+                }
+                _ = cancel.cancelled() => None,
+            };
             {
                 let mut waiting = state_cloned.scanner.waiting.lock();
                 if waiting.get(&folder_id) == Some(&job_id) {
                     waiting.remove(&folder_id);
                 }
             }
-            if state_cloned.shutdown_token.is_cancelled() {
+            let Some((_guard, _turn)) = turn else {
+                let _ = mark_job_cancelled(&state_cloned, job_id).await;
+                return;
+            };
+            if state_cloned.shutdown_token.is_cancelled() || cancel.is_cancelled() {
                 let _ = mark_job_cancelled(&state_cloned, job_id).await;
                 return;
             }
@@ -132,7 +167,7 @@ impl ScanCoordinator {
                 return;
             }
 
-            match run_folder_scan(&state_cloned, &folder_id, job_id).await {
+            match run_folder_scan(&state_cloned, &folder_id, job_id, &cancel).await {
                 Ok(()) => {}
                 Err(err) => {
                     tracing::warn!(job_id, folder_id = %folder_id, error = %err, "folder scan aborted/failed");
@@ -405,6 +440,7 @@ async fn run_folder_scan(
     state: &Arc<AppState>,
     folder_id: &str,
     job_id: i64,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
     let fid = folder_id.to_string();
     let default_paths = state.default_paths.clone();
@@ -445,6 +481,10 @@ async fn run_folder_scan(
     // Whether this scan changed anything; an unchanged rescan stays quiet so open apps and phones
     // don't reload the whole library for nothing.
     let mut library_changed = !candidates.is_empty();
+    // When this scan marked files missing: its own purge at the end keeps those (a file moved
+    // into a folder whose scan is still queued is relinked there), and the guarded purge
+    // scheduled at the end removes them once no scan is running or queued.
+    let mut marked_missing_at: Option<i64> = None;
     // Pass 1: mark disappeared paths missing ONLY if root walk had zero I/O errors.
     if !walk_had_errors {
         let missing_ids: Vec<String> = existing_index
@@ -471,6 +511,7 @@ async fn run_folder_scan(
         if !missing_ids.is_empty() && !suspicious_mass_loss {
             library_changed = true;
             let now_ms = Utc::now().timestamp_millis();
+            marked_missing_at = Some(now_ms);
             state
                 .db
                 .write(move |conn| repo::ingest::mark_files_missing(conn, &missing_ids, now_ms))
@@ -499,7 +540,7 @@ async fn run_folder_scan(
     let mut first_failure: Option<String> = None;
 
     loop {
-        if state.shutdown_token.is_cancelled() {
+        if state.shutdown_token.is_cancelled() || cancel.is_cancelled() {
             active.abort_all();
             let _ = mark_job_cancelled(state, job_id).await;
             return Ok(());
@@ -530,6 +571,11 @@ async fn run_folder_scan(
 
         tokio::select! {
             _ = state.shutdown_token.cancelled() => {
+                active.abort_all();
+                let _ = mark_job_cancelled(state, job_id).await;
+                return Ok(());
+            }
+            _ = cancel.cancelled() => {
                 active.abort_all();
                 let _ = mark_job_cancelled(state, job_id).await;
                 return Ok(());
@@ -580,12 +626,11 @@ async fn run_folder_scan(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    library_changed |= purge_missing_files(
-        state,
-        &folder.id,
-        now_ms.saturating_sub(MISSING_FILE_GRACE_MS),
-    )
-    .await?;
+    let mut purge_cutoff = now_ms.saturating_sub(MISSING_FILE_GRACE_MS);
+    if let Some(marked_at) = marked_missing_at {
+        purge_cutoff = purge_cutoff.min(marked_at - 1);
+    }
+    library_changed |= purge_missing_files(state, &folder.id, purge_cutoff).await?;
     let fid_done = folder.id.clone();
     state
         .db
@@ -604,6 +649,9 @@ async fn run_folder_scan(
         total: Some(total),
         message: None,
     });
+    if marked_missing_at.is_some() {
+        schedule_missing_purge(state, folder.id.clone());
+    }
     if library_changed {
         let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
             folder_id: folder.id,
