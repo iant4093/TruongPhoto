@@ -1,0 +1,26 @@
+name: "TruongPhoto: FFmpeg for media and video tests"
+description: "FFmpeg for media and video tests, run by the shared CI workflow (ci-prepare)."
+runs:
+  using: composite
+  steps:
+    # The pinned Windows build is deleted upstream after a few weeks; keep a copy here.
+    - name: Cache bundled ffmpeg (Windows download)
+      if: runner.os == 'Windows'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: src-tauri/resources/ffmpeg
+        key: ffmpeg-windows-x64-lgpl-shared-${{ hashFiles('scripts/fetch-ffmpeg-runtime.mjs') }}
+    - name: Install FFmpeg for media & video tests
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          brew install ffmpeg
+        else
+          # Same pinned, SHA-256-verified LGPL build the Windows installer bundles (ffmpeg.exe,
+          # ffprobe.exe and DLLs). Staged now so the installer step reuses it.
+          node scripts/fetch-ffmpeg-runtime.mjs
+          FFMPEG_BIN="$PWD/src-tauri/resources/ffmpeg"
+          cygpath -w "$FFMPEG_BIN" >> "$GITHUB_PATH"
+          export PATH="$FFMPEG_BIN:$PATH"
+        fi
+        ffmpeg -version | head -n 1
