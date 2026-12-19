@@ -371,6 +371,29 @@ describe('api.ts', () => {
 });
 
 describe('useAppStore.ts', () => {
+  it('does not reload the library again when the socket connects after a sign-out', () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({}, 404)),
+    );
+    useAppStore.setState({ authenticated: true, user: sampleAdmin, systemInfo: sampleSystemInfo });
+    useAppStore.getState().connectWs();
+    MockWebSocket.instances[0].simulateOpen();
+    expect(useAppStore.getState().wsConnected).toBe(true);
+
+    // Signing out closes the socket on purpose; signing back in connects a new one.
+    useAppStore.getState().disconnectWs();
+    useAppStore.getState().connectWs();
+    const revision = useAppStore.getState().libraryRevision;
+    useAppStore.getState().applyWsEvent({
+      type: 'connected',
+      server_version: '1.0.0',
+      user_id: sampleAdmin.id,
+      role: 'admin',
+    });
+    expect(useAppStore.getState().libraryRevision).toBe(revision);
+  });
+
   it('bootstraps uninitialized server into SetupWizard state', async () => {
     const authStatus: AuthStatusResponse = {
       initialized: false,

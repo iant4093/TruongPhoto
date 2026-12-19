@@ -106,6 +106,8 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         .map(|s| Arc::clone(s.inner()));
     if auto {
         crate::auto_update::can_install_unattended(&app)?;
+    } else {
+        refuse_while_busy(&app).await?;
     }
 
     let exit_handle = app.clone();
@@ -116,6 +118,7 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         .updater_builder()
         .on_before_exit(move || {
             stopped_flag.store(true, Ordering::SeqCst);
+            save_window_size(&exit_handle);
             if let Some(coord) = exit_handle.try_state::<crate::ShutdownCoordinator>() {
                 coord.shutdown_blocking();
             }
@@ -184,6 +187,8 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         }
         Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
     } else {
+        // An upload or import may have started during the download.
+        refuse_while_busy(&app).await?;
         None
     };
     // The copy that starts after the install opens the way this update asks
@@ -200,22 +205,61 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         let _ = std::fs::write(path, contents);
     }
 
+    let version = update.version.clone();
     if let Err(e) = update.install(bytes) {
         if let Some(path) = &marker {
             let _ = std::fs::remove_file(path);
         }
+        let error = format!("Failed to install update: {e}");
         // The server and database were already stopped for the installer (which then failed
         // to start, e.g. blocked by antivirus): restart rather than stay open, unusable.
         if stopped_for_install.load(Ordering::SeqCst) {
+            // The restart skips the automatic updater's own record of the failure, so note it
+            // here; otherwise it would try the same broken install again in a few minutes.
+            if auto {
+                if let Some(au) = &auto_updater {
+                    au.record_failure(&version, &error);
+                }
+            }
             app.restart();
         }
-        return Err(format!("Failed to install update: {e}"));
+        return Err(error);
     }
 
     if let Some(coord) = app.try_state::<crate::ShutdownCoordinator>() {
         coord.shutdown().await;
     }
+    save_window_size(&app);
     crate::updater::relaunch_after_update(&app, auto);
+}
+
+/// An install from Settings waits until uploads and imports finish, since the restart would
+/// cut them off.
+async fn refuse_while_busy(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    let Some(state) = app
+        .try_state::<crate::ShutdownCoordinator>()
+        .and_then(|coord| coord.server_state())
+    else {
+        return Ok(());
+    };
+    match crate::photo_busy_reason(&state).await {
+        Some(reason) => Err(format!("{reason}. Install the update when they're done.")),
+        None => Ok(()),
+    }
+}
+
+/// Saves the window's size and position now: an update ends the process without the exit
+/// event the window-state plugin saves on. Skipped in full screen, as closing the window does.
+fn save_window_size(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    use tauri_plugin_window_state::AppHandleExt;
+    let fullscreen = app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_fullscreen().unwrap_or(false));
+    if !fullscreen {
+        let _ = app.save_window_state(crate::main_window::WINDOW_STATE);
+    }
 }
 
 /// The relaunch marker's name, the same as `updater.rs` reads.

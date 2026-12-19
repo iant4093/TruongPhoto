@@ -83,6 +83,13 @@ impl ShutdownCoordinator {
         }
     }
 
+    /// The embedded server's state, until shutdown.
+    pub(crate) fn server_state(&self) -> Option<Arc<truongphoto_server::state::AppState>> {
+        let handles = self.0.lock();
+        let server = handles.as_ref()?.server_handle.as_ref()?;
+        Some(Arc::clone(server.state()))
+    }
+
     pub(crate) fn shutdown_blocking(&self) {
         let Some(mut handles) = self.0.lock().take() else {
             return;
