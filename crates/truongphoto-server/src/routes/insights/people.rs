@@ -401,38 +401,36 @@ pub async fn list_merge_suggestions(
 
 /// People who may be the same person, most alike first.
 fn merge_suggestions(graph: &PeopleGraph, faces: &HybridVectorIndex) -> Vec<PersonMergeSuggestion> {
-    {
-        let mut agreement = Agreement::new(graph, faces);
-        let mut out = Vec::new();
-        for (i, j, similarity) in graph.similar_pairs(MERGE_SUGGESTION_MIN_SIMILARITY) {
-            let (a, b) = (&graph.people[i], &graph.people[j]);
-            let shared = graph.shared_photos(i, j);
-            // Seen together in more than a stray photo or two: certainly two people.
-            if !graph.shared_ok(i, j) || !graph.may_be_same(i, j) {
-                continue;
-            }
-            let named = a.name.is_some() || b.name.is_some();
-            if !named && a.face_count.max(b.face_count) < SUGGESTION_MIN_FACES {
-                continue;
-            }
-            let confidence = agreement.between(i, j);
-            if confidence < SUGGESTION_MIN_CONFIDENCE && similarity < SUGGESTION_ALWAYS_SIMILARITY {
-                continue;
-            }
-            let (keep, merge) = if keep_first(a, b) { (a, b) } else { (b, a) };
-            out.push(PersonMergeSuggestion {
-                keep: keep.clone(),
-                merge: merge.clone(),
-                similarity,
-                // One shared photo may be a stray face, but never pre-select such a pair.
-                confidence: if shared > 0 { 0.0 } else { confidence },
-            });
-            if out.len() >= MAX_MERGE_SUGGESTIONS {
-                break;
-            }
+    let mut agreement = Agreement::new(graph, faces);
+    let mut out = Vec::new();
+    for (i, j, similarity) in graph.similar_pairs(MERGE_SUGGESTION_MIN_SIMILARITY) {
+        let (a, b) = (&graph.people[i], &graph.people[j]);
+        let shared = graph.shared_photos(i, j);
+        // Seen together in more than a stray photo or two: certainly two people.
+        if !graph.shared_ok(i, j) || !graph.may_be_same(i, j) {
+            continue;
         }
-        out
+        let named = a.name.is_some() || b.name.is_some();
+        if !named && a.face_count.max(b.face_count) < SUGGESTION_MIN_FACES {
+            continue;
+        }
+        let confidence = agreement.between(i, j);
+        if confidence < SUGGESTION_MIN_CONFIDENCE && similarity < SUGGESTION_ALWAYS_SIMILARITY {
+            continue;
+        }
+        let (keep, merge) = if keep_first(a, b) { (a, b) } else { (b, a) };
+        out.push(PersonMergeSuggestion {
+            keep: keep.clone(),
+            merge: merge.clone(),
+            similarity,
+            // One shared photo may be a stray face, but never pre-select such a pair.
+            confidence: if shared > 0 { 0.0 } else { confidence },
+        });
+        if out.len() >= MAX_MERGE_SUGGESTIONS {
+            break;
+        }
     }
+    out
 }
 
 /// Merges people who are clearly the same person (see [`plan_auto_merges`]). Returns how many
