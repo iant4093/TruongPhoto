@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { TrayApp } from './TrayApp';
 import '../styles/theme.css';
+import '../blockPrint';
 
 document.body.classList.add('tauri-transparent');
 document.addEventListener('contextmenu', (event) => event.preventDefault());
