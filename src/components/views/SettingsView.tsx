@@ -69,6 +69,7 @@ import type {
 import { AiModelsPanel } from '../AiModelsPanel';
 import { Dropdown } from '../Dropdown';
 import { Badge, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+import { ThemePicker } from '../../theme/ThemePicker';
 
 const DIGIT_4 = /^\d{4}$/;
 const DIGIT_6 = /^\d{6}$/;
@@ -812,6 +813,11 @@ export const SettingsView: React.FC = () => {
             </div>
           </>
         )}
+      </div>
+
+      <SectionTitle>Theme</SectionTitle>
+      <div className="card card-body">
+        <ThemePicker />
       </div>
 
       {/* Admin-only sections — strictly omitted for viewer and contributor */}
