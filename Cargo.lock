@@ -7619,7 +7619,7 @@ dependencies = [
 
 [[package]]
 name = "truongphoto-ai"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "chrono",
@@ -7651,7 +7651,7 @@ dependencies = [
 
 [[package]]
 name = "truongphoto-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "serde",
@@ -7662,7 +7662,7 @@ dependencies = [
 
 [[package]]
 name = "truongphoto-db"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -7681,7 +7681,7 @@ dependencies = [
 
 [[package]]
 name = "truongphoto-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7712,7 +7712,7 @@ dependencies = [
 
 [[package]]
 name = "truongphoto-media"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "image",
@@ -7740,7 +7740,7 @@ dependencies = [
 
 [[package]]
 name = "truongphoto-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "argon2",
