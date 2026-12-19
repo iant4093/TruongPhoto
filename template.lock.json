@@ -1,6 +1,6 @@
 {
   "template": "iant4093/TruongTemplate",
-  "commit": "e077c507139f3dd9d08b0d1d1baebdb6addbd5c8",
+  "commit": "840970f8b2bbd691c7b372400752523025a9e6cd",
   "values": {
     "APP_NAME": "TruongPhoto",
     "PRODUCT_NAME": "TruongPhoto",
@@ -151,7 +151,7 @@
     },
     "src/tray/MiniView.tsx": {
       "from": "desktop-shell/mini-view/MiniView.tsx",
-      "sha256": "252129469051981fb93f13bb7be0596731f4a57984a216a8bfe8e624355f4780"
+      "sha256": "69f6f9749645d151ea5b975c9e4b2d20aca14bc0a017740a5212764cdd30c40c"
     },
     "src/styles/theme.css": {
       "from": "styling/codex-dark/theme.css",
