@@ -613,6 +613,12 @@ input[type='number'].text-input { width: 90px; }
   touch-action: auto;
 }
 
+/* Phones open their own image menu on a long press, which steals hold-to-play for Live Photos. */
+.lightbox-stage img,
+.lightbox-stage video.lightbox-media {
+  -webkit-touch-callout: none;
+}
+
 .lightbox-nav-btn {
   position: absolute;
   top: 50%;

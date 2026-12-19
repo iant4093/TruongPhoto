@@ -192,6 +192,17 @@ export const Lightbox: React.FC = () => {
     return () => mq.removeListener(onChange);
   }, []);
 
+  // Stop a playing Live Photo clip when the window is closed to the tray or the tab is hidden.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (!document.hidden) return;
+      setLivePlaying(false);
+      setLiveVideoReady(false);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   useEffect(() => {
     if (infoOpen) {
       setInfoRendered(true);
@@ -441,24 +452,29 @@ export const Lightbox: React.FC = () => {
       .map((delta) => lightboxAssetIds[currentIndex + delta])
       .filter((id): id is string => Boolean(id) && id !== lightboxAssetId);
 
-    for (const id of neighbors) {
-      const cached = getCachedDetail(id);
-      preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, id));
-      if (!cached) {
-        void getAssetDetail(id)
-          .then((res) => {
-            if (cancelled) return;
-            setCachedDetail(id, res);
-            if (res.playback.preview_url) {
-              preloadPreviewUrl(sizedPreviewUrl(res.playback.preview_url));
-            }
-          })
-          .catch(() => {});
+    // Wait until stepping pauses: holding an arrow key would otherwise start a burst of
+    // requests for photos that are skipped past before they arrive.
+    const timer = window.setTimeout(() => {
+      for (const id of neighbors) {
+        const cached = getCachedDetail(id);
+        preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, id));
+        if (!cached) {
+          void getAssetDetail(id)
+            .then((res) => {
+              if (cancelled) return;
+              setCachedDetail(id, res);
+              if (res.playback.preview_url) {
+                preloadPreviewUrl(sizedPreviewUrl(res.playback.preview_url));
+              }
+            })
+            .catch(() => {});
+        }
       }
-    }
+    }, 120);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [currentIndex, lightboxAssetId, lightboxAssetIds, navDir]);
 
@@ -511,6 +527,11 @@ export const Lightbox: React.FC = () => {
     },
     [displayedAssetId, lightboxAssetId],
   );
+
+  const handleInspectorAssetUpdated = useCallback((updated: AssetDetail) => {
+    setCachedDetail(updated.summary.id, updated);
+    setDetail(updated);
+  }, []);
 
   const toggleBeforeAfterVersion = useCallback(() => {
     if (stackMembers.length <= 1 || !displayedAssetId) return;
@@ -1378,6 +1399,11 @@ export const Lightbox: React.FC = () => {
   };
 
   const handleMediaContextMenu = (e: React.MouseEvent) => {
+    // On touch screens a long press is hold-to-play for Live Photos, not a menu.
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) {
+      e.preventDefault();
+      return;
+    }
     if (!displayedAssetId) return;
     openContextMenu(e, [
       ...(stackMembers.length > 1
@@ -2059,10 +2085,7 @@ export const Lightbox: React.FC = () => {
                   assetId={displayedAssetId}
                   initialDetail={activeDetail}
                   loadingInitialDetail={detailLoading}
-                  onAssetUpdated={(updated) => {
-                    setCachedDetail(updated.summary.id, updated);
-                    setDetail(updated);
-                  }}
+                  onAssetUpdated={handleInspectorAssetUpdated}
                 />
               </>
             )}

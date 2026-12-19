@@ -65,7 +65,7 @@ function formValuesFromDetail(next: AssetDetail) {
   };
 }
 
-export const AssetInspector: React.FC<AssetInspectorProps> = ({
+const AssetInspectorView: React.FC<AssetInspectorProps> = ({
   assetId,
   initialDetail = null,
   loadingInitialDetail = false,
@@ -660,3 +660,6 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
     </div>
   );
 };
+
+// Memoized: the viewer re-renders every frame while a zoomed photo is dragged.
+export const AssetInspector = React.memo(AssetInspectorView);
