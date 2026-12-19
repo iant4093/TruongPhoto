@@ -148,10 +148,11 @@ where
     #[cfg(not(target_os = "macos"))]
     let icon = Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
 
-    // Mac: drawn as a template, so it follows a light or dark menu bar.
-    let builder = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
-        .icon_as_template(cfg!(target_os = "macos"));
+    let builder = TrayIconBuilder::with_id(TRAY_ID);
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(icon);
     builder
         .tooltip(product_name(app))
         .menu(&menu)
