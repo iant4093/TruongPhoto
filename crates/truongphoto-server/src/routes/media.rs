@@ -322,7 +322,8 @@ pub(crate) async fn serve_file_slice_with_range(
         .map_err(|e| AppError::internal(format!("Failed to seek media file: {e}")))?;
 
     let limited = file.take(chunk_len);
-    let stream = ReaderStream::new(limited);
+    // 256 KB reads: the default 4 KB means a syscall and a body chunk per 4 KB of video.
+    let stream = ReaderStream::with_capacity(limited, 256 * 1024);
 
     let mut builder = Response::builder()
         .status(status)
@@ -869,6 +870,11 @@ pub(crate) async fn original_response(
                 tokio::fs::read_to_string(&decoder_path)
                     .await
                     .unwrap_or_else(|_| "embedded_preview".to_string())
+            } else if state.cache_mgr.thumb_failed_recently(&cache_key) {
+                // A photo that couldn't be converted isn't decoded again on every zoom.
+                return Err(AppError::not_found(
+                    "This photo couldn't be shown at full size. Try again in a few minutes.",
+                ));
             } else {
                 let _raw_permit = state.cache_mgr.acquire_raw_demosaic_permit().await;
                 let jpeg_clone = jpeg_path.clone();
@@ -890,7 +896,10 @@ pub(crate) async fn original_response(
                 })
                 .await
                 .map_err(|e| AppError::internal(format!("RAW demosaic worker panicked: {e}")))?
-                .map_err(|e| AppError::internal(format!("RAW demosaic failed: {e}")))?;
+                .map_err(|e| {
+                    state.cache_mgr.record_thumb_failure(&cache_key);
+                    AppError::internal(format!("RAW demosaic failed: {e}"))
+                })?;
 
                 let now_ms = Utc::now().timestamp_millis();
                 state
@@ -1340,6 +1349,7 @@ pub async fn get_hls_playlist(
         let st = Arc::clone(&state);
         let playlist = playlist_path.clone();
         let is_hdr = video_meta.as_ref().is_some_and(|vm| vm.is_hdr);
+        let duration_ms = video_meta.as_ref().map_or(0, |vm| vm.duration_ms);
         let aid = asset_id.clone();
         tokio::spawn(async move {
             let _guard = st.cache_mgr.singleflight_lock(&cache_key).await;
@@ -1347,13 +1357,24 @@ pub async fn get_hls_playlist(
                 st.cache_mgr.touch_throttled(&cache_key).await;
                 return Ok(());
             }
+            // A video that couldn't be converted isn't run through ffmpeg again on every open
+            // (nor by a request that waited for the conversion that just failed).
+            if st.cache_mgr.thumb_failed_recently(&cache_key) {
+                return Err(AppError::not_found(
+                    "This video couldn't be converted for playback. Try again in a few minutes.",
+                ));
+            }
             let _hls_permit = st.cache_mgr.acquire_hls_transcode_permit().await;
             let hls_out = hls_dir.clone();
-            let total_bytes =
-                tokio::task::spawn_blocking(move || transcode_to_hls(&src_path, &hls_out, is_hdr))
-                    .await
-                    .map_err(|e| AppError::internal(format!("HLS transcode worker panicked: {e}")))?
-                    .map_err(|e| AppError::internal(format!("HLS transcode failed: {e}")))?;
+            let total_bytes = tokio::task::spawn_blocking(move || {
+                transcode_to_hls(&src_path, &hls_out, is_hdr, duration_ms)
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("HLS transcode worker panicked: {e}")))?
+            .map_err(|e| {
+                st.cache_mgr.record_thumb_failure(&cache_key);
+                AppError::internal(format!("HLS transcode failed: {e}"))
+            })?;
 
             let now_ms = Utc::now().timestamp_millis();
             st.cache_mgr

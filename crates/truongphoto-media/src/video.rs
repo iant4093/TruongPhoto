@@ -310,10 +310,15 @@ fn require_ffmpeg() -> Result<&'static Path, MediaError> {
 /// Extracts a poster frame from a video file using FFmpeg.
 pub fn extract_video_poster_frame(src: &Path) -> Result<RgbImage, MediaError> {
     let ffmpeg = require_ffmpeg()?;
-    for seek in [Some("00:00:00.500"), None] {
+    // The second try decodes in software from the start, for files the graphics chip trips on
+    // and videos shorter than half a second.
+    for (seek, hw_decode) in [(Some("00:00:00.500"), true), (None, false)] {
         let mut cmd = Command::new(ffmpeg);
         hide_console_window(&mut cmd);
         cmd.args(["-v", "error"]);
+        if hw_decode {
+            cmd.args(truongphoto_core::process::ffmpeg_hw_decode_args());
+        }
         if let Some(ts) = seek {
             cmd.args(["-ss", ts]);
         }
@@ -362,8 +367,23 @@ fn dir_size_bytes(dir: &Path) -> Result<u64, MediaError> {
     Ok(total)
 }
 
-/// Transcodes `src` into an atomic VOD HLS directory (`index.m3u8` + `seg_%04d.ts`), returning total bytes written.
-pub fn transcode_to_hls(src: &Path, output_dir: &Path, is_hdr: bool) -> Result<u64, MediaError> {
+/// Time allowed for one HLS conversion of a video lasting `duration_ms` (0 when unknown): at
+/// least 15 minutes, and twice the video's length for longer videos.
+fn hls_time_limit(duration_ms: i64) -> std::time::Duration {
+    let min = std::time::Duration::from_secs(15 * 60);
+    let twice =
+        std::time::Duration::from_millis(u64::try_from(duration_ms).unwrap_or(0)).saturating_mul(2);
+    min.max(twice)
+}
+
+/// Transcodes `src` into an atomic VOD HLS directory (`index.m3u8` + `seg_%04d.ts`), returning
+/// total bytes written. `duration_ms` (0 when unknown) sets how long ffmpeg may take.
+pub fn transcode_to_hls(
+    src: &Path,
+    output_dir: &Path,
+    is_hdr: bool,
+    duration_ms: i64,
+) -> Result<u64, MediaError> {
     let caps = video_capabilities();
     let ffmpeg = require_ffmpeg()?;
 
@@ -397,12 +417,17 @@ pub fn transcode_to_hls(src: &Path, output_dir: &Path, is_hdr: bool) -> Result<u
     let seg_pattern = tmp_dir.join("seg_%04d.ts");
     let playlist_path = tmp_dir.join("index.m3u8");
 
-    let run_hls = |encoder: &str, filter: &str| {
+    let time_limit = hls_time_limit(duration_ms);
+    let run_hls = |encoder: &str, filter: &str, hw_decode: bool| {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let _ = std::fs::create_dir_all(&tmp_dir);
         let mut cmd = Command::new(ffmpeg);
         hide_console_window(&mut cmd);
-        cmd.args(["-y", "-v", "error", "-i"])
+        cmd.args(["-y", "-v", "error"]);
+        if hw_decode {
+            cmd.args(truongphoto_core::process::ffmpeg_hw_decode_args());
+        }
+        cmd.arg("-i")
             .arg(src)
             .args([
                 "-map",
@@ -441,13 +466,10 @@ pub fn transcode_to_hls(src: &Path, output_dir: &Path, is_hdr: bool) -> Result<u
             ])
             .arg(&seg_pattern)
             .arg(&playlist_path);
-        truongphoto_core::process::run_command_with_timeout(
-            &mut cmd,
-            std::time::Duration::from_secs(15 * 60),
-        )
+        truongphoto_core::process::run_command_with_timeout(&mut cmd, time_limit)
     };
 
-    let mut output = match run_hls(&caps.h264_encoder, initial_vf) {
+    let mut output = match run_hls(&caps.h264_encoder, initial_vf, true) {
         Ok(out) => out,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -455,18 +477,19 @@ pub fn transcode_to_hls(src: &Path, output_dir: &Path, is_hdr: bool) -> Result<u
         }
     };
 
-    // Automatic software fallback if a hardware encoder fails at runtime.
+    // Automatic software fallback (decoding and encoding) if the graphics chip fails at runtime.
+    let hw_decode_used = !truongphoto_core::process::ffmpeg_hw_decode_args().is_empty();
     if (!output.status.success() || !playlist_path.is_file())
-        && caps.h264_encoder != caps.software_h264_encoder
+        && (hw_decode_used || caps.h264_encoder != caps.software_h264_encoder)
     {
-        if let Ok(fallback) = run_hls(&caps.software_h264_encoder, initial_vf) {
+        if let Ok(fallback) = run_hls(&caps.software_h264_encoder, initial_vf, false) {
             output = fallback;
         }
     }
 
     // If HDR zscale tonemapping failed (e.g. missing/unusual colorspace tags), fall back to SDR filter chain.
     if (!output.status.success() || !playlist_path.is_file()) && use_hdr_vf {
-        if let Ok(sdr_fallback) = run_hls(&caps.software_h264_encoder, VF_SDR) {
+        if let Ok(sdr_fallback) = run_hls(&caps.software_h264_encoder, VF_SDR, false) {
             output = sdr_fallback;
         }
     }
@@ -568,11 +591,15 @@ pub fn transcode_live_clip_to_mp4(src: &Path, output_path: &Path) -> Result<u64,
     let seq = LIVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = parent.join(format!(".live-tmp-{}-{seq}.mp4", std::process::id()));
 
-    let run_encode = |encoder: &str| {
+    let run_encode = |encoder: &str, hw_decode: bool| {
         let _ = std::fs::remove_file(&tmp_path);
         let mut cmd = Command::new(ffmpeg);
         hide_console_window(&mut cmd);
-        cmd.args(["-y", "-v", "error", "-i"])
+        cmd.args(["-y", "-v", "error"]);
+        if hw_decode {
+            cmd.args(truongphoto_core::process::ffmpeg_hw_decode_args());
+        }
+        cmd.arg("-i")
             .arg(src)
             .args([
                 "-map",
@@ -607,7 +634,7 @@ pub fn transcode_live_clip_to_mp4(src: &Path, output_path: &Path) -> Result<u64,
         )
     };
 
-    let mut output = match run_encode(&caps.h264_encoder) {
+    let mut output = match run_encode(&caps.h264_encoder, true) {
         Ok(out) => out,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
@@ -615,10 +642,11 @@ pub fn transcode_live_clip_to_mp4(src: &Path, output_path: &Path) -> Result<u64,
         }
     };
 
+    let hw_decode_used = !truongphoto_core::process::ffmpeg_hw_decode_args().is_empty();
     if (!output.status.success() || !tmp_path.is_file())
-        && caps.h264_encoder != caps.software_h264_encoder
+        && (hw_decode_used || caps.h264_encoder != caps.software_h264_encoder)
     {
-        if let Ok(fallback) = run_encode(&caps.software_h264_encoder) {
+        if let Ok(fallback) = run_encode(&caps.software_h264_encoder, false) {
             output = fallback;
         }
     }
@@ -657,6 +685,18 @@ mod tests {
             is_hdr,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn hls_time_limit_grows_with_long_videos() {
+        let min = std::time::Duration::from_secs(15 * 60);
+        assert_eq!(hls_time_limit(0), min);
+        assert_eq!(hls_time_limit(-5), min);
+        assert_eq!(hls_time_limit(60_000), min);
+        assert_eq!(
+            hls_time_limit(3_600_000),
+            std::time::Duration::from_secs(2 * 3600)
+        );
     }
 
     #[test]

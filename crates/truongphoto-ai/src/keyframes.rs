@@ -187,10 +187,80 @@ pub fn is_keyframe_timeout(err: &AiError) -> bool {
     matches!(err, AiError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
 }
 
+/// Videos longer than this are sampled at evenly spaced points instead of decoded in full.
+const LONG_VIDEO_MS: i64 = 10 * 60 * 1000;
+/// One frame every this often in a long video (the scene pass keeps one at least every 30 s).
+const LONG_VIDEO_SPACING_MS: i64 = 30_000;
+
+/// Times (ms) of `count` evenly spaced frames in a video lasting `duration_ms`, starting at 0.
+fn evenly_spaced_times_ms(duration_ms: i64, count: u32) -> Vec<i64> {
+    let n = i64::from(count.max(1));
+    (0..n).map(|i| i * duration_ms.max(0) / n).collect()
+}
+
+/// Samples a long video with one fast seek per frame: decoding hours of video for scene
+/// detection takes longer than the time limit allows and keeps a CPU core busy all along.
+fn sample_long_video_keyframes(
+    ffmpeg: &Path,
+    video_path: &Path,
+    duration_ms: i64,
+    max_frames: u32,
+) -> Result<Vec<SampledKeyframe>, AiError> {
+    let wanted = u32::try_from(duration_ms / LONG_VIDEO_SPACING_MS)
+        .unwrap_or(u32::MAX)
+        .clamp(1, max_frames);
+    let tmp_dir = TempDirGuard::new()?;
+    let mut keyframes = Vec::new();
+    let mut last_err = None;
+    for (i, timestamp_ms) in evenly_spaced_times_ms(duration_ms, wanted)
+        .into_iter()
+        .enumerate()
+    {
+        let out = tmp_dir.path().join(format!("kf_{i:03}.jpg"));
+        let mut cmd = Command::new(ffmpeg);
+        hide_console_window(&mut cmd);
+        cmd.args(["-hide_banner", "-loglevel", "error"])
+            .args(truongphoto_core::process::ffmpeg_hw_decode_args())
+            .arg("-ss")
+            .arg(format!("{:.3}", timestamp_ms as f64 / 1000.0))
+            .arg("-i")
+            .arg(video_path)
+            .args(["-vf", KEYFRAME_SCALE_FILTER, "-frames:v", "1"])
+            .arg(&out);
+        match truongphoto_core::process::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(60),
+        ) {
+            Ok(res) if res.status.success() && out.is_file() => {
+                let img = image::open(&out)
+                    .map_err(|e| AiError::Image(format!("open keyframe {}: {e}", out.display())))?
+                    .to_rgb8();
+                keyframes.push(SampledKeyframe {
+                    timestamp_ms,
+                    image: img,
+                });
+            }
+            Ok(res) => {
+                last_err = Some(AiError::ExternalTool(format!(
+                    "ffmpeg keyframe at {timestamp_ms} ms failed for {}: {}",
+                    video_path.display(),
+                    String::from_utf8_lossy(&res.stderr).trim()
+                )));
+            }
+            Err(e) => last_err = Some(AiError::Io(e)),
+        }
+    }
+    match (keyframes.is_empty(), last_err) {
+        (true, Some(err)) => Err(err),
+        _ => Ok(keyframes),
+    }
+}
+
 /// Samples scene-change + interval-capped keyframes from `video_path` using `ffmpeg`.
 ///
 /// Every frame is decoded (`-skip_frame nokey` would miss scene changes between a video's
 /// keyframes, which can be many seconds apart), but frames are written at the working size.
+/// Videos longer than 10 minutes are sampled at evenly spaced points instead.
 pub fn sample_video_keyframes(
     video_path: &Path,
     max_frames: u32,
@@ -201,6 +271,11 @@ pub fn sample_video_keyframes(
     let ffmpeg = resolve_binary("TP_FFMPEG_PATH", "ffmpeg").ok_or_else(|| {
         AiError::ExternalTool("ffmpeg binary not found on system or TP_FFMPEG_PATH".to_string())
     })?;
+    let probed_duration_ms = resolve_binary("TP_FFPROBE_PATH", "ffprobe")
+        .and_then(|ffprobe| probe_duration_ms(&ffprobe, video_path));
+    if let Some(duration_ms) = probed_duration_ms.filter(|&ms| ms > LONG_VIDEO_MS) {
+        return sample_long_video_keyframes(&ffmpeg, video_path, duration_ms, max_frames);
+    }
 
     let tmp_dir = TempDirGuard::new()?;
     let pattern = tmp_dir.path().join("kf_%03d.jpg");
@@ -210,7 +285,9 @@ pub fn sample_video_keyframes(
     let filter = format!(
         "select='eq(n,0)+gt(scene,0.3)*gte(t-prev_selected_t,5)+gte(t-prev_selected_t,30)',{KEYFRAME_SCALE_FILTER},showinfo"
     );
-    cmd.args(["-hide_banner", "-loglevel", "info", "-i"])
+    cmd.args(["-hide_banner", "-loglevel", "info"])
+        .args(truongphoto_core::process::ffmpeg_hw_decode_args())
+        .arg("-i")
         .arg(video_path)
         .args(["-vf", filter.as_str(), "-fps_mode", "vfr", "-frames:v"])
         .arg(max_frames.to_string())
@@ -265,9 +342,7 @@ pub fn sample_video_keyframes(
         pts_ms.truncate(frame_paths.len());
     }
     if pts_ms.len() != frame_paths.len() {
-        let duration_ms = resolve_binary("TP_FFPROBE_PATH", "ffprobe")
-            .and_then(|ffprobe| probe_duration_ms(&ffprobe, video_path))
-            .unwrap_or_else(|| (frame_paths.len() as i64) * 5_000);
+        let duration_ms = probed_duration_ms.unwrap_or_else(|| (frame_paths.len() as i64) * 5_000);
         let n = frame_paths.len();
         pts_ms = (0..n)
             .map(|i| {
@@ -292,4 +367,47 @@ pub fn sample_video_keyframes(
     }
 
     Ok(keyframes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evenly_spaced_times_start_at_zero_and_stay_inside_the_video() {
+        assert_eq!(
+            evenly_spaced_times_ms(1_200_000, 4),
+            [0, 300_000, 600_000, 900_000]
+        );
+        assert_eq!(evenly_spaced_times_ms(1_200_000, 0), [0]);
+    }
+
+    #[test]
+    fn long_videos_are_sampled_at_evenly_spaced_points() {
+        let Some(ffmpeg) = resolve_binary("TP_FFMPEG_PATH", "ffmpeg") else {
+            return;
+        };
+        if resolve_binary("TP_FFPROBE_PATH", "ffprobe").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let video = dir.path().join("long.mp4");
+        // 11 minutes at one tiny frame per second: quick to make, past the 10-minute mark.
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=660:size=64x48:rate=1")
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        if !made.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let frames = sample_video_keyframes(&video, 8).expect("sample keyframes");
+        let times: Vec<i64> = frames.iter().map(|f| f.timestamp_ms).collect();
+        assert_eq!(
+            times,
+            [0, 82_500, 165_000, 247_500, 330_000, 412_500, 495_000, 577_500]
+        );
+        assert!(frames.iter().all(|f| f.image.dimensions() == (64, 48)));
+    }
 }

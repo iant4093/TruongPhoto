@@ -224,10 +224,22 @@ pub fn chinese_whispers_cluster(
     min_cluster_size: usize,
     seed: u64,
 ) -> Vec<Vec<u32>> {
+    chinese_whispers_cluster_in_photos(nodes, None, sim_threshold, min_cluster_size, seed)
+}
+
+/// [`chinese_whispers_cluster`] that knows the photo (asset id) of each node, `photos[i]` for
+/// `nodes[i]`: two faces in one photo are two different people, so they are never linked.
+pub fn chinese_whispers_cluster_in_photos(
+    nodes: &[(u32, Vec<f32>)],
+    photos: Option<&[String]>,
+    sim_threshold: f32,
+    min_cluster_size: usize,
+    seed: u64,
+) -> Vec<Vec<u32>> {
     let norm_vecs: Vec<Vec<f32>> = nodes.iter().map(|(_, v)| l2_normalize(v)).collect();
     // Compares every pair: fine for a few thousand faces; larger sets should pass neighbours
     // from a vector index to [`chinese_whispers_cluster_with`].
-    chinese_whispers_cluster_with(nodes, sim_threshold, min_cluster_size, seed, |i| {
+    chinese_whispers_cluster_with(nodes, photos, sim_threshold, min_cluster_size, seed, |i| {
         let vi = &norm_vecs[i];
         norm_vecs
             .iter()
@@ -248,13 +260,33 @@ pub fn chinese_whispers_cluster_indexed(
     min_cluster_size: usize,
     seed: u64,
 ) -> Vec<Vec<u32>> {
+    chinese_whispers_cluster_indexed_in_photos(
+        nodes,
+        None,
+        index,
+        sim_threshold,
+        min_cluster_size,
+        seed,
+    )
+}
+
+/// [`chinese_whispers_cluster_indexed`] that never links two faces of one photo (see
+/// [`chinese_whispers_cluster_in_photos`]).
+pub fn chinese_whispers_cluster_indexed_in_photos(
+    nodes: &[(u32, Vec<f32>)],
+    photos: Option<&[String]>,
+    index: &HybridVectorIndex,
+    sim_threshold: f32,
+    min_cluster_size: usize,
+    seed: u64,
+) -> Vec<Vec<u32>> {
     let allowed: RoaringBitmap = nodes.iter().map(|&(vid, _)| vid).collect();
     let position: HashMap<u32, usize> = nodes
         .iter()
         .enumerate()
         .map(|(i, &(vid, _))| (vid, i))
         .collect();
-    chinese_whispers_cluster_with(nodes, sim_threshold, min_cluster_size, seed, |i| {
+    chinese_whispers_cluster_with(nodes, photos, sim_threshold, min_cluster_size, seed, |i| {
         index
             .search_approx(&nodes[i].1, &allowed, CW_KNN_K + 1)
             .unwrap_or_default()
@@ -266,10 +298,11 @@ pub fn chinese_whispers_cluster_indexed(
 
 /// [`chinese_whispers_cluster`] with the candidate neighbours of node `i` (as `(node index,
 /// cosine similarity)`) supplied by `neighbours`, e.g. from a vector index. Candidates that are
-/// `i` itself or below `sim_threshold` are dropped and the best [`CW_KNN_K`] kept. The graph is
-/// built on the shared background pool.
+/// `i` itself, in the same photo as `i` (when `photos` is given) or below `sim_threshold` are
+/// dropped and the best [`CW_KNN_K`] kept. The graph is built on the shared background pool.
 pub fn chinese_whispers_cluster_with(
     nodes: &[(u32, Vec<f32>)],
+    photos: Option<&[String]>,
     sim_threshold: f32,
     min_cluster_size: usize,
     seed: u64,
@@ -279,6 +312,8 @@ pub fn chinese_whispers_cluster_with(
     if n == 0 || min_cluster_size == 0 {
         return Vec::new();
     }
+    let photos = photos.filter(|p| p.len() == n);
+    let same_photo = |i: usize, j: usize| photos.is_some_and(|p| p[i] == p[j]);
 
     // Build top-K neighbors per node above sim_threshold in parallel, then symmetrize deterministically.
     let per_node_neighbors: Vec<Vec<(usize, f32)>> =
@@ -288,7 +323,9 @@ pub fn chinese_whispers_cluster_with(
                 .map(|i| {
                     let mut candidates: Vec<(usize, f32)> = neighbours(i)
                         .into_iter()
-                        .filter(|&(j, sim)| j != i && j < n && sim >= sim_threshold)
+                        .filter(|&(j, sim)| {
+                            j != i && j < n && sim >= sim_threshold && !same_photo(i, j)
+                        })
                         .collect();
                     candidates
                         .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -369,6 +406,46 @@ pub fn chinese_whispers_cluster_with(
 
     clusters.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
     clusters
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    #[test]
+    fn two_faces_of_one_photo_are_never_linked() {
+        // Twins in one photo: very alike, but two people.
+        let mut a = vec![0.0f32; 8];
+        a[0] = 1.0;
+        let mut b = a.clone();
+        b[1] = 0.05;
+        let nodes = vec![(1, a), (2, b)];
+        let photos = vec!["photo-1".to_string(), "photo-1".to_string()];
+        assert_eq!(
+            chinese_whispers_cluster(&nodes, DEFAULT_CW_SIM_THRESHOLD, 2, 1),
+            vec![vec![1, 2]]
+        );
+        assert!(chinese_whispers_cluster_in_photos(
+            &nodes,
+            Some(&photos),
+            DEFAULT_CW_SIM_THRESHOLD,
+            2,
+            1
+        )
+        .is_empty());
+        // In different photos they are linked as before.
+        let photos = vec!["photo-1".to_string(), "photo-2".to_string()];
+        assert_eq!(
+            chinese_whispers_cluster_in_photos(
+                &nodes,
+                Some(&photos),
+                DEFAULT_CW_SIM_THRESHOLD,
+                2,
+                1
+            ),
+            vec![vec![1, 2]]
+        );
+    }
 }
 
 #[cfg(test)]
