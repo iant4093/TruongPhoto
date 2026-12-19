@@ -84,6 +84,8 @@ export const TimelineView: React.FC = () => {
   const [items, setItems] = useState<AssetSummary[]>(() => remembered?.items ?? []);
   const [totalCount, setTotalCount] = useState(() => remembered?.total ?? 0);
   const [loading, setLoading] = useState(() => !remembered);
+  // Which filter the tiles on screen belong to; changes only once that filter's photos show.
+  const [shownKey, setShownKey] = useState<string | null>(() => remembered?.key ?? null);
   const [error, setError] = useState<string | null>(null);
 
   const seqRef = useRef(0);
@@ -198,6 +200,7 @@ export const TimelineView: React.FC = () => {
         const assets = timelineLayoutToAssets(cached);
         noteCachedLayout(cacheKey, assets);
         showItems(assets);
+        setShownKey(cacheKey);
         setTotalCount(cached.total_count);
         setLoading(false);
       });
@@ -212,6 +215,7 @@ export const TimelineView: React.FC = () => {
       // Blurred placeholders already on screen are kept for the same photo and thumbnail.
       const assets = unchanged ? onScreen : timelineLayoutToAssets(layout, onScreen);
       if (!unchanged) showItems(assets);
+      setShownKey(cacheKey);
       setTotalCount(layout.total_count);
       // Written once per refresh, with the placeholders when they come. `shown` is given when the
       // tiles are exactly what is written; then nothing is written if the cache holds them.
@@ -628,6 +632,7 @@ export const TimelineView: React.FC = () => {
           assets={items}
           stacksCollapsed={collapseStacks}
           showScrollDate
+          scrollResetKey={shownKey}
           onAssetUpdated={handleAssetUpdated}
           onAssetsUpdated={handleAssetsUpdated}
           onAssetsTrashed={handleAssetsTrashed}

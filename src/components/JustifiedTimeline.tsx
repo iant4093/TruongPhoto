@@ -272,6 +272,11 @@ export interface JustifiedTimelineProps {
   extraBulkActions?: (selectedIds: string[], clearSelection: () => void) => React.ReactNode;
   /** Shows a floating "Month Year" label while the user scrolls (full-library timelines). */
   showScrollDate?: boolean;
+  /**
+   * Which list is shown (a filter). When it changes the view goes back to the top instead of
+   * keeping the old scroll position; reloads of the same list keep the photo on screen.
+   */
+  scrollResetKey?: string | null;
 }
 
 export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
@@ -286,6 +291,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   extraBulkActions,
   showScrollDate = false,
   stacksCollapsed = false,
+  scrollResetKey = null,
 }) => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
@@ -550,12 +556,20 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   // view is put back on that photo instead of keeping a pixel position that now shows
   // something else.
   const scrollAnchorRef = useRef<{ assetId: string; delta: number } | null>(null);
+  const scrollResetKeyRef = useRef(scrollResetKey);
 
   // Re-measure virtual rows before paint whenever row layout or container width changes.
   useLayoutEffect(() => {
     rowVirtualizer.measure();
-    const anchor = scrollAnchorRef.current;
     const scroller = getScrollElement();
+    if (scrollResetKeyRef.current !== scrollResetKey) {
+      // Another filter's photos: start at the top of them.
+      scrollResetKeyRef.current = scrollResetKey;
+      scrollAnchorRef.current = null;
+      if (scroller && scroller.scrollTop > 0) scroller.scrollTop = 0;
+      return;
+    }
+    const anchor = scrollAnchorRef.current;
     if (!anchor || !scroller || scroller.scrollTop <= 0) return;
     const rowIndex = rows.findIndex(
       (row) => row.type === 'row' && row.items.some((item) => item.asset.id === anchor.assetId),
@@ -566,7 +580,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     if (Math.abs(scroller.scrollTop - target) > 1) {
       scroller.scrollTop = target;
     }
-  }, [rowVirtualizer, rows, containerWidth, targetRowHeight, getScrollElement]);
+  }, [rowVirtualizer, rows, containerWidth, targetRowHeight, getScrollElement, scrollResetKey]);
 
   const virtualItems = rowVirtualizer.getVirtualItems();
 
