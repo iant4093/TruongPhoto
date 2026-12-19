@@ -470,13 +470,22 @@ async fn run_folder_scan(
     let root_path = PathBuf::from(&folder.root_path);
     let skip_dirs = app_owned_dirs_inside(state, &root_path).await;
     // The index moves into the walk and back (no copy of a possibly 100k-entry map).
+    let walk_cancel = cancel.clone();
+    let walk_shutdown = state.shutdown_token.clone();
     let (candidates, seen_rel_paths, walk_had_errors, existing_index) =
         tokio::task::spawn_blocking(move || {
             let _background = truongphoto_core::process::background_priority();
-            let (c, seen, errs) = walk_folder_candidates(&root_path, &existing_index, &skip_dirs);
+            let stop = || walk_cancel.is_cancelled() || walk_shutdown.is_cancelled();
+            let (c, seen, errs) =
+                walk_folder_candidates(&root_path, &existing_index, &skip_dirs, &stop);
             (c, seen, errs, existing_index)
         })
         .await?;
+    // Removing the folder (or quitting) stops a long walk of a slow drive part way.
+    if state.shutdown_token.is_cancelled() || cancel.is_cancelled() {
+        let _ = mark_job_cancelled(state, job_id).await;
+        return Ok(());
+    }
 
     // Whether this scan changed anything; an unchanged rescan stays quiet so open apps and phones
     // don't reload the whole library for nothing.
@@ -933,6 +942,7 @@ fn walk_folder_candidates(
     root_path: &Path,
     existing_index: &HashMap<String, repo::ingest::ExistingFileEntry>,
     skip_dirs: &[PathBuf],
+    stop: &dyn Fn() -> bool,
 ) -> (Vec<CandidateFile>, HashSet<String>, bool) {
     let mut candidates = Vec::new();
     let mut seen_rel_paths = HashSet::new();
@@ -974,7 +984,12 @@ fn walk_folder_candidates(
     // One summary line per walk: an unplugged drive would otherwise log one line per file.
     let mut walk_errors = 0usize;
     let mut first_walk_error: Option<String> = None;
-    for item in walker {
+    for (visited, item) in walker.enumerate() {
+        // A partial walk must not mark the rest missing; the caller drops it anyway.
+        if visited % 256 == 0 && stop() {
+            walk_had_errors = true;
+            break;
+        }
         let entry = match item {
             Ok(e) => e,
             Err(err) => {

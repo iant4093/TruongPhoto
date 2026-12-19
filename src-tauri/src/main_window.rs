@@ -27,7 +27,7 @@
 //! ```
 //! Apps with an extra start flag of their own keep it alongside `AUTOSTART_ARG`.
 
-use tauri::{AppHandle, Manager, RunEvent, Runtime, WebviewWindow, Wry};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, WebviewWindow, Wry};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 use crate::updater::Relaunch;
@@ -126,6 +126,8 @@ pub fn build(app: &AppHandle, spec: &Spec) -> tauri::Result<WebviewWindow> {
 
 /// What the close button does: save the size, leave full screen on Mac, hide.
 pub fn hide_to_tray(window: &WebviewWindow) {
+    // Lets the page stop video sound; a hidden window on Windows still reports itself visible.
+    let _ = window.emit("main-window-hidden", ());
     let fullscreen = window.is_fullscreen().unwrap_or(false);
     if !fullscreen {
         let _ = window.app_handle().save_window_state(WINDOW_STATE);

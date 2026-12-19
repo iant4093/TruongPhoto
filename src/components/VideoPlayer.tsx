@@ -244,7 +244,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (webkit.webkitCurrentPlaybackTargetIsWireless) return;
       if (webkit.webkitPresentationMode === 'picture-in-picture') return;
       if (!isTauri()) {
-        video.pause();
+        // Phone browsers: a tab in the background. Desktop browsers count a covered or
+        // minimized window as hidden too, and someone may be listening there.
+        if (window.matchMedia?.('(pointer: coarse)').matches) video.pause();
         return;
       }
       // The desktop window also counts as hidden when another window covers it (Mac) or it is
@@ -257,7 +259,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         .catch(() => {});
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    // Windows doesn't report a window hidden to the tray as hidden, so the app says so itself.
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    if (isTauri()) {
+      void import('@tauri-apps/api/event')
+        .then(({ listen }) =>
+          listen('main-window-hidden', () => {
+            const video = videoRef.current;
+            if (!video || video.paused || document.pictureInPictureElement === video) return;
+            video.pause();
+          }),
+        )
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, []);
 
   const directSrc =

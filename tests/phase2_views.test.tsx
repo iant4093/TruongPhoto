@@ -924,7 +924,9 @@ describe('SearchResultsView viewer', () => {
 });
 
 describe('VideoPlayer', () => {
-  it('pauses when the window is hidden', () => {
+  const hideWith = (coarse: boolean) => {
+    const original = window.matchMedia;
+    window.matchMedia = ((query: string) => ({ matches: coarse, media: query })) as never;
     const { container } = render(
       <VideoPlayer
         playback={{
@@ -948,7 +950,16 @@ describe('VideoPlayer', () => {
       document.dispatchEvent(new Event('visibilitychange'));
     } finally {
       hidden.mockRestore();
+      window.matchMedia = original;
     }
-    expect(pause).toHaveBeenCalledTimes(1);
+    return pause;
+  };
+
+  it('pauses on a phone when the tab is hidden', () => {
+    expect(hideWith(true)).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps playing in a desktop browser when the tab is hidden', () => {
+    expect(hideWith(false)).not.toHaveBeenCalled();
   });
 });
