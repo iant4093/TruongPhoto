@@ -7,7 +7,11 @@ import { ensureWindowStateWatcher } from './components/WindowControls';
 import { PublicAlbumView, sharedAlbumTokenFromPath } from './components/views/PublicAlbumView';
 import { isTauri } from './lib/tauri';
 import './styles/theme.css';
+import './styles/motion.css';
+import { installMotion } from './lib/motion';
 import './blockPrint';
+
+installMotion({ imageFade: false });
 
 if (isTauri()) {
   const isMac = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);

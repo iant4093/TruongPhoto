@@ -23,6 +23,7 @@ import {
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { askAiLabel, searchQualityLabel } from '../lib/aiCatalog';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
+import { useLeaving } from '../lib/motion';
 import { copyToClipboard, openExternalUrl } from '../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess } from '../store/feedback';
 import { useAppStore, watchAiDashboard } from '../store/useAppStore';
@@ -108,6 +109,7 @@ export const InspectorDrawer: React.FC<{
   const effectivePower = powerState ?? systemInfo?.power ?? null;
   const showingAsset = Boolean(selectedAssetId);
   const jobList = Object.values(activeJobs);
+  const shownJobs = useLeaving(jobList, (j) => j.job_id);
 
   const totalRam = systemInfo?.hardware.total_ram_bytes ?? 0;
   const procRam = liveMetrics?.process_ram_bytes ?? 0;
@@ -365,15 +367,18 @@ export const InspectorDrawer: React.FC<{
               </div>
             )}
 
-            {jobList.length > 0 && (
+            {shownJobs.length > 0 && (
               <div className="stack" style={{ gap: 6, marginTop: 8 }}>
-                {jobList.map((job) => {
+                {shownJobs.map(({ item: job, leaving }) => {
                   const pct =
                     job.total && job.total > 0
                       ? Math.min(100, Math.round((job.processed / job.total) * 100))
                       : null;
                   return (
-                    <div key={job.job_id} className="status-job-row">
+                    <div
+                      key={job.job_id}
+                      className={`status-job-row row-enter${leaving ? ' is-leaving' : ''}`}
+                    >
                       <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
                         <span className="row" style={{ gap: 6 }}>
                           <Activity size={12} />

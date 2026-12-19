@@ -24,6 +24,11 @@ export const PinGateView: React.FC = () => {
   const [selectedProfileId, setSelectedProfileId] = useState<string>('');
   const [profilePin, setProfilePin] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [shake, setShake] = useState(false);
+  const showError = (message: string) => {
+    setError(message);
+    setShake(true);
+  };
   const [submitting, setSubmitting] = useState(false);
   const [countdownSecs, setCountdownSecs] = useState(0);
 
@@ -51,10 +56,10 @@ export const PinGateView: React.FC = () => {
     if (err instanceof ApiClientError && err.status === 429) {
       const secs = Math.max(1, err.retryAfterSecs ?? 5);
       setCountdownSecs(secs);
-      setError(err.message || 'Too many failed attempts.');
+      showError(err.message || 'Too many failed attempts.');
       return;
     }
-    setError(errorMessage(err));
+    showError(errorMessage(err));
   };
 
   const handleServerPinSubmit = async (event: React.FormEvent) => {
@@ -63,7 +68,7 @@ export const PinGateView: React.FC = () => {
     setError(null);
 
     if (!DIGIT_6.test(serverPin)) {
-      setError('Enter the 6-digit Server PIN.');
+      showError('Enter the 6-digit Server PIN.');
       return;
     }
 
@@ -86,11 +91,11 @@ export const PinGateView: React.FC = () => {
     setError(null);
 
     if (!selectedProfileId) {
-      setError('Select a profile to continue.');
+      showError('Select a profile to continue.');
       return;
     }
     if (!DIGIT_4.test(profilePin)) {
-      setError('Enter your 4-digit Profile PIN.');
+      showError('Enter your 4-digit Profile PIN.');
       return;
     }
 
@@ -146,7 +151,8 @@ export const PinGateView: React.FC = () => {
             <label className="settings-field" style={{ marginBottom: 4 }}>
               <span>Server PIN</span>
               <input
-                className="pin-input"
+                className={shake ? 'pin-input shake' : 'pin-input'}
+                onAnimationEnd={() => setShake(false)}
                 type="password"
                 inputMode="numeric"
                 pattern="[0-9]*"
@@ -209,7 +215,8 @@ export const PinGateView: React.FC = () => {
             <label className="settings-field" style={{ marginBottom: 4 }}>
               <span>Profile PIN</span>
               <input
-                className="pin-input"
+                className={shake ? 'pin-input shake' : 'pin-input'}
+                onAnimationEnd={() => setShake(false)}
                 type="password"
                 inputMode="numeric"
                 pattern="[0-9]*"
