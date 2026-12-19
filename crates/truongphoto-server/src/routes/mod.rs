@@ -109,6 +109,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .route("/chat/sessions/{id}/messages", post(chat::send_message))
         .route("/chat/warmup", post(chat::warmup_chat))
+        .route("/chat/release", post(chat::release_chat))
         // Hybrid offline-first map view
         .route("/map/config", get(map::get_map_config))
         .route("/map/clusters", get(map::list_map_clusters))

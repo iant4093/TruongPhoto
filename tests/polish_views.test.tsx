@@ -130,6 +130,47 @@ describe('Polished Native UX Features', () => {
     expect(useAppStore.getState().chatSending).toBe(false);
   });
 
+  it('lets the server unload the Ask AI model when Ask AI is hidden or left', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push(`${method} ${url}`);
+        if (url === '/api/chat/sessions') return jsonResponse({ items: [] });
+        if (url === '/api/chat/warmup') {
+          return jsonResponse({ active_chat_tier: 'tier2', loaded: true, warming: false });
+        }
+        if (url === '/api/chat/release') return new Response(null, { status: 204 });
+        return jsonResponse({ error: { code: 'FORBIDDEN', message: 'nope' } }, 403);
+      }),
+    );
+    const hidden = { value: 'visible' as DocumentVisibilityState };
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => hidden.value);
+
+    const { unmount } = render(<ChatView />);
+    await screen.findByLabelText('Ask AI prompt');
+    expect(calls.filter((c) => c === 'POST /api/chat/warmup')).toHaveLength(1);
+
+    hidden.value = 'hidden';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(calls).toContain('POST /api/chat/release');
+
+    hidden.value = 'visible';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(calls.filter((c) => c === 'POST /api/chat/warmup')).toHaveLength(2);
+
+    await act(async () => {
+      unmount();
+    });
+    expect(calls.filter((c) => c === 'POST /api/chat/release')).toHaveLength(2);
+  });
+
   it('toggles Lightbox zoom on direct photo click', async () => {
     const detail: AssetDetail = {
       summary: {
