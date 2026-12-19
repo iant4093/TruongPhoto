@@ -175,6 +175,8 @@ async fn an_old_library_moves_and_every_record_follows() {
     assert_eq!(opened.moved.thumbnail_files, PHOTOS as u64);
     let new = StoragePaths::shared(root.clone());
     assert_eq!(opened.paths, new);
+    // TruongLauncher's sign that the move is done.
+    assert!(root.join("layout.json").is_file());
 
     let seen = read_back(&opened.db, &opened.paths).await;
     assert_eq!(seen.photos, PHOTOS as i64);
@@ -236,6 +238,7 @@ async fn a_blocked_move_leaves_the_library_working_where_it_was() {
     assert!(opened.moved.is_empty());
     let old = StoragePaths::legacy(root.clone());
     assert_eq!(opened.paths, old);
+    assert!(!root.join("layout.json").exists());
     let seen = read_back(&opened.db, &opened.paths).await;
     assert_eq!(seen.photos, PHOTOS as i64);
     assert_eq!(
@@ -270,4 +273,5 @@ async fn a_library_that_wont_open_after_the_move_is_put_back() {
     assert!(root.join("thumbnails").is_dir());
     assert!(!root.join("data/library.db").exists());
     assert!(!root.join("data/uploads").exists());
+    assert!(!root.join("layout.json").exists());
 }

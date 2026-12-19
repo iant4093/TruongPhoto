@@ -144,19 +144,26 @@ pub fn move_to_shared_layout(root: &Path) -> Result<LayoutMove, LayoutMoveError>
         if !present(from) && *from != "backups" {
             continue;
         }
-        let to = root.join(to);
+        let (from, to) = (root.join(from), root.join(to));
         if to.symlink_metadata().is_ok() {
             if is_empty_dir(&to) {
                 // An empty folder made ahead of time: take its place.
                 let _ = std::fs::remove_dir(&to);
+            } else if is_empty_dir(&from) {
+                // Already moved by a start that stopped partway (the old folder was made again
+                // empty): keep the moved one.
+                let _ = std::fs::remove_dir(&from);
             } else {
                 return Err(LayoutMoveError::InTheWay(to));
             }
         }
     }
 
-    report.uploads_files = count_files(&uploads);
-    report.thumbnail_files = count_files(&thumbnails);
+    // A folder already moved by a start that stopped partway counts where it is now.
+    let new_uploads = root.join("data").join("uploads");
+    let new_thumbnails = root.join("cache").join("thumbnails");
+    report.uploads_files = count_files(&uploads) + count_files(&new_uploads);
+    report.thumbnail_files = count_files(&thumbnails) + count_files(&new_thumbnails);
     let db_bytes = file_len(&root.join("library.db"));
     let wal_bytes = file_len(&root.join("library.db-wal"));
 
@@ -194,14 +201,14 @@ pub fn move_to_shared_layout(root: &Path) -> Result<LayoutMove, LayoutMoveError>
     // A rename can't lose files, but this is the photo library: check before using it.
     let checks = [
         (
-            root.join("data").join("uploads"),
+            new_uploads.clone(),
             report.uploads_files,
-            count_files(&root.join("data").join("uploads")),
+            count_files(&new_uploads),
         ),
         (
-            root.join("cache").join("thumbnails"),
+            new_thumbnails.clone(),
             report.thumbnail_files,
-            count_files(&root.join("cache").join("thumbnails")),
+            count_files(&new_thumbnails),
         ),
         (
             root.join("data").join("library.db"),
@@ -227,6 +234,37 @@ pub fn move_to_shared_layout(root: &Path) -> Result<LayoutMove, LayoutMoveError>
         }
     }
     Ok(report)
+}
+
+/// Written in the TruongPhoto folder once it uses the shared layout and the library opened
+/// there. TruongLauncher reads it to know the move is done.
+pub const LAYOUT_FILE: &str = "layout.json";
+/// Bump only when a later release changes the layout again.
+pub const LAYOUT_VERSION: u32 = 1;
+
+/// Records that `root` uses the shared layout (`layout.json`), unless it already says so. Call
+/// only after the library opened from `data/`.
+pub fn mark_layout_done(root: &Path) -> std::io::Result<()> {
+    let path = root.join(LAYOUT_FILE);
+    let current = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|v| v.get("version").and_then(serde_json::Value::as_u64))
+        .is_some_and(|v| v >= u64::from(LAYOUT_VERSION));
+    if current {
+        return Ok(());
+    }
+    let moved_at = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let body = serde_json::json!({
+        "version": LAYOUT_VERSION,
+        "moved_at": moved_at,
+        "backups": [],
+    });
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&body)?)?;
+    crate::process::rename_with_windows_retry(&tmp, &path)
 }
 
 /// Deletes the pre-move copy of the library once it is older than [`PRE_MOVE_COPY_KEEP`].
@@ -503,6 +541,38 @@ mod tests {
             StoragePaths::from_data_dir(root.0.clone()),
             StoragePaths::legacy(root.0.clone())
         );
+    }
+
+    #[test]
+    fn a_move_cut_short_is_finished_on_the_next_start() {
+        let root = old_layout("resume");
+        // A start stopped right after moving uploads and thumbnails; the old layout then made
+        // an empty uploads folder again.
+        std::fs::create_dir_all(root.0.join("data")).unwrap();
+        std::fs::create_dir_all(root.0.join("cache")).unwrap();
+        std::fs::rename(root.0.join("uploads"), root.0.join("data/uploads")).unwrap();
+        std::fs::rename(root.0.join("thumbnails"), root.0.join("cache/thumbnails")).unwrap();
+        std::fs::create_dir_all(root.0.join("uploads")).unwrap();
+
+        let report = move_to_shared_layout(&root.0).expect("finish the move");
+        assert_eq!(report.uploads_files, 25);
+        assert_eq!(report.thumbnail_files, 25);
+        assert!(!is_legacy_layout(&root.0));
+        assert!(!root.0.join("uploads").exists());
+        assert_eq!(root.read("data/uploads/2026/12/IMG_9.jpg"), b"photo");
+        assert_eq!(root.read("cache/thumbnails/ab/cd/9.webp"), b"thumb");
+        assert_eq!(root.read("data/library.db"), b"sqlite library");
+    }
+
+    #[test]
+    fn layout_file_is_written_once() {
+        let root = Root::new("layout-file");
+        mark_layout_done(&root.0).unwrap();
+        let first = root.read(LAYOUT_FILE);
+        let v: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(v["version"], 1);
+        mark_layout_done(&root.0).unwrap();
+        assert_eq!(root.read(LAYOUT_FILE), first);
     }
 
     #[test]

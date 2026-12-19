@@ -40,6 +40,11 @@ pub async fn open_library(root: PathBuf) -> DbResult<OpenedLibrary> {
     match open_and_adopt(&root).await {
         Ok((db, paths)) => {
             layout::remove_old_pre_move_copy(&root);
+            if !layout::is_legacy_layout(&root) {
+                if let Err(err) = layout::mark_layout_done(&root) {
+                    tracing::error!(error = %err, "could not write layout.json");
+                }
+            }
             Ok(OpenedLibrary {
                 db,
                 paths,

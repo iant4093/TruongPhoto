@@ -290,11 +290,21 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let auto_updater = auto_update::AutoUpdater::load(
-        &app.path()
-            .app_local_data_dir()
-            .unwrap_or_else(|_| paths.data_dir.clone()),
-    );
+    // The switch lives in the TruongPhoto folder, where TruongLauncher reads it. Builds before
+    // the shared layout kept it in Tauri's folder: bring it over once, leaving the old file.
+    let auto_update_file = data_dir.join("auto_update.json");
+    if !auto_update_file.exists() {
+        if let Ok(old_dir) = app.path().app_local_data_dir() {
+            let old = old_dir.join("auto_update.json");
+            if old.is_file() {
+                let tmp = auto_update_file.with_extension("json.tmp");
+                if std::fs::copy(&old, &tmp).is_ok() {
+                    let _ = std::fs::rename(&tmp, &auto_update_file);
+                }
+            }
+        }
+    }
+    let auto_updater = auto_update::AutoUpdater::load(&data_dir);
     app.manage(Arc::clone(&auto_updater));
     let quit_updater = Arc::clone(&auto_updater);
     auto_update::start(
