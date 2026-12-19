@@ -138,11 +138,7 @@ export const FavoritesView: React.FC = () => {
           onAssetsTrashed={handleAssetsTrashed}
         />
       ) : (
-        <EmptyState
-          icon={<Star size={28} strokeWidth={1.3} />}
-          title="No favorite items yet"
-
-        />
+        <EmptyState icon={<Star size={28} strokeWidth={1.3} />} title="No favorite items yet" />
       )}
     </div>
   );

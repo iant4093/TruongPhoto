@@ -19,7 +19,10 @@ function readHiddenToday(): boolean {
 }
 
 /** `years` without the trashed photos (a year left with none goes); `years` itself if none shown. */
-export function dropTrashedFromYears(years: OnThisDayYear[], trashedIds: string[]): OnThisDayYear[] {
+export function dropTrashedFromYears(
+  years: OnThisDayYear[],
+  trashedIds: string[],
+): OnThisDayYear[] {
   const trashed = new Set(trashedIds);
   if (!years.some((y) => y.items.some((a) => trashed.has(a.id)))) return years;
   return years
@@ -81,7 +84,12 @@ export const OnThisDay: React.FC = () => {
               years
                 .slice()
                 .reverse()
-                .flatMap((y) => y.items.filter((a) => a.kind !== 'video').map((a) => a.id).reverse()),
+                .flatMap((y) =>
+                  y.items
+                    .filter((a) => a.kind !== 'video')
+                    .map((a) => a.id)
+                    .reverse(),
+                ),
               `On this day · ${today}`,
             )
           }

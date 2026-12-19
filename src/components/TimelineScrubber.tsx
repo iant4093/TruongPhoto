@@ -164,10 +164,7 @@ export const TimelineScrubber: React.FC<TimelineScrubberProps> = ({
         }}
       >
         {yearMarkers.map((year) => (
-          <span
-            key={year}
-            className={`scrubber-marker${activeYear === year ? ' is-active' : ''}`}
-          >
+          <span key={year} className={`scrubber-marker${activeYear === year ? ' is-active' : ''}`}>
             {year}
           </span>
         ))}

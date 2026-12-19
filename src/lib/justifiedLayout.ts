@@ -204,7 +204,10 @@ export function endOfMonthMs(year: number, month: number): number {
  * Whether two lists lay out the same: same photos in the same order with the same capture times
  * and shapes. A favourite, title or placeholder change keeps the layout.
  */
-export function sameLayoutGeometry(a: readonly AssetSummary[], b: readonly AssetSummary[]): boolean {
+export function sameLayoutGeometry(
+  a: readonly AssetSummary[],
+  b: readonly AssetSummary[],
+): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {

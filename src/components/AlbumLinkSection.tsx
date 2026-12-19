@@ -184,7 +184,8 @@ export const AlbumLinkSection: React.FC<{ albumId: string }> = ({ albumId }) => 
           )}
           {expiresAt !== null && expiresAt <= Date.now() && (
             <div className="error-banner" role="status">
-              This link has expired, so it no longer opens. Pick a new time below to turn it back on.
+              This link has expired, so it no longer opens. Pick a new time below to turn it back
+              on.
             </div>
           )}
           <div className="row" style={{ gap: 12, flexWrap: 'wrap', fontSize: 12 }}>

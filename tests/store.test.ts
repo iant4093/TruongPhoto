@@ -298,12 +298,14 @@ describe('api.ts', () => {
 
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue(
-        jsonResponse(
-          { error: { code: 'UNAUTHORIZED', message: 'Invalid PIN', details: null } },
-          401,
+      vi
+        .fn()
+        .mockResolvedValue(
+          jsonResponse(
+            { error: { code: 'UNAUTHORIZED', message: 'Invalid PIN', details: null } },
+            401,
+          ),
         ),
-      ),
     );
 
     await expect(
@@ -316,10 +318,7 @@ describe('api.ts', () => {
   });
 
   it('handles 204 No Content responses without JSON parsing errors', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(new Response(null, { status: 204 })),
-    );
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
 
     await expect(logout()).resolves.toBeUndefined();
     await expect(deleteFolder('f-1')).resolves.toBeUndefined();
@@ -411,7 +410,8 @@ describe('useAppStore.ts', () => {
   });
 
   it('auto-authenticates in Tauri desktop when desktop_pin_lock is false', async () => {
-    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+      {};
     tauriMocks.invoke.mockResolvedValue({
       api_base_url: 'http://127.0.0.1:38420',
       desktop_bootstrap_token: 'secret-token',
@@ -437,7 +437,8 @@ describe('useAppStore.ts', () => {
         expect(JSON.parse(String(init?.body))).toEqual({ token: 'secret-token' });
         return jsonResponse({ user: sampleAdmin, session_expires_at_ms: 9999999999999 });
       }
-      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
       if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
@@ -461,7 +462,8 @@ describe('useAppStore.ts', () => {
   });
 
   it('signs the desktop back in by itself when its session lapses while open', async () => {
-    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+      {};
     tauriMocks.invoke.mockResolvedValue({
       api_base_url: 'http://127.0.0.1:38420',
       desktop_bootstrap_token: 'secret-token',
@@ -484,7 +486,8 @@ describe('useAppStore.ts', () => {
       if (url === '/api/auth/desktop-bootstrap') {
         return jsonResponse({ user: sampleAdmin, session_expires_at_ms: 9999999999999 });
       }
-      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
       if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
@@ -518,7 +521,8 @@ describe('useAppStore.ts', () => {
   });
 
   it('skips auto-auth in Tauri when desktop_pin_lock is true', async () => {
-    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+      {};
 
     const authStatus: AuthStatusResponse = {
       initialized: true,
@@ -597,7 +601,8 @@ describe('useAppStore.ts', () => {
         );
       }
       if (url === '/api/auth/status') return jsonResponse(authStatus);
-      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
       if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
@@ -667,7 +672,10 @@ describe('live library counters', () => {
         const url = String(input);
         urls.push(url);
         if (url === '/api/system/info') {
-          return jsonResponse({ ...sampleSystemInfo, stats: { ...sampleSystemInfo.stats, asset_count: 9_019 } });
+          return jsonResponse({
+            ...sampleSystemInfo,
+            stats: { ...sampleSystemInfo.stats, asset_count: 9_019 },
+          });
         }
         if (url === '/api/folders') return jsonResponse({ items: [] });
         return jsonResponse({}, 404);

@@ -106,7 +106,16 @@ function layOutPortraitPreview(img: HTMLImageElement) {
   define('naturalWidth', 400);
   define('naturalHeight', 500);
   img.getBoundingClientRect = () =>
-    ({ left: 0, top: 0, right: 1000, bottom: 500, width: 1000, height: 500, x: 0, y: 0 }) as DOMRect;
+    ({
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 500,
+      width: 1000,
+      height: 500,
+      x: 0,
+      y: 0,
+    }) as DOMRect;
 }
 
 describe('Lightbox open', () => {

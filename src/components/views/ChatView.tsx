@@ -31,8 +31,7 @@ import type { AssetKind, ChatTier, RouterPlan, SearchRequest } from '../../types
 import { openContextMenu } from '../PhotoMenu';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../WindowControls';
 
-const nativeMacTitlebar =
-  typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
+const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 
 const SORT_LABELS: Record<string, string> = {
@@ -209,7 +208,11 @@ function buildFilterChips(plan: RouterPlan | null, includeSemantic = false): str
   if (plan.min_faces != null || plan.max_faces != null) {
     if (plan.max_faces === 1 && (plan.min_faces == null || plan.min_faces === 1)) {
       chips.push('Faces: Solo');
-    } else if (plan.min_faces != null && plan.max_faces != null && plan.min_faces === plan.max_faces) {
+    } else if (
+      plan.min_faces != null &&
+      plan.max_faces != null &&
+      plan.min_faces === plan.max_faces
+    ) {
       chips.push(`Faces: ${plan.min_faces}`);
     } else if (plan.min_faces != null && plan.max_faces != null) {
       chips.push(`Faces: ${plan.min_faces}–${plan.max_faces}`);
@@ -840,8 +843,7 @@ export const ChatView: React.FC = () => {
             ) : (
               <div className="chat-thread-messages">
                 {chatMessages.map((msg, msgIndex) => {
-                  const stableKey =
-                    (msg as { _clientKey?: string })._clientKey ?? msg.id;
+                  const stableKey = (msg as { _clientKey?: string })._clientKey ?? msg.id;
                   if (msg.role === 'user') {
                     return (
                       <div key={stableKey} className="chat-bubble-row is-user">
@@ -906,7 +908,8 @@ export const ChatView: React.FC = () => {
                           <div className="chat-results-block">
                             <div className="chat-results-header">
                               <div className="chat-results-meta">
-                                {msg.hits.length} matching {msg.hits.length === 1 ? 'item' : 'items'}
+                                {msg.hits.length} matching{' '}
+                                {msg.hits.length === 1 ? 'item' : 'items'}
                               </div>
                               {msg.plan && msg.plan.intent !== 'answer' && (
                                 <button
@@ -1104,9 +1107,7 @@ export const ChatView: React.FC = () => {
               </button>
             )}
           </form>
-          <div className="chat-composer-hint">
-            Enter to send · Shift+Enter for a new line
-          </div>
+          <div className="chat-composer-hint">Enter to send · Shift+Enter for a new line</div>
         </div>
       </div>
     </div>

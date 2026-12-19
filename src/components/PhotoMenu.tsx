@@ -44,10 +44,7 @@ export const useContextMenuStore = create<ContextMenuState>((set) => ({
   close: () => set({ open: false, items: [] }),
 }));
 
-export function openContextMenu(
-  event: React.MouseEvent,
-  items: ContextMenuEntry[],
-): void {
+export function openContextMenu(event: React.MouseEvent, items: ContextMenuEntry[]): void {
   event.preventDefault();
   event.stopPropagation();
   if (items.length === 0) return;
@@ -172,7 +169,10 @@ export const PhotoMenuHost: React.FC = () => {
       ) {
         return;
       }
-      if (typeof window !== 'undefined' && (window.getSelection?.()?.toString().trim().length ?? 0) > 0) {
+      if (
+        typeof window !== 'undefined' &&
+        (window.getSelection?.()?.toString().trim().length ?? 0) > 0
+      ) {
         return;
       }
 
@@ -235,7 +235,9 @@ export const PhotoMenuHost: React.FC = () => {
         event.preventDefault();
         const curPos = actionIndices.indexOf(activeIdxRef.current);
         const nextPos =
-          curPos < 0 ? actionIndices.length - 1 : (curPos - 1 + actionIndices.length) % actionIndices.length;
+          curPos < 0
+            ? actionIndices.length - 1
+            : (curPos - 1 + actionIndices.length) % actionIndices.length;
         setActiveIdx(actionIndices[nextPos]);
       } else if (event.key === 'Enter' && activeIdxRef.current >= 0) {
         const entry = items[activeIdxRef.current];

@@ -1,11 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, RotateCcw, Trash2 } from 'lucide-react';
-import {
-  listTrash,
-  mediaThumbUrl,
-  purgeTrashAssets,
-  restoreTrashAssets,
-} from '../../lib/api';
+import { listTrash, mediaThumbUrl, purgeTrashAssets, restoreTrashAssets } from '../../lib/api';
 import { formatDateTime, plural, systemTrashName } from '../../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
@@ -132,9 +127,7 @@ export const TrashView: React.FC = () => {
     const ids = Array.from(selectedIds);
     try {
       const res = await restoreTrashAssets(ids);
-      notifySuccess(
-        `Restored ${res.restored_count} item${res.restored_count === 1 ? '' : 's'}`,
-      );
+      notifySuccess(`Restored ${res.restored_count} item${res.restored_count === 1 ? '' : 's'}`);
       bumpLibraryRevision();
     } catch (err) {
       notifyError(err, 'Could not restore items');
@@ -265,142 +258,142 @@ export const TrashView: React.FC = () => {
         </div>
       ) : items.length > 0 ? (
         <>
-        <div className="library-grid-shell">
-          {items.slice(0, shownCount).map((asset) => {
-            const isSelected = selectedIds.has(asset.id);
-            const daysLeft = computeDaysLeft(asset.deleted_at_ms);
-            const folder = folderById.get(asset.folder_id);
+          <div className="library-grid-shell">
+            {items.slice(0, shownCount).map((asset) => {
+              const isSelected = selectedIds.has(asset.id);
+              const daysLeft = computeDaysLeft(asset.deleted_at_ms);
+              const folder = folderById.get(asset.folder_id);
 
-            return (
-              <div
-                key={asset.id}
-                className="card"
-                style={{
-                  position: 'relative',
-                  outline: isSelected ? '2px solid #e5e5e5' : undefined,
-                  outlineOffset: isSelected ? -2 : undefined,
-                }}
-                onContextMenu={(e) => {
-                  const entries = [];
-                  if (canRestore) {
-                    entries.push({
-                      id: 'trash-restore',
-                      label: 'Restore to Library',
-                      icon: <RotateCcw size={14} />,
-                      onSelect: async () => {
-                        setBusy(true);
-                        try {
-                          await restoreTrashAssets([asset.id]);
-                          notifySuccess('Restored item to library');
-                          bumpLibraryRevision();
-                        } catch (err) {
-                          notifyError(err, 'Could not restore item');
-                        } finally {
-                          setBusy(false);
-                        }
-                      },
-                    });
-                  }
-                  if (isAdmin) {
-                    if (entries.length > 0) {
-                      entries.push({ type: 'separator' as const, id: 'trash-sep' });
-                    }
-                    entries.push({
-                      id: 'trash-purge',
-                      label: 'Delete Permanently',
-                      icon: <Trash2 size={14} />,
-                      danger: true,
-                      onSelect: async () => {
-                        const ok = await confirmAction(
-                          'Permanently delete this item?',
-                          'Delete Permanently',
-                          describePurgeScope([asset]),
-                        );
-                        if (!ok) return;
-                        setBusy(true);
-                        try {
-                          await purgeTrashAssets([asset.id]);
-                          notifySuccess('Permanently deleted item');
-                          bumpLibraryRevision();
-                        } catch (err) {
-                          notifyError(err, 'Could not purge item');
-                        } finally {
-                          setBusy(false);
-                        }
-                      },
-                    });
-                  }
-                  if (entries.length > 0) openContextMenu(e, entries);
-                }}
-              >
+              return (
                 <div
-                  style={{ position: 'relative', cursor: canRestore ? 'pointer' : undefined }}
-                  onClick={canRestore ? () => toggleSelect(asset.id) : undefined}
+                  key={asset.id}
+                  className="card"
+                  style={{
+                    position: 'relative',
+                    outline: isSelected ? '2px solid #e5e5e5' : undefined,
+                    outlineOffset: isSelected ? -2 : undefined,
+                  }}
+                  onContextMenu={(e) => {
+                    const entries = [];
+                    if (canRestore) {
+                      entries.push({
+                        id: 'trash-restore',
+                        label: 'Restore to Library',
+                        icon: <RotateCcw size={14} />,
+                        onSelect: async () => {
+                          setBusy(true);
+                          try {
+                            await restoreTrashAssets([asset.id]);
+                            notifySuccess('Restored item to library');
+                            bumpLibraryRevision();
+                          } catch (err) {
+                            notifyError(err, 'Could not restore item');
+                          } finally {
+                            setBusy(false);
+                          }
+                        },
+                      });
+                    }
+                    if (isAdmin) {
+                      if (entries.length > 0) {
+                        entries.push({ type: 'separator' as const, id: 'trash-sep' });
+                      }
+                      entries.push({
+                        id: 'trash-purge',
+                        label: 'Delete Permanently',
+                        icon: <Trash2 size={14} />,
+                        danger: true,
+                        onSelect: async () => {
+                          const ok = await confirmAction(
+                            'Permanently delete this item?',
+                            'Delete Permanently',
+                            describePurgeScope([asset]),
+                          );
+                          if (!ok) return;
+                          setBusy(true);
+                          try {
+                            await purgeTrashAssets([asset.id]);
+                            notifySuccess('Permanently deleted item');
+                            bumpLibraryRevision();
+                          } catch (err) {
+                            notifyError(err, 'Could not purge item');
+                          } finally {
+                            setBusy(false);
+                          }
+                        },
+                      });
+                    }
+                    if (entries.length > 0) openContextMenu(e, entries);
+                  }}
                 >
-                  <Thumb
-                    src={mediaThumbUrl(asset.id)}
-                    alt={asset.title ?? 'Trashed asset'}
-                    height={160}
-                    lazy
-                  />
-
-                  {canRestore && (
-                    <button
-                      type="button"
-                      className={`tile-select-btn${isSelected ? ' is-selected' : ''}`}
-                      style={{ opacity: 1 }}
-                      aria-label={isSelected ? 'Deselect trashed item' : 'Select trashed item'}
-                      aria-pressed={isSelected}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleSelect(asset.id);
-                      }}
-                    >
-                      {isSelected && <Check size={12} strokeWidth={2.5} />}
-                    </button>
-                  )}
-
-                  <span
-                    className="trash-countdown-badge"
-                    style={{ position: 'absolute', left: 8, bottom: 8 }}
+                  <div
+                    style={{ position: 'relative', cursor: canRestore ? 'pointer' : undefined }}
+                    onClick={canRestore ? () => toggleSelect(asset.id) : undefined}
                   >
-                    {plural(daysLeft, 'day')} left
-                  </span>
-                </div>
+                    <Thumb
+                      src={mediaThumbUrl(asset.id)}
+                      alt={asset.title ?? 'Trashed asset'}
+                      height={160}
+                      lazy
+                    />
 
-                <div className="card-body" style={{ padding: 10 }}>
-                  <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                    {canRestore && (
+                      <button
+                        type="button"
+                        className={`tile-select-btn${isSelected ? ' is-selected' : ''}`}
+                        style={{ opacity: 1 }}
+                        aria-label={isSelected ? 'Deselect trashed item' : 'Select trashed item'}
+                        aria-pressed={isSelected}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelect(asset.id);
+                        }}
+                      >
+                        {isSelected && <Check size={12} strokeWidth={2.5} />}
+                      </button>
+                    )}
+
                     <span
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 500,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
+                      className="trash-countdown-badge"
+                      style={{ position: 'absolute', left: 8, bottom: 8 }}
                     >
-                      {asset.title || formatDateTime(asset.capture_at_ms)}
+                      {plural(daysLeft, 'day')} left
                     </span>
                   </div>
-                  <div className="view-subtitle" style={{ marginTop: 4 }}>
-                    {folder ? `${folder.name} · ` : ''}
-                    {asset.deleted_at_ms ? `Deleted ${formatDateTime(asset.deleted_at_ms)}` : ''}
+
+                  <div className="card-body" style={{ padding: 10 }}>
+                    <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                      <span
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 500,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {asset.title || formatDateTime(asset.capture_at_ms)}
+                      </span>
+                    </div>
+                    <div className="view-subtitle" style={{ marginTop: 4 }}>
+                      {folder ? `${folder.name} · ` : ''}
+                      {asset.deleted_at_ms ? `Deleted ${formatDateTime(asset.deleted_at_ms)}` : ''}
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
-        {items.length > shownCount && (
-          <button
-            type="button"
-            className="button"
-            style={{ marginTop: 12 }}
-            onClick={() => setShownCount((n) => n + TRASH_PAGE)}
-          >
-            Show more ({(items.length - shownCount).toLocaleString()} more)
-          </button>
-        )}
+              );
+            })}
+          </div>
+          {items.length > shownCount && (
+            <button
+              type="button"
+              className="button"
+              style={{ marginTop: 12 }}
+              onClick={() => setShownCount((n) => n + TRASH_PAGE)}
+            >
+              Show more ({(items.length - shownCount).toLocaleString()} more)
+            </button>
+          )}
         </>
       ) : (
         <EmptyState

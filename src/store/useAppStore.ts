@@ -392,8 +392,12 @@ export const useAppStore = create<AppState>((set, get) => {
   // analysis is running, without re-fetching on every progress tick.
   const liveLibraryCounts = createThrottledTask(() => {
     if (!get().authenticated) return;
-    void get().refreshSystemInfo().catch(() => {});
-    void get().refreshFolders().catch(() => {});
+    void get()
+      .refreshSystemInfo()
+      .catch(() => {});
+    void get()
+      .refreshFolders()
+      .catch(() => {});
   }, LIVE_REFRESH_INTERVAL_MS);
   let aiBusyTimer: ReturnType<typeof setTimeout> | null = null;
   const markAiBusy = () => {
@@ -412,23 +416,18 @@ export const useAppStore = create<AppState>((set, get) => {
     if (!get().authenticated || get().user?.role !== 'admin') return;
     if (aiDashboardWatchers === 0) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    void get().refreshAiDashboard().catch(() => {});
+    void get()
+      .refreshAiDashboard()
+      .catch(() => {});
   }, LIVE_REFRESH_INTERVAL_MS);
 
   const loadAuthenticatedSession = async (): Promise<void> => {
-    const [me, sysInfo, folders] = await Promise.all([
-      getMe(),
-      getSystemInfo(),
-      listFolders(),
-    ]);
+    const [me, sysInfo, folders] = await Promise.all([getMe(), getSystemInfo(), listFolders()]);
 
     let adminUsers: AdminUserView[] = [];
     let adminSettings: AppSettings | null = null;
     if (me.user.role === 'admin') {
-      [adminUsers, adminSettings] = await Promise.all([
-        listAdminUsers(),
-        getAdminSettings(),
-      ]);
+      [adminUsers, adminSettings] = await Promise.all([listAdminUsers(), getAdminSettings()]);
     }
 
     set({
@@ -722,9 +721,7 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       const detail = await getChatSession(sessionId);
       if (seq !== chatSeq) return;
-      const lastAssistant = [...detail.messages]
-        .reverse()
-        .find((m) => m.role === 'assistant');
+      const lastAssistant = [...detail.messages].reverse().find((m) => m.role === 'assistant');
       set({
         activeChatSessionId: detail.session.id,
         chatMessages: detail.messages,
@@ -849,9 +846,7 @@ export const useAppStore = create<AppState>((set, get) => {
             chatError: null,
             chatFailedPrompt: null,
             chatSessions: state.chatSessions.map((s) =>
-              s.id === sessionId
-                ? { ...s, updated_at_ms: res.assistant_message.created_at_ms }
-                : s,
+              s.id === sessionId ? { ...s, updated_at_ms: res.assistant_message.created_at_ms } : s,
             ),
           }));
         }
@@ -1006,10 +1001,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     refreshAdminData: async () => {
       if (get().user?.role !== 'admin') return;
-      const [adminUsers, adminSettings] = await Promise.all([
-        listAdminUsers(),
-        getAdminSettings(),
-      ]);
+      const [adminUsers, adminSettings] = await Promise.all([listAdminUsers(), getAdminSettings()]);
       set({ adminUsers, adminSettings });
     },
 
@@ -1052,8 +1044,12 @@ export const useAppStore = create<AppState>((set, get) => {
           // scans) sent no events here, so refresh status and reload the open page.
           if (wsMissedEvents && get().authenticated && get().systemInfo !== null) {
             wsMissedEvents = false;
-            void get().refreshSystemInfo().catch(() => {});
-            void get().refreshFolders().catch(() => {});
+            void get()
+              .refreshSystemInfo()
+              .catch(() => {});
+            void get()
+              .refreshFolders()
+              .catch(() => {});
             set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
           }
           break;
@@ -1072,8 +1068,7 @@ export const useAppStore = create<AppState>((set, get) => {
             // No queued jobs left on the server: clear them, but keep in-app tasks such as
             // exports (negative ids), which are not queued jobs and report their own end.
             activeJobs:
-              event.active_jobs === 0 &&
-              Object.keys(state.activeJobs).some((id) => Number(id) >= 0)
+              event.active_jobs === 0 && Object.keys(state.activeJobs).some((id) => Number(id) >= 0)
                 ? Object.fromEntries(
                     Object.entries(state.activeJobs).filter(([id]) => Number(id) < 0),
                   )
@@ -1178,8 +1173,12 @@ export const useAppStore = create<AppState>((set, get) => {
               folderChangedTimer = null;
               folderChangedReloadAt = Date.now();
               set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
-              void get().refreshFolders().catch(() => {});
-              void get().refreshSystemInfo().catch(() => {});
+              void get()
+                .refreshFolders()
+                .catch(() => {});
+              void get()
+                .refreshSystemInfo()
+                .catch(() => {});
             }, delay);
           }
           break;

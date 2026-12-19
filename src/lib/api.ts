@@ -178,7 +178,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         // Not our JSON (for example a proxy's HTML error page): show short plain text only.
         const plain = text.trim();
         message =
-          plain.length <= 200 && !plain.startsWith('<') ? plain : `${response.status} ${response.statusText}`.trim();
+          plain.length <= 200 && !plain.startsWith('<')
+            ? plain
+            : `${response.status} ${response.statusText}`.trim();
       }
     }
 
@@ -271,13 +273,10 @@ export const createFolder = async (req: CreateFolderRequest): Promise<FolderView
 };
 
 export const updateFolder = async (id: string, req: UpdateFolderRequest): Promise<FolderView> => {
-  const data = await request<{ folder: FolderView }>(
-    `/api/folders/${encodeURIComponent(id)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify(req),
-    },
-  );
+  const data = await request<{ folder: FolderView }>(`/api/folders/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(req),
+  });
   return data.folder;
 };
 
@@ -365,10 +364,9 @@ export const getTimelineLayout = (
   }
   if (params.person_id) query.set('person_id', params.person_id);
   const qs = query.toString();
-  return request<TimelineLayoutResponse>(
-    qs ? `/api/assets/layout?${qs}` : '/api/assets/layout',
-    { method: 'GET' },
-  );
+  return request<TimelineLayoutResponse>(qs ? `/api/assets/layout?${qs}` : '/api/assets/layout', {
+    method: 'GET',
+  });
 };
 
 /** Blurred placeholders for the layout with the same filters (loaded after the layout). */
@@ -562,17 +560,15 @@ export const listAssetBuckets = (
     query.set('collapse_stacks', String(params.collapse_stacks));
   }
   const qs = query.toString();
-  return request<AssetBucketsResponse>(
-    qs ? `/api/assets/buckets?${qs}` : '/api/assets/buckets',
-    { method: 'GET' },
-  );
+  return request<AssetBucketsResponse>(qs ? `/api/assets/buckets?${qs}` : '/api/assets/buckets', {
+    method: 'GET',
+  });
 };
 
 export const listFolderSubfolders = (folderId: string): Promise<FolderSubfolderListResponse> =>
-  request<FolderSubfolderListResponse>(
-    `/api/folders/${encodeURIComponent(folderId)}/subfolders`,
-    { method: 'GET' },
-  );
+  request<FolderSubfolderListResponse>(`/api/folders/${encodeURIComponent(folderId)}/subfolders`, {
+    method: 'GET',
+  });
 
 export const createStack = (
   assetIds: string[],
@@ -674,13 +670,10 @@ export const setAssetFavorite = (
   id: string,
   isFavorite: boolean,
 ): Promise<{ id: string; is_favorite: boolean }> =>
-  request<{ id: string; is_favorite: boolean }>(
-    `/api/assets/${encodeURIComponent(id)}/favorite`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify({ is_favorite: isFavorite }),
-    },
-  );
+  request<{ id: string; is_favorite: boolean }>(`/api/assets/${encodeURIComponent(id)}/favorite`, {
+    method: 'PATCH',
+    body: JSON.stringify({ is_favorite: isFavorite }),
+  });
 
 export const updateAssetOverrides = (
   id: string,
@@ -1012,23 +1005,23 @@ export const mergeObviousPeople = (): Promise<{ people_merged: number }> =>
 
 /** Photos that look like `assetId` according to the AI analysis. */
 export const getSimilarAssets = (assetId: string, limit = 60): Promise<SearchResponse> =>
-  request<SearchResponse>(
-    `/api/assets/${encodeURIComponent(assetId)}/similar?limit=${limit}`,
-    { method: 'GET' },
-  );
+  request<SearchResponse>(`/api/assets/${encodeURIComponent(assetId)}/similar?limit=${limit}`, {
+    method: 'GET',
+  });
 
 export const getTrips = (): Promise<TripsResponse> =>
   request<TripsResponse>('/api/memories/trips', { method: 'GET' });
 
 export const getRangeAssets = (startMs: number, endMs: number): Promise<RangeAssetsResponse> =>
-  request<RangeAssetsResponse>(
-    `/api/memories/range?start_ms=${startMs}&end_ms=${endMs}`,
-    { method: 'GET' },
-  );
+  request<RangeAssetsResponse>(`/api/memories/range?start_ms=${startMs}&end_ms=${endMs}`, {
+    method: 'GET',
+  });
 
 export const getYearInReview = (year?: number): Promise<YearInReviewResponse> =>
   request<YearInReviewResponse>(
-    year === undefined ? '/api/memories/year-in-review' : `/api/memories/year-in-review?year=${year}`,
+    year === undefined
+      ? '/api/memories/year-in-review'
+      : `/api/memories/year-in-review?year=${year}`,
     { method: 'GET' },
   );
 
@@ -1309,8 +1302,7 @@ export const getMapPoints = (bbox: {
   });
 };
 
-export const mapTileUrl = (name: string): string =>
-  `/api/map/tiles/${encodeURIComponent(name)}`;
+export const mapTileUrl = (name: string): string => `/api/map/tiles/${encodeURIComponent(name)}`;
 
 // Phase 4 Tailscale Remote HTTPS, Rolling Backups & QR SVG
 export const getTailscaleStatus = (): Promise<TailscaleStatus> =>
@@ -1325,8 +1317,7 @@ export const disableTailscaleServe = (): Promise<TailscaleStatus> =>
 export const listBackups = (): Promise<BackupListResponse> =>
   request<BackupListResponse>('/api/admin/backups', { method: 'GET' });
 
-export const systemQrUrl = (url: string): string =>
-  `/api/system/qr?url=${encodeURIComponent(url)}`;
+export const systemQrUrl = (url: string): string => `/api/system/qr?url=${encodeURIComponent(url)}`;
 
 // WebSocket Client with exponential backoff (1s -> 2s -> 4s -> 8s -> 16s -> 30s) & periodic ping
 const WS_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000] as const;
@@ -1402,8 +1393,7 @@ export class WsClient {
     if (typeof WebSocket === 'undefined') return;
     if (
       this.socket &&
-      (this.socket.readyState === WebSocket.OPEN ||
-        this.socket.readyState === WebSocket.CONNECTING)
+      (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)
     ) {
       return;
     }

@@ -516,8 +516,9 @@ export const Lightbox: React.FC = () => {
     if (stackMembers.length <= 1 || !displayedAssetId) return;
     const coverMember = stackMembers.find((m) => m.is_cover) ?? stackMembers[0];
     const compareMember =
-      stackMembers.find((m) => (m.stack_role === 'raw' || m.is_raw) && m.asset_id !== coverMember.asset_id) ??
-      stackMembers.find((m) => m.asset_id !== coverMember.asset_id);
+      stackMembers.find(
+        (m) => (m.stack_role === 'raw' || m.is_raw) && m.asset_id !== coverMember.asset_id,
+      ) ?? stackMembers.find((m) => m.asset_id !== coverMember.asset_id);
     if (!compareMember) return;
     const nextId =
       displayedAssetId === coverMember.asset_id ? compareMember.asset_id : coverMember.asset_id;
@@ -794,8 +795,8 @@ export const Lightbox: React.FC = () => {
           }
           const isLivePhoto = Boolean(
             activeDetail?.playback.live_video_url ||
-              activeDetail?.summary.kind === 'live_photo' ||
-              activeDetail?.summary.kind === 'motion_photo',
+            activeDetail?.summary.kind === 'live_photo' ||
+            activeDetail?.summary.kind === 'motion_photo',
           );
           if (isLivePhoto) {
             event.preventDefault();
@@ -842,14 +843,14 @@ export const Lightbox: React.FC = () => {
 
   const hasRaw = Boolean(
     activeDetail?.playback.has_raw ||
-      activeDetail?.summary.kind === 'raw_jpg_stack' ||
-      activeDetail?.files.some((f) => f.file_role === 'raw'),
+    activeDetail?.summary.kind === 'raw_jpg_stack' ||
+    activeDetail?.files.some((f) => f.file_role === 'raw'),
   );
 
   const hasLiveClip = Boolean(
     activeDetail?.playback.live_video_url ||
-      activeDetail?.summary.kind === 'live_photo' ||
-      activeDetail?.summary.kind === 'motion_photo',
+    activeDetail?.summary.kind === 'live_photo' ||
+    activeDetail?.summary.kind === 'motion_photo',
   );
 
   const primaryFile =
@@ -922,7 +923,7 @@ export const Lightbox: React.FC = () => {
     : null;
   const activePreviewReady = Boolean(
     activePreviewUrl &&
-      (previewLoadedUrl === activePreviewUrl || decodedUrlSet.has(activePreviewUrl)),
+    (previewLoadedUrl === activePreviewUrl || decodedUrlSet.has(activePreviewUrl)),
   );
   useEffect(() => {
     if (!activePreviewUrl || !activePreviewReady || underlayDismissedUrl === activePreviewUrl) {
@@ -1388,7 +1389,10 @@ export const Lightbox: React.FC = () => {
               shortcut: '\\',
               onSelect: () => toggleBeforeAfterVersion(),
             },
-            ...(canMutate && currentStackGroupId && currentStackMember && !currentStackMember.is_cover
+            ...(canMutate &&
+            currentStackGroupId &&
+            currentStackMember &&
+            !currentStackMember.is_cover
               ? [
                   {
                     id: 'lb-set-cover',
@@ -1434,7 +1438,9 @@ export const Lightbox: React.FC = () => {
         ? [
             {
               id: 'lb-fav',
-              label: activeDetail.summary.is_favorite ? 'Remove from Favorites' : 'Add to Favorites',
+              label: activeDetail.summary.is_favorite
+                ? 'Remove from Favorites'
+                : 'Add to Favorites',
               icon: <Star size={14} />,
               shortcut: 'F',
               onSelect: () => handleToggleFavorite(),
@@ -1474,7 +1480,8 @@ export const Lightbox: React.FC = () => {
   const subtitleText = titleDetail
     ? [
         formatDateTime(titleDetail.summary.capture_at_ms),
-        titleDetail.photo_meta?.focal_length_mm != null && titleDetail.photo_meta.focal_length_mm > 0
+        titleDetail.photo_meta?.focal_length_mm != null &&
+        titleDetail.photo_meta.focal_length_mm > 0
           ? `${Math.round(titleDetail.photo_meta.focal_length_mm)}mm`
           : null,
         titleDetail.photo_meta?.aperture_f != null && titleDetail.photo_meta.aperture_f > 0
@@ -1512,10 +1519,7 @@ export const Lightbox: React.FC = () => {
       aria-label="Media lightbox"
     >
       <header className="lightbox-toolbar" data-tauri-drag-region="deep">
-        <div
-          className="row lightbox-toolbar-left"
-          style={{ gap: 10, minWidth: 0, flex: '1 1 0%' }}
-        >
+        <div className="row lightbox-toolbar-left" style={{ gap: 10, minWidth: 0, flex: '1 1 0%' }}>
           <button
             type="button"
             className="icon-button lightbox-close-btn"
@@ -1525,7 +1529,15 @@ export const Lightbox: React.FC = () => {
           >
             <X size={16} />
           </button>
-          <div style={{ minWidth: 0, minHeight: 31, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+          <div
+            style={{
+              minWidth: 0,
+              minHeight: 31,
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'center',
+            }}
+          >
             <div
               style={{
                 fontSize: 13,
@@ -1964,7 +1976,10 @@ export const Lightbox: React.FC = () => {
               <>
                 {stackMembers.length > 1 && (
                   <div className="lightbox-stack-inspector-card">
-                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                    <div
+                      className="row"
+                      style={{ justifyContent: 'space-between', marginBottom: 6 }}
+                    >
                       <span className="row workspace-label" style={{ gap: 6 }}>
                         <Layers size={12} />
                         <span>Stacked Versions ({stackMembers.length})</span>
@@ -2004,7 +2019,10 @@ export const Lightbox: React.FC = () => {
                                 {member.folder_name} / {member.filename}
                               </div>
                             </div>
-                            <span className="view-subtitle" style={{ marginTop: 0, fontSize: 11, flexShrink: 0 }}>
+                            <span
+                              className="view-subtitle"
+                              style={{ marginTop: 0, fontSize: 11, flexShrink: 0 }}
+                            >
                               {member.extension.toUpperCase()}
                             </span>
                           </button>

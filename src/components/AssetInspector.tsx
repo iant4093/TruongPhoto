@@ -1,11 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, Star, X } from 'lucide-react';
-import {
-  addAssetTag,
-  getAssetDetail,
-  removeAssetTag,
-  updateAssetOverrides,
-} from '../lib/api';
+import { addAssetTag, getAssetDetail, removeAssetTag, updateAssetOverrides } from '../lib/api';
 import { publishAssetPatch } from '../lib/assetPatches';
 import { formatBytes, formatDateTime } from '../lib/format';
 import { notifyError, notifySuccess } from '../store/feedback';
@@ -47,7 +42,6 @@ function toDatetimeLocalValue(ms: number | null | undefined): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
-
 
 /** The info form's values as loaded from a photo (overrides first, then the photo's own data). */
 function formValuesFromDetail(next: AssetDetail) {
@@ -112,7 +106,14 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   // What the form was last filled with, and what it holds now: newer details (the viewer may
   // show cached ones first) refill the form only while the user hasn't changed anything.
   const formBaseRef = React.useRef<ReturnType<typeof formValuesFromDetail> | null>(null);
-  const formNowRef = React.useRef({ title, description, captureInput, rating, geoCity, geoCountry });
+  const formNowRef = React.useRef({
+    title,
+    description,
+    captureInput,
+    rating,
+    geoCity,
+    geoCountry,
+  });
   formNowRef.current = { title, description, captureInput, rating, geoCity, geoCountry };
   const formUntouched = () => {
     const base = formBaseRef.current;
@@ -321,7 +322,9 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   // (Also on the very first render for a new photo, before its load has even started.)
   const stale = !activeDetail && !error && detail ? detail : null;
   const shown = activeDetail ?? stale;
-  const shownTags = activeDetail ? activeTags : (stale?.tags ?? []).filter((t) => t.state === 'active');
+  const shownTags = activeDetail
+    ? activeTags
+    : (stale?.tags ?? []).filter((t) => t.state === 'active');
 
   if (loading && !shown) {
     return (
@@ -398,15 +401,21 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         </div>
         <div className="exif-grid">
           <div>
-            <div className="view-subtitle" style={{ marginTop: 0 }}>Camera</div>
+            <div className="view-subtitle" style={{ marginTop: 0 }}>
+              Camera
+            </div>
             <div>{cameraLabel}</div>
           </div>
           <div>
-            <div className="view-subtitle" style={{ marginTop: 0 }}>Lens</div>
+            <div className="view-subtitle" style={{ marginTop: 0 }}>
+              Lens
+            </div>
             <div>{photo_meta?.lens_model || '—'}</div>
           </div>
           <div>
-            <div className="view-subtitle" style={{ marginTop: 0 }}>Exposure</div>
+            <div className="view-subtitle" style={{ marginTop: 0 }}>
+              Exposure
+            </div>
             <div>
               {[
                 photo_meta?.focal_length_mm ? `${Math.round(photo_meta.focal_length_mm)}mm` : null,
@@ -419,36 +428,48 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
             </div>
           </div>
           <div>
-            <div className="view-subtitle" style={{ marginTop: 0 }}>Dimensions</div>
+            <div className="view-subtitle" style={{ marginTop: 0 }}>
+              Dimensions
+            </div>
             <div>
               {summary.width && summary.height ? `${summary.width} × ${summary.height}` : '—'}
             </div>
           </div>
           <div>
-            <div className="view-subtitle" style={{ marginTop: 0 }}>Location</div>
+            <div className="view-subtitle" style={{ marginTop: 0 }}>
+              Location
+            </div>
             <div>{locationLabel}</div>
           </div>
           <div>
-            <div className="view-subtitle" style={{ marginTop: 0 }}>Primary Size</div>
+            <div className="view-subtitle" style={{ marginTop: 0 }}>
+              Primary Size
+            </div>
             <div>{primaryFile ? formatBytes(primaryFile.file_size) : '—'}</div>
           </div>
           {folderLabel && (
             <div style={{ gridColumn: '1 / -1' }}>
-              <div className="view-subtitle" style={{ marginTop: 0 }}>Folder</div>
+              <div className="view-subtitle" style={{ marginTop: 0 }}>
+                Folder
+              </div>
               <div style={{ overflowWrap: 'anywhere' }}>{folderLabel}</div>
             </div>
           )}
           {video_meta && (
             <>
               <div>
-                <div className="view-subtitle" style={{ marginTop: 0 }}>Video Codec</div>
+                <div className="view-subtitle" style={{ marginTop: 0 }}>
+                  Video Codec
+                </div>
                 <div className="row" style={{ gap: 6 }}>
                   <span>{video_meta.video_codec || '—'}</span>
                   {video_meta.is_hdr && <Badge tone="info">HDR</Badge>}
                 </div>
               </div>
               <div>
-                <div className="view-subtitle" style={{ marginTop: 0 }}>Duration / FPS</div>
+                <div className="view-subtitle" style={{ marginTop: 0 }}>
+                  Duration / FPS
+                </div>
                 <div>
                   {[
                     formatDurationMs(video_meta.duration_ms),
@@ -470,7 +491,9 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         </div>
 
         <label className="settings-field" style={{ marginBottom: 0 }}>
-          <span className="view-subtitle" style={{ marginTop: 0 }}>Title</span>
+          <span className="view-subtitle" style={{ marginTop: 0 }}>
+            Title
+          </span>
           <input
             className="text-input"
             type="text"
@@ -483,7 +506,9 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         </label>
 
         <label className="settings-field" style={{ marginBottom: 0 }}>
-          <span className="view-subtitle" style={{ marginTop: 0 }}>Description</span>
+          <span className="view-subtitle" style={{ marginTop: 0 }}>
+            Description
+          </span>
           <textarea
             className="text-input"
             rows={2}
@@ -496,7 +521,9 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         </label>
 
         <label className="settings-field" style={{ marginBottom: 0 }}>
-          <span className="view-subtitle" style={{ marginTop: 0 }}>Capture Date</span>
+          <span className="view-subtitle" style={{ marginTop: 0 }}>
+            Capture Date
+          </span>
           <input
             className="text-input"
             type="datetime-local"
@@ -508,7 +535,9 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         </label>
 
         <div className="row" style={{ justifyContent: 'space-between' }}>
-          <span className="view-subtitle" style={{ marginTop: 0 }}>Rating</span>
+          <span className="view-subtitle" style={{ marginTop: 0 }}>
+            Rating
+          </span>
           <div className="star-rating-row" role="group" aria-label="Asset rating">
             {[1, 2, 3, 4, 5].map((starValue) => {
               const active = starValue <= rating;
@@ -551,11 +580,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
         </div>
 
         {canEdit && (
-          <button
-            type="submit"
-            className="button button-primary"
-            disabled={savingOverrides}
-          >
+          <button type="submit" className="button button-primary" disabled={savingOverrides}>
             {savingOverrides ? 'Saving…' : 'Save Overrides'}
           </button>
         )}
@@ -601,11 +626,7 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
               disabled={tagBusy}
               onChange={(e) => setTagInput(e.target.value)}
             />
-            <button
-              type="submit"
-              className="button"
-              disabled={tagBusy || !tagInput.trim()}
-            >
+            <button type="submit" className="button" disabled={tagBusy || !tagInput.trim()}>
               <Plus size={14} />
               Add
             </button>

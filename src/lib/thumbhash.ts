@@ -153,7 +153,22 @@ export function rgbaToPngDataUrl(w: number, h: number, rgba: Uint8ClampedArray):
   // IDAT: zlib stream with one stored deflate block.
   u32(idatLen);
   const idatStart = o;
-  out.set([73, 68, 65, 84, 0x78, 0x01, 1, rawLen & 255, rawLen >>> 8, ~rawLen & 255, (~rawLen >>> 8) & 255], o);
+  out.set(
+    [
+      73,
+      68,
+      65,
+      84,
+      0x78,
+      0x01,
+      1,
+      rawLen & 255,
+      rawLen >>> 8,
+      ~rawLen & 255,
+      (~rawLen >>> 8) & 255,
+    ],
+    o,
+  );
   o += 11;
   let a = 1;
   let b = 0;
@@ -212,4 +227,3 @@ export function thumbHashDataUrl(hashBase64: string | null | undefined): string 
   cache.set(hashBase64, url);
   return url || undefined;
 }
-

@@ -29,7 +29,11 @@ export class PageErrorBoundary extends React.Component<{ children: React.ReactNo
           The app may have just been updated. Reloading usually fixes it.
         </div>
         <div className="empty-actions">
-          <button type="button" className="button button-primary" onClick={() => window.location.reload()}>
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={() => window.location.reload()}
+          >
             Reload
           </button>
         </div>

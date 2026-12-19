@@ -47,9 +47,8 @@ describe('layout cache', () => {
   it('keeps only the most recently used layouts', async () => {
     const { factory, data } = fakeIndexedDb();
     (globalThis as { indexedDB?: unknown }).indexedDB = factory;
-    const { MAX_CACHED_LAYOUTS, readCachedLayout, writeCachedLayout } = await import(
-      '../src/lib/layoutCache'
-    );
+    const { MAX_CACHED_LAYOUTS, readCachedLayout, writeCachedLayout } =
+      await import('../src/lib/layoutCache');
     // A layout cached before the limit existed is dropped too.
     data.set('old|{}', layout('old'));
     for (const key of ['a', 'b', 'c']) {

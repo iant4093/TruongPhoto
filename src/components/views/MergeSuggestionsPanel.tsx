@@ -1,16 +1,12 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { GitMerge, Users } from "lucide-react";
-import { getMergeSuggestions, mergePeople } from "../../lib/api";
-import {
-  confirmAction,
-  notifyError,
-  notifySuccess,
-} from "../../store/feedback";
-import { plural } from "../../lib/format";
-import { useAppStore } from "../../store/useAppStore";
-import type { PersonMergeSuggestion, PersonSummary } from "../../types/api";
-import { EmptyState } from "../ui";
-import { defaultTicked, type MatchResult, PersonMatchCard } from "./PeopleView";
+import React, { useEffect, useMemo, useState } from 'react';
+import { GitMerge, Users } from 'lucide-react';
+import { getMergeSuggestions, mergePeople } from '../../lib/api';
+import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
+import { plural } from '../../lib/format';
+import { useAppStore } from '../../store/useAppStore';
+import type { PersonMergeSuggestion, PersonSummary } from '../../types/api';
+import { EmptyState } from '../ui';
+import { defaultTicked, type MatchResult, PersonMatchCard } from './PeopleView';
 
 /** Cards shown at first; more are added with "Show more". */
 const PAGE_SIZE = 12;
@@ -56,12 +52,8 @@ export const MergeSuggestionsPanel: React.FC = () => {
   // Something was merged or answered since the last fetch (only then can a new fetch differ).
   const [answeredSinceFetch, setAnsweredSinceFetch] = useState(false);
   // Ticks changed by hand, per card (cards not in here use the likely matches).
-  const [tickEdits, setTickEdits] = useState<Map<string, Set<string>>>(
-    new Map(),
-  );
-  const [bulk, setBulk] = useState<{ done: number; total: number } | null>(
-    null,
-  );
+  const [tickEdits, setTickEdits] = useState<Map<string, Set<string>>>(new Map());
+  const [bulk, setBulk] = useState<{ done: number; total: number } | null>(null);
 
   // Loaded once per visit: answering a card removes it in place instead of reloading, so the
   // rest of the list doesn't jump around while you work through it.
@@ -123,9 +115,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const plannedMerges = groups
     .map((g) => ({
       keep: g.keep,
-      ids: g.candidates
-        .map((c) => c.merge.id)
-        .filter((id) => tickedFor(g).has(id)),
+      ids: g.candidates.map((c) => c.merge.id).filter((id) => tickedFor(g).has(id)),
     }))
     .filter((m) => m.ids.length > 0);
   const plannedCount = plannedMerges.reduce((n, m) => n + m.ids.length, 0);
@@ -136,12 +126,12 @@ export const MergeSuggestionsPanel: React.FC = () => {
     const shownKeeps = new Set(groups.slice(0, visibleCount).map((g) => g.keep.id));
     const unseen = plannedMerges.filter((m) => !shownKeeps.has(m.keep.id)).length;
     const ok = await confirmAction(
-      `Merge ${plural(plannedCount, "group")} into ${plural(plannedMerges.length, "person", "people")}?`,
-      "Merge all",
+      `Merge ${plural(plannedCount, 'group')} into ${plural(plannedMerges.length, 'person', 'people')}?`,
+      'Merge all',
       `Every ticked group joins its person${
         unseen > 0
-          ? `, including ${plural(unseen, "card")} further down you haven't scrolled to yet`
-          : ""
+          ? `, including ${plural(unseen, 'card')} further down you haven't scrolled to yet`
+          : ''
       }. Unticked groups stay here to check. Nothing is deleted.`,
     );
     if (!ok) return;
@@ -175,9 +165,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
       setBulk({ done: i + 1, total: plannedMerges.length });
     }
     setItems((prev) =>
-      prev.filter(
-        (s) => !joinedInto.has(s.keep.id) && !joinedInto.has(s.merge.id),
-      ),
+      prev.filter((s) => !joinedInto.has(s.keep.id) && !joinedInto.has(s.merge.id)),
     );
     // Cards that stay keep their hand-made ticks (unticked groups stay unticked).
     setTickEdits((prev) => {
@@ -191,16 +179,10 @@ export const MergeSuggestionsPanel: React.FC = () => {
     setBulk(null);
     if (joinedInto.size > 0) {
       setAnsweredSinceFetch(true);
-      notifySuccess(
-        `Merged ${plural(joinedInto.size, "group")} (${plural(faces, "face")})`,
-      );
+      notifySuccess(`Merged ${plural(joinedInto.size, 'group')} (${plural(faces, 'face')})`);
       bumpLibraryRevision();
     }
-    if (failed > 0)
-      notifyError(
-        new Error(`${failed} could not be merged`),
-        "Some merges failed",
-      );
+    if (failed > 0) notifyError(new Error(`${failed} could not be merged`), 'Some merges failed');
   };
 
   if (loading) {
@@ -211,13 +193,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
     );
   }
   if (groups.length === 0) {
-    return (
-      <EmptyState
-        icon={<Users size={28} strokeWidth={1.3} />}
-        title="Nothing to check"
-
-      />
-    );
+    return <EmptyState icon={<Users size={28} strokeWidth={1.3} />} title="Nothing to check" />;
   }
 
   return (
@@ -226,9 +202,8 @@ export const MergeSuggestionsPanel: React.FC = () => {
         <div>
           <strong>Same person?</strong>
           <span className="merge-suggestions-sub">
-            {plural(groups.length, "person", "people")} may also appear under
-            other groups. Likely matches are ticked; unticked groups won&apos;t
-            be suggested again. Nothing is deleted.
+            {plural(groups.length, 'person', 'people')} may also appear under other groups. Likely
+            matches are ticked; unticked groups won&apos;t be suggested again. Nothing is deleted.
           </span>
         </div>
         {plannedCount > 0 && (
@@ -240,9 +215,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
           >
             <GitMerge size={13} />
             <span>
-              {bulk
-                ? `Merging… ${bulk.done}/${bulk.total}`
-                : `Merge all ticked (${plannedCount})`}
+              {bulk ? `Merging… ${bulk.done}/${bulk.total}` : `Merge all ticked (${plannedCount})`}
             </span>
           </button>
         )}
@@ -250,15 +223,13 @@ export const MergeSuggestionsPanel: React.FC = () => {
       <div className="match-card-list">
         {groups.slice(0, visibleCount).map((g) => (
           <PersonMatchCard
-            key={`${g.keep.id}:${g.candidates.map((c) => c.merge.id).join(",")}`}
+            key={`${g.keep.id}:${g.candidates.map((c) => c.merge.id).join(',')}`}
             keep={g.keep}
             candidates={g.candidates}
             onDone={(result) => handleDone(g.keep.id, result)}
             onLater={() => setHidden((prev) => new Set(prev).add(g.keep.id))}
             ticked={tickedFor(g)}
-            onTickedChange={(next) =>
-              setTickEdits((prev) => new Map(prev).set(g.keep.id, next))
-            }
+            onTickedChange={(next) => setTickEdits((prev) => new Map(prev).set(g.keep.id, next))}
             disabled={bulk !== null}
           />
         ))}

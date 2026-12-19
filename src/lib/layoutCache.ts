@@ -31,9 +31,10 @@ let dbPromise: Promise<IDBDatabase | null> | null = null;
 function openDb(): Promise<IDBDatabase | null> {
   dbPromise ??= openDbOnce().then((db) => {
     if (!db) dbPromise = null;
-    else db.onclose = () => {
-      dbPromise = null;
-    };
+    else
+      db.onclose = () => {
+        dbPromise = null;
+      };
     return db;
   });
   return dbPromise;

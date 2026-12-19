@@ -70,8 +70,7 @@ const PRELOADED_PAGES = [
   FavoritesView,
 ];
 
-const nativeMacTitlebar =
-  typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
+const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
 
 const MEDIA_GRID_TABS = new Set<NavTab>(['timeline', 'people', 'albums', 'favorites']);
@@ -627,7 +626,10 @@ export const App: React.FC = () => {
       <FeedbackHost floatingToasts={isMobileViewport || lightboxAssetId !== null} />
       <PhotoMenuHost />
       {isTauri() && (
-        <ContextMenuHost appItems={photoAppItems} onError={(err, title) => notifyError(err, title)} />
+        <ContextMenuHost
+          appItems={photoAppItems}
+          onError={(err, title) => notifyError(err, title)}
+        />
       )}
       <Lightbox />
       <SlideshowHost />
@@ -736,22 +738,14 @@ export const App: React.FC = () => {
                 }
               >
                 <PageErrorBoundary key={activeNav}>
-                  <Suspense
-                    fallback={<SkeletonList rows={6} />}
-                  >
-                    {renderActiveView()}
-                  </Suspense>
+                  <Suspense fallback={<SkeletonList rows={6} />}>{renderActiveView()}</Suspense>
                 </PageErrorBoundary>
               </div>
             )}
           </main>
 
           {inspectorOpen && (
-            <div
-              className="status-drawer-scrim"
-              aria-hidden="true"
-              onClick={closeInspector}
-            />
+            <div className="status-drawer-scrim" aria-hidden="true" onClick={closeInspector} />
           )}
 
           <div

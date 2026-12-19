@@ -190,10 +190,7 @@ export const SearchResultsView: React.FC = () => {
   const hits = searchResponse?.items ?? [];
   const totalCount = searchResponse?.total_count ?? 0;
   const hasMore = hits.length < totalCount;
-  const allHitIds = useMemo(
-    () => Array.from(new Set(hits.map((h) => h.asset.id))),
-    [hits],
-  );
+  const allHitIds = useMemo(() => Array.from(new Set(hits.map((h) => h.asset.id))), [hits]);
 
   const telemetryText = searchResponse
     ? `${searchResponse.total_count} results · ${formatPlannerMode(searchResponse.planner_mode)} · ${searchResponse.elapsed_ms} ms`
@@ -229,7 +226,11 @@ export const SearchResultsView: React.FC = () => {
       {!searchSimilarTo && <SearchFilterBar />}
 
       {searchError && (
-        <div className="error-banner error-banner-dismissible" role="alert" style={{ marginBottom: 14 }}>
+        <div
+          className="error-banner error-banner-dismissible"
+          role="alert"
+          style={{ marginBottom: 14 }}
+        >
           <span>{searchError}</span>
           <button
             type="button"

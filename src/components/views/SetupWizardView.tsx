@@ -10,8 +10,7 @@ import { WindowsCaptionButtons, isWindowsPlatform } from '../WindowControls';
 
 const DIGIT_4 = /^\d{4}$/;
 const DIGIT_6 = /^\d{6}$/;
-const nativeMacTitlebar =
-  typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
+const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const isWin = isWindowsPlatform();
 const winDesktop = isTauri() && !nativeMacTitlebar && isWin;
 
@@ -281,7 +280,10 @@ export const SetupWizardView: React.FC = () => {
 
         {step === 1 && (
           <div className="card card-body stack">
-            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div
+              className="row"
+              style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+            >
               <div>
                 <h2 style={{ margin: 0, fontSize: 16 }}>Smart Features</h2>
               </div>
@@ -319,8 +321,14 @@ export const SetupWizardView: React.FC = () => {
               </label>
 
               {autoDownloadAi && (
-                <div className="stack" style={{ gap: 8, paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
-                  <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div
+                  className="stack"
+                  style={{ gap: 8, paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}
+                >
+                  <div
+                    className="row"
+                    style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+                  >
                     <span style={{ fontSize: 12, fontWeight: 500 }}>AI Quality Preset</span>
                     <span className="view-subtitle" style={{ marginTop: 0 }}>
                       {presetSummaryLabel(selectedVisionTier)}
@@ -343,7 +351,10 @@ export const SetupWizardView: React.FC = () => {
                           className={`preset-choice-card ${active ? 'is-selected' : ''}`}
                           onClick={() => setSelectedVisionTier(tier)}
                         >
-                          <div className="row" style={{ justifyContent: 'space-between', width: '100%' }}>
+                          <div
+                            className="row"
+                            style={{ justifyContent: 'space-between', width: '100%' }}
+                          >
                             <strong>{title}</strong>
                             {isRec && <Badge tone="info">Suggested</Badge>}
                           </div>
@@ -355,15 +366,16 @@ export const SetupWizardView: React.FC = () => {
                     })}
                   </div>
 
-                  <label className="row" style={{ gap: 8, fontSize: 12, cursor: 'pointer', paddingTop: 2 }}>
+                  <label
+                    className="row"
+                    style={{ gap: 8, fontSize: 12, cursor: 'pointer', paddingTop: 2 }}
+                  >
                     <input
                       type="checkbox"
                       checked={includeChatModel}
                       onChange={(e) => setIncludeChatModel(e.target.checked)}
                     />
-                    <span>
-                      Also download Ask AI (~1.6–2.8 GB, optional)
-                    </span>
+                    <span>Also download Ask AI (~1.6–2.8 GB, optional)</span>
                   </label>
                 </div>
               )}
@@ -376,7 +388,10 @@ export const SetupWizardView: React.FC = () => {
                 aria-expanded={showHardwareDetails}
                 onClick={() => setShowHardwareDetails((v) => !v)}
               >
-                <span>Detected System Hardware ({formatBytes(setupStatus.hardware.total_ram_bytes)} RAM · {setupStatus.hardware.cpu_cores} cores)</span>
+                <span>
+                  Detected System Hardware ({formatBytes(setupStatus.hardware.total_ram_bytes)} RAM
+                  · {setupStatus.hardware.cpu_cores} cores)
+                </span>
                 {showHardwareDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
               </button>
               <div
@@ -544,7 +559,11 @@ export const SetupWizardView: React.FC = () => {
         )}
 
         {step === 3 && (
-          <form className="card card-body stack" onSubmit={(e) => void handleComplete(e)} noValidate>
+          <form
+            className="card card-body stack"
+            onSubmit={(e) => void handleComplete(e)}
+            noValidate
+          >
             <h2 style={{ margin: 0, fontSize: 16 }}>Photo Folder</h2>
 
             <div className="settings-field">
@@ -608,7 +627,8 @@ export const SetupWizardView: React.FC = () => {
                   onChange={(e) => setAutoDownloadAi(e.target.checked)}
                 />
                 <span style={{ fontSize: 12 }}>
-                  Download recommended AI models in the background ({presetSummaryLabel(selectedVisionTier)})
+                  Download recommended AI models in the background (
+                  {presetSummaryLabel(selectedVisionTier)})
                 </span>
               </div>
               <Badge tone={autoDownloadAi ? 'ok' : 'muted'}>

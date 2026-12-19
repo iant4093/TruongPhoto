@@ -39,9 +39,7 @@ export function hasWebGLSupport(): boolean {
   try {
     const canvas = document.createElement('canvas');
     const gl = (canvas.getContext('webgl2') || canvas.getContext('webgl')) as
-      | WebGLRenderingContext
-      | WebGL2RenderingContext
-      | null;
+      WebGLRenderingContext | WebGL2RenderingContext | null;
     cachedWebGLSupport = Boolean(gl);
     gl?.getExtension('WEBGL_lose_context')?.loseContext();
     return cachedWebGLSupport;
@@ -185,7 +183,6 @@ function formatModePillLabel(config: MapConfigResponse | null): string {
   }
   return 'Offline Map';
 }
-
 
 /**
  * The longitude range in view, wrapped into -180..180. A view across the dateline (west > east
@@ -395,9 +392,10 @@ export const MapView: React.FC = () => {
       // OpenStreetMap data (offline Protomaps basemap and online OpenFreeMap) must be credited.
       attributionControl: {
         compact: true,
-        customAttribution: mapPmtilesUrl || mapTileMode === 'online_openfreemap'
-          ? '© OpenStreetMap contributors'
-          : 'Natural Earth',
+        customAttribution:
+          mapPmtilesUrl || mapTileMode === 'online_openfreemap'
+            ? '© OpenStreetMap contributors'
+            : 'Natural Earth',
       },
     });
     mapInstanceRef.current = map;
@@ -482,9 +480,7 @@ export const MapView: React.FC = () => {
       badge.textContent = String(cluster.count);
       el.appendChild(badge);
 
-      const marker = new Marker({ element: el })
-        .setLngLat([cluster.lon, cluster.lat])
-        .addTo(map);
+      const marker = new Marker({ element: el }).setLngLat([cluster.lon, cluster.lat]).addTo(map);
       const entry = { marker, el, img, badge, cluster };
       el.addEventListener('click', () => {
         selectClusterRef.current(entry.cluster);
@@ -636,11 +632,18 @@ export const MapView: React.FC = () => {
           </div>
 
           {loadingStrip && stripAssets.length === 0 ? (
-            <div className="view-subtitle" role="status" style={{ minHeight: 76, display: 'flex', alignItems: 'center' }}>
+            <div
+              className="view-subtitle"
+              role="status"
+              style={{ minHeight: 76, display: 'flex', alignItems: 'center' }}
+            >
               Loading cluster photos…
             </div>
           ) : stripAssets.length === 0 ? (
-            <div className="view-subtitle" style={{ minHeight: 76, display: 'flex', alignItems: 'center' }}>
+            <div
+              className="view-subtitle"
+              style={{ minHeight: 76, display: 'flex', alignItems: 'center' }}
+            >
               No photos found in this cluster.
             </div>
           ) : (

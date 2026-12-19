@@ -271,7 +271,9 @@ describe('Lightbox', () => {
     expect(img.getAttribute('src')).toContain('/api/media/asset-raw-live/preview');
     fireEvent.click(rawBtn);
     const rawOverlay = await screen.findByTestId('lightbox-hires-layer');
-    expect(rawOverlay.getAttribute('src')).toContain('/api/media/asset-raw-live/original?mode=raw_demosaic');
+    expect(rawOverlay.getAttribute('src')).toContain(
+      '/api/media/asset-raw-live/original?mode=raw_demosaic',
+    );
     expect(img.getAttribute('src')).toContain('/api/media/asset-raw-live/preview');
 
     // Toggle Info drawer open and verify Histogram SVG mounts
@@ -482,7 +484,10 @@ describe('AlbumsView CRUD & Share', () => {
           return jsonResponse({ items: albums });
         }
         if (url === '/api/albums' && init?.method === 'POST') {
-          const body = JSON.parse(String(init.body)) as { title: string; description?: string | null };
+          const body = JSON.parse(String(init.body)) as {
+            title: string;
+            description?: string | null;
+          };
           const created: AlbumSummary = {
             id: 'alb-1',
             owner_user_id: sampleContributor.id,

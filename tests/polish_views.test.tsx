@@ -40,7 +40,8 @@ describe('Polished Native UX Features', () => {
         if (url === '/api/chat/warmup') {
           return jsonResponse({ active_chat_tier: 'tier2', loaded: true, warming: false });
         }
-        if (url === '/api/admin/ai/models') return jsonResponse({ error: { code: 'FORBIDDEN', message: 'nope' } }, 403);
+        if (url === '/api/admin/ai/models')
+          return jsonResponse({ error: { code: 'FORBIDDEN', message: 'nope' } }, 403);
         if (url === '/api/chat/sessions' && method === 'POST') {
           return jsonResponse({
             session: {
@@ -291,7 +292,12 @@ describe('Polished Native UX Features', () => {
               recommended_vision_tier: 'tier3',
               recommended_chat_tier: 'tier3',
             },
-            power: { sleeping: false, display_asleep: false, session_locked: false, on_battery: false },
+            power: {
+              sleeping: false,
+              display_asleep: false,
+              session_locked: false,
+              on_battery: false,
+            },
             throttle: null,
             stats: { asset_count: 453, folder_count: 1, db_size_bytes: 12_000_000 },
           });

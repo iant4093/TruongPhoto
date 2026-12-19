@@ -509,15 +509,18 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === '/api/auth/status') return jsonResponse(authStatus);
-        if (url === '/api/auth/me') return jsonResponse({ user: sampleViewer, allowed_folder_ids: ['f-1'] });
+        if (url === '/api/auth/me')
+          return jsonResponse({ user: sampleViewer, allowed_folder_ids: ['f-1'] });
         if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
         if (url === '/api/folders') return jsonResponse({ items: [sampleFolder] });
         if (url.startsWith('/api/assets/buckets')) return jsonResponse({ buckets: [] });
-        if (url.startsWith('/api/assets')) return jsonResponse({ items: [], next_cursor: null, total_count: 0 });
+        if (url.startsWith('/api/assets'))
+          return jsonResponse({ items: [], next_cursor: null, total_count: 0 });
         if (url === '/api/chat/sessions') return jsonResponse({ items: [] });
         if (url === '/api/chat/warmup')
           return jsonResponse({ active_chat_tier: 'tier0', loaded: false, warming: false });
-        if (url === '/api/admin/ai/models') return jsonResponse({ error: { code: 'FORBIDDEN', message: 'Admin only' } }, 403);
+        if (url === '/api/admin/ai/models')
+          return jsonResponse({ error: { code: 'FORBIDDEN', message: 'Admin only' } }, 403);
         throw new Error(`Unexpected fetch: ${url}`);
       }),
     );
@@ -862,8 +865,7 @@ describe('AiModelsPanel Phase 3 Chat Tier & SettingsView Map Basemap RBAC', () =
     expect(
       calls.some(
         (c) =>
-          c.url === '/api/admin/ai/models/world-basemap-pmtiles/download' &&
-          c.method === 'POST',
+          c.url === '/api/admin/ai/models/world-basemap-pmtiles/download' && c.method === 'POST',
       ),
     ).toBe(true);
   });

@@ -203,7 +203,12 @@ describe('Phase 3 store & API helpers', () => {
     state = useAppStore.getState();
     expect(state.activeChatSessionId).toBe('chat-auto-1');
     expect(state.chatMessages).toHaveLength(4);
-    expect(state.chatMessages.map((m: ChatMessageView) => m.id)).toEqual(['m-1', 'm-2', 'm-3', 'm-4']);
+    expect(state.chatMessages.map((m: ChatMessageView) => m.id)).toEqual([
+      'm-1',
+      'm-2',
+      'm-3',
+      'm-4',
+    ]);
     expect(state.chatActiveFilters).toEqual(turn2Plan);
     expect(state.chatLastReranked).toBe(true);
     expect(state.chatSessions[0].updated_at_ms).toBe(2_050);

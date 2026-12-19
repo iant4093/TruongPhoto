@@ -442,7 +442,8 @@ describe('SearchResultsView & SearchFilterBar', () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === '/api/auth/status') return jsonResponse(authStatus);
-        if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+        if (url === '/api/auth/me')
+          return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
         if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
         if (url === '/api/folders') return jsonResponse({ items: [sampleFolder] });
         if (url === '/api/admin/users') return jsonResponse({ items: [] });
@@ -608,8 +609,12 @@ describe('PeopleView RBAC & Interactions', () => {
     const view = render(<MergeSuggestionsPanel />);
     await screen.findByText(`Are these also ${samplePeople[0].name}?`);
     // The confident match starts ticked, the unsure one doesn't.
-    expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+    expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe(
+      'false',
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Merge 1' }));
     await screen.findByText('Nothing to check');
     expect(calls.find((c) => c.url === '/api/people/merge')?.body).toEqual({
@@ -824,17 +829,13 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
     await act(async () => {
       fireEvent.click(within(baseCard).getByRole('button', { name: 'Download' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/ai/models/siglip2-base/download'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/ai/models/siglip2-base/download')).toBe(true);
 
     const auraCard = container.querySelector('[data-model-id="auraface-v1"]') as HTMLElement;
     await act(async () => {
       fireEvent.click(within(auraCard).getByRole('button', { name: 'Cancel' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/ai/models/auraface-v1/cancel'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/ai/models/auraface-v1/cancel')).toBe(true);
 
     const largeCard = container.querySelector('[data-model-id="siglip2-large"]') as HTMLElement;
     await act(async () => {

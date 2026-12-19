@@ -150,7 +150,12 @@ export const SlideshowHost: React.FC = () => {
           {title} · {index + 1} / {count}
         </span>
         <div className="row" style={{ gap: 4 }}>
-          <button type="button" className="icon-button" aria-label="Previous photo" onClick={() => step(-1)}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Previous photo"
+            onClick={() => step(-1)}
+          >
             <ChevronLeft size={20} />
           </button>
           <button
@@ -161,10 +166,20 @@ export const SlideshowHost: React.FC = () => {
           >
             {playing ? <Pause size={18} /> : <Play size={18} />}
           </button>
-          <button type="button" className="icon-button" aria-label="Next photo" onClick={() => step(1)}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Next photo"
+            onClick={() => step(1)}
+          >
             <ChevronRight size={20} />
           </button>
-          <button type="button" className="icon-button" aria-label="Close slideshow" onClick={close}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Close slideshow"
+            onClick={close}
+          >
             <X size={20} />
           </button>
         </div>

@@ -98,7 +98,7 @@ export const TimelineView: React.FC = () => {
   const pickerRef = useRef<HTMLDivElement | null>(null);
 
   const selectedFolder = useMemo(
-    () => (selectedFolderId ? folders.find((f) => f.id === selectedFolderId) ?? null : null),
+    () => (selectedFolderId ? (folders.find((f) => f.id === selectedFolderId) ?? null) : null),
     [folders, selectedFolderId],
   );
 
@@ -449,119 +449,127 @@ export const TimelineView: React.FC = () => {
         actions={
           folders.length > 0 ? (
             <>
-            <button
-              type="button"
-              className={`button${favoritesOnly ? ' button-primary' : ''}`}
-              aria-pressed={favoritesOnly}
-              aria-label="Show only favorites"
-              title={favoritesOnly ? 'Showing favorites only' : 'Show only favorites'}
-              onClick={() => setFavoritesOnly((v) => !v)}
-            >
-              <Heart size={14} fill={favoritesOnly ? 'currentColor' : 'none'} />
-            </button>
-            <div className="folder-picker-wrap" ref={pickerRef}>
               <button
                 type="button"
-                className={`button folder-picker-trigger${selectedFolderId ? ' is-filtered' : ''}`}
-                aria-haspopup="dialog"
-                aria-expanded={folderPickerOpen}
-                aria-label={`Folder filter: ${activeScopeLabel}`}
-                onClick={() => setFolderPickerOpen((open) => !open)}
+                className={`button${favoritesOnly ? ' button-primary' : ''}`}
+                aria-pressed={favoritesOnly}
+                aria-label="Show only favorites"
+                title={favoritesOnly ? 'Showing favorites only' : 'Show only favorites'}
+                onClick={() => setFavoritesOnly((v) => !v)}
               >
-                {selectedFolderId ? <FolderOpen size={14} /> : <Folder size={14} />}
-                <span className="folder-picker-trigger-label">{activeScopeLabel}</span>
-                <ChevronDown size={13} />
+                <Heart size={14} fill={favoritesOnly ? 'currentColor' : 'none'} />
               </button>
-
-              {folderPickerOpen && (
-                <div
-                  className="folder-picker-popover"
-                  role="dialog"
-                  aria-label="Filter timeline by folder"
+              <div className="folder-picker-wrap" ref={pickerRef}>
+                <button
+                  type="button"
+                  className={`button folder-picker-trigger${selectedFolderId ? ' is-filtered' : ''}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={folderPickerOpen}
+                  aria-label={`Folder filter: ${activeScopeLabel}`}
+                  onClick={() => setFolderPickerOpen((open) => !open)}
                 >
-                  <div className="folder-picker-section-label">Library Scope</div>
-                  <div className={`folder-picker-row${selectedFolderId === null ? ' is-active' : ''}`}>
-                    <span className="folder-picker-chevron-spacer" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className="folder-picker-item-btn"
-                      onClick={selectAllFolders}
+                  {selectedFolderId ? <FolderOpen size={14} /> : <Folder size={14} />}
+                  <span className="folder-picker-trigger-label">{activeScopeLabel}</span>
+                  <ChevronDown size={13} />
+                </button>
+
+                {folderPickerOpen && (
+                  <div
+                    className="folder-picker-popover"
+                    role="dialog"
+                    aria-label="Filter timeline by folder"
+                  >
+                    <div className="folder-picker-section-label">Library Scope</div>
+                    <div
+                      className={`folder-picker-row${selectedFolderId === null ? ' is-active' : ''}`}
                     >
-                      <Images size={14} className="folder-picker-icon" />
-                      <span className="folder-picker-name">All Folders</span>
-                      {selectedFolderId === null && <Check size={13} className="folder-picker-check" />}
-                    </button>
-                  </div>
+                      <span className="folder-picker-chevron-spacer" aria-hidden="true" />
+                      <button
+                        type="button"
+                        className="folder-picker-item-btn"
+                        onClick={selectAllFolders}
+                      >
+                        <Images size={14} className="folder-picker-icon" />
+                        <span className="folder-picker-name">All Folders</span>
+                        {selectedFolderId === null && (
+                          <Check size={13} className="folder-picker-check" />
+                        )}
+                      </button>
+                    </div>
 
-                  <div className="folder-picker-divider" />
-                  <div className="folder-picker-section-label">Watched Folders</div>
-                  <div className="folder-picker-list">
-                    {folders.map((folder) => {
-                      const isExpanded = Boolean(expandedFolders[folder.id]);
-                      const isFolderSelected =
-                        selectedFolderId === folder.id && selectedPathPrefix === null;
-                      const subs = subfoldersByFolder[folder.id];
-                      const isLoadingSubs = loadingSubfoldersFor === folder.id;
-                      return (
-                        <React.Fragment key={folder.id}>
-                          <div
-                            className={`folder-picker-row${isFolderSelected ? ' is-active' : ''}`}
-                          >
-                            <button
-                              type="button"
-                              className="folder-picker-chevron"
-                              aria-label={
-                                isExpanded
-                                  ? `Hide subfolders of ${folder.name}`
-                                  : `Browse subfolders of ${folder.name}`
-                              }
-                              aria-expanded={isExpanded}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleExpandFolder(folder.id);
-                              }}
+                    <div className="folder-picker-divider" />
+                    <div className="folder-picker-section-label">Watched Folders</div>
+                    <div className="folder-picker-list">
+                      {folders.map((folder) => {
+                        const isExpanded = Boolean(expandedFolders[folder.id]);
+                        const isFolderSelected =
+                          selectedFolderId === folder.id && selectedPathPrefix === null;
+                        const subs = subfoldersByFolder[folder.id];
+                        const isLoadingSubs = loadingSubfoldersFor === folder.id;
+                        return (
+                          <React.Fragment key={folder.id}>
+                            <div
+                              className={`folder-picker-row${isFolderSelected ? ' is-active' : ''}`}
                             >
-                              {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                            </button>
-                            <button
-                              type="button"
-                              className="folder-picker-item-btn"
-                              onClick={() => selectFolder(folder.id, null)}
-                            >
-                              <Folder size={14} className="folder-picker-icon" />
-                              <span className="folder-picker-name">{folder.name}</span>
-                              <span className="folder-picker-count">{folder.asset_count}</span>
-                              {isFolderSelected && (
-                                <Check size={13} className="folder-picker-check" />
-                              )}
-                            </button>
-                          </div>
-                          {isExpanded &&
-                            (isLoadingSubs ? (
-                              <div className="folder-picker-empty">Loading subfolders…</div>
-                            ) : subs ? (
-                              renderSubfolderTree(folder.id, subs)
-                            ) : null)}
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
+                              <button
+                                type="button"
+                                className="folder-picker-chevron"
+                                aria-label={
+                                  isExpanded
+                                    ? `Hide subfolders of ${folder.name}`
+                                    : `Browse subfolders of ${folder.name}`
+                                }
+                                aria-expanded={isExpanded}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleExpandFolder(folder.id);
+                                }}
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown size={12} />
+                                ) : (
+                                  <ChevronRight size={12} />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                className="folder-picker-item-btn"
+                                onClick={() => selectFolder(folder.id, null)}
+                              >
+                                <Folder size={14} className="folder-picker-icon" />
+                                <span className="folder-picker-name">{folder.name}</span>
+                                <span className="folder-picker-count">{folder.asset_count}</span>
+                                {isFolderSelected && (
+                                  <Check size={13} className="folder-picker-check" />
+                                )}
+                              </button>
+                            </div>
+                            {isExpanded &&
+                              (isLoadingSubs ? (
+                                <div className="folder-picker-empty">Loading subfolders…</div>
+                              ) : subs ? (
+                                renderSubfolderTree(folder.id, subs)
+                              ) : null)}
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
 
-                  <div className="folder-picker-divider" />
-                  <label className="folder-picker-stack-toggle">
-                    <span className="row" style={{ gap: 7 }}>
-                      <Layers size={13} />
-                      <span>Stack edited &amp; RAW versions</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={collapseStacks}
-                      onChange={(e) => setCollapseStacks(e.target.checked)}
-                    />
-                  </label>
-                </div>
-              )}
-            </div>
+                    <div className="folder-picker-divider" />
+                    <label className="folder-picker-stack-toggle">
+                      <span className="row" style={{ gap: 7 }}>
+                        <Layers size={13} />
+                        <span>Stack edited &amp; RAW versions</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={collapseStacks}
+                        onChange={(e) => setCollapseStacks(e.target.checked)}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
             </>
           ) : undefined
         }
@@ -569,11 +577,7 @@ export const TimelineView: React.FC = () => {
 
       {selectedFolder && (
         <div className="folder-breadcrumbs" aria-label="Active folder filter">
-          <button
-            type="button"
-            className="folder-breadcrumb-btn"
-            onClick={selectAllFolders}
-          >
+          <button type="button" className="folder-breadcrumb-btn" onClick={selectAllFolders}>
             All Folders
           </button>
           {breadcrumbSegments.map((seg, idx) => {
@@ -607,11 +611,7 @@ export const TimelineView: React.FC = () => {
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
           <span>{error}</span>
-          <button
-            type="button"
-            className="button"
-            onClick={() => void loadInitial()}
-          >
+          <button type="button" className="button" onClick={() => void loadInitial()}>
             Retry
           </button>
         </div>
@@ -671,11 +671,7 @@ export const TimelineView: React.FC = () => {
                   Upload Media
                 </button>
               )}
-              <button
-                type="button"
-                className="button"
-                onClick={() => setActiveNav('settings')}
-              >
+              <button type="button" className="button" onClick={() => setActiveNav('settings')}>
                 <FolderPlus size={14} />
                 Add a watched folder in Settings
               </button>

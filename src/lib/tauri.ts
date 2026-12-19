@@ -3,9 +3,7 @@ import type { DesktopBootstrapInfo, PowerState, UpdateFeedStatus } from '../type
 /** True when running inside a Tauri v2 WebView. Safe to call in browsers and Node tests. */
 export function isTauri(): boolean {
   if (typeof window === 'undefined') return false;
-  return Boolean(
-    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
-  );
+  return Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
 function assertTauri(): void {

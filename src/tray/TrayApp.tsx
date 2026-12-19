@@ -231,7 +231,9 @@ export const TrayApp: React.FC = () => {
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        void getCurrentWebviewWindow().hide().catch(() => {});
+        void getCurrentWebviewWindow()
+          .hide()
+          .catch(() => {});
       }
     };
     document.addEventListener('keydown', onKeyDown);
@@ -279,7 +281,9 @@ export const TrayApp: React.FC = () => {
     if (!isTauri()) return;
     try {
       await showMainWindow();
-      await getCurrentWebviewWindow().hide().catch(() => {});
+      await getCurrentWebviewWindow()
+        .hide()
+        .catch(() => {});
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -317,9 +321,7 @@ export const TrayApp: React.FC = () => {
           <strong style={{ fontSize: 15, letterSpacing: '-0.01em' }}>TruongPhoto</strong>
         </div>
         <Badge
-          tone={
-            statusLabel === 'Online' ? 'ok' : statusLabel === 'PIN Locked' ? 'warn' : 'muted'
-          }
+          tone={statusLabel === 'Online' ? 'ok' : statusLabel === 'PIN Locked' ? 'warn' : 'muted'}
         >
           {statusLabel}
         </Badge>
@@ -327,151 +329,147 @@ export const TrayApp: React.FC = () => {
 
       <div className="card tray-card" style={{ overflow: 'hidden', minHeight: 0 }}>
         <div className={`tray-card-scroll${qrOpen || error ? ' is-scrollable' : ''}`}>
-        <div className="property-field" style={{ marginBottom: 0 }}>
-          <div className="property-row">
-            <span>Assets</span>
-            <span className="property-value">
-              {(systemInfo?.stats.asset_count ?? 0).toLocaleString()}
-            </span>
-          </div>
-          {aiDashboard && (
+          <div className="property-field" style={{ marginBottom: 0 }}>
             <div className="property-row">
-              <span>AI Index</span>
+              <span>Assets</span>
               <span className="property-value">
-                {aiDashboard.queue.indexed_assets.toLocaleString()} indexed ·{' '}
-                {aiDashboard.queue.pending_assets.toLocaleString()} pending
+                {(systemInfo?.stats.asset_count ?? 0).toLocaleString()}
               </span>
             </div>
-          )}
-          <div className="property-row">
-            <span>RAM</span>
-            <span className="property-value">
-              {liveStats ? formatBytes(liveStats.ramBytes) : '—'}
-            </span>
-          </div>
-          <div className="property-row">
-            <span>Database</span>
-            <span className="property-value">
-              {formatBytes(liveStats?.dbSizeBytes ?? systemInfo?.stats.db_size_bytes ?? 0)}
-            </span>
-          </div>
-          <div className="property-row">
-            <span>Uptime</span>
-            <span className="property-value">
-              {liveStats ? formatUptime(liveStats.uptimeSecs) : '—'}
-            </span>
-          </div>
-          <div className="property-row">
-            <span>Telemetry</span>
-            <span className="row" style={{ gap: 5 }}>
-              <span
-                className={`ws-dot ${wsConnected ? 'is-connected' : ''}`}
-                aria-hidden="true"
-              />
-              <span className="property-value">{wsConnected ? 'Live' : 'Offline'}</span>
-            </span>
-          </div>
-          <div className="property-row">
-            <span>Power</span>
-            <Badge tone={powerBadge.tone}>{powerBadge.label}</Badge>
-          </div>
-        </div>
-
-        {uniqueUrls.length > 0 && (
-          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-              <div className="workspace-label">Network Access</div>
-              <button
-                type="button"
-                className="button"
-                style={{ padding: '2px 7px', minHeight: 22, fontSize: 11 }}
-                aria-pressed={qrOpen}
-                onClick={() => setQrOpen((open) => !open)}
-              >
-                <QrCode size={11} />
-                <span>QR</span>
-              </button>
+            {aiDashboard && (
+              <div className="property-row">
+                <span>AI Index</span>
+                <span className="property-value">
+                  {aiDashboard.queue.indexed_assets.toLocaleString()} indexed ·{' '}
+                  {aiDashboard.queue.pending_assets.toLocaleString()} pending
+                </span>
+              </div>
+            )}
+            <div className="property-row">
+              <span>RAM</span>
+              <span className="property-value">
+                {liveStats ? formatBytes(liveStats.ramBytes) : '—'}
+              </span>
             </div>
-            <div className="stack" style={{ gap: 4 }}>
-              {uniqueUrls.slice(0, 3).map((url) => {
-                const isTailscaleHttps = Boolean(
-                  effectiveTailscaleUrl && url === effectiveTailscaleUrl,
-                );
-                return (
-                  <div key={url} className="tray-url-row">
-                    <button
-                      type="button"
-                      className="button button-quiet"
-                      style={{
-                        padding: '2px 4px',
-                        minHeight: 24,
-                        fontSize: 11,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        minWidth: 0,
-                      }}
-                      onClick={() =>
-                        void openExternalUrl(url).catch((err) =>
-                          setError(err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    >
-                      <ExternalLink size={11} />
-                      <span>{url}</span>
-                    </button>
-                    <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-                      {isTailscaleHttps && <Badge tone="ok">HTTPS</Badge>}
-                      {uniqueUrls.length > 1 && (
+            <div className="property-row">
+              <span>Database</span>
+              <span className="property-value">
+                {formatBytes(liveStats?.dbSizeBytes ?? systemInfo?.stats.db_size_bytes ?? 0)}
+              </span>
+            </div>
+            <div className="property-row">
+              <span>Uptime</span>
+              <span className="property-value">
+                {liveStats ? formatUptime(liveStats.uptimeSecs) : '—'}
+              </span>
+            </div>
+            <div className="property-row">
+              <span>Telemetry</span>
+              <span className="row" style={{ gap: 5 }}>
+                <span
+                  className={`ws-dot ${wsConnected ? 'is-connected' : ''}`}
+                  aria-hidden="true"
+                />
+                <span className="property-value">{wsConnected ? 'Live' : 'Offline'}</span>
+              </span>
+            </div>
+            <div className="property-row">
+              <span>Power</span>
+              <Badge tone={powerBadge.tone}>{powerBadge.label}</Badge>
+            </div>
+          </div>
+
+          {uniqueUrls.length > 0 && (
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                <div className="workspace-label">Network Access</div>
+                <button
+                  type="button"
+                  className="button"
+                  style={{ padding: '2px 7px', minHeight: 22, fontSize: 11 }}
+                  aria-pressed={qrOpen}
+                  onClick={() => setQrOpen((open) => !open)}
+                >
+                  <QrCode size={11} />
+                  <span>QR</span>
+                </button>
+              </div>
+              <div className="stack" style={{ gap: 4 }}>
+                {uniqueUrls.slice(0, 3).map((url) => {
+                  const isTailscaleHttps = Boolean(
+                    effectiveTailscaleUrl && url === effectiveTailscaleUrl,
+                  );
+                  return (
+                    <div key={url} className="tray-url-row">
+                      <button
+                        type="button"
+                        className="button button-quiet"
+                        style={{
+                          padding: '2px 4px',
+                          minHeight: 24,
+                          fontSize: 11,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          minWidth: 0,
+                        }}
+                        onClick={() =>
+                          void openExternalUrl(url).catch((err) =>
+                            setError(err instanceof Error ? err.message : String(err)),
+                          )
+                        }
+                      >
+                        <ExternalLink size={11} />
+                        <span>{url}</span>
+                      </button>
+                      <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                        {isTailscaleHttps && <Badge tone="ok">HTTPS</Badge>}
+                        {uniqueUrls.length > 1 && (
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label={`Select QR for ${url}`}
+                            aria-pressed={qrOpen && activeQrUrl === url}
+                            onClick={() => {
+                              setSelectedQrUrl(url);
+                              setQrOpen(true);
+                            }}
+                          >
+                            <QrCode size={11} />
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="icon-button"
-                          aria-label={`Select QR for ${url}`}
-                          aria-pressed={qrOpen && activeQrUrl === url}
-                          onClick={() => {
-                            setSelectedQrUrl(url);
-                            setQrOpen(true);
-                          }}
+                          aria-label={`Copy ${url}`}
+                          onClick={() => void handleCopy(url)}
                         >
-                          <QrCode size={11} />
+                          {copiedUrl === url ? <Check size={12} /> : <Copy size={12} />}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="icon-button"
-                        aria-label={`Copy ${url}`}
-                        onClick={() => void handleCopy(url)}
-                      >
-                        {copiedUrl === url ? <Check size={12} /> : <Copy size={12} />}
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {qrOpen && activeQrUrl && (
-              <div className="tray-qr-box" ref={qrBoxRef}>
-                <img
-                  className="qr-image"
-                  src={systemQrUrl(activeQrUrl)}
-                  alt="QR code"
-                />
-                <div
-                  className="view-subtitle"
-                  style={{ marginTop: 0, fontSize: 10, textAlign: 'center' }}
-                >
-                  {activeQrUrl}
-                </div>
+                  );
+                })}
               </div>
-            )}
-          </div>
-        )}
 
-        {error && (
-          <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
-            {error}
-          </div>
-        )}
+              {qrOpen && activeQrUrl && (
+                <div className="tray-qr-box" ref={qrBoxRef}>
+                  <img className="qr-image" src={systemQrUrl(activeQrUrl)} alt="QR code" />
+                  <div
+                    className="view-subtitle"
+                    style={{ marginTop: 0, fontSize: 10, textAlign: 'center' }}
+                  >
+                    {activeQrUrl}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {error && (
+            <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
+              {error}
+            </div>
+          )}
         </div>
 
         <div className="tray-actions" style={{ flexShrink: 0 }}>

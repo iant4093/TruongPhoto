@@ -33,7 +33,14 @@ const MORE_TABS: ReadonlyArray<
   ['settings', 'Settings', SettingsIcon],
 ];
 
-const MORE_TAB_KEYS = new Set<NavTab>(['favorites', 'memories', 'map', 'duplicates', 'trash', 'settings']);
+const MORE_TAB_KEYS = new Set<NavTab>([
+  'favorites',
+  'memories',
+  'map',
+  'duplicates',
+  'trash',
+  'settings',
+]);
 
 export const MobileTabBar: React.FC<{
   activeNav?: NavTab;

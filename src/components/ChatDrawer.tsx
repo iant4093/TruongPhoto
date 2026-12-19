@@ -1,13 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import {
-  MessageSquare,
-  Play,
-  Plus,
-  Send,
-  Sparkles,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { MessageSquare, Play, Plus, Send, Sparkles, Trash2, X } from 'lucide-react';
 import { mediaThumbUrl } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { formatLocalDate } from '../lib/format';
@@ -366,11 +358,7 @@ export const ChatDrawer: React.FC = () => {
                               openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null)
                             }
                           >
-                            <img
-                              src={mediaThumbUrl(hit.asset.id)}
-                              alt={title}
-                              loading="lazy"
-                            />
+                            <img src={mediaThumbUrl(hit.asset.id)} alt={title} loading="lazy" />
                             {hasTs && (
                               <span className="search-ts-badge">
                                 <Play size={9} fill="currentColor" />

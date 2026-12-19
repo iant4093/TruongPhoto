@@ -135,71 +135,73 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           void video.play().catch(() => {});
         }
       };
-      void import('hls.js').then(({ default: Hls }) => {
-        if (cancelled) return;
-        if (!Hls.isSupported()) {
-          playWithoutHlsJs();
-          return;
-        }
-        const player = new Hls({
-          xhrSetup: (xhr) => {
-            xhr.withCredentials = true;
-          },
-          // The first play of a long video waits while the server converts it (minutes for
-          // a 4K clip without a hardware encoder): keep waiting instead of giving up after 20 s.
-          manifestLoadPolicy: {
-            default: {
-              maxTimeToFirstByteMs: Infinity,
-              maxLoadTimeMs: 20 * 60 * 1000,
-              timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
-              errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+      void import('hls.js')
+        .then(({ default: Hls }) => {
+          if (cancelled) return;
+          if (!Hls.isSupported()) {
+            playWithoutHlsJs();
+            return;
+          }
+          const player = new Hls({
+            xhrSetup: (xhr) => {
+              xhr.withCredentials = true;
             },
-          },
-        });
-        hls = player;
-        if (targetTimestampSec !== null) {
-          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        }
-        player.loadSource(hlsUrl);
-        player.attachMedia(video);
-        let recoveryAttempts = 0;
-        player.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          if (recoveryAttempts < 2) {
-            recoveryAttempts += 1;
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-              player.startLoad();
-              return;
-            }
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-              player.recoverMediaError();
-              return;
-            }
+            // The first play of a long video waits while the server converts it (minutes for
+            // a 4K clip without a hardware encoder): keep waiting instead of giving up after 20 s.
+            manifestLoadPolicy: {
+              default: {
+                maxTimeToFirstByteMs: Infinity,
+                maxLoadTimeMs: 20 * 60 * 1000,
+                timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+                errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+              },
+            },
+          });
+          hls = player;
+          if (targetTimestampSec !== null) {
+            video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
           }
-          player.destroy();
-          hls = null;
+          player.loadSource(hlsUrl);
+          player.attachMedia(video);
+          let recoveryAttempts = 0;
+          player.on(Hls.Events.ERROR, (_event, data) => {
+            if (!data.fatal) return;
+            if (recoveryAttempts < 2) {
+              recoveryAttempts += 1;
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                player.startLoad();
+                return;
+              }
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                player.recoverMediaError();
+                return;
+              }
+            }
+            player.destroy();
+            hls = null;
+            playWithoutHlsJs();
+          });
+          player.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (targetTimestampSec !== null && video.readyState >= 1) {
+              seekToInitial();
+            } else if (targetTimestampSec !== null) {
+              try {
+                video.currentTime = targetTimestampSec;
+                didSeek = true;
+              } catch {
+                // Will seek on loadedmetadata once init segment parses
+              }
+            }
+            if (autoPlay) {
+              void video.play().catch(() => {});
+            }
+          });
+        })
+        .catch(() => {
+          // The streaming library could not load (offline, or files changed by an update).
+          if (cancelled) return;
           playWithoutHlsJs();
         });
-        player.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (targetTimestampSec !== null && video.readyState >= 1) {
-            seekToInitial();
-          } else if (targetTimestampSec !== null) {
-            try {
-              video.currentTime = targetTimestampSec;
-              didSeek = true;
-            } catch {
-              // Will seek on loadedmetadata once init segment parses
-            }
-          }
-          if (autoPlay) {
-            void video.play().catch(() => {});
-          }
-        });
-      }).catch(() => {
-        // The streaming library could not load (offline, or files changed by an update).
-        if (cancelled) return;
-        playWithoutHlsJs();
-      });
       return () => {
         cancelled = true;
         video.removeEventListener('loadedmetadata', onLoadedMetadata);

@@ -7,7 +7,10 @@ import { mediaPreviewUrl, mediaThumbUrl } from '../../lib/api';
 import { isTauri } from '../../lib/tauri';
 import type { AssetDetail, StackMemberView } from '../../types/api';
 
-export function formatStackVersionLabel(member: StackMemberView, members: StackMemberView[]): string {
+export function formatStackVersionLabel(
+  member: StackMemberView,
+  members: StackMemberView[],
+): string {
   const base =
     member.stack_role === 'edited'
       ? 'Edited'

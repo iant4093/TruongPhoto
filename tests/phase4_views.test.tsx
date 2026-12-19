@@ -460,9 +460,9 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/tailscale/enable' && c.method === 'POST'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/tailscale/enable' && c.method === 'POST')).toBe(
+      true,
+    );
     expect(await screen.findByRole('button', { name: 'Disable Tailscale HTTPS' })).toBeTruthy();
     expect(
       (screen.getByAltText('Remote access QR code') as HTMLImageElement).getAttribute('src'),
@@ -472,9 +472,9 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Disable Tailscale HTTPS' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/tailscale/disable' && c.method === 'POST'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/tailscale/disable' && c.method === 'POST')).toBe(
+      true,
+    );
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' })).toBeTruthy();
     });
