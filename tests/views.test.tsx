@@ -350,7 +350,7 @@ describe('SetupWizardView', () => {
 
     // Step 1: Smart features
     expect(screen.getByText(/^Smart Features$/i)).toBeTruthy();
-    expect(screen.getByText('32.00 GB')).toBeTruthy();
+    expect(screen.getByText('32.0 GB')).toBeTruthy();
     expect(screen.getByText('tier2')).toBeTruthy();
     expect(screen.getByText('tier3')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));

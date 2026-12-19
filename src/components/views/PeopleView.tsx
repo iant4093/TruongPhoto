@@ -43,7 +43,7 @@ import { confirmAction, notifyError, notifySuccess } from '../../store/feedback'
 import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
-import { openContextMenu } from '../ContextMenu';
+import { openContextMenu } from '../PhotoMenu';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';

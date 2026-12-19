@@ -52,7 +52,7 @@ import {
 } from './lightbox/lightboxCache';
 import { AssetInspector } from './AssetInspector';
 import { LightboxActionsMenu } from './lightbox/LightboxActionsMenu';
-import { openContextMenu, useContextMenuStore } from './ContextMenu';
+import { openContextMenu, useContextMenuStore } from './PhotoMenu';
 import { VideoPlayer } from './VideoPlayer';
 import { WindowsCaptionButtons, isWindowsPlatform } from './WindowControls';
 

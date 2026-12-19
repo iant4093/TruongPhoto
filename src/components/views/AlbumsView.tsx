@@ -41,7 +41,7 @@ import { playSlideshow } from '../Slideshow';
 import { SmartAlbumsSection } from '../SmartAlbums';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
-import { openContextMenu } from '../ContextMenu';
+import { openContextMenu } from '../PhotoMenu';
 import { Badge, EmptyState, ViewHeader } from '../ui';
 
 const SORT_ORDER_OPTIONS: ReadonlyArray<readonly [AlbumSortOrder, string]> = [

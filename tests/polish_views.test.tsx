@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ContextMenuHost } from '../src/components/ContextMenu';
+import { PhotoMenuHost } from '../src/components/PhotoMenu';
 import { InspectorDrawer } from '../src/components/InspectorDrawer';
 import { Lightbox } from '../src/components/Lightbox';
 import { ChatView } from '../src/components/views/ChatView';
@@ -253,7 +253,7 @@ describe('Polished Native UX Features', () => {
 
     render(
       <div>
-        <ContextMenuHost />
+        <PhotoMenuHost />
         <div data-testid="canvas-surface">Surface</div>
       </div>,
     );

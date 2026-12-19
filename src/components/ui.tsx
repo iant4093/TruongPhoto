@@ -1,7 +1,10 @@
+// Small building blocks every page uses, styled by styling/codex-dark/theme.css. Apps keep it
+// at src/components/ui.tsx and add their own pieces below the shared ones.
 import React, { useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import { toAssetUrl } from '../lib/format';
 
+/** A page's title row: title, an optional line under it, and the page's buttons on the right. */
 export const ViewHeader: React.FC<{
   title: string;
   subtitle?: string;
@@ -16,58 +19,31 @@ export const ViewHeader: React.FC<{
   </div>
 );
 
+/** A group heading inside a page or Settings ("Theme", "Updates", "About"). */
 export const SectionTitle: React.FC<{ children: React.ReactNode }> = ({ children }) => (
   <div className="section-title">{children}</div>
 );
 
-export type BadgeTone = 'cyan' | 'muted' | 'warn' | 'ok' | 'danger' | 'info';
+export type BadgeTone = 'muted' | 'warn' | 'ok' | 'danger' | 'info';
 
+/** A short state label. Only problems get a color; good and neutral states stay quiet. */
 export const Badge: React.FC<{ children: React.ReactNode; tone?: BadgeTone }> = ({
   children,
   tone = 'muted',
 }) => {
-  // Good states stay quiet; only problems and work in progress get a color.
+  // TruongPhoto also marks suggestions and HDR with the info color.
   const toneClass =
     tone === 'warn'
       ? 'badge-warn'
       : tone === 'danger'
-          ? 'badge-danger'
-          : tone === 'info'
-            ? 'badge-info'
-            : '';
+        ? 'badge-danger'
+        : tone === 'info'
+          ? 'badge-info'
+          : '';
   return <span className={`badge ${toneClass}`.trim()}>{children}</span>;
 };
 
-/** A missing thumbnail remains neutral; changing the URL retries a failed image. */
-export const Thumb: React.FC<{
-  src: string | null | undefined;
-  alt: string;
-  height?: number | 'auto';
-  contain?: boolean;
-  lazy?: boolean;
-}> = ({ src, alt, height = 120, contain = false, lazy = false }) => {
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const url = toAssetUrl(src);
-  return (
-    <div className={contain ? 'thumbnail thumbnail-contain' : 'thumbnail'} style={{ height }}>
-      {url && failedUrl !== url ? (
-        <img
-          src={url}
-          alt={alt}
-          decoding="async"
-          loading={lazy ? 'lazy' : 'eager'}
-          draggable={false}
-          onError={() => setFailedUrl(url)}
-        />
-      ) : (
-        <div className="thumbnail-placeholder" role="img" aria-label={alt}>
-          <ImageIcon size={22} strokeWidth={1.2} />
-        </div>
-      )}
-    </div>
-  );
-};
-
+/** A setting with an on/off switch, the whole row clickable. */
 export const ToggleRow: React.FC<{
   label: string;
   description?: string;
@@ -90,6 +66,7 @@ export const ToggleRow: React.FC<{
   </label>
 );
 
+/** Two to five choices side by side ("Off · Daily · Weekly"). */
 export function SegmentedControl<T extends string>({
   value,
   options,
@@ -119,6 +96,7 @@ export function SegmentedControl<T extends string>({
   );
 }
 
+/** What a page shows when it has nothing yet, with the action that fills it. */
 export const EmptyState: React.FC<{
   icon?: React.ReactNode;
   title: string;
@@ -133,8 +111,34 @@ export const EmptyState: React.FC<{
   </div>
 );
 
-export const cardGrid: React.CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 200px), 1fr))',
-  gap: 16,
+// ---- TruongPhoto ----
+
+/** A missing thumbnail remains neutral; changing the URL retries a failed image. */
+export const Thumb: React.FC<{
+  src: string | null | undefined;
+  alt: string;
+  height?: number | 'auto';
+  contain?: boolean;
+  lazy?: boolean;
+}> = ({ src, alt, height = 120, contain = false, lazy = false }) => {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const url = toAssetUrl(src);
+  return (
+    <div className={contain ? 'thumbnail thumbnail-contain' : 'thumbnail'} style={{ height }}>
+      {url && failedUrl !== url ? (
+        <img
+          src={url}
+          alt={alt}
+          decoding="async"
+          loading={lazy ? 'lazy' : 'eager'}
+          draggable={false}
+          onError={() => setFailedUrl(url)}
+        />
+      ) : (
+        <div className="thumbnail-placeholder" role="img" aria-label={alt}>
+          <ImageIcon size={22} strokeWidth={1.2} />
+        </div>
+      )}
+    </div>
+  );
 };

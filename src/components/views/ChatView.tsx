@@ -28,7 +28,7 @@ import { isTauri } from '../../lib/tauri';
 import { notifyError, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
 import type { AssetKind, ChatTier, RouterPlan, SearchRequest } from '../../types/api';
-import { openContextMenu } from '../ContextMenu';
+import { openContextMenu } from '../PhotoMenu';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../WindowControls';
 
 const nativeMacTitlebar =

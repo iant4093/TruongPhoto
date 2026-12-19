@@ -761,7 +761,7 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
       </>,
     );
 
-    await screen.findByText(/36\.00 GB of memory/i);
+    await screen.findByText(/36\.0 GB of memory/i);
     expect(screen.getByText(/Suggested: Smart Search/i)).toBeTruthy();
     expect(screen.getByTestId('ai-ep-badge').textContent).toBe('CoreML ANE');
 

@@ -10,7 +10,7 @@ import { formatDateTime, plural, systemTrashName } from '../../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary } from '../../types/api';
-import { openContextMenu } from '../ContextMenu';
+import { openContextMenu } from '../PhotoMenu';
 import { EmptyState, Thumb, ViewHeader } from '../ui';
 
 const MS_PER_DAY = 86_400_000;

@@ -1,6 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { LogOut, Search, Upload, UploadCloud, X } from 'lucide-react';
-import { ContextMenuHost, useContextMenuStore } from './components/ContextMenu';
+import { ContextMenuHost } from './components/ContextMenu';
+import { PhotoMenuHost, photoAppItems, useContextMenuStore } from './components/PhotoMenu';
 import { FeedbackHost } from './components/Feedback';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { Lightbox } from './components/Lightbox';
@@ -8,7 +9,7 @@ import { PageErrorBoundary } from './components/PageErrorBoundary';
 import { SlideshowHost } from './components/Slideshow';
 import { MobileTabBar } from './components/MobileTabBar';
 import { SearchResultsView } from './components/SearchResultsView';
-import { Sidebar } from './components/Sidebar';
+import { PhotoSidebar } from './components/PhotoSidebar';
 import { UploadModal } from './components/UploadModal';
 import { Badge } from './components/ui';
 import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
@@ -624,7 +625,10 @@ export const App: React.FC = () => {
       }}
     >
       <FeedbackHost floatingToasts={isMobileViewport || lightboxAssetId !== null} />
-      <ContextMenuHost />
+      <PhotoMenuHost />
+      {isTauri() && (
+        <ContextMenuHost appItems={photoAppItems} onError={(err, title) => notifyError(err, title)} />
+      )}
       <Lightbox />
       <SlideshowHost />
       <UploadModal
@@ -643,7 +647,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <Sidebar showStatusBanner={!isMobileViewport && lightboxAssetId === null} />
+      <PhotoSidebar showStatusBanner={!isMobileViewport && lightboxAssetId === null} />
 
       <div className="workspace">
         {!hideWorkspaceHeader && (

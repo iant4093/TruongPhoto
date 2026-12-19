@@ -201,8 +201,8 @@ afterEach(() => {
 describe('format.ts', () => {
   it('formats byte sizes across units', () => {
     expect(formatBytes(0)).toBe('0 B');
-    expect(formatBytes(-5)).toBe('0 B');
-    expect(formatBytes(Number.NaN)).toBe('0 B');
+    expect(formatBytes(-5)).toBe('—');
+    expect(formatBytes(Number.NaN)).toBe('—');
     expect(formatBytes(512)).toBe('512 B');
     expect(formatBytes(2 * KB)).toBe('2.0 KB');
     expect(formatBytes(5.5 * MB)).toBe('5.5 MB');
@@ -222,14 +222,14 @@ describe('format.ts', () => {
   it('formats relative and date-time timestamps', () => {
     const now = 1_700_000_000_000;
     expect(formatRelativeTime(now - 3_000, now)).toBe('Just now');
-    expect(formatRelativeTime(now - 25_000, now)).toBe('25s ago');
+    expect(formatRelativeTime(now - 25_000, now)).toBe('Just now');
     expect(formatRelativeTime(now - 5 * 60_000, now)).toBe('5m ago');
     expect(formatRelativeTime(now - 3 * 3600_000, now)).toBe('3h ago');
     expect(formatRelativeTime(now - 4 * 86400_000, now)).toBe('4d ago');
     expect(formatRelativeTime(now + 120_000, now)).toBe('in 2m');
-    expect(formatRelativeTime(0, now)).toBe('Unknown');
-    expect(formatDateTime(0)).toBe('Unknown');
-    expect(formatDateTime(now)).not.toBe('Unknown');
+    expect(formatRelativeTime(0, now)).toBe('Never');
+    expect(formatDateTime(0)).toBe('—');
+    expect(formatDateTime(now)).not.toBe('—');
   });
 });
 

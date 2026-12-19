@@ -1,5 +1,5 @@
 // One place for "something happened" feedback: toasts / sidebar status banner (optional Undo)
-// and a promise-based confirm dialog. Shared with the other desktop apps (TruongTemplate).
+// and a promise-based confirm dialog. Apps keep this at src/store/feedback.ts.
 import { create } from 'zustand';
 
 export type ToastTone = 'info' | 'success' | 'error';
@@ -26,7 +26,10 @@ export interface ConfirmRequest {
 export const TOAST_MS = 4000;
 export const TOAST_ERROR_MS = 8000;
 
-/** Shown when fetch() fails outright (no connection to the TruongPhoto server). */
+/**
+ * Shown when fetch() fails outright (no connection). Only apps that talk to a server set it,
+ * e.g. "Can't reach TruongPhoto. Check the connection and try again."
+ */
 const OFFLINE_TEXT: string | null = "Can't reach TruongPhoto. Check the connection and try again.";
 
 interface FeedbackState {

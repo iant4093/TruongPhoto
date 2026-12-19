@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FeedbackHost } from '../src/components/Feedback';
-import { Sidebar } from '../src/components/Sidebar';
+import { PhotoSidebar } from '../src/components/PhotoSidebar';
 import { SettingsView } from '../src/components/views/SettingsView';
 import { GB, MB, formatBytes } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
@@ -295,7 +295,7 @@ describe('Sidebar Phase 4 throttle pill', () => {
       throttleStatus: batteryThrottle,
     });
 
-    const { container } = render(<Sidebar />);
+    const { container } = render(<PhotoSidebar />);
     const pill = container.querySelector('.throttle-pill');
     expect(pill).not.toBeNull();
     expect(pill?.textContent).toBe('Paused · Battery');

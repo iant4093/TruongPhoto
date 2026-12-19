@@ -1,6 +1,7 @@
 // Settings › About: name, version, system and the data folder, with "Open data folder" and
 // "Copy details" (for a bug report, with the latest errors from logs/errors.log). Put
-// <AboutCard /> last in Settings. Needs the commands in `about.rs` and `error_log.rs`.
+// <AboutCard /> last in Settings. Needs the commands in `about.rs` and `error_log.rs`. Apps keep it at src/components/AboutCard.tsx and import from '../lib/clipboard' and
+// './motion'.
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Check, Copy, FolderOpen } from 'lucide-react';

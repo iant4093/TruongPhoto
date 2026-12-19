@@ -34,7 +34,7 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escape
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
-import { openContextMenu } from './ContextMenu';
+import { openContextMenu } from './PhotoMenu';
 import { setViewerThumbHint } from './lightbox/lightboxCache';
 import {
   noteAssetsTrashed,

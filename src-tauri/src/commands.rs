@@ -5,7 +5,7 @@
 
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
-use truongphoto_core::models::{DesktopBootstrapInfo, PowerState, UpdateFeedStatus};
+use truongphoto_core::models::{DesktopBootstrapInfo, PowerState};
 
 /// Tauri-managed runtime state backing the native IPC commands and tray helpers.
 pub struct DesktopAppState {
@@ -54,52 +54,13 @@ pub fn get_power_state(state: tauri::State<'_, DesktopAppState>) -> PowerState {
 /// Unminimizes, shows, and focuses the main desktop window.
 #[tauri::command]
 pub fn show_main_window(app: tauri::AppHandle) {
-    crate::tray::show_main_window(&app);
+    crate::main_window::show(&app);
 }
 
 /// Quits (the mini view's Quit), first asking while photos upload or import.
 #[tauri::command]
 pub fn quit_app(app: tauri::AppHandle) {
     crate::quit::ask_to_quit(&app);
-}
-
-/// Checks the configured Tauri updater feed and returns update availability metadata.
-#[tauri::command]
-pub async fn check_update_feed(app: tauri::AppHandle) -> Result<UpdateFeedStatus, String> {
-    use tauri_plugin_updater::UpdaterExt;
-
-    let updater = match app.updater() {
-        Ok(updater) => updater,
-        Err(err) => {
-            tracing::debug!("updater unavailable: {err}");
-            return Ok(UpdateFeedStatus {
-                available: false,
-                version: None,
-                notes: Some(format!("Updater unavailable: {err}")),
-            });
-        }
-    };
-
-    match updater.check().await {
-        Ok(Some(update)) => Ok(UpdateFeedStatus {
-            available: true,
-            version: Some(update.version),
-            notes: update.body,
-        }),
-        Ok(None) => Ok(UpdateFeedStatus {
-            available: false,
-            version: None,
-            notes: None,
-        }),
-        Err(err) => {
-            tracing::debug!("update feed check failed: {err}");
-            Ok(UpdateFeedStatus {
-                available: false,
-                version: None,
-                notes: Some(format!("Update feed unavailable: {err}")),
-            })
-        }
-    }
 }
 
 /// Downloads and installs a signed desktop update while guaranteeing graceful embedded server
@@ -225,11 +186,24 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
     } else {
         None
     };
-    // The copy that starts after the install opens the way this update asks.
-    crate::post_update::mark(&app, hidden);
+    // The copy that starts after the install opens the way this update asks
+    // (`updater::take_post_update_marker` reads it from the TruongPhoto folder).
+    let marker = app
+        .try_state::<crate::data_home::DataFolder>()
+        .map(|folder| folder.0.join(POST_UPDATE_MARKER));
+    if let Some(path) = &marker {
+        let contents: &[u8] = match hidden {
+            None => b"1",
+            Some(false) => b"background",
+            Some(true) => b"hidden",
+        };
+        let _ = std::fs::write(path, contents);
+    }
 
     if let Err(e) = update.install(bytes) {
-        crate::post_update::clear(&app);
+        if let Some(path) = &marker {
+            let _ = std::fs::remove_file(path);
+        }
         // The server and database were already stopped for the installer (which then failed
         // to start, e.g. blocked by antivirus): restart rather than stay open, unusable.
         if stopped_for_install.load(Ordering::SeqCst) {
@@ -241,73 +215,8 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
     if let Some(coord) = app.try_state::<crate::ShutdownCoordinator>() {
         coord.shutdown().await;
     }
-    relaunch_after_update(&app, auto);
+    crate::updater::relaunch_after_update(&app, auto);
 }
 
-/// Restarts the app after installing an update without spawning a duplicate macOS Dock icon.
-///
-/// Tauri's built-in `app.restart()` runs `/usr/bin/open -n <bundle>` *before* the old process
-/// exits, causing macOS Dock to create a second tile while the pinned tile is still held by the
-/// exiting PID. On macOS we wait for this PID to exit first, refresh LaunchServices, and open
-/// the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
-/// `background` keeps the new copy from coming to the front (an automatic update).
-fn relaunch_after_update(app: &tauri::AppHandle, background: bool) -> ! {
-    #[cfg(not(target_os = "macos"))]
-    let _ = background;
-    #[cfg(target_os = "macos")]
-    {
-        use tauri::Manager;
-        if let Ok(exe) = tauri::process::current_binary(&app.env()) {
-            if let Some(bundle_root) = macos_app_bundle_root(&exe) {
-                use std::os::unix::process::CommandExt;
-                use std::process::{Command, Stdio};
-
-                let pid = std::process::id().to_string();
-                let script = "pid=\"$1\"; app=\"$2\"; i=0; \
-                              while [ \"$i\" -lt 200 ] && kill -0 \"$pid\" 2>/dev/null; do \
-                                sleep 0.05; i=$((i + 1)); \
-                              done; \
-                              /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              if [ \"$3\" = 1 ]; then /usr/bin/open -g \"$app\"; else /usr/bin/open \"$app\"; fi";
-                let spawned = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(script)
-                    .arg("--")
-                    .arg(&pid)
-                    .arg(&bundle_root)
-                    .arg(if background { "1" } else { "0" })
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .spawn();
-                if spawned.is_ok() {
-                    app.cleanup_before_exit();
-                    std::process::exit(0);
-                }
-            }
-        }
-    }
-
-    app.restart();
-}
-
-#[cfg(target_os = "macos")]
-fn macos_app_bundle_root(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    use std::ffi::OsStr;
-    use std::path::Component;
-
-    let macos_dir = exe.parent()?;
-    if macos_dir.components().next_back() != Some(Component::Normal(OsStr::new("MacOS"))) {
-        return None;
-    }
-    let contents_dir = macos_dir.parent()?;
-    if contents_dir.components().next_back() != Some(Component::Normal(OsStr::new("Contents"))) {
-        return None;
-    }
-    let bundle_root = contents_dir.parent()?;
-    if bundle_root.extension() != Some(OsStr::new("app")) {
-        return None;
-    }
-    Some(bundle_root.to_path_buf())
-}
+/// The relaunch marker's name, the same as `updater.rs` reads.
+const POST_UPDATE_MARKER: &str = "post_update_relaunch";
