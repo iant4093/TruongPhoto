@@ -296,6 +296,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|_| paths.data_dir.clone()),
     );
     app.manage(Arc::clone(&auto_updater));
+    let quit_updater = Arc::clone(&auto_updater);
     auto_update::start(
         app.handle(),
         auto_updater,
@@ -308,7 +309,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // Cmd+Q, Ctrl+Q, the tray and the mini view ask first while photos upload or import.
     let quit_state = Arc::clone(&quit_server_state);
-    let quit_updater = Arc::clone(&auto_updater);
     app.manage(Arc::new(
         quit::QuitGuard::new(|app| match app.try_state::<commands::DesktopAppState>() {
             Some(state) => state.trigger_shutdown(),
