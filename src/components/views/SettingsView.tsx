@@ -1746,7 +1746,7 @@ export const SettingsView: React.FC = () => {
                 <div className="row" style={{ gap: 8 }}>
                   <strong style={{ fontSize: 13 }}>GitHub Releases</strong>
                   <Badge tone="muted">
-                    v{updateResult?.current_version ?? systemInfo?.version ?? '0.1.0'}
+                    v{updateResult?.current_version ?? systemInfo?.version ?? '1.0.0'}
                   </Badge>
                   {(nativeUpdate ||
                     (updateResult?.status === 'update_available' &&
