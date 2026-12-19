@@ -202,8 +202,8 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     };
 
     TrayIconBuilder::with_id("truongphoto-tray")
-        .icon(icon)
-        .icon_as_template(cfg!(target_os = "macos"))
+        // A template image on macOS (drawn to match the menu bar), a plain icon elsewhere.
+        .icon_templated(icon)
         .tooltip("TruongPhoto")
         .menu(&context_menu)
         .show_menu_on_left_click(false)
