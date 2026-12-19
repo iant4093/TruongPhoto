@@ -56,20 +56,61 @@ thread_local! {
     static BACKGROUND_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(target_os = "macos")]
+mod darwin {
+    // <pthread/qos.h>, <sys/qos.h>, <sys/resource.h>
+    pub const QOS_CLASS_DEFAULT: u32 = 0x15;
+    pub const QOS_CLASS_UTILITY: u32 = 0x11;
+    pub const QOS_CLASS_UNSPECIFIED: u32 = 0x00;
+    pub const PRIO_DARWIN_PROCESS: i32 = 4;
+    pub const PRIO_DARWIN_BG: i32 = 0x1000;
+
+    extern "C" {
+        pub fn qos_class_self() -> u32;
+        pub fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        pub fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+}
+
 /// While alive, the calling thread runs at background priority: on Windows its CPU, disk and
-/// memory priority all drop, so library scans, thumbnails and AI indexing give way to games and
-/// whatever else the user is doing, and helper tools it starts (ffmpeg, ffprobe) run below
-/// normal priority too. Nests; a no-op for the OS outside Windows.
+/// memory priority all drop, and on macOS it runs at the "utility" quality of service, so library
+/// scans, thumbnails and AI indexing give way to games and whatever else the user is doing; helper
+/// tools it starts (ffmpeg, ffprobe) run at a lower priority too. Nests.
 #[must_use = "the thread goes back to normal priority when this is dropped"]
 pub struct BackgroundPriority {
     #[cfg(target_os = "windows")]
     entered: bool,
+    /// The thread's own QoS class before the outermost guard lowered it.
+    #[cfg(target_os = "macos")]
+    restore_qos: Option<u32>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 /// Puts the calling thread at background priority until the returned guard drops.
 pub fn background_priority() -> BackgroundPriority {
-    BACKGROUND_DEPTH.with(|d| d.set(d.get() + 1));
+    let outermost = BACKGROUND_DEPTH.with(|d| {
+        d.set(d.get() + 1);
+        d.get() == 1
+    });
+    #[cfg(target_os = "macos")]
+    {
+        let restore_qos = if outermost {
+            // SAFETY: both act only on the calling thread and take plain integers.
+            unsafe {
+                let previous = darwin::qos_class_self();
+                (darwin::pthread_set_qos_class_self_np(darwin::QOS_CLASS_UTILITY, 0) == 0)
+                    .then_some(previous)
+            }
+        } else {
+            None
+        };
+        BackgroundPriority {
+            restore_qos,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = outermost;
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::System::Threading::{
@@ -83,7 +124,7 @@ pub fn background_priority() -> BackgroundPriority {
             _not_send: std::marker::PhantomData,
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         BackgroundPriority {
             _not_send: std::marker::PhantomData,
@@ -94,6 +135,20 @@ pub fn background_priority() -> BackgroundPriority {
 impl Drop for BackgroundPriority {
     fn drop(&mut self) {
         BACKGROUND_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        #[cfg(target_os = "macos")]
+        if let Some(previous) = self.restore_qos {
+            // A thread that never had a class of its own can't be set back to "unspecified":
+            // the default class is what it ran at.
+            let qos = if previous == darwin::QOS_CLASS_UNSPECIFIED {
+                darwin::QOS_CLASS_DEFAULT
+            } else {
+                previous
+            };
+            // SAFETY: acts only on the calling thread (the guard is not `Send`).
+            unsafe {
+                let _ = darwin::pthread_set_qos_class_self_np(qos, 0);
+            }
+        }
         #[cfg(target_os = "windows")]
         if self.entered {
             use windows::Win32::System::Threading::{
@@ -127,6 +182,39 @@ pub fn helper_creation_flags() -> u32 {
         CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
     } else {
         CREATE_NO_WINDOW
+    }
+}
+
+/// Lowers a helper tool started from background work (see [`background_priority`]) to
+/// background priority on macOS, where the priority can't be chosen when the process is created
+/// (Windows does that with [`helper_creation_flags`]). Does nothing otherwise.
+pub fn lower_helper_priority_if_background(child: &Child) {
+    #[cfg(target_os = "macos")]
+    if current_thread_is_background() {
+        // SAFETY: plain integers; a helper that already exited only makes this fail.
+        unsafe {
+            let _ = darwin::setpriority(
+                darwin::PRIO_DARWIN_PROCESS,
+                child.id(),
+                darwin::PRIO_DARWIN_BG,
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = child;
+}
+
+/// ffmpeg arguments, placed before its `-i`, that decode video on the graphics chip where it
+/// can (VideoToolbox on macOS, whatever Windows offers: D3D11, DXVA2, CUDA, ...). ffmpeg falls
+/// back to its software decoder by itself when the chip can't decode a file, and the decoded
+/// frames are copied back to memory, so filters and encoders work as before.
+pub fn ffmpeg_hw_decode_args() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["-hwaccel", "videotoolbox"]
+    } else if cfg!(target_os = "windows") {
+        &["-hwaccel", "auto"]
+    } else {
+        &[]
     }
 }
 
@@ -176,6 +264,7 @@ pub fn run_command_with_timeout_capped(
 
     let mut child = cmd.spawn()?;
     assign_to_kill_on_close_job(&child);
+    lower_helper_priority_if_background(&child);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
