@@ -4,10 +4,18 @@
 mod about;
 pub mod auto_update;
 pub mod commands;
+mod error_log;
 pub mod post_update;
 pub mod power;
-mod theme;
+mod quit;
+mod settings_file;
 pub mod tray;
+
+/// The app's data folder, for About and "Open data folder".
+mod data_home {
+    /// The TruongPhoto folder: `settings.json`, `data/`, `cache/` and `logs/`.
+    pub struct DataFolder(pub std::path::PathBuf);
+}
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use parking_lot::Mutex;
@@ -139,23 +147,38 @@ fn navigation_guard_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R>
 }
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "truongphoto_desktop_lib=info,truongphoto_server=info,tower_http=info".into()
-            }),
-        )
-        .try_init();
+    let data_dir = truongphoto_folder();
+    // Errors and panics go to logs/errors.log (capped, private values removed) from here on.
+    let error_log =
+        error_log::ErrorLog::open(StoragePaths::from_data_dir(data_dir.clone()).logs_dir);
+    error_log::install_panic_hook(Arc::clone(&error_log));
+    {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        let _ = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                    "truongphoto_desktop_lib=info,truongphoto_server=info,truongphoto_db=info,tower_http=info"
+                        .into()
+                }),
+            )
+            .with(tracing_subscriber::fmt::layer())
+            .with(error_log::layer(Arc::clone(&error_log)))
+            .try_init();
+    }
+    app.manage(Arc::clone(&error_log));
 
     let token = generate_desktop_bootstrap_token()?;
 
-    let data_dir = std::env::var_os("TP_DATA_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(StoragePaths::default_data_dir);
     // Moves the folder to the shared layout once (or puts it back if that fails), then opens it.
     let truongphoto_db::OpenedLibrary { db, paths, .. } =
-        tauri::async_runtime::block_on(truongphoto_db::open_library(data_dir))?;
+        tauri::async_runtime::block_on(truongphoto_db::open_library(data_dir.clone()))?;
+
+    // Theme, last page, last version and small choices (options stay in the library).
+    let settings = settings_file::Settings::load(data_dir.join("settings.json"));
+    settings_file::import_theme_txt(&settings, app.handle());
+    app.manage(settings);
+    app.manage(data_home::DataFolder(data_dir.clone()));
 
     let persisted_settings = tauri::async_runtime::block_on(db.read({
         let paths = paths.clone();
@@ -254,6 +277,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let app_state =
         commands::DesktopAppState::new(bootstrap, bound_port, power_rx, Some(shutdown_tx));
     let server_state = Arc::clone(server_handle.state());
+    let quit_server_state = Arc::clone(&server_state);
     let shutdown_coord = ShutdownCoordinator::new(power_monitor, server_handle, db);
 
     app.manage(app_state);
@@ -281,6 +305,26 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }),
         auto_update::installer(|app| commands::install_update(app, true)),
     );
+
+    // Cmd+Q, Ctrl+Q, the tray and the mini view ask first while photos upload or import.
+    let quit_state = Arc::clone(&quit_server_state);
+    let quit_updater = Arc::clone(&auto_updater);
+    app.manage(Arc::new(
+        quit::QuitGuard::new(|app| match app.try_state::<commands::DesktopAppState>() {
+            Some(state) => state.trigger_shutdown(),
+            None => app.exit(0),
+        })
+        .busy_when(move |_app| {
+            let state = Arc::clone(&quit_state);
+            async move { photo_busy_reason(&state).await }
+        })
+        .busy_when(move |_app| {
+            let updater = Arc::clone(&quit_updater);
+            async move { updater.quit_blocker() }
+        }),
+    ));
+    #[cfg(target_os = "macos")]
+    quit::install_mac_menu(app.handle())?;
 
     // After an update the user started, the window opens even if the old copy was started at
     // login; after an automatic one it comes back as it was.
@@ -434,7 +478,7 @@ async fn photo_busy_reason(state: &truongphoto_server::state::AppState) -> Optio
         .read(truongphoto_db::repo::jobs::count_active_jobs)
         .await
         .unwrap_or(0);
-    (active > 0).then(|| "Photos are being imported or scanned".into())
+    (active > 0).then(|| "Photos are being imported, exported or scanned".into())
 }
 
 fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf {
@@ -507,8 +551,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            theme::get_theme,
-            theme::set_theme,
+            settings_file::settings_all,
+            settings_file::settings_set,
+            settings_file::get_theme,
+            settings_file::set_theme,
+            error_log::log_error,
+            error_log::recent_errors,
+            quit::request_quit,
             about::about_info,
             about::open_data_folder,
             about::open_release_notes,
@@ -545,34 +594,19 @@ pub fn run() {
     });
 }
 
+/// The TruongPhoto folder (`TP_DATA_DIR` when set): the library, uploads, caches and logs.
+pub(crate) fn truongphoto_folder() -> PathBuf {
+    std::env::var_os("TP_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(StoragePaths::default_data_dir)
+}
+
 fn report_fatal_startup_error(message: &str) {
     tracing::error!("TruongPhoto fatal startup error: {message}");
     eprintln!("TruongPhoto failed to start: {message}");
-    let data_dir = std::env::var_os("TP_DATA_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| truongphoto_core::StoragePaths::default().data_dir);
-    let logs_dir = truongphoto_core::StoragePaths::from_data_dir(data_dir).logs_dir;
-    let _ = std::fs::create_dir_all(&logs_dir);
-    let log_path = logs_dir.join("errors.log");
-    let unix_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let entry = format!("[{unix_secs}] {message}\n");
-    // Kept to about 1 MB: the newest half stays when it grows past that.
-    if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 1024 * 1024) {
-        if let Ok(old) = std::fs::read(&log_path) {
-            let tail = &old[old.len() - 512 * 1024..];
-            let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
-            let _ = std::fs::write(&log_path, &tail[start..]);
-        }
-    }
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, entry.as_bytes()));
+    let logs_dir = StoragePaths::from_data_dir(truongphoto_folder()).logs_dir;
+    error_log::ErrorLog::open(logs_dir).write("startup", message);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -680,7 +714,7 @@ mod tests {
     #[test]
     fn app_acl_manifest_and_main_capability_match_registered_handlers() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 15);
+        assert_eq!(registered.len(), 20);
         assert_eq!(manifest_commands(), registered);
 
         let granted = granted_app_commands(include_str!("../capabilities/main.json"));
@@ -708,6 +742,9 @@ mod tests {
             "show_main_window",
             "quit_app",
             "get_theme",
+            "settings_all",
+            "log_error",
+            "request_quit",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))

@@ -57,10 +57,10 @@ pub fn show_main_window(app: tauri::AppHandle) {
     crate::tray::show_main_window(&app);
 }
 
-/// Triggers graceful server/DB shutdown and exits the desktop process via the single shutdown task.
+/// Quits (the mini view's Quit), first asking while photos upload or import.
 #[tauri::command]
-pub fn quit_app(_app: tauri::AppHandle, state: tauri::State<'_, DesktopAppState>) {
-    state.trigger_shutdown();
+pub fn quit_app(app: tauri::AppHandle) {
+    crate::quit::ask_to_quit(&app);
 }
 
 /// Checks the configured Tauri updater feed and returns update availability metadata.
