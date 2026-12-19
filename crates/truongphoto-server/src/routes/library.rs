@@ -508,6 +508,9 @@ pub async fn trash_assets(
             repo::assets::soft_delete_assets(conn, &scope, &actor_id, &ids, now_ms)
         })
         .await?;
+    if trashed_count > 0 {
+        notify_trash_change(&state, "trashed");
+    }
 
     Ok(Json(TrashedCountResponse { trashed_count }))
 }
@@ -530,8 +533,20 @@ pub async fn restore_trash(
         .db
         .write(move |conn| repo::assets::restore_assets(conn, &scope, &req.asset_ids, now_ms))
         .await?;
+    if restored_count > 0 {
+        notify_trash_change(&state, "restored");
+    }
 
     Ok(Json(RestoredCountResponse { restored_count }))
+}
+
+/// Tells every open app and phone to reload after photos moved into or out of Trash (the event
+/// carries no photo data, so it goes to everyone).
+fn notify_trash_change(state: &AppState, action: &str) {
+    let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+        folder_id: "all".to_string(),
+        action: action.to_string(),
+    });
 }
 
 /// `POST /api/trash/purge` (RequireAdmin ONLY).
@@ -602,6 +617,9 @@ pub async fn purge_trash(
     })
     .await
     .map_err(|e| AppError::internal(format!("Trash purge stopped: {e}")))??;
+    if report.purged_count > 0 {
+        notify_trash_change(&state, "purged");
+    }
 
     Ok(Json(report))
 }
