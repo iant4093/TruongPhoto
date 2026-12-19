@@ -1183,7 +1183,7 @@ export const useAppStore = create<AppState>((set, get) => {
             }, delay);
           }
           break;
-        case 'job_progress':
+        case 'job_progress': {
           // Background AI analysis reports per-batch progress under job_id 0. It is not a queued
           // job (the heartbeat would clear it every 5 s and the next batch re-add it), so track it
           // as a steady "analyzing" flag; the AI queue counters show the real progress.
@@ -1235,6 +1235,7 @@ export const useAppStore = create<AppState>((set, get) => {
             liveAiQueue.schedule();
           }
           break;
+        }
         case 'pong':
           break;
       }
