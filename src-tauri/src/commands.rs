@@ -116,6 +116,7 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         .updater_builder()
         .on_before_exit(move || {
             stopped_flag.store(true, Ordering::SeqCst);
+            save_window_size(&exit_handle);
             if let Some(coord) = exit_handle.try_state::<crate::ShutdownCoordinator>() {
                 coord.shutdown_blocking();
             }
@@ -215,7 +216,21 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
     if let Some(coord) = app.try_state::<crate::ShutdownCoordinator>() {
         coord.shutdown().await;
     }
+    save_window_size(&app);
     crate::updater::relaunch_after_update(&app, auto);
+}
+
+/// Saves the window's size and position now: an update ends the process without the exit
+/// event the window-state plugin saves on. Skipped in full screen, as closing the window does.
+fn save_window_size(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    use tauri_plugin_window_state::AppHandleExt;
+    let fullscreen = app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_fullscreen().unwrap_or(false));
+    if !fullscreen {
+        let _ = app.save_window_state(crate::main_window::WINDOW_STATE);
+    }
 }
 
 /// The relaunch marker's name, the same as `updater.rs` reads.
