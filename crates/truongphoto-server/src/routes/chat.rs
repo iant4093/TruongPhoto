@@ -1484,11 +1484,53 @@ pub struct ChatWarmupResponse {
     pub warming: bool,
 }
 
+/// Bumped each time Ask AI is opened, so a release from an earlier visit doesn't unload the model
+/// someone has just opened Ask AI again for.
+static ASK_AI_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long after Ask AI is closed (and the model last answered) its model is unloaded.
+const CHAT_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Checks after a release, [`CHAT_RELEASE_GRACE`] apart: the model may still be loading when
+/// Ask AI is closed, and can only be unloaded once it has started.
+const CHAT_RELEASE_CHECKS: u32 = 6;
+
+/// `POST /api/chat/release` — Ask AI was closed or hidden: unload the chat model (often several
+/// GB) once it has been idle for [`CHAT_RELEASE_GRACE`], instead of keeping it until the general
+/// "free AI memory when idle" time. Also frees other AI models idle that long (the text model
+/// Ask AI searches with); models busy with photo analysis stay.
+pub async fn release_chat(_auth: AuthSession, State(state): State<Arc<AppState>>) -> StatusCode {
+    let opened = ASK_AI_OPENED.load(std::sync::atomic::Ordering::Acquire);
+    let pipeline = Arc::clone(state.ai.pipeline());
+    let shutdown = state.shutdown_token.clone();
+    tokio::spawn(async move {
+        for _ in 0..CHAT_RELEASE_CHECKS {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(CHAT_RELEASE_GRACE) => {}
+            }
+            if ASK_AI_OPENED.load(std::sync::atomic::Ordering::Acquire) != opened {
+                return;
+            }
+            let pipe = Arc::clone(&pipeline);
+            // Checked again a few times: a model still starting up can't be unloaded yet.
+            let _ = tokio::task::spawn_blocking(move || {
+                if pipe.chat.evict_idle(CHAT_RELEASE_GRACE) > 0 {
+                    tracing::info!("unloaded the Ask AI model after Ask AI was closed");
+                }
+                pipe.ort.evict_idle_sessions(CHAT_RELEASE_GRACE);
+            })
+            .await;
+        }
+    });
+    StatusCode::NO_CONTENT
+}
+
 /// `POST /api/chat/warmup` — triggers non-blocking background warmup of the active local chat LLM.
 pub async fn warmup_chat(
     _auth: AuthSession,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ChatWarmupResponse>, AppError> {
+    ASK_AI_OPENED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let ai_state = state.db.read(repo::ai::get_ai_index_state).await?;
     let active_tier = ai_state.active_chat_tier;
     let pipeline = Arc::clone(state.ai.pipeline());

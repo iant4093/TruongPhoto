@@ -164,6 +164,13 @@ impl SidecarLlamaRouter {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        // On a Mac the GPU shares the computer's memory, so the attention cache for the long
+        // contexts above comes out of RAM: keep it 8-bit (about half the default, with no visible
+        // change in answers; needs flash attention, which GPU runs use). On Windows it lives in
+        // the graphics card's own memory.
+        if cfg!(target_os = "macos") && !cpu_only {
+            cmd.args(["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]);
+        }
         if use_reasoning_budget {
             cmd.arg("--reasoning-budget").arg("0");
         }

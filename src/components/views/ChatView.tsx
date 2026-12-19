@@ -15,7 +15,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { listPeople, mediaThumbUrl, triggerAssetDownload, warmupChat } from '../../lib/api';
+import {
+  listPeople,
+  mediaThumbUrl,
+  releaseChat,
+  triggerAssetDownload,
+  warmupChat,
+} from '../../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatLocalDate } from '../../lib/format';
 import { isTauri } from '../../lib/tauri';
@@ -455,6 +461,20 @@ export const ChatView: React.FC = () => {
       if (warmTimer !== null) window.clearTimeout(warmTimer);
     };
   }, [loadChatSessions, refreshAiDashboard, user?.role]);
+
+  // The chat model can take several GB: let the server unload it soon after Ask AI is left or
+  // the window is hidden (closed to the tray, minimized), and load it again on return.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') void releaseChat().catch(() => {});
+      else void warmupChat().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      void releaseChat().catch(() => {});
+    };
+  }, []);
 
   // Smooth auto-scroll: follow thinking bubble to bottom, and frame new photo-heavy replies at their header.
   useEffect(() => {

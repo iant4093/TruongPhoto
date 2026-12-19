@@ -1255,6 +1255,12 @@ export const warmupChat = (): Promise<ChatWarmupResponse> =>
     method: 'POST',
   });
 
+/** Ask AI was closed or hidden: the server unloads its model once it has been idle a little. */
+export const releaseChat = (): Promise<void> =>
+  request<void>('/api/chat/release', {
+    method: 'POST',
+  });
+
 export const checkForUpdates = (): Promise<UpdateCheckResponse> =>
   request<UpdateCheckResponse>('/api/admin/updates/check', {
     method: 'GET',
