@@ -237,7 +237,7 @@ const DuplicateGroupsPanel: React.FC = () => {
         <EmptyState
           icon={<Copy size={28} strokeWidth={1.3} />}
           title="No duplicates found"
-          description="Photos that look the same (burst shots, re-saved or copied files) will be grouped here."
+
         />
       ) : (
         <div className="duplicate-groups">

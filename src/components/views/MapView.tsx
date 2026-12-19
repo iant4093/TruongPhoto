@@ -571,7 +571,7 @@ export const MapView: React.FC = () => {
             <EmptyState
               icon={<MapPin size={28} strokeWidth={1.3} />}
               title="No Geotagged Photos in View"
-              description="Photos and videos with GPS metadata in your allowed folders will appear here."
+              description="Photos with a location show up here."
             />
           ) : (
             clusters.map((cluster) => {

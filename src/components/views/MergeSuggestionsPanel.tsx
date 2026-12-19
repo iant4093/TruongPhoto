@@ -215,7 +215,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
       <EmptyState
         icon={<Users size={28} strokeWidth={1.3} />}
         title="Nothing to check"
-        description="People who are clearly the same are merged automatically. Others that might be the same appear here."
+
       />
     );
   }

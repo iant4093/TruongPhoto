@@ -1085,7 +1085,7 @@ export const ChatView: React.FC = () => {
             )}
           </form>
           <div className="chat-composer-hint">
-            Enter to send · Shift+Enter for new line · 100% local on-device AI
+            Enter to send · Shift+Enter for a new line
           </div>
         </div>
       </div>

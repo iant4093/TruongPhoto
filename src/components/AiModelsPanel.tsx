@@ -525,8 +525,7 @@ export const AiModelsPanel: React.FC = () => {
             </Badge>
           </div>
           <p className="view-subtitle" style={{ margin: 0 }}>
-            Search by describing what&rsquo;s in a photo (like &ldquo;sunset over water&rdquo; or
-            &ldquo;dog in snow&rdquo;) and get automatic tags. Pick a quality:
+            Search photos by what&rsquo;s in them.
           </p>
 
           <div className="preset-pill-grid">
@@ -594,7 +593,7 @@ export const AiModelsPanel: React.FC = () => {
             </Badge>
           </div>
           <p className="view-subtitle" style={{ margin: 0 }}>
-            Automatically detects faces and groups photos of the same person into the People tab.
+            Groups faces into People.
           </p>
 
           {faceStatus.status === 'downloading' && (
@@ -643,8 +642,7 @@ export const AiModelsPanel: React.FC = () => {
             </Badge>
           </div>
           <p className="view-subtitle" style={{ margin: 0 }}>
-            Finds words inside receipts, signs, notes, and screenshots so you can search for them.
-            Changing the quality re-reads your photos in the background.
+            Search words inside photos.
           </p>
 
           <div className="preset-pill-grid">
@@ -723,8 +721,7 @@ export const AiModelsPanel: React.FC = () => {
             </Badge>
           </div>
           <p className="view-subtitle" style={{ margin: 0 }}>
-            Ask for photos in your own words, like &ldquo;hikes with Mom last summer&rdquo;. Bigger
-            assistants understand more but need a bigger download and more memory.
+            Ask for photos in your own words.
           </p>
 
           <div className="preset-pill-grid">
@@ -990,7 +987,7 @@ export const AiModelsPanel: React.FC = () => {
             <div className="ai-tier-bar">
               <ToggleRow
                 label="Double-check Ask AI results by looking at photos"
-                description="Ask AI · Smarter and Best only. Looks at the top matching photos before answering. More accurate, a little slower."
+                description="Looks at the top photos before answering. Slower."
                 checked={vlmRerankEnabled}
                 disabled={!askAiCanDoubleCheck(activeChatTier) || busyControl === 'chat-tier'}
                 onChange={(next) => void handleSetChatTier(activeChatTier, next)}

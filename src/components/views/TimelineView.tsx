@@ -658,7 +658,7 @@ export const TimelineView: React.FC = () => {
         <EmptyState
           icon={<Images size={28} strokeWidth={1.3} />}
           title="No watched folders yet"
-          description="Add a watched folder in Settings or upload photos directly to start building your library."
+          description="Add a folder in Settings or upload photos."
           actions={
             <>
               {canUpload && (
@@ -686,7 +686,7 @@ export const TimelineView: React.FC = () => {
         <EmptyState
           icon={<Images size={28} strokeWidth={1.3} />}
           title="No media indexed yet"
-          description="Upload photos or trigger a folder scan in Settings to populate your timeline."
+          description="Upload photos or scan a folder in Settings."
           actions={
             canUpload ? (
               <button

@@ -406,7 +406,7 @@ export const TrashView: React.FC = () => {
         <EmptyState
           icon={<Trash2 size={28} strokeWidth={1.3} />}
           title="Trash is empty"
-          description="Soft-deleted items remain recoverable here for 30 days until an Administrator permanently purges them."
+          description="Deleted items stay here for 30 days."
         />
       )}
     </div>

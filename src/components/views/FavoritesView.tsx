@@ -141,7 +141,7 @@ export const FavoritesView: React.FC = () => {
         <EmptyState
           icon={<Star size={28} strokeWidth={1.3} />}
           title="No favorite items yet"
-          description="Starred photos and videos from your allowed folders will appear here."
+
         />
       )}
     </div>

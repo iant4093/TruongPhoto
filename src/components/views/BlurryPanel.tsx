@@ -121,7 +121,7 @@ export const BlurryPanel: React.FC = () => {
       <EmptyState
         icon={<Focus size={28} strokeWidth={1.3} />}
         title="No blurry photos found"
-        description="Photos with missed focus or heavy motion blur show up here."
+
       />
     );
   }
