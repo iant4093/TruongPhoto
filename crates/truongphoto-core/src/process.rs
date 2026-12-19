@@ -62,20 +62,17 @@ mod darwin {
     pub const QOS_CLASS_DEFAULT: u32 = 0x15;
     pub const QOS_CLASS_UTILITY: u32 = 0x11;
     pub const QOS_CLASS_UNSPECIFIED: u32 = 0x00;
-    pub const PRIO_DARWIN_PROCESS: i32 = 4;
-    pub const PRIO_DARWIN_BG: i32 = 0x1000;
 
     extern "C" {
         pub fn qos_class_self() -> u32;
         pub fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-        pub fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     }
 }
 
 /// While alive, the calling thread runs at background priority: on Windows its CPU, disk and
 /// memory priority all drop, and on macOS it runs at the "utility" quality of service, so library
 /// scans, thumbnails and AI indexing give way to games and whatever else the user is doing; helper
-/// tools it starts (ffmpeg, ffprobe) run at a lower priority too. Nests.
+/// tools it starts (ffmpeg, ffprobe) run at a lower priority too on Windows. Nests.
 #[must_use = "the thread goes back to normal priority when this is dropped"]
 pub struct BackgroundPriority {
     #[cfg(target_os = "windows")]
@@ -185,22 +182,10 @@ pub fn helper_creation_flags() -> u32 {
     }
 }
 
-/// Lowers a helper tool started from background work (see [`background_priority`]) to
-/// background priority on macOS, where the priority can't be chosen when the process is created
-/// (Windows does that with [`helper_creation_flags`]). Does nothing otherwise.
+/// Kept for callers: on macOS a helper tool keeps normal priority, because Darwin's background
+/// band throttles disk reads so hard that thumbnails from an external drive time out during a
+/// big import. Windows lowers helpers with [`helper_creation_flags`] instead.
 pub fn lower_helper_priority_if_background(child: &Child) {
-    #[cfg(target_os = "macos")]
-    if current_thread_is_background() {
-        // SAFETY: plain integers; a helper that already exited only makes this fail.
-        unsafe {
-            let _ = darwin::setpriority(
-                darwin::PRIO_DARWIN_PROCESS,
-                child.id(),
-                darwin::PRIO_DARWIN_BG,
-            );
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
     let _ = child;
 }
 
