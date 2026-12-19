@@ -98,7 +98,7 @@ impl TestHarness {
             thumbs_dir: tmp.path().join("thumbnails"),
             cache_dir: tmp.path().join("cache"),
             uploads_dir: tmp.path().join("uploads"),
-            maps_dir: tmp.path().join("maps"),
+            maps_dir: tmp.path().join("data").join("maps"),
             _tmp: tmp,
             db,
             state,

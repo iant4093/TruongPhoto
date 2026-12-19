@@ -58,11 +58,7 @@ fn open_with_system(target: &str) -> Result<(), String> {
 /// Name, version, system and the app's data folder, for Settings › About and "Copy details".
 #[tauri::command]
 pub fn about_info(app: AppHandle) -> AboutInfo {
-    let data_folder = app
-        .path()
-        .app_data_dir()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_default();
+    let data_folder = truongphoto_folder().display().to_string();
     AboutInfo {
         name: product_name(&app),
         version: app.package_info().version.to_string(),
@@ -71,10 +67,19 @@ pub fn about_info(app: AppHandle) -> AboutInfo {
     }
 }
 
-/// Shows the app's data folder (settings, caches and any logs) in Finder or File Explorer.
+/// The TruongPhoto folder: the library, uploads, caches and the error log.
+fn truongphoto_folder() -> std::path::PathBuf {
+    std::env::var_os("TP_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(truongphoto_core::StoragePaths::default_data_dir)
+}
+
+/// Shows the TruongPhoto folder (library, uploads, caches and the error log) in Finder or File
+/// Explorer.
 #[tauri::command]
-pub fn open_data_folder(app: AppHandle) -> Result<(), String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+pub fn open_data_folder(_app: AppHandle) -> Result<(), String> {
+    let dir = truongphoto_folder();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     open_with_system(&dir.display().to_string())
 }

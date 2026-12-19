@@ -914,7 +914,7 @@ async fn zero_downtime_vision_tier_swap() {
     assert_eq!(post_dash["state"]["active_vision_tier"], "tier3");
     assert_eq!(post_dash["state"]["staging_vision_tier"], Value::Null);
     assert_eq!(post_dash["queue"]["staging_remaining"], 0);
-    assert!(app._tmp.path().join("vectors/vision_tier3.f16").is_file());
+    assert!(app._tmp.path().join("data/vectors/vision_tier3.f16").is_file());
 
     // Live search now serves from tier3
     let (status, _, post_search) = app

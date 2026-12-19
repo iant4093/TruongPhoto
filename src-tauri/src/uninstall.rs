@@ -243,16 +243,19 @@ pub fn run(cleanup: Cleanup) {
     #[cfg(target_os = "macos")]
     remove_launch_agent("TruongPhoto");
 
-    // Video transcodes and other caches the library rebuilds, and the startup log. Thumbnails,
+    // Video transcodes and other caches the library rebuilds, and the error log. Thumbnails,
     // face and search data and models stay: rebuilding them takes hours on a big library.
     let data_dir = truongphoto_core::config::StoragePaths::default_data_dir();
-    remove_dir_keeping(&data_dir.join("cache"), &[]);
+    remove_dir_keeping(&data_dir.join("cache"), &["thumbnails"]);
+    remove_dir_keeping(&data_dir.join("logs"), &[]);
     let _ = std::fs::remove_file(data_dir.join("startup-error.log"));
 
     if cleanup.delete_data {
         // Library database, thumbnails, backups, maps and models. Photos uploaded from the
-        // phone (`uploads`) are the user's own and stay.
-        remove_dir_keeping(&data_dir, &["uploads"]);
+        // phone are the user's own and stay: `data/uploads`, or `uploads` in the layout of
+        // versions before 1.0.
+        remove_dir_keeping(&data_dir.join("data"), &["uploads"]);
+        remove_dir_keeping(&data_dir, &["uploads", "data"]);
     }
 }
 
@@ -292,5 +295,23 @@ mod tests {
         std::fs::remove_dir(root.join("uploads/2026")).unwrap();
         remove_dir_keeping(&root, &["uploads"]);
         assert!(!root.exists(), "an empty kept folder goes with the rest");
+    }
+
+    #[test]
+    fn keeps_uploads_in_the_shared_layout() {
+        let root = std::env::temp_dir().join(format!("uninstall-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/uploads/2026")).unwrap();
+        std::fs::write(root.join("data/uploads/2026/a.jpg"), b"x").unwrap();
+        std::fs::write(root.join("data/library.db"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("cache/thumbnails")).unwrap();
+        std::fs::write(root.join("settings.json"), b"{}").unwrap();
+        remove_dir_keeping(&root.join("data"), &["uploads"]);
+        remove_dir_keeping(&root, &["uploads", "data"]);
+        assert!(root.join("data/uploads/2026/a.jpg").is_file());
+        assert!(!root.join("data/library.db").exists());
+        assert!(!root.join("cache").exists());
+        assert!(!root.join("settings.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -7,6 +7,7 @@ pub mod folders;
 pub mod ingest;
 pub mod insights;
 pub mod jobs;
+pub mod layout;
 pub mod map;
 pub mod people;
 pub mod search;

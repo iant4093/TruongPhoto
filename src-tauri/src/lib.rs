@@ -153,10 +153,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(StoragePaths::default_data_dir);
-    let paths = StoragePaths::from_data_dir(data_dir);
-    paths.ensure_dirs()?;
-
-    let db = DbHandle::open(&paths.db_path)?;
+    // Moves the folder to the shared layout once (or puts it back if that fails), then opens it.
+    let truongphoto_db::OpenedLibrary { db, paths, .. } =
+        tauri::async_runtime::block_on(truongphoto_db::open_library(data_dir))?;
 
     let persisted_settings = tauri::async_runtime::block_on(db.read({
         let paths = paths.clone();
@@ -553,13 +552,22 @@ fn report_fatal_startup_error(message: &str) {
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| truongphoto_core::StoragePaths::default().data_dir);
-    let _ = std::fs::create_dir_all(&data_dir);
-    let log_path = data_dir.join("startup-error.log");
+    let logs_dir = truongphoto_core::StoragePaths::from_data_dir(data_dir).logs_dir;
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("errors.log");
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let entry = format!("[{unix_secs}] {message}\n");
+    // Kept to about 1 MB: the newest half stays when it grows past that.
+    if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        if let Ok(old) = std::fs::read(&log_path) {
+            let tail = &old[old.len() - 512 * 1024..];
+            let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+            let _ = std::fs::write(&log_path, &tail[start..]);
+        }
+    }
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -572,7 +580,7 @@ fn report_fatal_startup_error(message: &str) {
         use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
         let body_text = format!(
-            "TruongPhoto failed to start:\n\n{message}\n\nCheck startup-error.log in your TruongPhoto data folder for details."
+            "TruongPhoto failed to start:\n\n{message}\n\nDetails are in logs/errors.log in your TruongPhoto data folder."
         );
         let body: Vec<u16> = std::ffi::OsStr::new(&body_text)
             .encode_wide()
@@ -594,9 +602,8 @@ fn report_fatal_startup_error(message: &str) {
     }
     #[cfg(target_os = "macos")]
     {
-        let full_msg = format!(
-            "{message} (Check startup-error.log in your TruongPhoto data folder for details.)"
-        );
+        let full_msg =
+            format!("{message} (Details are in logs/errors.log in your TruongPhoto data folder.)");
         let escaped = full_msg
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
