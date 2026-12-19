@@ -365,7 +365,7 @@ pub(crate) fn exif_orientation_from_file(path: &Path) -> Option<image::metadata:
     image::metadata::Orientation::from_exif(raw_val)
 }
 
-fn decode_heic_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {
+fn decode_heic_or_avif_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(jpeg_bytes) = raw::sips_convert_to_jpeg(path, 92) {
@@ -457,21 +457,16 @@ pub fn decode_image_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {
         MediaCategory::Photo => {
             if ext == "jxl" {
                 decode_jxl_to_srgb(path)
-            } else if classify::is_heic_extension(&ext) {
-                decode_heic_to_srgb(path)
+            } else if classify::is_heic_extension(&ext) || ext == "avif" {
+                // The image crate here has no AVIF decoder: AVIF goes the HEIC way (sips on a
+                // Mac, whose ffmpeg has no AV1 software decoder; ffmpeg elsewhere).
+                decode_heic_or_avif_to_srgb(path)
             } else {
                 let file = File::open(path)?;
                 let reader = ImageReader::new(BufReader::new(file))
                     .with_guessed_format()
                     .map_err(|e| MediaError::Decode(format!("format guess failed: {e}")))?;
-                match decode_standard_image_reader(reader) {
-                    Ok(rgb) => Ok(rgb),
-                    Err(err) if ext == "avif" => {
-                        tracing::debug!(error = %err, "trying ffmpeg fallback for AVIF");
-                        decode_via_ffmpeg_png(path)
-                    }
-                    Err(err) => Err(err),
-                }
+                decode_standard_image_reader(reader)
             }
         }
     }
@@ -597,10 +592,30 @@ pub fn decode_image_max_edge(
 static FFMPEG_SCALED_DECODE_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// HEIC and AVIF are decoded by sips (macOS) or ffmpeg, which can shrink the image themselves:
-/// far cheaper than writing a 12-48 MP intermediate only to reduce it. Returns `None` to use the
-/// full decode instead (other formats, or when the full-size dimensions cannot be confirmed).
+/// HEIC and AVIF decoded with a long edge of at most `max_edge`, with the full-size dimensions
+/// confirmed. Returns `None` to use the full decode instead (other formats, or when the
+/// full-size dimensions cannot be confirmed).
 fn decode_reduced_heic_or_avif(src: &Path, max_edge: u32) -> Option<(RgbImage, (u32, u32))> {
+    let (rgb, known_dims) = decode_heic_or_avif_at_max_edge(src, max_edge)?;
+    let dims = match known_dims {
+        Some(dims) => dims,
+        None => full_size_of_reduced(rgb.dimensions(), max_edge, || {
+            let mut candidates = heif_ispe_dims(src);
+            candidates.extend(exif_pixel_dims(src));
+            candidates
+        })?,
+    };
+    Some((rgb, dims))
+}
+
+/// HEIC and AVIF are decoded by sips (macOS) or ffmpeg, which can shrink the image themselves:
+/// far cheaper than writing a 12-48 MP intermediate only to reduce it. Returns the image with
+/// its long edge at most `max_edge`, and the full-size dimensions when they are already known
+/// (a full decode was needed), or `None` for other formats or when the decoder failed.
+fn decode_heic_or_avif_at_max_edge(
+    src: &Path,
+    max_edge: u32,
+) -> Option<(RgbImage, Option<(u32, u32)>)> {
     if max_edge == 0 || classify::classify_path(src) != Some(MediaCategory::Photo) {
         return None;
     }
@@ -609,19 +624,17 @@ fn decode_reduced_heic_or_avif(src: &Path, max_edge: u32) -> Option<(RgbImage, (
     if !heic && ext != "avif" {
         return None;
     }
-    let mut rgb = None;
     #[cfg(target_os = "macos")]
-    if heic {
-        rgb = raw::sips_convert_to_jpeg_max_edge(src, 92, Some(max_edge))
-            .ok()
-            .and_then(|jpeg| {
-                decode_jpeg_bytes_with_exif_and_icc(&jpeg, exif_orientation_from_file(src)).ok()
-            });
-    }
-    // On macOS a HEIC that sips cannot read goes through the usual full decode.
-    let ffmpeg_decodes = !heic || cfg!(not(target_os = "macos"));
+    let mut rgb = raw::sips_convert_to_jpeg_max_edge(src, 92, Some(max_edge))
+        .ok()
+        .and_then(|jpeg| {
+            decode_jpeg_bytes_with_exif_and_icc(&jpeg, exif_orientation_from_file(src)).ok()
+        });
+    #[cfg(not(target_os = "macos"))]
+    let mut rgb: Option<RgbImage> = None;
+    // On macOS a file that sips cannot read goes through the usual full decode.
     if rgb.is_none()
-        && ffmpeg_decodes
+        && cfg!(not(target_os = "macos"))
         && !FFMPEG_SCALED_DECODE_FAILED.load(std::sync::atomic::Ordering::Relaxed)
     {
         match decode_via_ffmpeg_png_max_edge(src, Some(max_edge)) {
@@ -631,17 +644,11 @@ fn decode_reduced_heic_or_avif(src: &Path, max_edge: u32) -> Option<(RgbImage, (
                 let full = decode_via_ffmpeg_png(src).ok()?;
                 FFMPEG_SCALED_DECODE_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
                 let dims = full.dimensions();
-                return Some((reduce_to_max_edge(full, max_edge), dims));
+                return Some((reduce_to_max_edge(full, max_edge), Some(dims)));
             }
         }
     }
-    let rgb = rgb?;
-    let dims = full_size_of_reduced(rgb.dimensions(), max_edge, || {
-        let mut candidates = heif_ispe_dims(src);
-        candidates.extend(exif_pixel_dims(src));
-        candidates
-    })?;
-    Some((reduce_to_max_edge(rgb, max_edge), dims))
+    Some((reduce_to_max_edge(rgb?, max_edge), None))
 }
 
 /// Full-size dimensions of an image that was decoded with its long edge capped at `max_edge`:
@@ -735,13 +742,32 @@ pub fn generate_thumb_and_histogram(
     })
 }
 
+/// Decodes `src` for a preview with a long edge of `max_edge`, without decoding more than that
+/// needs: RAW files use an embedded preview of at least that size read from the head of the
+/// file, HEIC and AVIF are shrunk by their decoder. The result may still be larger than
+/// `max_edge` (the WebP encoder resizes it).
+fn decode_image_for_preview(src: &Path, max_edge: u32) -> Result<RgbImage, MediaError> {
+    if max_edge > 0 && classify::classify_path(src) == Some(MediaCategory::Raw) {
+        if let Some(preview) = raw::extract_raw_preview_for_size(src, max_edge) {
+            let outer_orient = exif_orientation_from_file(src);
+            if let Ok(rgb) = decode_jpeg_bytes_with_exif_and_icc(&preview.jpeg, outer_orient) {
+                return Ok(rgb);
+            }
+        }
+    }
+    if let Some((rgb, _)) = decode_heic_or_avif_at_max_edge(src, max_edge) {
+        return Ok(rgb);
+    }
+    decode_image_to_srgb(src)
+}
+
 /// Generates a lossy WebP (Q85) lightbox preview capped at `max_edge` atomically, returning written byte length.
 pub fn generate_preview_webp(
     src: &Path,
     preview_out: &Path,
     max_edge: u32,
 ) -> Result<u64, MediaError> {
-    let rgb = decode_image_to_srgb(src)?;
+    let rgb = decode_image_for_preview(src, max_edge)?;
     // Encoder method 2 is ~2x faster than the default for ~3% larger previews; previews are
     // made while someone waits to see the photo.
     let webp_bytes = encode_webp_resized_with(&rgb, max_edge, 85.0, Some(2))?;
@@ -887,6 +913,31 @@ mod tests {
         // Without fallback orientation, landscape stays 40x20
         let decoded_no_fb = decode_jpeg_bytes_with_exif_and_icc(&jpeg, None).expect("decode jpeg");
         assert_eq!(decoded_no_fb.dimensions(), (40, 20));
+    }
+
+    #[test]
+    fn raw_preview_comes_from_an_embedded_preview_at_least_as_large() {
+        let jpeg_of = |w: u32, h: u32, rgb: [u8; 3]| {
+            let img = RgbImage::from_pixel(w, h, image::Rgb(rgb));
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 90)
+                .encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+                .expect("encode jpeg");
+            out
+        };
+        // A stand-in RAW: some header bytes, a small thumbnail and a large preview.
+        let mut raw = b"II*\0 not a real raw file ".to_vec();
+        raw.extend(jpeg_of(320, 213, [0, 0, 255]));
+        raw.extend(jpeg_of(3000, 2000, [255, 0, 0]));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let src = dir.path().join("photo.cr2");
+        std::fs::write(&src, &raw).expect("write raw");
+        let out = dir.path().join("preview.webp");
+        generate_preview_webp(&src, &out, 2048).expect("make preview");
+        let preview = image::open(&out).expect("open preview").to_rgb8();
+        assert_eq!(preview.dimensions(), (2048, 1365));
+        let [r, g, b] = preview.get_pixel(1000, 600).0;
+        assert!(r > 200 && g < 40 && b < 40, "{r} {g} {b}");
     }
 
     #[test]
