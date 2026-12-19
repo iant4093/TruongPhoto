@@ -188,6 +188,29 @@ describe('timeline grid updates', () => {
     expect(useAppStore.getState().libraryRevision).toBe(0);
   });
 
+  it('goes back to the top when the filter changes, not when the same list reloads', () => {
+    const assets = tiles();
+    const { container, rerender } = render(
+      <div className="content-viewport">
+        <JustifiedTimeline assets={assets} scrollResetKey="all" />
+      </div>,
+    );
+    const scroller = container.querySelector('.content-viewport') as HTMLElement;
+    scroller.scrollTop = 400;
+    rerender(
+      <div className="content-viewport">
+        <JustifiedTimeline assets={assets.slice(1)} scrollResetKey="all" />
+      </div>,
+    );
+    expect(scroller.scrollTop).toBeGreaterThan(0);
+    rerender(
+      <div className="content-viewport">
+        <JustifiedTimeline assets={assets.slice(0, 2)} scrollResetKey="favorites" />
+      </div>,
+    );
+    expect(scroller.scrollTop).toBe(0);
+  });
+
   it('reloads when the grid cannot take trashed photos out', async () => {
     render(<JustifiedTimeline assets={tiles()} stacksCollapsed />);
     fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);

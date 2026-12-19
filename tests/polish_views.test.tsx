@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PhotoMenuHost } from '../src/components/PhotoMenu';
 import { InspectorDrawer } from '../src/components/InspectorDrawer';
 import { Lightbox } from '../src/components/Lightbox';
+import { SlideshowHost, playSlideshow, useSlideshow } from '../src/components/Slideshow';
 import { ChatView } from '../src/components/views/ChatView';
 import { useAppStore } from '../src/store/useAppStore';
 import type { AssetDetail, ChatMessageView, SendChatMessageResponse } from '../src/types/api';
@@ -332,5 +333,54 @@ describe('Polished Native UX Features', () => {
     expect(await screen.findByText('Server Status')).toBeTruthy();
     expect(await screen.findByText('ian-mac')).toBeTruthy();
     expect(screen.getByText('Online')).toBeTruthy();
+  });
+});
+
+describe('Slideshow', () => {
+  afterEach(() => {
+    act(() => useSlideshow.getState().stop());
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('holds while the window is hidden and carries on when it is shown', async () => {
+    vi.useFakeTimers();
+    // Every photo "loads" at once.
+    class LoadedImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      decoding = '';
+      set src(_url: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal('Image', LoadedImage);
+    let hidden = false;
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+    render(<SlideshowHost />);
+    await act(async () => {
+      playSlideshow(['a', 'b', 'c'], 'Trip');
+      await Promise.resolve();
+    });
+    expect(document.querySelector('.slideshow-title')?.textContent).toBe('Trip · 1 / 3');
+
+    hidden = true;
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(document.querySelector('.slideshow-title')?.textContent).toBe('Trip · 1 / 3');
+
+    hidden = false;
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(4_000);
+    });
+    expect(document.querySelector('.slideshow-title')?.textContent).toBe('Trip · 2 / 3');
   });
 });

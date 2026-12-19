@@ -109,7 +109,8 @@ button svg { flex-shrink: 0; }
 .omnibar-status { flex-basis: 100%; font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
 
 .workspace-body { --drawer-width: 296px; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; flex: 1; }
-.content-viewport { overflow-y: auto; overflow-x: hidden; min-width: 0; padding: 28px; }
+/* The right inset keeps content clear of a landscape phone's notch (0 everywhere else). */
+.content-viewport { overflow-y: auto; overflow-x: hidden; min-width: 0; padding: 28px calc(28px + env(safe-area-inset-right)) 28px 28px; }
 .view-content { max-width: 1020px; margin: 0 auto; }
 .view-content.is-full-bleed { max-width: none; }
 .settings-view { max-width: 740px; margin: 0 auto; }
@@ -297,7 +298,7 @@ input[type='number'].text-input { width: 90px; }
 @media (max-width: 1150px) {
   .studio-shell { grid-template-columns: 184px minmax(0, 1fr); }
   .workspace-body { --drawer-width: 270px; }
-  .content-viewport { padding: 24px; }
+  .content-viewport { padding: 24px calc(24px + env(safe-area-inset-right)) 24px 24px; }
 }
 @media (max-width: 850px) {
   .view-header { flex-direction: column; }
@@ -322,7 +323,7 @@ input[type='number'].text-input { width: 90px; }
     padding-top: calc(24px + env(safe-area-inset-top));
     padding-bottom: calc(24px + env(safe-area-inset-bottom));
   }
-  .content-viewport { padding: 18px 14px calc(76px + env(safe-area-inset-bottom)); }
+  .content-viewport { padding: 18px calc(14px + env(safe-area-inset-right)) calc(76px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left)); }
   .toast-stack { bottom: calc(72px + env(safe-area-inset-bottom)); }
   .status-banner-slot { position: fixed; left: 14px; right: 14px; bottom: calc(64px + env(safe-area-inset-bottom)); z-index: 2000; }
   .mobile-tabbar {
@@ -611,6 +612,12 @@ input[type='number'].text-input { width: 90px; }
 
 .lightbox-stage.is-video {
   touch-action: auto;
+}
+
+/* Phones open their own image menu on a long press, which steals hold-to-play for Live Photos. */
+.lightbox-stage img,
+.lightbox-stage video.lightbox-media {
+  -webkit-touch-callout: none;
 }
 
 .lightbox-nav-btn {

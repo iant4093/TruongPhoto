@@ -229,6 +229,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return undefined;
   }, [playback.mode, playback.hls_url, playback.direct_url, autoPlay, targetTimestampSec]);
 
+  // A window closed to the tray (or a phone tab in the background) keeps playing sound
+  // otherwise. Picture in picture and AirPlay are left alone, since those are watched elsewhere.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      const video = videoRef.current;
+      if (!document.hidden || !video || video.paused) return;
+      if (document.pictureInPictureElement === video) return;
+      const webkit = video as HTMLVideoElement & {
+        webkitCurrentPlaybackTargetIsWireless?: boolean;
+        webkitPresentationMode?: string;
+      };
+      if (webkit.webkitCurrentPlaybackTargetIsWireless) return;
+      if (webkit.webkitPresentationMode === 'picture-in-picture') return;
+      video.pause();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   const directSrc =
     playback.mode === 'direct' ? (playback.direct_url ?? playback.original_url) : undefined;
 

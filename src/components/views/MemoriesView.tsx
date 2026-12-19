@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, CalendarHeart, FolderOutput, MapPin, Play } from 'lucide-react';
 import {
   faceThumbUrl,
@@ -212,9 +212,15 @@ export const MemoriesView: React.FC = () => {
     void load();
   }, [load, libraryRevision]);
 
-  useEffect(() => {
+  // A trip opens at the top; Back returns to where Memories was scrolled.
+  const listScrollTopRef = useRef(0);
+  const showTrip = useCallback((trip: TripSummary) => {
+    listScrollTopRef.current = document.querySelector('.content-viewport')?.scrollTop ?? 0;
+    setOpenTrip(trip);
+  }, []);
+  useLayoutEffect(() => {
     const viewport = document.querySelector('.content-viewport');
-    if (viewport) viewport.scrollTop = 0;
+    if (viewport) viewport.scrollTop = openTrip ? 0 : listScrollTopRef.current;
   }, [openTrip]);
 
   if (openTrip) {
@@ -400,11 +406,7 @@ export const MemoriesView: React.FC = () => {
               </div>
               <div className="trip-grid">
                 {visibleTrips.map((trip) => (
-                  <TripCard
-                    key={`${trip.start_ms}-${trip.end_ms}`}
-                    trip={trip}
-                    onOpen={setOpenTrip}
-                  />
+                  <TripCard key={`${trip.start_ms}-${trip.end_ms}`} trip={trip} onOpen={showTrip} />
                 ))}
               </div>
             </section>
