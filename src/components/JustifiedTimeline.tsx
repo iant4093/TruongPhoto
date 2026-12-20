@@ -34,7 +34,7 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escape
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
-import { openContextMenu } from './ContextMenu';
+import { openContextMenu } from './PhotoMenu';
 import { setViewerThumbHint } from './lightbox/lightboxCache';
 import {
   noteAssetsTrashed,
@@ -62,7 +62,10 @@ function releaseThumbOnUnmount(img: HTMLImageElement | null): (() => void) | und
   };
 }
 
-const SCROLL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
+const SCROLL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: 'long',
+  year: 'numeric',
+});
 /** How long the floating scroll date stays visible after scrolling stops. */
 const SCROLL_DATE_LINGER_MS = 900;
 /**
@@ -153,7 +156,11 @@ interface TileHandlers {
   touchMove: (e: React.TouchEvent<HTMLDivElement>) => void;
   touchEnd: () => void;
   click: (e: React.MouseEvent<HTMLDivElement>, asset: AssetSummary) => void;
-  contextMenu: (e: React.MouseEvent<HTMLDivElement>, asset: AssetSummary, isSelected: boolean) => void;
+  contextMenu: (
+    e: React.MouseEvent<HTMLDivElement>,
+    asset: AssetSummary,
+    isSelected: boolean,
+  ) => void;
   keyDown: (e: React.KeyboardEvent<HTMLDivElement>, asset: AssetSummary) => void;
   toggleSelect: (e: React.MouseEvent<HTMLButtonElement>, asset: AssetSummary) => void;
   toggleFavorite: (e: React.MouseEvent<HTMLButtonElement>, asset: AssetSummary) => void;
@@ -265,6 +272,11 @@ export interface JustifiedTimelineProps {
   extraBulkActions?: (selectedIds: string[], clearSelection: () => void) => React.ReactNode;
   /** Shows a floating "Month Year" label while the user scrolls (full-library timelines). */
   showScrollDate?: boolean;
+  /**
+   * Which list is shown (a filter). When it changes the view goes back to the top instead of
+   * keeping the old scroll position; reloads of the same list keep the photo on screen.
+   */
+  scrollResetKey?: string | null;
 }
 
 export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
@@ -279,6 +291,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   extraBulkActions,
   showScrollDate = false,
   stacksCollapsed = false,
+  scrollResetKey = null,
 }) => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
@@ -543,12 +556,20 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   // view is put back on that photo instead of keeping a pixel position that now shows
   // something else.
   const scrollAnchorRef = useRef<{ assetId: string; delta: number } | null>(null);
+  const scrollResetKeyRef = useRef(scrollResetKey);
 
   // Re-measure virtual rows before paint whenever row layout or container width changes.
   useLayoutEffect(() => {
     rowVirtualizer.measure();
-    const anchor = scrollAnchorRef.current;
     const scroller = getScrollElement();
+    if (scrollResetKeyRef.current !== scrollResetKey) {
+      // Another filter's photos: start at the top of them.
+      scrollResetKeyRef.current = scrollResetKey;
+      scrollAnchorRef.current = null;
+      if (scroller && scroller.scrollTop > 0) scroller.scrollTop = 0;
+      return;
+    }
+    const anchor = scrollAnchorRef.current;
     if (!anchor || !scroller || scroller.scrollTop <= 0) return;
     const rowIndex = rows.findIndex(
       (row) => row.type === 'row' && row.items.some((item) => item.asset.id === anchor.assetId),
@@ -559,7 +580,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     if (Math.abs(scroller.scrollTop - target) > 1) {
       scroller.scrollTop = target;
     }
-  }, [rowVirtualizer, rows, containerWidth, targetRowHeight, getScrollElement]);
+  }, [rowVirtualizer, rows, containerWidth, targetRowHeight, getScrollElement, scrollResetKey]);
 
   const virtualItems = rowVirtualizer.getVirtualItems();
 
@@ -577,9 +598,11 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     return labels;
   }, [rows, showScrollDate]);
 
-  const [scrollDate, setScrollDate] = useState<{ label: string; top: number; right: number } | null>(
-    null,
-  );
+  const [scrollDate, setScrollDate] = useState<{
+    label: string;
+    top: number;
+    right: number;
+  } | null>(null);
   const firstVisibleItem = virtualItems.find(
     (item) => item.end > (rowVirtualizer.scrollOffset ?? 0) + 8,
   );
@@ -824,7 +847,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     try {
       const res = await trashAssets(ids, stacksCollapsed);
       takeOutTrashed(ids);
-      notifySuccess(`Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`);
+      notifySuccess(
+        `Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`,
+      );
       clearSelection();
     } catch (err) {
       notifyError(err, 'Failed to move items to Trash');
@@ -871,7 +896,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     const ids = Array.from(selectedIds);
     try {
       const res = await addAlbumAssets(album.id, ids);
-      notifySuccess(`Added ${res.added_count} item${res.added_count === 1 ? '' : 's'} to "${album.title}"`);
+      notifySuccess(
+        `Added ${res.added_count} item${res.added_count === 1 ? '' : 's'} to "${album.title}"`,
+      );
       clearSelection();
     } catch (err) {
       notifyError(err, 'Could not add items to album');
@@ -1287,7 +1314,13 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                           style={{ justifyContent: 'space-between', width: '100%' }}
                           onClick={() => void handleAddSelectedToAlbum(album)}
                         >
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
                             {album.title}
                           </span>
                           <span className="view-subtitle" style={{ marginTop: 0 }}>

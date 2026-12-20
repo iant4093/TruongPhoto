@@ -201,8 +201,8 @@ afterEach(() => {
 describe('format.ts', () => {
   it('formats byte sizes across units', () => {
     expect(formatBytes(0)).toBe('0 B');
-    expect(formatBytes(-5)).toBe('0 B');
-    expect(formatBytes(Number.NaN)).toBe('0 B');
+    expect(formatBytes(-5)).toBe('—');
+    expect(formatBytes(Number.NaN)).toBe('—');
     expect(formatBytes(512)).toBe('512 B');
     expect(formatBytes(2 * KB)).toBe('2.0 KB');
     expect(formatBytes(5.5 * MB)).toBe('5.5 MB');
@@ -222,14 +222,14 @@ describe('format.ts', () => {
   it('formats relative and date-time timestamps', () => {
     const now = 1_700_000_000_000;
     expect(formatRelativeTime(now - 3_000, now)).toBe('Just now');
-    expect(formatRelativeTime(now - 25_000, now)).toBe('25s ago');
+    expect(formatRelativeTime(now - 25_000, now)).toBe('Just now');
     expect(formatRelativeTime(now - 5 * 60_000, now)).toBe('5m ago');
     expect(formatRelativeTime(now - 3 * 3600_000, now)).toBe('3h ago');
     expect(formatRelativeTime(now - 4 * 86400_000, now)).toBe('4d ago');
     expect(formatRelativeTime(now + 120_000, now)).toBe('in 2m');
-    expect(formatRelativeTime(0, now)).toBe('Unknown');
-    expect(formatDateTime(0)).toBe('Unknown');
-    expect(formatDateTime(now)).not.toBe('Unknown');
+    expect(formatRelativeTime(0, now)).toBe('Never');
+    expect(formatDateTime(0)).toBe('—');
+    expect(formatDateTime(now)).not.toBe('—');
   });
 });
 
@@ -298,12 +298,14 @@ describe('api.ts', () => {
 
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue(
-        jsonResponse(
-          { error: { code: 'UNAUTHORIZED', message: 'Invalid PIN', details: null } },
-          401,
+      vi
+        .fn()
+        .mockResolvedValue(
+          jsonResponse(
+            { error: { code: 'UNAUTHORIZED', message: 'Invalid PIN', details: null } },
+            401,
+          ),
         ),
-      ),
     );
 
     await expect(
@@ -316,10 +318,7 @@ describe('api.ts', () => {
   });
 
   it('handles 204 No Content responses without JSON parsing errors', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(new Response(null, { status: 204 })),
-    );
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
 
     await expect(logout()).resolves.toBeUndefined();
     await expect(deleteFolder('f-1')).resolves.toBeUndefined();
@@ -372,6 +371,29 @@ describe('api.ts', () => {
 });
 
 describe('useAppStore.ts', () => {
+  it('does not reload the library again when the socket connects after a sign-out', () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({}, 404)),
+    );
+    useAppStore.setState({ authenticated: true, user: sampleAdmin, systemInfo: sampleSystemInfo });
+    useAppStore.getState().connectWs();
+    MockWebSocket.instances[0].simulateOpen();
+    expect(useAppStore.getState().wsConnected).toBe(true);
+
+    // Signing out closes the socket on purpose; signing back in connects a new one.
+    useAppStore.getState().disconnectWs();
+    useAppStore.getState().connectWs();
+    const revision = useAppStore.getState().libraryRevision;
+    useAppStore.getState().applyWsEvent({
+      type: 'connected',
+      server_version: '1.0.0',
+      user_id: sampleAdmin.id,
+      role: 'admin',
+    });
+    expect(useAppStore.getState().libraryRevision).toBe(revision);
+  });
+
   it('bootstraps uninitialized server into SetupWizard state', async () => {
     const authStatus: AuthStatusResponse = {
       initialized: false,
@@ -411,7 +433,8 @@ describe('useAppStore.ts', () => {
   });
 
   it('auto-authenticates in Tauri desktop when desktop_pin_lock is false', async () => {
-    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+      {};
     tauriMocks.invoke.mockResolvedValue({
       api_base_url: 'http://127.0.0.1:38420',
       desktop_bootstrap_token: 'secret-token',
@@ -437,7 +460,8 @@ describe('useAppStore.ts', () => {
         expect(JSON.parse(String(init?.body))).toEqual({ token: 'secret-token' });
         return jsonResponse({ user: sampleAdmin, session_expires_at_ms: 9999999999999 });
       }
-      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
       if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
@@ -461,7 +485,8 @@ describe('useAppStore.ts', () => {
   });
 
   it('signs the desktop back in by itself when its session lapses while open', async () => {
-    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+      {};
     tauriMocks.invoke.mockResolvedValue({
       api_base_url: 'http://127.0.0.1:38420',
       desktop_bootstrap_token: 'secret-token',
@@ -484,7 +509,8 @@ describe('useAppStore.ts', () => {
       if (url === '/api/auth/desktop-bootstrap') {
         return jsonResponse({ user: sampleAdmin, session_expires_at_ms: 9999999999999 });
       }
-      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
       if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
@@ -518,7 +544,8 @@ describe('useAppStore.ts', () => {
   });
 
   it('skips auto-auth in Tauri when desktop_pin_lock is true', async () => {
-    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+      {};
 
     const authStatus: AuthStatusResponse = {
       initialized: true,
@@ -597,7 +624,8 @@ describe('useAppStore.ts', () => {
         );
       }
       if (url === '/api/auth/status') return jsonResponse(authStatus);
-      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
       if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
@@ -667,7 +695,10 @@ describe('live library counters', () => {
         const url = String(input);
         urls.push(url);
         if (url === '/api/system/info') {
-          return jsonResponse({ ...sampleSystemInfo, stats: { ...sampleSystemInfo.stats, asset_count: 9_019 } });
+          return jsonResponse({
+            ...sampleSystemInfo,
+            stats: { ...sampleSystemInfo.stats, asset_count: 9_019 },
+          });
         }
         if (url === '/api/folders') return jsonResponse({ items: [] });
         return jsonResponse({}, 404);

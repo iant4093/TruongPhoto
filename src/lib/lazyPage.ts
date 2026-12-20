@@ -65,9 +65,10 @@ export function lazyPage<T extends ComponentType<object>>(
     const [Ready] = useState(() => loaded);
     return createElement((Ready ?? Lazy) as ComponentType<React.ComponentProps<T>>, props);
   };
-  Page.preload = () => loadOnce().then(
-    () => undefined,
-    () => undefined,
-  );
+  Page.preload = () =>
+    loadOnce().then(
+      () => undefined,
+      () => undefined,
+    );
   return Page as LazyPage<T>;
 }

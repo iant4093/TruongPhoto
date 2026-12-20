@@ -177,16 +177,26 @@ export const AiModelsPanel: React.FC = () => {
   const anyDownloading = aiDashboard?.models.some((m) => m.status === 'downloading') ?? false;
   const activeIndexing = Boolean(
     aiDashboard &&
-      !aiDashboard.state.paused &&
-      (aiDashboard.queue.pending_assets > 0 || aiDashboard.state.staging_vision_tier !== null),
+    !aiDashboard.state.paused &&
+    (aiDashboard.queue.pending_assets > 0 || aiDashboard.state.staging_vision_tier !== null),
   );
   useEffect(() => {
     if (!anyDownloading && !activeIndexing) return;
     const intervalMs = anyDownloading ? 2000 : 4000;
+    // Nobody sees the numbers while the window is hidden: skip those polls, and catch up once
+    // it is shown again.
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void refreshAiDashboard().catch(() => {});
     }, intervalMs);
-    return () => window.clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void refreshAiDashboard().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [activeIndexing, anyDownloading, refreshAiDashboard]);
 
   const setModelBusy = (id: string, busy: boolean) => {
@@ -276,8 +286,7 @@ export const AiModelsPanel: React.FC = () => {
     if (!aiDashboard) return;
     // Choices that can look at photos ("Smarter", "Best") turn the visual double-check on by
     // default unless it is explicitly toggled off.
-    const nextVlm =
-      vlmRerankEnabled !== undefined ? vlmRerankEnabled : askAiCanDoubleCheck(tier);
+    const nextVlm = vlmRerankEnabled !== undefined ? vlmRerankEnabled : askAiCanDoubleCheck(tier);
     setBusyControl('chat-tier');
     try {
       await setAiChatTier({ tier, vlm_rerank_enabled: nextVlm });
@@ -416,7 +425,7 @@ export const AiModelsPanel: React.FC = () => {
       .filter((entry) => entry.info.feature === feature),
   })).filter((group) => group.items.length > 0);
   const activeChatModel = selectedChatPreset.modelId
-    ? models.find((m) => m.id === selectedChatPreset.modelId) ?? null
+    ? (models.find((m) => m.id === selectedChatPreset.modelId) ?? null)
     : null;
 
   return (
@@ -466,9 +475,7 @@ export const AiModelsPanel: React.FC = () => {
                   busyControl === 'bundle-Recommended AI Models' ||
                   essentialStatus.status === 'downloading'
                 }
-                onClick={() =>
-                  void handleDownloadBundle(essentialIds, 'Recommended AI Models')
-                }
+                onClick={() => void handleDownloadBundle(essentialIds, 'Recommended AI Models')}
               >
                 <Download size={14} />
                 <span>
@@ -515,7 +522,10 @@ export const AiModelsPanel: React.FC = () => {
       <div className="ai-feature-grid">
         {/* Card A: Smart Photo Search & Auto-Tags */}
         <div className="ai-feature-card">
-          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+          <div
+            className="row"
+            style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}
+          >
             <div className="row" style={{ gap: 8 }}>
               <Search size={15} />
               <strong style={{ fontSize: 13 }}>Smart Search &amp; Auto-Tags</strong>
@@ -562,7 +572,10 @@ export const AiModelsPanel: React.FC = () => {
           )}
 
           {(visionStatus.status === 'not_installed' || visionStatus.status === 'error') && (
-            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, paddingTop: 4 }}>
+            <div
+              className="row"
+              style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, paddingTop: 4 }}
+            >
               <span className="view-subtitle" style={{ marginTop: 0 }}>
                 Download required ({formatBytes(visionStatus.bytesTotal)})
               </span>
@@ -570,9 +583,7 @@ export const AiModelsPanel: React.FC = () => {
                 type="button"
                 className="button button-primary"
                 disabled={Boolean(busyModelIds[activeVisionModelId])}
-                onClick={() =>
-                  void handleDownloadModel(activeVisionModelId, 'Smart Search')
-                }
+                onClick={() => void handleDownloadModel(activeVisionModelId, 'Smart Search')}
               >
                 <Download size={13} />
                 <span>Install Search Model</span>
@@ -583,7 +594,10 @@ export const AiModelsPanel: React.FC = () => {
 
         {/* Card B: People & Face Grouping */}
         <div className="ai-feature-card">
-          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+          <div
+            className="row"
+            style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}
+          >
             <div className="row" style={{ gap: 8 }}>
               <Users size={15} />
               <strong style={{ fontSize: 13 }}>People &amp; Face Grouping</strong>
@@ -610,7 +624,16 @@ export const AiModelsPanel: React.FC = () => {
             </div>
           )}
 
-          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginTop: 'auto', paddingTop: 4 }}>
+          <div
+            className="row"
+            style={{
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+              marginTop: 'auto',
+              paddingTop: 4,
+            }}
+          >
             <span className="view-subtitle" style={{ marginTop: 0 }}>
               {faceStatus.status === 'installed'
                 ? 'Face detector & recognizer installed'
@@ -632,7 +655,10 @@ export const AiModelsPanel: React.FC = () => {
 
         {/* Card C: Text in Photos (OCR) */}
         <div className="ai-feature-card">
-          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+          <div
+            className="row"
+            style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}
+          >
             <div className="row" style={{ gap: 8 }}>
               <FileText size={15} />
               <strong style={{ fontSize: 13 }}>Text in Photos (OCR)</strong>
@@ -683,7 +709,16 @@ export const AiModelsPanel: React.FC = () => {
             </div>
           )}
 
-          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginTop: 'auto', paddingTop: 4 }}>
+          <div
+            className="row"
+            style={{
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+              marginTop: 'auto',
+              paddingTop: 4,
+            }}
+          >
             <span className="view-subtitle" style={{ marginTop: 0 }}>
               {ocrStatus.status === 'installed'
                 ? 'Text detector & reader installed'
@@ -705,18 +740,15 @@ export const AiModelsPanel: React.FC = () => {
 
         {/* Card D: Ask AI Chat Assistant */}
         <div className="ai-feature-card">
-          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+          <div
+            className="row"
+            style={{ justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}
+          >
             <div className="row" style={{ gap: 8 }}>
               <MessageSquare size={15} />
               <strong style={{ fontSize: 13 }}>Ask AI Assistant</strong>
             </div>
-            <Badge
-              tone={
-                !activeChatModel
-                  ? 'ok'
-                  : statusBadgeTone(activeChatModel.status)
-              }
-            >
+            <Badge tone={!activeChatModel ? 'ok' : statusBadgeTone(activeChatModel.status)}>
               {!activeChatModel ? 'Ready ✓' : statusBadgeLabel(activeChatModel.status)}
             </Badge>
           </div>
@@ -755,35 +787,48 @@ export const AiModelsPanel: React.FC = () => {
             })}
           </div>
 
-          {activeChatModel && activeChatModel.status === 'downloading' && (() => {
-            const denom = Math.max(1, activeChatModel.bytes_total || activeChatModel.approx_bytes);
-            const pct = Math.min(100, Math.max(0, Math.round((activeChatModel.bytes_downloaded / denom) * 100)));
-            return (
-              <div style={{ paddingTop: 4 }}>
-                <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
-                  <span className="view-subtitle" style={{ marginTop: 0 }}>
-                    Downloading {activeChatModel.name}…
-                  </span>
-                  <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                    {pct}%
-                  </span>
+          {activeChatModel &&
+            activeChatModel.status === 'downloading' &&
+            (() => {
+              const denom = Math.max(
+                1,
+                activeChatModel.bytes_total || activeChatModel.approx_bytes,
+              );
+              const pct = Math.min(
+                100,
+                Math.max(0, Math.round((activeChatModel.bytes_downloaded / denom) * 100)),
+              );
+              return (
+                <div style={{ paddingTop: 4 }}>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
+                    <span className="view-subtitle" style={{ marginTop: 0 }}>
+                      Downloading {activeChatModel.name}…
+                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{pct}%</span>
+                  </div>
+                  <div className="ai-model-progress">
+                    <div style={{ width: `${Math.max(4, pct)}%` }} />
+                  </div>
                 </div>
-                <div className="ai-model-progress">
-                  <div style={{ width: `${Math.max(4, pct)}%` }} />
-                </div>
-              </div>
-            );
-          })()}
+              );
+            })()}
 
           {activeChatModel &&
             (activeChatModel.status === 'not_installed' || activeChatModel.status === 'error') && (
               <div className="stack" style={{ gap: 6, paddingTop: 4 }}>
                 {activeChatModel.status === 'error' && activeChatModel.error_message && (
-                  <div className="error-banner" role="alert" style={{ padding: '6px 10px', fontSize: 11 }}>
+                  <div
+                    className="error-banner"
+                    role="alert"
+                    style={{ padding: '6px 10px', fontSize: 11 }}
+                  >
                     {activeChatModel.error_message}
                   </div>
                 )}
-                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div
+                  className="row"
+                  style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+                >
                   <span className="view-subtitle" style={{ marginTop: 0 }}>
                     Model download required ({formatBytes(activeChatModel.approx_bytes)})
                   </span>
@@ -817,9 +862,9 @@ export const AiModelsPanel: React.FC = () => {
         </button>
 
         <div
-                className={`advanced-accordion-body ${showAdvanced ? 'is-open' : ''}`}
-                inert={!showAdvanced}
-              >
+          className={`advanced-accordion-body ${showAdvanced ? 'is-open' : ''}`}
+          inert={!showAdvanced}
+        >
           <div className="stack" style={{ gap: 12, paddingTop: 12 }}>
             <div className="ai-hardware-banner">
               <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
@@ -844,8 +889,9 @@ export const AiModelsPanel: React.FC = () => {
               <div className="stack" style={{ gap: 6 }}>
                 <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
                   <span>
-                    Upgrading Smart Search to {searchQualityLabel(state.staging_vision_tier)}. Search
-                    keeps using {searchQualityLabel(state.active_vision_tier)} until it finishes.
+                    Upgrading Smart Search to {searchQualityLabel(state.staging_vision_tier)}.
+                    Search keeps using {searchQualityLabel(state.active_vision_tier)} until it
+                    finishes.
                   </span>
                   <span className="property-value">
                     {queue.staging_remaining.toLocaleString()} left ({stagingPct}%)

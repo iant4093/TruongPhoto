@@ -66,7 +66,8 @@ export const ASK_AI_CHOICES: ReadonlyArray<AiChoice<ChatTier>> = [
     tier: 'tier2_plus',
     modelId: 'gemma4-12b',
     label: 'Smarter',
-    summary: 'Sharper answers to tricky questions, and it looks at the top photos to double-check results.',
+    summary:
+      'Sharper answers to tricky questions, and it looks at the top photos to double-check results.',
     requirements: '7.2 GB download · 32 GB+ memory',
   },
   {

@@ -3,9 +3,7 @@ import type { DesktopBootstrapInfo, PowerState, UpdateFeedStatus } from '../type
 /** True when running inside a Tauri v2 WebView. Safe to call in browsers and Node tests. */
 export function isTauri(): boolean {
   if (typeof window === 'undefined') return false;
-  return Boolean(
-    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
-  );
+  return Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
 }
 
 function assertTauri(): void {
@@ -144,7 +142,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   document.body.appendChild(textarea);
   textarea.focus();
   textarea.select();
-  let ok = false;
+  let ok: boolean;
   try {
     ok = document.execCommand('copy');
   } catch {

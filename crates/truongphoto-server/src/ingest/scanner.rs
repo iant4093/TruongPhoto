@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use truongphoto_core::{partial_blake3_path, FolderRecord, JobStatus, PowerState, WsServerEvent};
 use truongphoto_db::{repo, rusqlite::params};
 use truongphoto_media::{
@@ -38,6 +39,8 @@ pub struct ScanCoordinator {
     /// One folder scan at a time: scans are disk-bound, and several at once (all folders at
     /// startup, or "Scan all") would only make each other slower.
     one_at_a_time: Arc<tokio::sync::Semaphore>,
+    /// Stops a folder's running and queued scans when the folder is removed from the library.
+    cancels: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl Default for ScanCoordinator {
@@ -52,6 +55,25 @@ impl ScanCoordinator {
             folder_locks: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
             one_at_a_time: Arc::new(tokio::sync::Semaphore::new(1)),
+            cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The token that stops `folder_id`'s scans (a new one once the last was used).
+    fn cancel_token(&self, folder_id: &str) -> CancellationToken {
+        let mut map = self.cancels.lock();
+        let token = map.entry(folder_id.to_string()).or_default();
+        if token.is_cancelled() {
+            *token = CancellationToken::new();
+        }
+        token.clone()
+    }
+
+    /// Stops `folder_id`'s running scan at the next file and drops its queued ones (their jobs
+    /// end as cancelled), so removing the folder doesn't wait for a whole scan.
+    pub(crate) fn cancel_folder_scans(&self, folder_id: &str) {
+        if let Some(token) = self.cancels.lock().remove(folder_id) {
+            token.cancel();
         }
     }
 
@@ -109,20 +131,33 @@ impl ScanCoordinator {
 
         let job_id = job.id;
         let lock = self.folder_lock(&folder_id);
+        let cancel = self.cancel_token(&folder_id);
         let state_cloned = state.clone();
         self.waiting.lock().insert(folder_id.clone(), job_id);
 
         let one_at_a_time = Arc::clone(&self.one_at_a_time);
         tokio::spawn(async move {
-            let _guard = lock.lock().await;
-            let _turn = one_at_a_time.acquire_owned().await;
+            // A folder removed while this scan waits ends it here, without waiting for its turn.
+            let turn = tokio::select! {
+                guard = lock.lock() => {
+                    tokio::select! {
+                        turn = one_at_a_time.acquire_owned() => Some((guard, turn)),
+                        _ = cancel.cancelled() => None,
+                    }
+                }
+                _ = cancel.cancelled() => None,
+            };
             {
                 let mut waiting = state_cloned.scanner.waiting.lock();
                 if waiting.get(&folder_id) == Some(&job_id) {
                     waiting.remove(&folder_id);
                 }
             }
-            if state_cloned.shutdown_token.is_cancelled() {
+            let Some((_guard, _turn)) = turn else {
+                let _ = mark_job_cancelled(&state_cloned, job_id).await;
+                return;
+            };
+            if state_cloned.shutdown_token.is_cancelled() || cancel.is_cancelled() {
                 let _ = mark_job_cancelled(&state_cloned, job_id).await;
                 return;
             }
@@ -132,7 +167,7 @@ impl ScanCoordinator {
                 return;
             }
 
-            match run_folder_scan(&state_cloned, &folder_id, job_id).await {
+            match run_folder_scan(&state_cloned, &folder_id, job_id, &cancel).await {
                 Ok(()) => {}
                 Err(err) => {
                     tracing::warn!(job_id, folder_id = %folder_id, error = %err, "folder scan aborted/failed");
@@ -405,6 +440,7 @@ async fn run_folder_scan(
     state: &Arc<AppState>,
     folder_id: &str,
     job_id: i64,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
     let fid = folder_id.to_string();
     let default_paths = state.default_paths.clone();
@@ -434,17 +470,30 @@ async fn run_folder_scan(
     let root_path = PathBuf::from(&folder.root_path);
     let skip_dirs = app_owned_dirs_inside(state, &root_path).await;
     // The index moves into the walk and back (no copy of a possibly 100k-entry map).
+    let walk_cancel = cancel.clone();
+    let walk_shutdown = state.shutdown_token.clone();
     let (candidates, seen_rel_paths, walk_had_errors, existing_index) =
         tokio::task::spawn_blocking(move || {
             let _background = truongphoto_core::process::background_priority();
-            let (c, seen, errs) = walk_folder_candidates(&root_path, &existing_index, &skip_dirs);
+            let stop = || walk_cancel.is_cancelled() || walk_shutdown.is_cancelled();
+            let (c, seen, errs) =
+                walk_folder_candidates(&root_path, &existing_index, &skip_dirs, &stop);
             (c, seen, errs, existing_index)
         })
         .await?;
+    // Removing the folder (or quitting) stops a long walk of a slow drive part way.
+    if state.shutdown_token.is_cancelled() || cancel.is_cancelled() {
+        let _ = mark_job_cancelled(state, job_id).await;
+        return Ok(());
+    }
 
     // Whether this scan changed anything; an unchanged rescan stays quiet so open apps and phones
     // don't reload the whole library for nothing.
     let mut library_changed = !candidates.is_empty();
+    // When this scan marked files missing: its own purge at the end keeps those (a file moved
+    // into a folder whose scan is still queued is relinked there), and the guarded purge
+    // scheduled at the end removes them once no scan is running or queued.
+    let mut marked_missing_at: Option<i64> = None;
     // Pass 1: mark disappeared paths missing ONLY if root walk had zero I/O errors.
     if !walk_had_errors {
         let missing_ids: Vec<String> = existing_index
@@ -471,6 +520,7 @@ async fn run_folder_scan(
         if !missing_ids.is_empty() && !suspicious_mass_loss {
             library_changed = true;
             let now_ms = Utc::now().timestamp_millis();
+            marked_missing_at = Some(now_ms);
             state
                 .db
                 .write(move |conn| repo::ingest::mark_files_missing(conn, &missing_ids, now_ms))
@@ -499,7 +549,7 @@ async fn run_folder_scan(
     let mut first_failure: Option<String> = None;
 
     loop {
-        if state.shutdown_token.is_cancelled() {
+        if state.shutdown_token.is_cancelled() || cancel.is_cancelled() {
             active.abort_all();
             let _ = mark_job_cancelled(state, job_id).await;
             return Ok(());
@@ -530,6 +580,11 @@ async fn run_folder_scan(
 
         tokio::select! {
             _ = state.shutdown_token.cancelled() => {
+                active.abort_all();
+                let _ = mark_job_cancelled(state, job_id).await;
+                return Ok(());
+            }
+            _ = cancel.cancelled() => {
                 active.abort_all();
                 let _ = mark_job_cancelled(state, job_id).await;
                 return Ok(());
@@ -580,12 +635,11 @@ async fn run_folder_scan(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    library_changed |= purge_missing_files(
-        state,
-        &folder.id,
-        now_ms.saturating_sub(MISSING_FILE_GRACE_MS),
-    )
-    .await?;
+    let mut purge_cutoff = now_ms.saturating_sub(MISSING_FILE_GRACE_MS);
+    if let Some(marked_at) = marked_missing_at {
+        purge_cutoff = purge_cutoff.min(marked_at - 1);
+    }
+    library_changed |= purge_missing_files(state, &folder.id, purge_cutoff).await?;
     let fid_done = folder.id.clone();
     state
         .db
@@ -604,6 +658,9 @@ async fn run_folder_scan(
         total: Some(total),
         message: None,
     });
+    if marked_missing_at.is_some() {
+        schedule_missing_purge(state, folder.id.clone());
+    }
     if library_changed {
         let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
             folder_id: folder.id,
@@ -885,6 +942,7 @@ fn walk_folder_candidates(
     root_path: &Path,
     existing_index: &HashMap<String, repo::ingest::ExistingFileEntry>,
     skip_dirs: &[PathBuf],
+    stop: &dyn Fn() -> bool,
 ) -> (Vec<CandidateFile>, HashSet<String>, bool) {
     let mut candidates = Vec::new();
     let mut seen_rel_paths = HashSet::new();
@@ -926,7 +984,12 @@ fn walk_folder_candidates(
     // One summary line per walk: an unplugged drive would otherwise log one line per file.
     let mut walk_errors = 0usize;
     let mut first_walk_error: Option<String> = None;
-    for item in walker {
+    for (visited, item) in walker.enumerate() {
+        // A partial walk must not mark the rest missing; the caller drops it anyway.
+        if visited % 256 == 0 && stop() {
+            walk_had_errors = true;
+            break;
+        }
         let entry = match item {
             Ok(e) => e,
             Err(err) => {
@@ -1017,13 +1080,18 @@ pub async fn ingest_single_file(
     }
 
     let root_path = Path::new(&folder.root_path);
-    let (Ok(canon_root), Ok(canon_file)) = (
-        std::fs::canonicalize(root_path),
-        std::fs::canonicalize(abs_path),
-    ) else {
-        return Ok(None);
+    // Off the async threads: a sleeping drive can take seconds to answer.
+    let inside_root = {
+        let (root, file) = (root_path.to_path_buf(), abs_path.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            match (std::fs::canonicalize(&root), std::fs::canonicalize(&file)) {
+                (Ok(root), Ok(file)) => file.starts_with(root),
+                _ => false,
+            }
+        })
+        .await?
     };
-    if !canon_file.starts_with(&canon_root) {
+    if !inside_root {
         return Ok(None);
     }
 
@@ -1128,6 +1196,25 @@ async fn process_candidate_file(
     cand: CandidateFile,
     use_batched_write: bool,
 ) -> Result<Option<String>, anyhow::Error> {
+    // One import per file at a time: an upload and the watcher's event for the same new file
+    // would otherwise both decode it. The second one finds it recorded and stops here.
+    let _same_file = state
+        .cache_mgr
+        .singleflight_lock(&format!("ingest:{}:{}", folder.id, cand.rel_path))
+        .await;
+    {
+        let (fid, rel) = (folder.id.clone(), cand.rel_path.clone());
+        let recorded = state
+            .db
+            .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
+            .await?;
+        if let Some(ex) = recorded {
+            if !ex.is_missing && ex.file_size == cand.file_size && ex.mtime_ms == cand.mtime_ms {
+                return Ok(Some(ex.asset_id));
+            }
+        }
+    }
+
     let abs_for_hash = cand.abs_path.clone();
     let partial_blake3 = tokio::task::spawn_blocking(move || {
         let _background = truongphoto_core::process::background_priority();
@@ -1311,6 +1398,18 @@ async fn process_candidate_file(
         None => fallback_capture_time(&cand.rel_path, cand.mtime_ms),
     };
 
+    // Thumbnails this file may take the place of (an edit saved over a photo, a Live Photo video
+    // or RAW joining its still): read in the same write as this file, so a companion written a
+    // moment earlier (a RAW and its JPG scanned side by side) is seen, and compared after it so
+    // unused ones are deleted from disk.
+    let own_thumb = thumb_rel_path.clone();
+    let before_key = (
+        folder.id.clone(),
+        cand.rel_path.clone(),
+        parent_dir.clone(),
+        lower_stem.clone(),
+        meta.content_identifier.clone(),
+    );
     let ingest_data = repo::ingest::IngestedFileData {
         asset_id_hint: Some(cand_id),
         folder_id: folder.id.clone(),
@@ -1344,25 +1443,37 @@ async fn process_candidate_file(
 
     let out_id = Arc::new(Mutex::new(None));
     let out_id_clone = out_id.clone();
+    let thumbs_before: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let thumbs_before_clone = thumbs_before.clone();
+    let write_file =
+        move |conn: &truongphoto_db::rusqlite::Connection| -> truongphoto_db::DbResult<()> {
+            let (fid, rel, dir, stem, cid) = &before_key;
+            *thumbs_before_clone.lock() =
+                repo::ingest::thumbs_ingest_may_replace(conn, fid, rel, dir, stem, cid.as_deref())?;
+            let id = repo::ingest::reconcile_ingested_file(conn, &ingest_data)?;
+            *out_id_clone.lock() = Some(id);
+            Ok(())
+        };
 
-    if use_batched_write {
-        state
-            .db
-            .write_batched(move |tx| {
-                let id = repo::ingest::reconcile_ingested_file(tx, &ingest_data)?;
-                *out_id_clone.lock() = Some(id);
-                Ok(())
-            })
-            .await?;
+    let written = if use_batched_write {
+        state.db.write_batched(move |tx| write_file(tx)).await
     } else {
-        let id = state
-            .db
-            .write(move |conn| repo::ingest::reconcile_ingested_file(conn, &ingest_data))
-            .await?;
-        *out_id.lock() = Some(id);
+        state.db.write(move |conn| write_file(conn)).await
+    };
+    let thumbs_before = std::mem::take(&mut *thumbs_before.lock());
+    if let Err(err) = written {
+        if own_thumb.is_some() {
+            let _ = tokio::fs::remove_file(&thumb_abs).await;
+        }
+        return Err(err.into());
     }
 
     let final_id = out_id.lock().clone();
+    if let Err(err) =
+        remove_unused_thumbnails(state, thumbs_dir, &final_id, own_thumb, thumbs_before).await
+    {
+        tracing::debug!(error = %err, "could not check for unused thumbnails");
+    }
     // Only when this file's thumbnail became the asset's thumbnail (a stack companion may be
     // scanned without replacing it); otherwise the backfill reads the adopted thumbnail.
     if let (Some(id), Some((stats, rel))) = (final_id.clone(), placeholder) {
@@ -1407,6 +1518,57 @@ async fn process_candidate_file(
         }
     }
     Ok(final_id)
+}
+
+/// Deletes the thumbnails that no photo uses after a file was ingested: this file's own new one
+/// when its photo kept another, and the ones the write replaced (`before`, read just before it).
+async fn remove_unused_thumbnails(
+    state: &Arc<AppState>,
+    thumbs_dir: &Path,
+    final_id: &Option<String>,
+    own_thumb: Option<String>,
+    before: Vec<(String, String)>,
+) -> anyhow::Result<()> {
+    if own_thumb.is_none() && before.is_empty() {
+        return Ok(());
+    }
+    let mut ids: Vec<String> = before.iter().map(|(id, _)| id.clone()).collect();
+    ids.extend(final_id.iter().cloned());
+    let now: HashMap<String, Option<String>> = state
+        .db
+        .read(move |conn| repo::ingest::current_thumbs(conn, &ids))
+        .await?
+        .into_iter()
+        .collect();
+    let final_thumb = final_id
+        .as_ref()
+        .and_then(|id| now.get(id).cloned().flatten());
+    let mut unused: Vec<String> = Vec::new();
+    if let Some(own) = own_thumb {
+        if final_thumb.as_ref() != Some(&own) {
+            unused.push(own);
+        }
+    }
+    for (id, old) in before {
+        let still_used = now.get(&id).is_some_and(|t| t.as_ref() == Some(&old))
+            || final_thumb.as_ref() == Some(&old);
+        if !still_used && !unused.contains(&old) {
+            unused.push(old);
+        }
+    }
+    if unused.is_empty() {
+        return Ok(());
+    }
+    let thumbs_dir = thumbs_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for rel in unused {
+            if let Some(path) = crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 fn system_time_to_ms(time: Option<std::time::SystemTime>) -> i64 {

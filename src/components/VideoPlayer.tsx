@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import type { PlaybackInfo } from '../types/api';
+import { isTauri } from '../lib/tauri';
 
 export interface VideoPlayerProps {
   playback: PlaybackInfo;
@@ -135,71 +136,73 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           void video.play().catch(() => {});
         }
       };
-      void import('hls.js').then(({ default: Hls }) => {
-        if (cancelled) return;
-        if (!Hls.isSupported()) {
-          playWithoutHlsJs();
-          return;
-        }
-        const player = new Hls({
-          xhrSetup: (xhr) => {
-            xhr.withCredentials = true;
-          },
-          // The first play of a long video waits while the server converts it (minutes for
-          // a 4K clip without a hardware encoder): keep waiting instead of giving up after 20 s.
-          manifestLoadPolicy: {
-            default: {
-              maxTimeToFirstByteMs: Infinity,
-              maxLoadTimeMs: 20 * 60 * 1000,
-              timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
-              errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+      void import('hls.js')
+        .then(({ default: Hls }) => {
+          if (cancelled) return;
+          if (!Hls.isSupported()) {
+            playWithoutHlsJs();
+            return;
+          }
+          const player = new Hls({
+            xhrSetup: (xhr) => {
+              xhr.withCredentials = true;
             },
-          },
-        });
-        hls = player;
-        if (targetTimestampSec !== null) {
-          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        }
-        player.loadSource(hlsUrl);
-        player.attachMedia(video);
-        let recoveryAttempts = 0;
-        player.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          if (recoveryAttempts < 2) {
-            recoveryAttempts += 1;
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-              player.startLoad();
-              return;
-            }
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-              player.recoverMediaError();
-              return;
-            }
+            // The first play of a long video waits while the server converts it (minutes for
+            // a 4K clip without a hardware encoder): keep waiting instead of giving up after 20 s.
+            manifestLoadPolicy: {
+              default: {
+                maxTimeToFirstByteMs: Infinity,
+                maxLoadTimeMs: 20 * 60 * 1000,
+                timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+                errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+              },
+            },
+          });
+          hls = player;
+          if (targetTimestampSec !== null) {
+            video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
           }
-          player.destroy();
-          hls = null;
+          player.loadSource(hlsUrl);
+          player.attachMedia(video);
+          let recoveryAttempts = 0;
+          player.on(Hls.Events.ERROR, (_event, data) => {
+            if (!data.fatal) return;
+            if (recoveryAttempts < 2) {
+              recoveryAttempts += 1;
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                player.startLoad();
+                return;
+              }
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                player.recoverMediaError();
+                return;
+              }
+            }
+            player.destroy();
+            hls = null;
+            playWithoutHlsJs();
+          });
+          player.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (targetTimestampSec !== null && video.readyState >= 1) {
+              seekToInitial();
+            } else if (targetTimestampSec !== null) {
+              try {
+                video.currentTime = targetTimestampSec;
+                didSeek = true;
+              } catch {
+                // Will seek on loadedmetadata once init segment parses
+              }
+            }
+            if (autoPlay) {
+              void video.play().catch(() => {});
+            }
+          });
+        })
+        .catch(() => {
+          // The streaming library could not load (offline, or files changed by an update).
+          if (cancelled) return;
           playWithoutHlsJs();
         });
-        player.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (targetTimestampSec !== null && video.readyState >= 1) {
-            seekToInitial();
-          } else if (targetTimestampSec !== null) {
-            try {
-              video.currentTime = targetTimestampSec;
-              didSeek = true;
-            } catch {
-              // Will seek on loadedmetadata once init segment parses
-            }
-          }
-          if (autoPlay) {
-            void video.play().catch(() => {});
-          }
-        });
-      }).catch(() => {
-        // The streaming library could not load (offline, or files changed by an update).
-        if (cancelled) return;
-        playWithoutHlsJs();
-      });
       return () => {
         cancelled = true;
         video.removeEventListener('loadedmetadata', onLoadedMetadata);
@@ -226,6 +229,60 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     return undefined;
   }, [playback.mode, playback.hls_url, playback.direct_url, autoPlay, targetTimestampSec]);
+
+  // A window closed to the tray (or a phone tab in the background) keeps playing sound
+  // otherwise. Picture in picture and AirPlay are left alone, since those are watched elsewhere.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      const video = videoRef.current;
+      if (!document.hidden || !video || video.paused) return;
+      if (document.pictureInPictureElement === video) return;
+      const webkit = video as HTMLVideoElement & {
+        webkitCurrentPlaybackTargetIsWireless?: boolean;
+        webkitPresentationMode?: string;
+      };
+      if (webkit.webkitCurrentPlaybackTargetIsWireless) return;
+      if (webkit.webkitPresentationMode === 'picture-in-picture') return;
+      if (!isTauri()) {
+        // Phone browsers: a tab in the background. Desktop browsers count a covered or
+        // minimized window as hidden too, and someone may be listening there.
+        if (window.matchMedia?.('(pointer: coarse)').matches) video.pause();
+        return;
+      }
+      // The desktop window also counts as hidden when another window covers it (Mac) or it is
+      // minimized; only a window closed to the tray stops the sound.
+      void import('@tauri-apps/api/window')
+        .then(({ getCurrentWindow }) => getCurrentWindow().isVisible())
+        .then((visible) => {
+          if (!visible && document.hidden) video.pause();
+        })
+        .catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    // Windows doesn't report a window hidden to the tray as hidden, so the app says so itself.
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    if (isTauri()) {
+      void import('@tauri-apps/api/event')
+        .then(({ listen }) =>
+          listen('main-window-hidden', () => {
+            const video = videoRef.current;
+            if (!video || video.paused || document.pictureInPictureElement === video) return;
+            video.pause();
+          }),
+        )
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
 
   const directSrc =
     playback.mode === 'direct' ? (playback.direct_url ?? playback.original_url) : undefined;

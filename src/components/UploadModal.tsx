@@ -13,11 +13,7 @@ export interface UploadModalProps {
   onClose: () => void;
 }
 
-export const UploadModal: React.FC<UploadModalProps> = ({
-  open,
-  initialFiles = [],
-  onClose,
-}) => {
+export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [], onClose }) => {
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
   const refreshFolders = useAppStore((s) => s.refreshFolders);
   const refreshSystemInfo = useAppStore((s) => s.refreshSystemInfo);
@@ -80,7 +76,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         if (!mountedRef.current) return;
         if (controller.signal.aborted) {
           // Files that finished before the cancel may already be in the library.
-          setError('Upload cancelled. Files sent before you cancelled may already be in your library.');
+          setError(
+            'Upload cancelled. Files sent before you cancelled may already be in your library.',
+          );
           bumpLibraryRevision();
           return;
         }
@@ -217,7 +215,6 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           />
         </div>
 
-
         {(uploading || progress > 0) && (
           <div className="stack" style={{ gap: 6 }}>
             <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
@@ -228,7 +225,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               </span>
               <span style={{ fontVariantNumeric: 'tabular-nums' }}>{progress}%</span>
             </div>
-            <div className="upload-progress-bar" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+            <div
+              className="upload-progress-bar"
+              role="progressbar"
+              aria-valuenow={progress}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
               <div style={{ width: `${progress}%` }} />
             </div>
           </div>

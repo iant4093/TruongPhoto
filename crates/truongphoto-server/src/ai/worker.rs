@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_ai::{
-    chinese_whispers_cluster, chinese_whispers_cluster_indexed, cosine_similarity,
-    decode_centroid_le, encode_centroid_le, is_keyframe_timeout, l2_normalize,
+    chinese_whispers_cluster_in_photos, chinese_whispers_cluster_indexed_in_photos,
+    cosine_similarity, decode_centroid_le, encode_centroid_le, is_keyframe_timeout, l2_normalize,
     match_face_to_centroids, sample_video_keyframes, update_running_centroid, vote_face_neighbours,
     AiError, DetectedFace, FaceNeighbour, HybridVectorIndex, OcrResult, SampledKeyframe,
     DEFAULT_CW_SIM_THRESHOLD, DEFAULT_FACE_MATCH_THRESHOLD, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY,
@@ -220,6 +220,15 @@ fn resolve_source_path(folder: &FolderRecord, file: &AssetFileView) -> Option<Pa
     } else {
         None
     }
+}
+
+/// [`resolve_source_path`] off the async threads: a sleeping drive can take seconds to answer.
+async fn resolve_source_path_async(folder: &FolderRecord, file: &AssetFileView) -> Option<PathBuf> {
+    let (folder, file) = (folder.clone(), file.clone());
+    tokio::task::spawn_blocking(move || resolve_source_path(&folder, &file))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn is_unavailable_engine_err(err: &AiError) -> bool {
@@ -750,7 +759,7 @@ async fn process_staging_tier_batch(
             let Some(src_file) = select_ai_source_file(&summary, &files) else {
                 continue;
             };
-            let Some(src_path) = resolve_source_path(&folder, src_file) else {
+            let Some(src_path) = resolve_source_path_async(&folder, src_file).await else {
                 // The file is unreachable right now (not a bad file): back off, never give up.
                 state.ai.record_unreachable(&asset_id);
                 continue;
@@ -1121,7 +1130,7 @@ async fn process_active_stage2_batch(
         let Some(src_file) = select_ai_source_file(&summary, &files) else {
             continue;
         };
-        let Some(src_path) = resolve_source_path(&folder, src_file) else {
+        let Some(src_path) = resolve_source_path_async(&folder, src_file).await else {
             // The file is unreachable right now (not a bad file): back off, never give up.
             state.ai.record_unreachable(&asset_id);
             continue;
@@ -1582,6 +1591,8 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
         tokio::task::spawn_blocking(move || {
             let mut matched_existing: Vec<(String, String)> = Vec::new();
             let mut nodes = Vec::with_capacity(unassigned.len());
+            // Each node's photo: two faces in one photo are never made the same new person.
+            let mut node_photos: Vec<String> = Vec::with_capacity(unassigned.len());
             let mut vid_to_face_id = HashMap::with_capacity(unassigned.len());
 
             // Faces to vote with (unassigned ones compete as unknown), and who is already in
@@ -1646,21 +1657,24 @@ pub async fn run_face_clustering(state: &Arc<AppState>) -> Result<ClusterFacesRe
                         continue;
                     }
                     nodes.push((vid, vec));
+                    node_photos.push(asset_id);
                     vid_to_face_id.insert(vid, face_id);
                 }
             }
 
             let clusters = if nodes.len() > CLUSTERING_PAIRWISE_MAX_FACES {
-                chinese_whispers_cluster_indexed(
+                chinese_whispers_cluster_indexed_in_photos(
                     &nodes,
+                    Some(&node_photos),
                     &faces_idx,
                     DEFAULT_CW_SIM_THRESHOLD,
                     MIN_NEW_PERSON_FACES,
                     CW_SEED,
                 )
             } else if nodes.len() >= 2 {
-                chinese_whispers_cluster(
+                chinese_whispers_cluster_in_photos(
                     &nodes,
+                    Some(&node_photos),
                     DEFAULT_CW_SIM_THRESHOLD,
                     MIN_NEW_PERSON_FACES,
                     CW_SEED,

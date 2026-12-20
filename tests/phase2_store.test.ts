@@ -273,21 +273,25 @@ describe('Phase 2 store & API helpers', () => {
         const body = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url, method, body });
 
-        if (url === '/api/people' || url.startsWith('/api/people?')) return jsonResponse(peopleList);
+        if (url === '/api/people' || url.startsWith('/api/people?'))
+          return jsonResponse(peopleList);
         if (url === '/api/people/p-1' && method === 'GET') return jsonResponse(person);
         if (url.startsWith('/api/people/p-1/assets')) return jsonResponse(personAssets);
         if (url === '/api/people/p-1' && method === 'PATCH') return jsonResponse(person);
         if (url === '/api/people/merge') return jsonResponse(mergeResp);
         if (url === '/api/people/p-1/faces/face-1/reassign') return jsonResponse(reassignResp);
         if (url === '/api/people/cluster') return jsonResponse(clusterResp, 202);
-        if (url === '/api/admin/ai/models/siglip2-large/download') return new Response(null, { status: 202 });
-        if (url === '/api/admin/ai/models/siglip2-large/cancel') return new Response(null, { status: 200 });
+        if (url === '/api/admin/ai/models/siglip2-large/download')
+          return new Response(null, { status: 202 });
+        if (url === '/api/admin/ai/models/siglip2-large/cancel')
+          return new Response(null, { status: 200 });
         if (url === '/api/admin/ai/models/siglip2-large' && method === 'DELETE') {
           return new Response(null, { status: 204 });
         }
         if (url === '/api/admin/ai/tier') return new Response(null, { status: 202 });
         if (url === '/api/admin/ai/reindex') return new Response(null, { status: 202 });
-        if (url === '/api/admin/ai/pause' || url === '/api/admin/ai/resume') return jsonResponse(aiState);
+        if (url === '/api/admin/ai/pause' || url === '/api/admin/ai/resume')
+          return jsonResponse(aiState);
         if (url === '/api/admin/ai/settings') return jsonResponse(aiState);
         throw new Error(`Unexpected fetch: ${method} ${url}`);
       }),
@@ -296,14 +300,16 @@ describe('Phase 2 store & API helpers', () => {
     await expect(listPeople()).resolves.toEqual(peopleList);
     await expect(listPeople({ include_hidden: true })).resolves.toEqual(peopleList);
     await expect(getPerson('p-1')).resolves.toEqual(person);
-    await expect(listPersonAssets('p-1', { cursor: 'c1', limit: 30 })).resolves.toEqual(personAssets);
+    await expect(listPersonAssets('p-1', { cursor: 'c1', limit: 30 })).resolves.toEqual(
+      personAssets,
+    );
     await expect(updatePerson('p-1', { name: 'Alice', is_pinned: true })).resolves.toEqual(person);
     await expect(
       mergePeople({ source_person_ids: ['p-2'], target_person_id: 'p-1' }),
     ).resolves.toEqual(mergeResp);
-    await expect(
-      reassignFace('p-1', 'face-1', { target_person_id: 'p-2' }),
-    ).resolves.toEqual(reassignResp);
+    await expect(reassignFace('p-1', 'face-1', { target_person_id: 'p-2' })).resolves.toEqual(
+      reassignResp,
+    );
     await expect(triggerFaceClustering()).resolves.toEqual(clusterResp);
 
     await expect(downloadAiModel('siglip2-large')).resolves.toBeUndefined();
@@ -313,9 +319,9 @@ describe('Phase 2 store & API helpers', () => {
     await expect(triggerAiReindex('all')).resolves.toBeUndefined();
     await expect(pauseAiIndexing()).resolves.toEqual(aiState);
     await expect(resumeAiIndexing()).resolves.toEqual(aiState);
-    await expect(updateAiSettings({ idle_unload_secs: 600, video_max_frames: 20 })).resolves.toEqual(
-      aiState,
-    );
+    await expect(
+      updateAiSettings({ idle_unload_secs: 600, video_max_frames: 20 }),
+    ).resolves.toEqual(aiState);
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       'GET /api/people',

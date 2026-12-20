@@ -1,21 +1,34 @@
 //! Tauri v2 desktop wrapper bootstrap, window lifecycle, navigation guard,
 //! clean server/DB shutdown, and capability/ACL parity verification tests.
 
+// Shared from TruongTemplate (desktop-shell/, updater/tauri/). Each app uses only some of
+// their helpers, so unused ones are allowed.
+#[allow(dead_code)]
 mod about;
+#[allow(dead_code)]
 pub mod auto_update;
-pub mod commands;
+#[cfg(test)]
+mod command_check;
+#[allow(dead_code)]
+mod data_home;
+#[allow(dead_code)]
 mod error_log;
-pub mod post_update;
-pub mod power;
+#[allow(dead_code)]
+mod main_window;
+#[allow(dead_code)]
 mod quit;
+#[allow(dead_code)]
 mod settings_file;
-pub mod tray;
+#[allow(dead_code)]
+mod tray;
+#[allow(dead_code)]
+mod tray_popover;
+#[allow(dead_code)]
+mod updater;
 
-/// The app's data folder, for About and "Open data folder".
-mod data_home {
-    /// The TruongPhoto folder: `settings.json`, `data/`, `cache/` and `logs/`.
-    pub struct DataFolder(pub std::path::PathBuf);
-}
+pub mod commands;
+mod local_server;
+pub mod power;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use parking_lot::Mutex;
@@ -27,9 +40,6 @@ use truongphoto_core::{
     models::{DesktopBootstrapInfo, PowerState},
 };
 use truongphoto_db::DbHandle;
-
-/// Argument passed when launched at login via `tauri-plugin-autostart`.
-const AUTOSTART_ARG: &str = "--autostart";
 
 struct RuntimeHandles {
     power_monitor: Option<power::PowerMonitorHandle>,
@@ -71,6 +81,13 @@ impl ShutdownCoordinator {
                 tracing::warn!(error = %err, "database shutdown failed");
             }
         }
+    }
+
+    /// The embedded server's state, until shutdown.
+    pub(crate) fn server_state(&self) -> Option<Arc<truongphoto_server::state::AppState>> {
+        let handles = self.0.lock();
+        let server = handles.as_ref()?.server_handle.as_ref()?;
+        Some(Arc::clone(server.state()))
     }
 
     pub(crate) fn shutdown_blocking(&self) {
@@ -139,7 +156,7 @@ fn navigation_guard_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R>
                 .app_handle()
                 .try_state::<commands::DesktopAppState>()
             {
-                return tray::is_allowed_navigation_url(url, state.bound_port);
+                return local_server::is_allowed_navigation_url(url, state.bound_port);
             }
             is_initial_bootstrap_url(url)
         })
@@ -337,13 +354,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     quit::install_mac_menu(app.handle())?;
 
     // After an update the user started, the window opens even if the old copy was started at
-    // login; after an automatic one it comes back as it was.
-    let relaunch = post_update::take(app.handle());
-    let autostart_launch = match relaunch {
-        Some(post_update::Relaunch::Hidden) => true,
-        Some(_) => false,
-        None => std::env::args().any(|arg| arg == AUTOSTART_ARG),
-    };
+    // login; after an automatic one it comes back as it was. Builds before 1.0.223 left the
+    // marker in Tauri's own folder.
+    let relaunch = updater::take_post_update_marker(&data_dir).or_else(|| {
+        app.path()
+            .app_local_data_dir()
+            .ok()
+            .and_then(|old| updater::take_post_update_marker(&old))
+    });
     let main_url = {
         #[cfg(debug_assertions)]
         {
@@ -386,7 +404,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .disable_drag_drop_handler()
         .on_download(move |webview, event| match event {
             tauri::webview::DownloadEvent::Requested { url, destination } => {
-                if !tray::is_allowed_navigation_url(&url, bound_port) {
+                if !local_server::is_allowed_navigation_url(&url, bound_port) {
                     return false;
                 }
                 if let Some(ref dl_dir) = downloads_root {
@@ -445,30 +463,20 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
-            // Save now as well: an update or a shutdown can end the app without an exit event.
-            if !main_win.is_fullscreen().unwrap_or(false) {
-                let _ = tauri_plugin_window_state::AppHandleExt::save_window_state(
-                    main_win.app_handle(),
-                    WINDOW_STATE,
-                );
-            }
-            #[cfg(target_os = "macos")]
-            if main_win.is_fullscreen().unwrap_or(false) {
-                let _ = main_win.set_fullscreen(false);
-            }
-            let _ = main_win.hide();
+            main_window::hide_to_tray(&main_win);
         }
     });
+    main_window::open_on_start(&window, relaunch);
 
-    if autostart_launch {
-        let _ = window.hide();
-    } else if relaunch == Some(post_update::Relaunch::Background) {
-        let _ = window.show();
-    } else {
-        tray::show_main_window(app.handle());
-    }
-
-    tray::setup_system_tray(app.handle())?;
+    tray::setup(
+        app.handle(),
+        &[tray::Item::new(COPY_LOCAL_URL, "Copy Local URL")],
+        |app, id| {
+            if id == COPY_LOCAL_URL {
+                local_server::copy_text_to_clipboard(local_server::local_url_for_app(app));
+            }
+        },
+    )?;
 
     Ok(())
 }
@@ -516,73 +524,53 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::Pat
     first
 }
 
-/// What the main window keeps between launches: size, position and maximized.
-pub(crate) const WINDOW_STATE: tauri_plugin_window_state::StateFlags =
-    tauri_plugin_window_state::StateFlags::SIZE
-        .union(tauri_plugin_window_state::StateFlags::POSITION)
-        .union(tauri_plugin_window_state::StateFlags::MAXIMIZED);
+/// The tray menu's own item: copies the server's address for the phone or another computer.
+const COPY_LOCAL_URL: &str = "copy_local_url";
 
 /// Boots the TruongPhoto Tauri v2 desktop application and embedded Axum server.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let context = tauri::generate_context!();
 
-    let app = tauri::Builder::default()
-        // Register single-instance first so a second launch hands over before other plugins start.
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !args.iter().any(|a| a == AUTOSTART_ARG) {
-                tray::show_main_window(app);
+    let app = main_window::with_standard_plugins(tauri::Builder::default(), |app, _args| {
+        main_window::show(app)
+    })
+    .plugin(navigation_guard_plugin())
+    // Tauri runs setup later and turns an error into a panic (an instant, silent exit in
+    // release builds), so report it here, stop anything already started, and exit.
+    .setup(|app| {
+        if let Err(err) = setup_app(app) {
+            report_fatal_startup_error(&err.to_string());
+            if let Some(coord) = app.try_state::<ShutdownCoordinator>() {
+                coord.shutdown_blocking();
             }
-        }))
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![AUTOSTART_ARG]),
-        ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(WINDOW_STATE)
-                .with_filter(|label| label == "main")
-                .build(),
-        )
-        .plugin(navigation_guard_plugin())
-        // Tauri runs setup later and turns an error into a panic (an instant, silent exit in
-        // release builds), so report it here, stop anything already started, and exit.
-        .setup(|app| {
-            if let Err(err) = setup_app(app) {
-                report_fatal_startup_error(&err.to_string());
-                if let Some(coord) = app.try_state::<ShutdownCoordinator>() {
-                    coord.shutdown_blocking();
-                }
-                std::process::exit(1);
-            }
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            settings_file::settings_all,
-            settings_file::settings_set,
-            settings_file::get_theme,
-            settings_file::set_theme,
-            error_log::log_error,
-            error_log::recent_errors,
-            quit::request_quit,
-            about::about_info,
-            about::open_data_folder,
-            about::open_release_notes,
-            about::take_version_change,
-            commands::get_desktop_bootstrap,
-            commands::get_power_state,
-            commands::show_main_window,
-            commands::quit_app,
-            commands::check_update_feed,
-            commands::install_native_update,
-            auto_update::get_auto_update,
-            auto_update::set_auto_update,
-            auto_update::set_auto_update_busy,
-        ])
-        .build(context);
+            std::process::exit(1);
+        }
+        Ok(())
+    })
+    .invoke_handler(tauri::generate_handler![
+        settings_file::settings_all,
+        settings_file::settings_set,
+        settings_file::get_theme,
+        settings_file::set_theme,
+        error_log::log_error,
+        error_log::recent_errors,
+        quit::request_quit,
+        about::about_info,
+        about::open_data_folder,
+        about::open_release_notes,
+        about::take_version_change,
+        commands::get_desktop_bootstrap,
+        commands::get_power_state,
+        commands::show_main_window,
+        commands::quit_app,
+        updater::check_update_feed,
+        commands::install_native_update,
+        auto_update::get_auto_update,
+        auto_update::set_auto_update,
+        auto_update::set_auto_update_busy,
+    ])
+    .build(context);
 
     let app = match app {
         Ok(app) => app,
@@ -592,15 +580,13 @@ pub fn run() {
         }
     };
 
-    app.run(|handle, event| match event {
-        #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } => tray::show_main_window(handle),
-        tauri::RunEvent::Exit => {
+    app.run(|handle, event| {
+        main_window::on_run_event(handle, &event);
+        if let tauri::RunEvent::Exit = event {
             if let Some(coord) = handle.try_state::<ShutdownCoordinator>() {
                 coord.shutdown_blocking();
             }
         }
-        _ => {}
     });
 }
 
@@ -665,40 +651,6 @@ fn report_fatal_startup_error(message: &str) {
 mod tests {
     use std::collections::BTreeSet;
 
-    /// Command names registered in `tauri::generate_handler!` above.
-    fn registered_commands() -> BTreeSet<String> {
-        let src = include_str!("lib.rs");
-        let start = src.find("generate_handler![").expect("handler list") + 18;
-        let end = start + src[start..].find(']').expect("handler list end");
-        src[start..end]
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("//"))
-            .map(|l| {
-                l.trim_end_matches(',')
-                    .rsplit("::")
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect()
-    }
-
-    /// Command names declared in `src-tauri/build.rs` `APP_COMMANDS`.
-    fn manifest_commands() -> BTreeSet<String> {
-        let src = include_str!("../build.rs");
-        let start = src
-            .find("APP_COMMANDS: &[&str] = &[")
-            .expect("APP_COMMANDS");
-        let end = start + src[start..].find("];").expect("APP_COMMANDS end");
-        src[start..end]
-            .split('"')
-            .skip(1)
-            .step_by(2)
-            .map(str::to_string)
-            .collect()
-    }
-
     fn capability(text: &str) -> serde_json::Value {
         serde_json::from_str(text).expect("valid capability JSON")
     }
@@ -722,17 +674,15 @@ mod tests {
     }
 
     #[test]
-    fn app_acl_manifest_and_main_capability_match_registered_handlers() {
-        let registered = registered_commands();
-        assert_eq!(registered.len(), 20);
-        assert_eq!(manifest_commands(), registered);
-
-        let granted = granted_app_commands(include_str!("../capabilities/main.json"));
-        let expected: BTreeSet<String> = registered
-            .iter()
-            .map(|c| format!("allow-{}", c.replace('_', "-")))
-            .collect();
-        assert_eq!(granted, expected);
+    fn every_command_is_registered_listed_and_allowed() {
+        crate::command_check::check(
+            include_str!("lib.rs"),
+            include_str!("../build.rs"),
+            &[
+                include_str!("../capabilities/main.json"),
+                include_str!("../capabilities/tray.json"),
+            ],
+        );
     }
 
     #[test]

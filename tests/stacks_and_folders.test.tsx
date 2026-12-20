@@ -217,7 +217,13 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
       items: [
         { path: '2026', name: '2026', parent_path: null, depth: 0, asset_count: 10 },
         { path: '2026/hikes', name: 'hikes', parent_path: '2026', depth: 1, asset_count: 10 },
-        { path: '2026/hikes/RAW', name: 'RAW', parent_path: '2026/hikes', depth: 2, asset_count: 5 },
+        {
+          path: '2026/hikes/RAW',
+          name: 'RAW',
+          parent_path: '2026/hikes',
+          depth: 2,
+          asset_count: 5,
+        },
       ],
     });
 

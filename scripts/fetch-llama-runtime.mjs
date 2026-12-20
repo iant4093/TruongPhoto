@@ -82,7 +82,11 @@ try {
   } else {
     const unzip = spawnSync(
       'powershell',
-      ['-NoProfile', '-Command', `Expand-Archive -Path '${archivePath}' -DestinationPath '${extractDir}' -Force`],
+      [
+        '-NoProfile',
+        '-Command',
+        `Expand-Archive -Path '${archivePath}' -DestinationPath '${extractDir}' -Force`,
+      ],
       { stdio: 'inherit' },
     );
     if (unzip.status !== 0) throw new Error(`Expand-Archive exited with status ${unzip.status}`);
@@ -111,9 +115,7 @@ try {
     if (isMac) {
       return (
         name.endsWith('.dylib') &&
-        (name.startsWith('libllama') ||
-          name.startsWith('libggml') ||
-          name.startsWith('libmtmd'))
+        (name.startsWith('libllama') || name.startsWith('libggml') || name.startsWith('libmtmd'))
       );
     }
     if (isWin) {

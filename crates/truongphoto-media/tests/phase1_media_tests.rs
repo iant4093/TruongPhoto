@@ -521,7 +521,7 @@ fn video_pipeline_probes_capabilities_and_transcodes_when_ffmpeg_present() {
             assert_eq!(thumb.height, 120);
 
             let hls_bytes =
-                truongphoto_media::transcode_to_hls(&mp4_path, &hls_dir, false).unwrap();
+                truongphoto_media::transcode_to_hls(&mp4_path, &hls_dir, false, 1_000).unwrap();
             assert!(hls_bytes > 0);
             assert!(hls_dir.join("index.m3u8").is_file());
             assert!(hls_dir.join("seg_0000.ts").is_file());

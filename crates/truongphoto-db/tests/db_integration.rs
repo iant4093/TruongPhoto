@@ -717,6 +717,29 @@ async fn repos_crud_and_rbac_smoke() {
             },
         )?;
         assert!(audit_id > 0);
+        // Entries older than a year go; newer ones stay.
+        conn.execute(
+            "UPDATE audit_log SET created_at_ms = 1000 WHERE id = ?1",
+            params![audit_id],
+        )?;
+        let kept = repo::settings::insert_audit_log(
+            conn,
+            &NewAuditLog {
+                actor_user_id: Some("u-admin"),
+                action: "trash.purge",
+                target_type: Some("trash"),
+                target_id: None,
+                detail_json: "{}",
+                ip_addr: None,
+            },
+        )?;
+        let now = wall_clock_ms();
+        assert_eq!(repo::settings::prune_old_audit_log(conn, now)?, 1);
+        let left: Vec<i64> = conn
+            .prepare("SELECT id FROM audit_log")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(left, vec![kept]);
 
         Ok(())
     })
@@ -756,4 +779,10 @@ async fn repos_crud_and_rbac_smoke() {
     assert_eq!(v_albums[0].cover_asset_id.as_deref(), Some("a1"));
 
     db.shutdown().await.expect("shutdown");
+}
+
+fn wall_clock_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }

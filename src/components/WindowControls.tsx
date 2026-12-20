@@ -1,9 +1,7 @@
-// Window controls for the frameless (decorations: false) desktop window: Windows-style caption
-// buttons (minimize, maximize/restore, close) on Windows, "traffic lights" elsewhere. macOS uses
-// its native overlay title bar and shows neither.
 import React, { useEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { isTauri } from '../lib/tauri';
+
+const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 export const isWindowsPlatform = (): boolean =>
   typeof navigator !== 'undefined' && /Win/.test(navigator.platform);
@@ -14,46 +12,10 @@ const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
   try {
     void fn(getCurrentWindow()).catch(() => {});
   } catch {
-    // Ignore outside Tauri runtime
+    // ignore outside Tauri
   }
 };
 
-const dot = (color: string): React.CSSProperties => ({
-  width: 12,
-  height: 12,
-  borderRadius: '50%',
-  border: 'none',
-  padding: 0,
-  background: color,
-  boxShadow: 'inset 0 0 0 0.5px rgba(0,0,0,0.35)',
-  cursor: 'pointer',
-});
-
-export const WindowControls: React.FC = () => (
-  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-    {/* Closing the window only hides it; TruongPhoto keeps running in the menu bar / system tray. */}
-    <button
-      type="button"
-      aria-label="Close window"
-      style={dot('#ff5f57')}
-      onClick={run((w) => w.hide())}
-    />
-    <button
-      type="button"
-      aria-label="Minimize window"
-      style={dot('#febc2e')}
-      onClick={run((w) => w.minimize())}
-    />
-    <button
-      type="button"
-      aria-label="Maximize window"
-      style={dot('#28c840')}
-      onClick={run((w) => w.toggleMaximize())}
-    />
-  </div>
-);
-
-/** 10x10 glyphs drawn like Windows 11's Segoe Fluent caption icons. */
 const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> = ({ kind }) => (
   <svg
     width="10"
@@ -73,72 +35,65 @@ const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> =
         <path d="M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1" />
       </>
     )}
-    {kind === 'close' && (
-      <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" shapeRendering="geometricPrecision" />
-    )}
+    {kind === 'close' && <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" shapeRendering="geometricPrecision" />}
   </svg>
 );
 
 let sharedMaximized = false;
-const maximizedListeners = new Set<(m: boolean) => void>();
-let maximizedWatcherInitialized = false;
-let windowStateSyncSeq = 0;
+const listeners = new Set<(m: boolean) => void>();
+let initialized = false;
+let syncSeq = 0;
 
-function broadcastMaximized(next: boolean): void {
-  sharedMaximized = next;
-  if (typeof document !== 'undefined') {
-    document.documentElement.classList.toggle('is-maximized', next);
-  }
-  for (const fn of maximizedListeners) {
-    fn(next);
+function syncWindowState(): void {
+  // Resize events arrive in bursts; only the newest answer may update the classes.
+  const seq = ++syncSeq;
+  try {
+    const win = getCurrentWindow();
+    void Promise.all([
+      win.isMaximized().catch(() => false),
+      win.isFullscreen().catch(() => false),
+    ]).then(([m, fs]) => {
+      if (seq !== syncSeq) return;
+      sharedMaximized = m;
+      document.documentElement.classList.toggle('is-maximized', m);
+      document.documentElement.classList.toggle('is-fullscreen', fs);
+      listeners.forEach((fn) => fn(m));
+    });
+  } catch {
+    // ignore
   }
 }
 
-function broadcastFullscreen(next: boolean): void {
-  if (typeof document !== 'undefined') {
-    document.documentElement.classList.toggle('is-fullscreen', next);
-  }
-}
-
+/**
+ * Keeps `html.is-maximized` and `html.is-fullscreen` in sync with native Tauri window state
+ * so frameless window corner radii and macOS fullscreen padding adjust cleanly.
+ */
 export function ensureWindowStateWatcher(): void {
-  if (maximizedWatcherInitialized || !isTauri()) return;
-  maximizedWatcherInitialized = true;
-  const sync = () => {
-    const seq = ++windowStateSyncSeq;
-    try {
-      const win = getCurrentWindow();
-      void Promise.all([
-        win.isMaximized().catch(() => false),
-        win.isFullscreen().catch(() => false),
-      ]).then(([m, fs]) => {
-        if (seq !== windowStateSyncSeq) return;
-        broadcastMaximized(m);
-        broadcastFullscreen(fs);
-      });
-    } catch {
-      // Ignore outside Tauri runtime
-    }
-  };
-  sync();
+  if (initialized || !isTauri()) return;
+  initialized = true;
+  syncWindowState();
   try {
     void getCurrentWindow()
-      .onResized(sync)
+      .onResized(syncWindowState)
       .catch(() => {});
   } catch {
-    // Ignore outside Tauri runtime
+    // ignore
   }
 }
 
-/** Windows 11 caption buttons for the top-right corner of the desktop window. */
+/**
+ * Custom Windows 11 caption buttons for frameless Tauri windows.
+ * Close asks the window to close; `main_window.rs` catches that, saves the size and position, and hides to the tray.
+ */
 export const WindowsCaptionButtons: React.FC = () => {
   const [maximized, setMaximized] = useState(sharedMaximized);
   useEffect(() => {
     if (!isTauri()) return;
     ensureWindowStateWatcher();
     setMaximized(sharedMaximized);
-    maximizedListeners.add(setMaximized);
+    listeners.add(setMaximized);
     return () => {
-      maximizedListeners.delete(setMaximized);
+      listeners.delete(setMaximized);
     };
   }, []);
   return (
@@ -159,18 +114,17 @@ export const WindowsCaptionButtons: React.FC = () => {
         title={maximized ? 'Restore Down' : 'Maximize'}
         onClick={run(async (w) => {
           await w.toggleMaximize();
-          broadcastMaximized(await w.isMaximized());
+          syncWindowState();
         })}
       >
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
-      {/* Closing the window only hides it; TruongPhoto keeps running in the system tray. */}
       <button
         type="button"
         className="caption-button caption-close"
         aria-label="Close window"
         title="Close"
-        onClick={run((w) => w.hide())}
+        onClick={run((w) => w.close())}
       >
         <Glyph kind="close" />
       </button>

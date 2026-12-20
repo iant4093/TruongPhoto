@@ -155,6 +155,8 @@ async fn should_deliver_ws_event(
         | WsServerEvent::JobProgress { .. }
         | WsServerEvent::PowerStateChanged { .. }
         | WsServerEvent::ThrottleStateChanged { .. } => false,
+        // Library-wide changes (Trash, stacks) carry no photo data: everyone reloads.
+        WsServerEvent::FolderChanged { folder_id, .. } if folder_id == "all" => true,
         WsServerEvent::FolderChanged { folder_id, .. } => {
             let uid = user_id.to_string();
             let fid = folder_id.clone();

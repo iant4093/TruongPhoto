@@ -15,11 +15,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import {
-  pauseAiIndexing,
-  resumeAiIndexing,
-  scanAllFolders,
-} from '../lib/api';
+import { pauseAiIndexing, resumeAiIndexing, scanAllFolders } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { askAiLabel, searchQualityLabel } from '../lib/aiCatalog';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
@@ -121,13 +117,18 @@ export const InspectorDrawer: React.FC<{
 
   const queue = aiDashboard?.queue ?? null;
   const aiState = aiDashboard?.state ?? null;
-  const totalAssets = queue ? queue.indexed_assets + queue.pending_assets : systemInfo?.stats.asset_count ?? 0;
+  const totalAssets = queue
+    ? queue.indexed_assets + queue.pending_assets
+    : (systemInfo?.stats.asset_count ?? 0);
   const indexedAssets = queue?.indexed_assets ?? 0;
-  const aiPct = totalAssets > 0 ? Math.min(100, Math.round((indexedAssets / totalAssets) * 100)) : 100;
+  const aiPct =
+    totalAssets > 0 ? Math.min(100, Math.round((indexedAssets / totalAssets) * 100)) : 100;
   const stagingTier = aiState?.staging_vision_tier ?? null;
   const stagingDone = queue && stagingTier ? Math.max(0, totalAssets - queue.staging_remaining) : 0;
   const stagingPct =
-    stagingTier && totalAssets > 0 ? Math.min(100, Math.round((stagingDone / totalAssets) * 100)) : 0;
+    stagingTier && totalAssets > 0
+      ? Math.min(100, Math.round((stagingDone / totalAssets) * 100))
+      : 0;
 
   const handleRefreshAll = async () => {
     setRefreshing(true);
@@ -308,13 +309,7 @@ export const InspectorDrawer: React.FC<{
               </h4>
               {aiState && (
                 <Badge
-                  tone={
-                    aiState.paused
-                      ? 'warn'
-                      : queue && queue.pending_assets > 0
-                        ? 'info'
-                        : 'ok'
-                  }
+                  tone={aiState.paused ? 'warn' : queue && queue.pending_assets > 0 ? 'info' : 'ok'}
                 >
                   {aiState.paused
                     ? 'Paused'
@@ -334,7 +329,13 @@ export const InspectorDrawer: React.FC<{
                     {indexedAssets.toLocaleString()} / {totalAssets.toLocaleString()} ({aiPct}%)
                   </span>
                 </div>
-                <div className="status-meter-track" role="progressbar" aria-valuenow={aiPct} aria-valuemin={0} aria-valuemax={100}>
+                <div
+                  className="status-meter-track"
+                  role="progressbar"
+                  aria-valuenow={aiPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
                   <div className="status-meter-fill" style={{ width: `${aiPct}%` }} />
                 </div>
                 {stagingTier && (
@@ -342,7 +343,8 @@ export const InspectorDrawer: React.FC<{
                     <div className="property-row" style={{ fontSize: 11.5 }}>
                       <span>Upgrading Smart Search to {searchQualityLabel(stagingTier)}</span>
                       <span className="property-value">
-                        {stagingDone.toLocaleString()} / {totalAssets.toLocaleString()} ({stagingPct}%)
+                        {stagingDone.toLocaleString()} / {totalAssets.toLocaleString()} (
+                        {stagingPct}%)
                       </span>
                     </div>
                     <div
@@ -353,7 +355,10 @@ export const InspectorDrawer: React.FC<{
                       aria-valuemin={0}
                       aria-valuemax={100}
                     >
-                      <div className="status-meter-fill is-accent" style={{ width: `${stagingPct}%` }} />
+                      <div
+                        className="status-meter-fill is-accent"
+                        style={{ width: `${stagingPct}%` }}
+                      />
                     </div>
                   </>
                 )}
@@ -379,7 +384,10 @@ export const InspectorDrawer: React.FC<{
                       key={job.job_id}
                       className={`status-job-row row-enter${leaving ? ' is-leaving' : ''}`}
                     >
-                      <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
+                      <div
+                        className="row"
+                        style={{ justifyContent: 'space-between', fontSize: 12 }}
+                      >
                         <span className="row" style={{ gap: 6 }}>
                           <Activity size={12} />
                           <span>{job.kind.replace(/_/g, ' ')}</span>
@@ -390,7 +398,10 @@ export const InspectorDrawer: React.FC<{
                       </div>
                       {pct !== null && (
                         <div className="status-meter-track">
-                          <div className="status-meter-fill is-accent" style={{ width: `${pct}%` }} />
+                          <div
+                            className="status-meter-fill is-accent"
+                            style={{ width: `${pct}%` }}
+                          />
                         </div>
                       )}
                     </div>
@@ -525,7 +536,10 @@ export const InspectorDrawer: React.FC<{
                   <div key={folder.id} className="property-field" style={{ gap: 4 }}>
                     <div className="property-row">
                       <span className="row" style={{ gap: 6, minWidth: 0 }}>
-                        <HardDrive size={12} style={{ flexShrink: 0, color: 'var(--text-muted)' }} />
+                        <HardDrive
+                          size={12}
+                          style={{ flexShrink: 0, color: 'var(--text-muted)' }}
+                        />
                         <span
                           style={{
                             fontWeight: 500,

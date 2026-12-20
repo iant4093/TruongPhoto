@@ -293,6 +293,8 @@ pub async fn delete_folder(
     // Stop filesystem watching and wait for any in-flight scan of this folder to finish
     // BEFORE deleting DB records so a concurrent scan cannot re-insert rows mid-delete.
     state.watcher.unwatch_folder(&folder_id);
+    // A scan of this folder stops at its next file rather than running to the end.
+    state.scanner.cancel_folder_scans(&folder_id);
     let folder_lock = state.scanner.folder_lock(&folder_id);
     let _folder_guard = folder_lock.lock().await;
 

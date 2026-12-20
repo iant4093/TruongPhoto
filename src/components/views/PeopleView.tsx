@@ -43,7 +43,7 @@ import { confirmAction, notifyError, notifySuccess } from '../../store/feedback'
 import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
-import { openContextMenu } from '../ContextMenu';
+import { openContextMenu } from '../PhotoMenu';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
@@ -527,7 +527,6 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}
           title="No visible assets for this person"
-
         />
       )}
     </div>
@@ -763,7 +762,8 @@ const PeopleGrid: React.FC<{
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(960);
   const [narrow, setNarrow] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches === true,
+    () =>
+      typeof window !== 'undefined' && window.matchMedia?.('(max-width: 767px)').matches === true,
   );
   const getScrollElement = useCallback((): HTMLElement | null => {
     const el = containerRef.current;
@@ -782,7 +782,9 @@ const PeopleGrid: React.FC<{
       setNarrow(window.matchMedia?.('(max-width: 767px)').matches === true);
       if (scroller && scroller !== el) {
         const offset =
-          el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+          el.getBoundingClientRect().top -
+          scroller.getBoundingClientRect().top +
+          scroller.scrollTop;
         setScrollMargin((prev) => (Math.abs(prev - offset) > 0.5 ? Math.max(0, offset) : prev));
       }
     };
@@ -953,7 +955,9 @@ export const PeopleView: React.FC = () => {
       }
       setError(null);
       try {
-        const res = await listPeople(isAdmin && includeHidden ? { include_hidden: true } : undefined);
+        const res = await listPeople(
+          isAdmin && includeHidden ? { include_hidden: true } : undefined,
+        );
         if (seq !== listSeqRef.current) return;
         hasLoadedOnceRef.current = true;
         // Unchanged people keep their objects, so their cards aren't redrawn by a refresh.
@@ -1032,9 +1036,7 @@ export const PeopleView: React.FC = () => {
     }
     const saved = gridScrollRef.current;
     viewport.scrollTop = saved.top;
-    const card = saved.personId
-      ? viewport.querySelector(personCardSelector(saved.personId))
-      : null;
+    const card = saved.personId ? viewport.querySelector(personCardSelector(saved.personId)) : null;
     if (card) {
       const offset = card.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
       if (Math.abs(offset - saved.offset) >= 1) viewport.scrollTop += offset - saved.offset;
@@ -1074,7 +1076,7 @@ export const PeopleView: React.FC = () => {
   }, [mergeMode]);
 
   const selectedPersonFromList = selectedPersonId
-    ? items.find((p) => p.id === selectedPersonId) ?? null
+    ? (items.find((p) => p.id === selectedPersonId) ?? null)
     : null;
   const selectedPerson =
     selectedPersonFromList ??
@@ -1118,10 +1120,7 @@ export const PeopleView: React.FC = () => {
         : items.filter((p) => !isSmallGroup(p));
     return { visible: shown, smallGroupCount: small };
   }, [items, query, showSmallGroups, mergeMode]);
-  const matchCount = useMemo(
-    () => new Set(suggestions.map((s) => s.keep.id)).size,
-    [suggestions],
-  );
+  const matchCount = useMemo(() => new Set(suggestions.map((s) => s.keep.id)).size, [suggestions]);
 
   // Card handlers read the latest state through a ref, so cards keep the same handlers and
   // only redraw when their own person, selection or rename state changes.
@@ -1183,9 +1182,10 @@ export const PeopleView: React.FC = () => {
 
   const handleMergeSubmit = async () => {
     if (!isAdmin || mergeSelectedIds.length < 2) return;
-    const targetId = mergeTargetId && mergeSelectedIds.includes(mergeTargetId)
-      ? mergeTargetId
-      : mergeSelectedIds[0];
+    const targetId =
+      mergeTargetId && mergeSelectedIds.includes(mergeTargetId)
+        ? mergeTargetId
+        : mergeSelectedIds[0];
     const sourceIds = mergeSelectedIds.filter((id) => id !== targetId);
     if (sourceIds.length === 0) return;
 
@@ -1195,7 +1195,9 @@ export const PeopleView: React.FC = () => {
         source_person_ids: sourceIds,
         target_person_id: targetId,
       });
-      notifySuccess(`Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`);
+      notifySuccess(
+        `Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`,
+      );
       // Other views (Same person?, people pages, counts) must drop the merged-away groups.
       useAppStore.getState().bumpLibraryRevision();
       setMergeMode(false);
@@ -1317,10 +1319,7 @@ export const PeopleView: React.FC = () => {
                   }}
                 >
                   <Users size={14} />
-                  <span>
-                    {plural(matchCount, 'match', 'matches')} to
-                    check
-                  </span>
+                  <span>{plural(matchCount, 'match', 'matches')} to check</span>
                 </button>
               )}
               <div className="people-menu-wrap" ref={menuRef}>
@@ -1409,7 +1408,10 @@ export const PeopleView: React.FC = () => {
             </span>
 
             {mergeSelectedIds.length >= 2 && (
-              <div className="row" style={{ gap: 6, fontSize: 12, flexWrap: 'wrap', maxWidth: '100%' }}>
+              <div
+                className="row"
+                style={{ gap: 6, fontSize: 12, flexWrap: 'wrap', maxWidth: '100%' }}
+              >
                 <span className="workspace-label">Merge into:</span>
                 <Dropdown
                   label="Target person"
@@ -1452,17 +1454,12 @@ export const PeopleView: React.FC = () => {
         </div>
       )}
 
-
       {loading ? (
         <div className="view-loading" role="status">
           Loading people…
         </div>
       ) : visible.length > 0 ? (
-        <PeopleGrid
-          people={visible}
-          withActions={isAdmin && !mergeMode}
-          renderCard={renderCard}
-        />
+        <PeopleGrid people={visible} withActions={isAdmin && !mergeMode} renderCard={renderCard} />
       ) : items.length > 0 && deferredSearch ? (
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}

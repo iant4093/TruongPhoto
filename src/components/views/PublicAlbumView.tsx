@@ -1,11 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, Play, X } from 'lucide-react';
-import {
-  getPublicAlbum,
-  publicOriginalUrl,
-  publicPreviewUrl,
-  publicThumbUrl,
-} from '../../lib/api';
+import { getPublicAlbum, publicOriginalUrl, publicPreviewUrl, publicThumbUrl } from '../../lib/api';
 import { plural } from '../../lib/format';
 import type { PublicAlbumResponse } from '../../types/api';
 

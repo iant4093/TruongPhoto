@@ -65,7 +65,10 @@ describe('timeline refresh', () => {
 
   it('keeps known placeholders for the same thumbnail, also when photos shift', () => {
     const l = layout(6);
-    const shown = timelineLayoutToAssets({ ...l, placeholder_hashes: l.ids.map((id) => `h-${id}`) });
+    const shown = timelineLayoutToAssets({
+      ...l,
+      placeholder_hashes: l.ids.map((id) => `h-${id}`),
+    });
     // A new photo at the top shifts every tile; one thumbnail was regenerated.
     const next: TimelineLayoutResponse = {
       ...l,
@@ -173,7 +176,9 @@ describe('timeline grid updates', () => {
 
   it('takes trashed photos out without reloading the library', async () => {
     const onAssetsTrashed = vi.fn();
-    render(<JustifiedTimeline assets={tiles()} stacksCollapsed onAssetsTrashed={onAssetsTrashed} />);
+    render(
+      <JustifiedTimeline assets={tiles()} stacksCollapsed onAssetsTrashed={onAssetsTrashed} />,
+    );
     fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);
     await act(async () => {
       const bar = screen.getByRole('region', { name: 'Bulk selection actions' });
@@ -181,6 +186,29 @@ describe('timeline grid updates', () => {
     });
     await waitFor(() => expect(onAssetsTrashed).toHaveBeenCalledTimes(1));
     expect(useAppStore.getState().libraryRevision).toBe(0);
+  });
+
+  it('goes back to the top when the filter changes, not when the same list reloads', () => {
+    const assets = tiles();
+    const { container, rerender } = render(
+      <div className="content-viewport">
+        <JustifiedTimeline assets={assets} scrollResetKey="all" />
+      </div>,
+    );
+    const scroller = container.querySelector('.content-viewport') as HTMLElement;
+    scroller.scrollTop = 400;
+    rerender(
+      <div className="content-viewport">
+        <JustifiedTimeline assets={assets.slice(1)} scrollResetKey="all" />
+      </div>,
+    );
+    expect(scroller.scrollTop).toBeGreaterThan(0);
+    rerender(
+      <div className="content-viewport">
+        <JustifiedTimeline assets={assets.slice(0, 2)} scrollResetKey="favorites" />
+      </div>,
+    );
+    expect(scroller.scrollTop).toBe(0);
   });
 
   it('reloads when the grid cannot take trashed photos out', async () => {

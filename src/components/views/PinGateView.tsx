@@ -5,8 +5,7 @@ import { errorMessage, useAppStore } from '../../store/useAppStore';
 import { Badge } from '../ui';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../WindowControls';
 
-const nativeMacTitlebar =
-  typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
+const nativeMacTitlebar = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const winDesktop = isTauri() && !nativeMacTitlebar && isWindowsPlatform();
 
 const DIGIT_4 = /^\d{4}$/;
@@ -204,9 +203,7 @@ export const PinGateView: React.FC = () => {
                       {profile.display_name.slice(0, 1).toUpperCase()}
                     </div>
                     <span style={{ fontWeight: 500 }}>{profile.display_name}</span>
-                    <Badge tone={profile.role === 'admin' ? 'info' : 'muted'}>
-                      {profile.role}
-                    </Badge>
+                    <Badge tone={profile.role === 'admin' ? 'info' : 'muted'}>{profile.role}</Badge>
                   </button>
                 );
               })}

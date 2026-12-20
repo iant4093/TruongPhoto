@@ -14,7 +14,8 @@ describe('thumbHashToRgba', () => {
     expect(decoded).not.toBeNull();
     const { w, h, rgba } = decoded!;
     expect(w).toBeGreaterThan(h);
-    const px = (x: number, y: number) => Array.from(rgba.slice((y * w + x) * 4, (y * w + x) * 4 + 3));
+    const px = (x: number, y: number) =>
+      Array.from(rgba.slice((y * w + x) * 4, (y * w + x) * 4 + 3));
     const [lr, , lb] = px(2, Math.floor(h / 2));
     const [rr, , rb] = px(w - 3, Math.floor(h / 2));
     expect(lr).toBeGreaterThan(200);
@@ -45,7 +46,7 @@ describe('rgbaToPngDataUrl', () => {
     const raw = inflateSync(png.subarray(41, 41 + idatLen));
     expect(raw.length).toBe(h * (1 + w * 3));
     // Second pixel of the second row, after that row's filter byte.
-    const at = (1 + w * 3) + 1 + 1 * 3;
+    const at = 1 + w * 3 + 1 + 1 * 3;
     expect([...raw.subarray(at, at + 3)]).toEqual([160, 95, 7]);
   });
 

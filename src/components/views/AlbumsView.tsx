@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   FolderHeart,
@@ -41,7 +41,7 @@ import { playSlideshow } from '../Slideshow';
 import { SmartAlbumsSection } from '../SmartAlbums';
 import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
-import { openContextMenu } from '../ContextMenu';
+import { openContextMenu } from '../PhotoMenu';
 import { Badge, EmptyState, ViewHeader } from '../ui';
 
 const SORT_ORDER_OPTIONS: ReadonlyArray<readonly [AlbumSortOrder, string]> = [
@@ -156,10 +156,15 @@ export const AlbumsView: React.FC = () => {
     }
   }, [selectedAlbumId, loadDetail, libraryRevision]);
 
-  // Reset scroll position when drilling into or leaving an album
-  useEffect(() => {
+  // An album opens at the top; Back returns to where the album list was scrolled.
+  const listScrollTopRef = useRef(0);
+  const openAlbum = (albumId: string) => {
+    listScrollTopRef.current = document.querySelector('.content-viewport')?.scrollTop ?? 0;
+    setSelectedAlbumId(albumId);
+  };
+  useLayoutEffect(() => {
     const viewport = document.querySelector('.content-viewport');
-    if (viewport) viewport.scrollTop = 0;
+    if (viewport) viewport.scrollTop = selectedAlbumId ? 0 : listScrollTopRef.current;
   }, [selectedAlbumId]);
 
   const modalBusyRef = useRef(false);
@@ -346,7 +351,9 @@ export const AlbumsView: React.FC = () => {
         ),
       );
       clearSelection();
-      notifySuccess(`Removed ${res.removed_count} item${res.removed_count === 1 ? '' : 's'} from album`);
+      notifySuccess(
+        `Removed ${res.removed_count} item${res.removed_count === 1 ? '' : 's'} from album`,
+      );
       // The server may have picked a new cover, or kept photos it wouldn't remove: reload both.
       void loadList();
       void loadDetail(albumId);
@@ -386,8 +393,7 @@ export const AlbumsView: React.FC = () => {
   // Render Album Detail view
   if (selectedAlbumId) {
     const canManage = detail?.permission === 'owner' || detail?.permission === 'admin';
-    const canContribute =
-      canManage || detail?.permission === 'contribute';
+    const canContribute = canManage || detail?.permission === 'contribute';
 
     return (
       <div>
@@ -421,67 +427,69 @@ export const AlbumsView: React.FC = () => {
           <>
             <ViewHeader
               title={detail.album.title}
-              subtitle={
-                [
-                  plural(detail.album.asset_count, 'item'),
-                  detail.album.description,
-                  detail.shares.length > 0
-                    ? `Shared with ${plural(detail.shares.length, 'person', 'people')}`
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(' · ')
-              }
+              subtitle={[
+                plural(detail.album.asset_count, 'item'),
+                detail.album.description,
+                detail.shares.length > 0
+                  ? `Shared with ${plural(detail.shares.length, 'person', 'people')}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
               actions={
                 <>
-                    {detail.assets.length > 0 && (
-                      <button
-                        type="button"
-                        className="button"
-                        onClick={() =>
-                          playSlideshow(
-                            detail.assets.filter((a) => a.kind !== 'video').map((a) => a.id),
-                            detail.album.title,
-                          )
-                        }
-                      >
-                        <Play size={14} />
-                        <span>Slideshow</span>
-                      </button>
-                    )}
-                    {detail.assets.length > 0 && canExportToFolder() && (
-                      <button
-                        type="button"
-                        className="button"
-                        onClick={() =>
-                          void exportPhotosToFolder(
-                            detail.assets.map((a) => a.id),
-                            detail.album.title,
-                          )
-                        }
-                      >
-                        <FolderOutput size={14} />
-                        <span>Export</span>
-                      </button>
-                    )}
-                  {canManage ? (
-                    <>
-                    <button type="button" className="button" onClick={() => void handleOpenShareModal()}>
-                      <Share2 size={14} />
-                      <span>Share</span>
-                    </button>
-                    <button type="button" className="button" onClick={openEditModal}>
-                      <Pencil size={14} />
-                      <span>Edit Album</span>
-                    </button>
+                  {detail.assets.length > 0 && (
                     <button
                       type="button"
-                      className="button button-danger-quiet"
-                      onClick={() => void handleDeleteAlbum()}
+                      className="button"
+                      onClick={() =>
+                        playSlideshow(
+                          detail.assets.filter((a) => a.kind !== 'video').map((a) => a.id),
+                          detail.album.title,
+                        )
+                      }
                     >
-                      <Trash2 size={14} />
-                      <span>Delete Album</span>
+                      <Play size={14} />
+                      <span>Slideshow</span>
                     </button>
+                  )}
+                  {detail.assets.length > 0 && canExportToFolder() && (
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={() =>
+                        void exportPhotosToFolder(
+                          detail.assets.map((a) => a.id),
+                          detail.album.title,
+                        )
+                      }
+                    >
+                      <FolderOutput size={14} />
+                      <span>Export</span>
+                    </button>
+                  )}
+                  {canManage ? (
+                    <>
+                      <button
+                        type="button"
+                        className="button"
+                        onClick={() => void handleOpenShareModal()}
+                      >
+                        <Share2 size={14} />
+                        <span>Share</span>
+                      </button>
+                      <button type="button" className="button" onClick={openEditModal}>
+                        <Pencil size={14} />
+                        <span>Edit Album</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-danger-quiet"
+                        onClick={() => void handleDeleteAlbum()}
+                      >
+                        <Trash2 size={14} />
+                        <span>Delete Album</span>
+                      </button>
                     </>
                   ) : (
                     <Badge>{detail.permission}</Badge>
@@ -501,7 +509,9 @@ export const AlbumsView: React.FC = () => {
                         <button
                           type="button"
                           className="button"
-                          onClick={() => void handleRemoveAssetsFromAlbum(selectedIds, clearSelection)}
+                          onClick={() =>
+                            void handleRemoveAssetsFromAlbum(selectedIds, clearSelection)
+                          }
                         >
                           Remove from Album
                         </button>
@@ -520,7 +530,12 @@ export const AlbumsView: React.FC = () => {
         ) : null}
 
         {editOpen && (
-          <div className="modal-backdrop" onClick={() => { if (!savingEdit) setEditOpen(false); }}>
+          <div
+            className="modal-backdrop"
+            onClick={() => {
+              if (!savingEdit) setEditOpen(false);
+            }}
+          >
             <form
               className="panel upload-modal stack"
               role="dialog"
@@ -582,7 +597,12 @@ export const AlbumsView: React.FC = () => {
         )}
 
         {shareOpen && (
-          <div className="modal-backdrop" onClick={() => { if (!savingShares) setShareOpen(false); }}>
+          <div
+            className="modal-backdrop"
+            onClick={() => {
+              if (!savingShares) setShareOpen(false);
+            }}
+          >
             <form
               className="panel share-modal stack"
               role="dialog"
@@ -649,7 +669,13 @@ export const AlbumsView: React.FC = () => {
                               }))
                             }
                           />
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
                             {u.display_name}
                           </span>
                         </label>
@@ -694,8 +720,7 @@ export const AlbumsView: React.FC = () => {
   const visible = query
     ? items.filter(
         (a) =>
-          a.title.toLowerCase().includes(query) ||
-          a.description?.toLowerCase().includes(query),
+          a.title.toLowerCase().includes(query) || a.description?.toLowerCase().includes(query),
       )
     : items;
 
@@ -744,7 +769,7 @@ export const AlbumsView: React.FC = () => {
               key={album.id}
               type="button"
               className="album-card"
-              onClick={() => setSelectedAlbumId(album.id)}
+              onClick={() => openAlbum(album.id)}
               onContextMenu={(e) => {
                 const canDelete = user?.role === 'admin' || album.owner_user_id === user?.id;
                 openContextMenu(e, [
@@ -752,7 +777,7 @@ export const AlbumsView: React.FC = () => {
                     id: 'alb-open',
                     label: 'Open Album',
                     icon: <FolderHeart size={14} />,
-                    onSelect: () => setSelectedAlbumId(album.id),
+                    onSelect: () => openAlbum(album.id),
                   },
                   ...(canDelete
                     ? [
@@ -848,7 +873,12 @@ export const AlbumsView: React.FC = () => {
       )}
 
       {createOpen && (
-        <div className="modal-backdrop" onClick={() => { if (!creating) setCreateOpen(false); }}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!creating) setCreateOpen(false);
+          }}
+        >
           <form
             className="panel upload-modal stack"
             role="dialog"

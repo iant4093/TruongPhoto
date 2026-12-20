@@ -118,11 +118,7 @@ export const BlurryPanel: React.FC = () => {
   }
   if (items.length === 0) {
     return (
-      <EmptyState
-        icon={<Focus size={28} strokeWidth={1.3} />}
-        title="No blurry photos found"
-
-      />
+      <EmptyState icon={<Focus size={28} strokeWidth={1.3} />} title="No blurry photos found" />
     );
   }
 
@@ -138,9 +134,7 @@ export const BlurryPanel: React.FC = () => {
             type="button"
             className="button"
             disabled={busy}
-            onClick={() =>
-              setSelected(chosen.length === ids.length ? new Set() : new Set(ids))
-            }
+            onClick={() => setSelected(chosen.length === ids.length ? new Set() : new Set(ids))}
           >
             {chosen.length === ids.length ? 'Select none' : 'Select all'}
           </button>
@@ -152,7 +146,9 @@ export const BlurryPanel: React.FC = () => {
           >
             <Trash2 size={13} />
             <span>
-              {chosen.length > 0 ? `Move ${plural(chosen.length, 'photo')} to Trash` : 'Move to Trash'}
+              {chosen.length > 0
+                ? `Move ${plural(chosen.length, 'photo')} to Trash`
+                : 'Move to Trash'}
             </span>
           </button>
           <button
@@ -169,7 +165,10 @@ export const BlurryPanel: React.FC = () => {
         {items.map(({ asset }) => {
           const isSelected = selected.has(asset.id);
           return (
-            <div key={asset.id} className={`duplicate-item blurry-item${isSelected ? ' is-selected' : ''}`}>
+            <div
+              key={asset.id}
+              className={`duplicate-item blurry-item${isSelected ? ' is-selected' : ''}`}
+            >
               <button
                 type="button"
                 className="duplicate-item-thumb"

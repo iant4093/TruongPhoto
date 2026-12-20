@@ -35,23 +35,14 @@ import {
   updateFolder,
   updateServerPin,
 } from '../../lib/api';
-import {
-  AUTO_UPDATE_LABEL,
-  autoUpdateDescription,
-  describeAutoUpdate,
-  useAutoUpdate,
-} from '../../lib/autoUpdate';
 import { formatBytes, formatDateTime, plural, systemTrashName } from '../../lib/format';
 import {
-  checkNativeUpdater,
   copyToClipboard,
   getAutostartEnabled,
   isTauri,
   openExternalUrl,
   pickFolderDialog,
   setAutostartEnabled,
-  type NativeDesktopUpdate,
-  type UpdateDownloadProgress,
 } from '../../lib/tauri';
 import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
@@ -70,6 +61,7 @@ import { AiModelsPanel } from '../AiModelsPanel';
 import { Dropdown } from '../Dropdown';
 import { Badge, SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
 import { ThemePicker } from '../../theme/ThemePicker';
+import { UpdateSettingsCard } from '../UpdateSettingsCard';
 import { AboutCard } from '../AboutCard';
 
 const DIGIT_4 = /^\d{4}$/;
@@ -149,19 +141,12 @@ export const SettingsView: React.FC = () => {
     storeTailscaleStatus,
   );
   const [tailscaleBusy, setTailscaleBusy] = useState(false);
-  const [nativeUpdate, setNativeUpdate] = useState<NativeDesktopUpdate | null>(null);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
-  const autoUpdate = useAutoUpdate(notifyError);
-  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
 
   // Storage & Backup state
   const [uploadsDir, setUploadsDir] = useState(adminSettings?.managed_uploads_dir ?? '');
   const [thumbsDir, setThumbsDir] = useState(adminSettings?.thumbnails_dir ?? '');
   const [cacheDir, setCacheDir] = useState(adminSettings?.cache_dir ?? '');
-  const [cacheLimitGb, setCacheLimitGb] = useState(
-    String(adminSettings?.cache_limit_gb ?? 10),
-  );
+  const [cacheLimitGb, setCacheLimitGb] = useState(String(adminSettings?.cache_limit_gb ?? 10));
   const [backupDir, setBackupDir] = useState(adminSettings?.backup_dir ?? '');
   const [backupKeepCount, setBackupKeepCount] = useState(
     String(adminSettings?.backup_keep_count ?? 7),
@@ -268,18 +253,14 @@ export const SettingsView: React.FC = () => {
   const allowedFolderNames =
     user?.role === 'admin' || allowedFolderIds === null
       ? null
-      : folders
-          .filter((f) => allowedFolderIds.includes(f.id))
-          .map((f) => f.name);
+      : folders.filter((f) => allowedFolderIds.includes(f.id)).map((f) => f.name);
 
   const toggleAclFolder = (
     list: string[],
     setList: React.Dispatch<React.SetStateAction<string[]>>,
     folderId: string,
   ) => {
-    setList(
-      list.includes(folderId) ? list.filter((id) => id !== folderId) : [...list, folderId],
-    );
+    setList(list.includes(folderId) ? list.filter((id) => id !== folderId) : [...list, folderId]);
   };
 
   const handleBrowseFolder = async () => {
@@ -464,9 +445,7 @@ export const SettingsView: React.FC = () => {
       await updateAdminUser(target.id, { disabled: nextDisabled });
       await refreshAdminData();
       notifySuccess(
-        nextDisabled
-          ? `Disabled "${target.display_name}"`
-          : `Re-enabled "${target.display_name}"`,
+        nextDisabled ? `Disabled "${target.display_name}"` : `Re-enabled "${target.display_name}"`,
       );
     } catch (err) {
       notifyError(err, 'Could not update user status');
@@ -608,19 +587,13 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  // The browser's update check (the desktop app uses UpdateSettingsCard).
   const handleCheckUpdates = async () => {
     setCheckingUpdates(true);
-    setNativeUpdate(null);
     try {
-      const [ghResult, native] = await Promise.all([
-        checkForUpdates(),
-        isTauri() ? checkNativeUpdater() : Promise.resolve(null),
-      ]);
+      const ghResult = await checkForUpdates();
       setUpdateResult(ghResult);
-      setNativeUpdate(native);
-      if (native) {
-        notifySuccess(`Signed update v${native.version} is ready to install.`);
-      } else if (ghResult.update_available && ghResult.latest_version) {
+      if (ghResult.update_available && ghResult.latest_version) {
         notifySuccess(`Update v${ghResult.latest_version} is available on GitHub Releases.`);
       } else if (ghResult.status === 'up_to_date') {
         notifyInfo(`TruongPhoto v${ghResult.current_version} is up to date.`);
@@ -631,28 +604,6 @@ export const SettingsView: React.FC = () => {
       notifyError(err, 'Update check failed');
     } finally {
       setCheckingUpdates(false);
-    }
-  };
-
-  const handleInstallNativeUpdate = async () => {
-    if (!nativeUpdate || installingUpdate) return;
-    setInstallingUpdate(true);
-    setUpdateProgress({ downloaded: 0, total: null, finished: false });
-    let unlisten: (() => void) | null = null;
-    try {
-      if (isTauri()) {
-        const { listen } = await import('@tauri-apps/api/event');
-        unlisten = await listen<UpdateDownloadProgress>('desktop-update-progress', (ev) => {
-          setUpdateProgress(ev.payload);
-        });
-      }
-      await nativeUpdate.installAndRestart();
-    } catch (err) {
-      notifyError(err, 'Could not install update');
-      setInstallingUpdate(false);
-      setUpdateProgress(null);
-    } finally {
-      unlisten?.();
     }
   };
 
@@ -763,9 +714,7 @@ export const SettingsView: React.FC = () => {
 
   return (
     <div className="settings-view">
-      <ViewHeader
-        title="Settings"
-      />
+      <ViewHeader title="Settings" />
 
       {/* Account & Session — visible to ALL roles */}
       <SectionTitle>Account &amp; Session</SectionTitle>
@@ -1104,7 +1053,11 @@ export const SettingsView: React.FC = () => {
                               type="checkbox"
                               checked={checked}
                               onChange={() =>
-                                toggleAclFolder(editAllowedFolders, setEditAllowedFolders, folder.id)
+                                toggleAclFolder(
+                                  editAllowedFolders,
+                                  setEditAllowedFolders,
+                                  folder.id,
+                                )
                               }
                             />
                             <span>{folder.name}</span>
@@ -1116,11 +1069,7 @@ export const SettingsView: React.FC = () => {
                 )}
 
                 <div className="confirm-actions">
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={() => setEditingUserId(null)}
-                  >
+                  <button type="button" className="button" onClick={() => setEditingUserId(null)}>
                     Cancel
                   </button>
                   <button type="submit" className="button button-primary" disabled={savingUser}>
@@ -1399,7 +1348,10 @@ export const SettingsView: React.FC = () => {
               )}
 
               {tailscaleStatus?.serve_active && tailscaleStatus.https_url && (
-                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div
+                  className="row"
+                  style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+                >
                   <button
                     type="button"
                     className="button button-quiet"
@@ -1478,451 +1430,373 @@ export const SettingsView: React.FC = () => {
               {showAdvancedSettings ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
             </button>
             <div
-                className={`advanced-accordion-body ${showAdvancedSettings ? 'is-open' : ''}`}
-                inert={!showAdvancedSettings}
-              >
-              <SectionTitle>Storage &amp; Backups</SectionTitle>
-          <form className="card card-body stack" onSubmit={(e) => void handleSaveStorage(e)}>
-            <label className="settings-field">
-              <span>Managed Uploads Path</span>
-              <input
-                className="text-input"
-                type="text"
-                value={uploadsDir}
-                onChange={(e) => setUploadsDir(e.target.value)}
-              />
-            </label>
-            <label className="settings-field">
-              <span>Thumbnails Path</span>
-              <input
-                className="text-input"
-                type="text"
-                value={thumbsDir}
-                onChange={(e) => setThumbsDir(e.target.value)}
-              />
-            </label>
-            <div className="row" style={{ flexWrap: 'wrap', gap: 12 }}>
-              <label className="settings-field" style={{ flex: '2 1 260px' }}>
-                <span>Cache Path</span>
-                <input
-                  className="text-input"
-                  type="text"
-                  value={cacheDir}
-                  onChange={(e) => setCacheDir(e.target.value)}
-                />
-              </label>
-              <label className="settings-field" style={{ flex: '0 0 130px' }}>
-                <span>Cache Limit (GB)</span>
-                <input
-                  className="text-input"
-                  type="number"
-                  min={1}
-                  value={cacheLimitGb}
-                  onChange={(e) => setCacheLimitGb(e.target.value)}
-                />
-              </label>
-            </div>
-            <div className="row" style={{ flexWrap: 'wrap', gap: 12 }}>
-              <label className="settings-field" style={{ flex: '2 1 220px' }}>
-                <span>Backup Directory</span>
-                <input
-                  className="text-input"
-                  type="text"
-                  value={backupDir}
-                  onChange={(e) => setBackupDir(e.target.value)}
-                />
-              </label>
-              <label className="settings-field" style={{ flex: '0 0 120px' }}>
-                <span>Keep Backups</span>
-                <input
-                  className="text-input"
-                  type="number"
-                  min={1}
-                  value={backupKeepCount}
-                  onChange={(e) => setBackupKeepCount(e.target.value)}
-                />
-              </label>
-              <div className="settings-field" style={{ flex: '0 0 155px' }}>
-                <span>Backup Interval</span>
-                <Dropdown
-                  label="Backup Interval"
-                  value={backupIntervalHours}
-                  options={[
-                    ['0', 'Manual (0h)'],
-                    ['6', '6h'],
-                    ['24', '24h'],
-                    ['168', 'Weekly (168h)'],
-                  ]}
-                  onChange={(val) => void handleBackupIntervalChange(val)}
-                />
-              </div>
-            </div>
-
-            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="button"
-                disabled={backingUp}
-                onClick={() => void handleBackupNow()}
-              >
-                <DatabaseBackup size={14} />
-                {backingUp ? 'Backing Up…' : 'Back Up Library Now'}
-              </button>
-              <button type="submit" className="button button-primary" disabled={savingStorage}>
-                {savingStorage ? 'Saving…' : 'Save Storage Settings'}
-              </button>
-            </div>
-
-            {lastBackup && (
-              <div className="backup-summary" role="status">
-                Backup saved to <strong>{lastBackup.path}</strong> (
-                {formatBytes(lastBackup.size_bytes)}) at{' '}
-                {formatDateTime(lastBackup.created_at_ms)}. Pruned {lastBackup.pruned_files} older{' '}
-                {lastBackup.pruned_files === 1 ? 'file' : 'files'}.
-              </div>
-            )}
-
-            {systemInfo?.backup_error && (
-              <div className="error-banner" role="alert">
-                The last scheduled backup failed: {systemInfo.backup_error}
-              </div>
-            )}
-            <div className="view-subtitle" style={{ marginTop: 0 }}>
-              To restore a backup: quit TruongPhoto, move <code>library.db</code> (and any{' '}
-              <code>library.db-wal</code> / <code>library.db-shm</code>) out of the app&apos;s data
-              folder to keep them safe, then copy the backup file in and rename it to{' '}
-              <code>library.db</code>.
-            </div>
-
-            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
-              <div className="workspace-label" style={{ marginBottom: 6 }}>
-                Backup Snapshot History
-              </div>
-              {backupHistory.length === 0 ? (
-                <div className="view-subtitle" style={{ marginTop: 0 }}>
-                  No backup snapshots found yet.
-                </div>
-              ) : (
-                <div style={{ overflowX: 'auto' }}>
-                  <table className="backup-table">
-                    <thead>
-                      <tr>
-                        <th>Filename</th>
-                        <th>Size</th>
-                        <th>Created</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {backupHistory.map((snap) => (
-                        <tr key={snap.filename}>
-                          <td>{snap.filename}</td>
-                          <td>{formatBytes(snap.size_bytes)}</td>
-                          <td>{formatDateTime(snap.created_at_ms)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </form>
-
-          <SectionTitle>Power &amp; Thermal Throttling</SectionTitle>
-          <form
-            className="card card-body stack"
-            onSubmit={(e) => void handleSaveCpuThreshold(e)}
-          >
-            <ToggleRow
-              label="Pause Indexing on Battery"
-              description="Pauses scanning and AI on battery."
-              checked={adminSettings?.pause_on_battery ?? true}
-              disabled={!adminSettings}
-              onChange={(next) => void handleToggleSetting('pause_on_battery', next)}
-            />
-            <div
-              className="row"
-              style={{
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                borderTop: '1px solid var(--border)',
-                paddingTop: 12,
-              }}
+              className={`advanced-accordion-body ${showAdvancedSettings ? 'is-open' : ''}`}
+              inert={!showAdvancedSettings}
             >
-              <label className="settings-field" style={{ marginBottom: 0, flex: '1 1 220px' }}>
-                <span>CPU Throttle Threshold (%)</span>
-                <div className="row" style={{ marginTop: 4 }}>
+              <SectionTitle>Storage &amp; Backups</SectionTitle>
+              <form className="card card-body stack" onSubmit={(e) => void handleSaveStorage(e)}>
+                <label className="settings-field">
+                  <span>Managed Uploads Path</span>
                   <input
                     className="text-input"
-                    type="number"
-                    min={30}
-                    max={100}
-                    aria-label="CPU Throttle Threshold (%)"
-                    value={cpuThrottlePercent}
-                    onChange={(e) => setCpuThrottlePercent(e.target.value)}
+                    type="text"
+                    value={uploadsDir}
+                    onChange={(e) => setUploadsDir(e.target.value)}
                   />
+                </label>
+                <label className="settings-field">
+                  <span>Thumbnails Path</span>
+                  <input
+                    className="text-input"
+                    type="text"
+                    value={thumbsDir}
+                    onChange={(e) => setThumbsDir(e.target.value)}
+                  />
+                </label>
+                <div className="row" style={{ flexWrap: 'wrap', gap: 12 }}>
+                  <label className="settings-field" style={{ flex: '2 1 260px' }}>
+                    <span>Cache Path</span>
+                    <input
+                      className="text-input"
+                      type="text"
+                      value={cacheDir}
+                      onChange={(e) => setCacheDir(e.target.value)}
+                    />
+                  </label>
+                  <label className="settings-field" style={{ flex: '0 0 130px' }}>
+                    <span>Cache Limit (GB)</span>
+                    <input
+                      className="text-input"
+                      type="number"
+                      min={1}
+                      value={cacheLimitGb}
+                      onChange={(e) => setCacheLimitGb(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <div className="row" style={{ flexWrap: 'wrap', gap: 12 }}>
+                  <label className="settings-field" style={{ flex: '2 1 220px' }}>
+                    <span>Backup Directory</span>
+                    <input
+                      className="text-input"
+                      type="text"
+                      value={backupDir}
+                      onChange={(e) => setBackupDir(e.target.value)}
+                    />
+                  </label>
+                  <label className="settings-field" style={{ flex: '0 0 120px' }}>
+                    <span>Keep Backups</span>
+                    <input
+                      className="text-input"
+                      type="number"
+                      min={1}
+                      value={backupKeepCount}
+                      onChange={(e) => setBackupKeepCount(e.target.value)}
+                    />
+                  </label>
+                  <div className="settings-field" style={{ flex: '0 0 155px' }}>
+                    <span>Backup Interval</span>
+                    <Dropdown
+                      label="Backup Interval"
+                      value={backupIntervalHours}
+                      options={[
+                        ['0', 'Manual (0h)'],
+                        ['6', '6h'],
+                        ['24', '24h'],
+                        ['168', 'Weekly (168h)'],
+                      ]}
+                      onChange={(val) => void handleBackupIntervalChange(val)}
+                    />
+                  </div>
+                </div>
+
+                <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
                   <button
-                    type="submit"
+                    type="button"
                     className="button"
-                    disabled={!adminSettings || savingThrottling}
+                    disabled={backingUp}
+                    onClick={() => void handleBackupNow()}
                   >
-                    {savingThrottling ? 'Saving…' : 'Apply Threshold'}
+                    <DatabaseBackup size={14} />
+                    {backingUp ? 'Backing Up…' : 'Back Up Library Now'}
+                  </button>
+                  <button type="submit" className="button button-primary" disabled={savingStorage}>
+                    {savingStorage ? 'Saving…' : 'Save Storage Settings'}
                   </button>
                 </div>
-              </label>
-            </div>
-          </form>
 
-          <SectionTitle>Map Basemap</SectionTitle>
-          <div className="card card-body stack">
-            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-              <div>
-                <div className="row" style={{ gap: 6 }}>
-                  <MapPin size={14} aria-hidden="true" />
-                  <strong style={{ fontSize: 13 }}>Tile Source Mode</strong>
-                </div>
-                <div className="view-subtitle" style={{ marginTop: 2 }}>
-                  Default offline mode makes zero external network requests.
-                </div>
-              </div>
-
-              <SegmentedControl
-                value={effectiveMapTileMode}
-                options={MAP_TILE_MODE_OPTIONS}
-                onChange={(mode) => void handleSetMapTileMode(mode)}
-              />
-            </div>
-
-            <div
-              className="property-field"
-              style={{ borderTop: '1px solid var(--border)', paddingTop: 12, marginBottom: 0 }}
-            >
-              <div className="property-row" style={{ gap: 12, alignItems: 'flex-start' }}>
-                <span style={{ flexShrink: 0 }}>PMTiles Directory</span>
-                <span
-                  className="property-value"
-                  style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'right' }}
-                >
-                  {adminSettings?.map_pmtiles_dir || 'Default (<data_dir>/maps)'}
-                </span>
-              </div>
-              <div className="property-row" style={{ gap: 12, alignItems: 'flex-start' }}>
-                <span style={{ flexShrink: 0 }}>Detected .pmtiles Files</span>
-                <span
-                  className="property-value"
-                  style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'right' }}
-                >
-                  {mapConfig && mapConfig.available_pmtiles.length > 0
-                    ? mapConfig.available_pmtiles.join(', ')
-                    : 'None (built-in offline world coastline active)'}
-                </span>
-              </div>
-            </div>
-
-            <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button
-                type="button"
-                className="button"
-                disabled={downloadingBasemap}
-                onClick={() => void handleDownloadBasemap()}
-              >
-                <Download size={14} />
-                <span>
-                  {downloadingBasemap
-                    ? 'Starting Download…'
-                    : 'Download Offline World Basemap (world-basemap-pmtiles)'}
-                </span>
-              </button>
-            </div>
-          </div>
-            </div>
-          </div>
-
-          <SectionTitle>App Updates</SectionTitle>
-          <div className="card card-body stack">
-            <div
-              className="row"
-              style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
-            >
-              <div>
-                <div className="row" style={{ gap: 8 }}>
-                  <strong style={{ fontSize: 13 }}>GitHub Releases</strong>
-                  <Badge tone="muted">
-                    v{updateResult?.current_version ?? systemInfo?.version ?? '1.0.0'}
-                  </Badge>
-                  {(nativeUpdate ||
-                    (updateResult?.status === 'update_available' &&
-                      updateResult.latest_version)) && (
-                    <Badge tone="ok">
-                      v{nativeUpdate?.version ?? updateResult?.latest_version} available
-                    </Badge>
-                  )}
-                  {!nativeUpdate && updateResult?.status === 'up_to_date' && (
-                    <Badge tone="ok">Up to date</Badge>
-                  )}
-                  {!nativeUpdate && updateResult?.status === 'no_releases' && (
-                    <Badge tone="muted">No releases yet</Badge>
-                  )}
-                  {!nativeUpdate && updateResult?.status === 'offline' && (
-                    <Badge tone="warn">Offline</Badge>
-                  )}
-                </div>
-                <div className="view-subtitle" style={{ marginTop: 2 }}>
-                  {isTauri()
-                    ? 'Downloads, verifies, and installs signed updates in place from '
-                    : 'Pulls the latest macOS & Windows installers directly from '}
-                  <code>iant4093/TruongPhoto</code> on GitHub.
-                </div>
-              </div>
-
-              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="button button-primary"
-                  disabled={checkingUpdates || installingUpdate}
-                  onClick={() => void handleCheckUpdates()}
-                >
-                  <RefreshCw size={14} className={checkingUpdates ? 'spin-icon' : undefined} />
-                  <span>{checkingUpdates ? 'Checking…' : 'Check for Updates'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="button"
-                  disabled={installingUpdate}
-                  onClick={() =>
-                    void openExternalUrl(
-                      updateResult?.release_url ??
-                        'https://github.com/iant4093/TruongPhoto/releases',
-                    ).catch((err) => notifyError(err, 'Could not open Releases page'))
-                  }
-                >
-                  <ExternalLink size={14} />
-                  <span>Releases</span>
-                </button>
-              </div>
-            </div>
-
-            {isTauri() && (
-              <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
-                <ToggleRow
-                  label={AUTO_UPDATE_LABEL}
-                  description={autoUpdateDescription('TruongPhoto')}
-                  checked={autoUpdate.status?.enabled ?? false}
-                  disabled={!autoUpdate.status}
-                  onChange={(next) => void autoUpdate.setEnabled(next)}
-                />
-                {autoUpdateLine && (
-                  <div className="view-subtitle" style={{ marginTop: 4 }} role="status">
-                    {autoUpdateLine}
+                {lastBackup && (
+                  <div className="backup-summary" role="status">
+                    Backup saved to <strong>{lastBackup.path}</strong> (
+                    {formatBytes(lastBackup.size_bytes)}) at{' '}
+                    {formatDateTime(lastBackup.created_at_ms)}. Pruned {lastBackup.pruned_files}{' '}
+                    older {lastBackup.pruned_files === 1 ? 'file' : 'files'}.
                   </div>
                 )}
-              </div>
-            )}
 
-            {(updateResult || nativeUpdate) && (
-              <div className="update-result-box" role="status">
-                {updateResult?.update_available || nativeUpdate ? (
-                  <div className="stack" style={{ gap: 10 }}>
-                    <div
-                      className="row"
-                      style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+                {systemInfo?.backup_error && (
+                  <div className="error-banner" role="alert">
+                    The last scheduled backup failed: {systemInfo.backup_error}
+                  </div>
+                )}
+                <div className="view-subtitle" style={{ marginTop: 0 }}>
+                  To restore a backup: quit TruongPhoto, move <code>library.db</code> (and any{' '}
+                  <code>library.db-wal</code> / <code>library.db-shm</code>) out of the app&apos;s
+                  data folder to keep them safe, then copy the backup file in and rename it to{' '}
+                  <code>library.db</code>.
+                </div>
+
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+                  <div className="workspace-label" style={{ marginBottom: 6 }}>
+                    Backup Snapshot History
+                  </div>
+                  {backupHistory.length === 0 ? (
+                    <div className="view-subtitle" style={{ marginTop: 0 }}>
+                      No backup snapshots found yet.
+                    </div>
+                  ) : (
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="backup-table">
+                        <thead>
+                          <tr>
+                            <th>Filename</th>
+                            <th>Size</th>
+                            <th>Created</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {backupHistory.map((snap) => (
+                            <tr key={snap.filename}>
+                              <td>{snap.filename}</td>
+                              <td>{formatBytes(snap.size_bytes)}</td>
+                              <td>{formatDateTime(snap.created_at_ms)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </form>
+
+              <SectionTitle>Power &amp; Thermal Throttling</SectionTitle>
+              <form
+                className="card card-body stack"
+                onSubmit={(e) => void handleSaveCpuThreshold(e)}
+              >
+                <ToggleRow
+                  label="Pause Indexing on Battery"
+                  description="Pauses scanning and AI on battery."
+                  checked={adminSettings?.pause_on_battery ?? true}
+                  disabled={!adminSettings}
+                  onChange={(next) => void handleToggleSetting('pause_on_battery', next)}
+                />
+                <div
+                  className="row"
+                  style={{
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    borderTop: '1px solid var(--border)',
+                    paddingTop: 12,
+                  }}
+                >
+                  <label className="settings-field" style={{ marginBottom: 0, flex: '1 1 220px' }}>
+                    <span>CPU Throttle Threshold (%)</span>
+                    <div className="row" style={{ marginTop: 4 }}>
+                      <input
+                        className="text-input"
+                        type="number"
+                        min={30}
+                        max={100}
+                        aria-label="CPU Throttle Threshold (%)"
+                        value={cpuThrottlePercent}
+                        onChange={(e) => setCpuThrottlePercent(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="button"
+                        disabled={!adminSettings || savingThrottling}
+                      >
+                        {savingThrottling ? 'Saving…' : 'Apply Threshold'}
+                      </button>
+                    </div>
+                  </label>
+                </div>
+              </form>
+
+              <SectionTitle>Map Basemap</SectionTitle>
+              <div className="card card-body stack">
+                <div
+                  className="row"
+                  style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
+                >
+                  <div>
+                    <div className="row" style={{ gap: 6 }}>
+                      <MapPin size={14} aria-hidden="true" />
+                      <strong style={{ fontSize: 13 }}>Tile Source Mode</strong>
+                    </div>
+                    <div className="view-subtitle" style={{ marginTop: 2 }}>
+                      Default offline mode makes zero external network requests.
+                    </div>
+                  </div>
+
+                  <SegmentedControl
+                    value={effectiveMapTileMode}
+                    options={MAP_TILE_MODE_OPTIONS}
+                    onChange={(mode) => void handleSetMapTileMode(mode)}
+                  />
+                </div>
+
+                <div
+                  className="property-field"
+                  style={{ borderTop: '1px solid var(--border)', paddingTop: 12, marginBottom: 0 }}
+                >
+                  <div className="property-row" style={{ gap: 12, alignItems: 'flex-start' }}>
+                    <span style={{ flexShrink: 0 }}>PMTiles Directory</span>
+                    <span
+                      className="property-value"
+                      style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'right' }}
                     >
-                      <strong style={{ fontSize: 13 }}>
-                        {updateResult?.release_name ||
-                          `TruongPhoto v${nativeUpdate?.version ?? updateResult?.latest_version}`}
-                      </strong>
-                      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                        {nativeUpdate ? (
+                      {adminSettings?.map_pmtiles_dir || 'Default (<data_dir>/maps)'}
+                    </span>
+                  </div>
+                  <div className="property-row" style={{ gap: 12, alignItems: 'flex-start' }}>
+                    <span style={{ flexShrink: 0 }}>Detected .pmtiles Files</span>
+                    <span
+                      className="property-value"
+                      style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'right' }}
+                    >
+                      {mapConfig && mapConfig.available_pmtiles.length > 0
+                        ? mapConfig.available_pmtiles.join(', ')
+                        : 'None (built-in offline world coastline active)'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={downloadingBasemap}
+                    onClick={() => void handleDownloadBasemap()}
+                  >
+                    <Download size={14} />
+                    <span>
+                      {downloadingBasemap
+                        ? 'Starting Download…'
+                        : 'Download Offline World Basemap (world-basemap-pmtiles)'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <SectionTitle>Updates</SectionTitle>
+          {isTauri() ? (
+            <UpdateSettingsCard
+              appName="TruongPhoto"
+              currentVersion={systemInfo?.version ?? ''}
+              releasesUrl="https://github.com/iant4093/TruongPhoto/releases"
+              autoUpdate
+              onError={(err, title) => notifyError(err, title)}
+            />
+          ) : (
+            <div className="card card-body stack">
+              <div
+                className="row"
+                style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}
+              >
+                <div>
+                  <div className="row" style={{ gap: 8 }}>
+                    <strong style={{ fontSize: 13 }}>GitHub Releases</strong>
+                    <Badge tone="muted">
+                      v{updateResult?.current_version ?? systemInfo?.version ?? '1.0.0'}
+                    </Badge>
+                    {updateResult?.status === 'update_available' && updateResult.latest_version && (
+                      <Badge tone="ok">v{updateResult.latest_version} available</Badge>
+                    )}
+                    {updateResult?.status === 'up_to_date' && <Badge tone="ok">Up to date</Badge>}
+                    {updateResult?.status === 'no_releases' && (
+                      <Badge tone="muted">No releases yet</Badge>
+                    )}
+                    {updateResult?.status === 'offline' && <Badge tone="warn">Offline</Badge>}
+                  </div>
+                  <div className="view-subtitle" style={{ marginTop: 2 }}>
+                    Pulls the latest macOS &amp; Windows installers directly from{' '}
+                    <code>iant4093/TruongPhoto</code> on GitHub.
+                  </div>
+                </div>
+
+                <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="button button-primary"
+                    disabled={checkingUpdates}
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <RefreshCw size={14} className={checkingUpdates ? 'spin-icon' : undefined} />
+                    <span>{checkingUpdates ? 'Checking…' : 'Check for Updates'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() =>
+                      void openExternalUrl(
+                        updateResult?.release_url ??
+                          'https://github.com/iant4093/TruongPhoto/releases',
+                      ).catch((err) => notifyError(err, 'Could not open Releases page'))
+                    }
+                  >
+                    <ExternalLink size={14} />
+                    <span>Releases</span>
+                  </button>
+                </div>
+              </div>
+
+              {updateResult && (
+                <div className="update-result-box" role="status">
+                  {updateResult.update_available ? (
+                    <div className="stack" style={{ gap: 10 }}>
+                      <div
+                        className="row"
+                        style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+                      >
+                        <strong style={{ fontSize: 13 }}>
+                          {updateResult.release_name ||
+                            `TruongPhoto v${updateResult.latest_version ?? ''}`}
+                        </strong>
+                        {updateResult.download_url && (
                           <button
                             type="button"
                             className="button button-primary"
-                            disabled={installingUpdate}
-                            onClick={() => void handleInstallNativeUpdate()}
+                            onClick={() =>
+                              void openExternalUrl(updateResult.download_url!).catch((err) =>
+                                notifyError(err, 'Could not open update download'),
+                              )
+                            }
                           >
                             <Download size={14} />
                             <span>
-                              {installingUpdate
-                                ? updateProgress && !updateProgress.finished
-                                  ? updateProgress.total && updateProgress.total > 0
-                                    ? `Downloading ${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%…`
-                                    : updateProgress.downloaded > 0
-                                      ? `Downloading ${formatBytes(updateProgress.downloaded)}…`
-                                      : 'Starting Download…'
-                                  : 'Installing & Restarting…'
-                                : `Install v${nativeUpdate.version} & Restart`}
+                              Download{' '}
+                              {updateResult.asset_name ? updateResult.asset_name : 'Update'}
                             </span>
                           </button>
-                        ) : (
-                          updateResult?.download_url && (
-                            <button
-                              type="button"
-                              className="button button-primary"
-                              onClick={() =>
-                                void openExternalUrl(updateResult.download_url!).catch((err) =>
-                                  notifyError(err, 'Could not open update download'),
-                                )
-                              }
-                            >
-                              <Download size={14} />
-                              <span>
-                                Download {updateResult.asset_name ? updateResult.asset_name : 'Update'}
-                              </span>
-                            </button>
-                          )
                         )}
                       </div>
+                      {updateResult.release_notes && (
+                        <pre className="update-release-notes">{updateResult.release_notes}</pre>
+                      )}
                     </div>
-                    {installingUpdate && (
-                      <div className="update-progress-wrap">
-                        <div className="update-progress-track">
-                          <div
-                            className={`update-progress-fill${
-                              !updateProgress?.finished &&
-                              (!updateProgress?.total || updateProgress.total <= 0)
-                                ? ' is-indeterminate'
-                                : ''
-                            }`}
-                            style={{
-                              width: updateProgress?.finished
-                                ? '100%'
-                                : updateProgress?.total && updateProgress.total > 0
-                                  ? `${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%`
-                                  : '35%',
-                            }}
-                          />
-                        </div>
-                        <div className="update-progress-meta">
-                          <span>
-                            {updateProgress?.finished
-                              ? 'Verifying signature, installing update, and restarting TruongPhoto…'
-                              : updateProgress && updateProgress.downloaded > 0
-                                ? `Downloading v${nativeUpdate?.version ?? updateResult?.latest_version ?? ''}…`
-                                : 'Connecting to GitHub Releases…'}
-                          </span>
-                          {updateProgress && !updateProgress.finished && updateProgress.downloaded > 0 && (
-                            <span>
-                              {formatBytes(updateProgress.downloaded)}
-                              {updateProgress.total && updateProgress.total > 0
-                                ? ` / ${formatBytes(updateProgress.total)}`
-                                : ''}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                    {(updateResult?.release_notes || nativeUpdate?.body) && (
-                      <pre className="update-release-notes">
-                        {updateResult?.release_notes || nativeUpdate?.body}
-                      </pre>
-                    )}
-                  </div>
-                ) : (
-                  <div className="view-subtitle" style={{ marginTop: 0 }}>
-                    {updateResult?.message || 'You are running the latest release.'}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+                  ) : (
+                    <div className="view-subtitle" style={{ marginTop: 0 }}>
+                      {updateResult.message || 'You are running the latest release.'}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <SectionTitle>About</SectionTitle>
           <AboutCard onError={(err, title) => notifyError(err, title)} />

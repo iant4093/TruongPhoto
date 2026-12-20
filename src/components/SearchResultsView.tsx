@@ -107,6 +107,8 @@ const SearchHitCard: React.FC<{
 
 /** Results per page for a search (matches the server's default page). */
 const SEARCH_PAGE_SIZE = 60;
+/** The viewer loads the next page of results this many photos before the end. */
+const VIEWER_LOAD_MORE_THRESHOLD = 3;
 
 /** Whether an edit made in the viewer can change which photos match this search. */
 export function patchAffectsSearch(req: SearchRequest, patch: Partial<AssetSummary>): boolean {
@@ -187,21 +189,81 @@ export const SearchResultsView: React.FC = () => {
     [refreshResults],
   );
 
-  const hits = searchResponse?.items ?? [];
+  const hits = useMemo(() => searchResponse?.items ?? [], [searchResponse]);
   const totalCount = searchResponse?.total_count ?? 0;
   const hasMore = hits.length < totalCount;
-  const allHitIds = useMemo(
-    () => Array.from(new Set(hits.map((h) => h.asset.id))),
-    [hits],
-  );
+  const allHitIds = useMemo(() => Array.from(new Set(hits.map((h) => h.asset.id))), [hits]);
 
   const telemetryText = searchResponse
     ? `${searchResponse.total_count} results · ${formatPlannerMode(searchResponse.planner_mode)} · ${searchResponse.elapsed_ms} ms`
     : null;
 
+  // The list the viewer was opened with from these results, so Next can go past the loaded page.
+  const viewerIdsRef = React.useRef<string[] | null>(null);
+  // The last "photo:results loaded" at which the viewer asked for the next page.
+  const lastLoadAttemptRef = React.useRef<string | null>(null);
   const handleOpenHit = (hit: SearchHit) => {
+    viewerIdsRef.current = allHitIds;
     openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null);
   };
+  const viewerShowsResults = React.useCallback((ids: string[]) => {
+    const given = viewerIdsRef.current;
+    if (!given) return false;
+    if (ids === given) return true;
+    // Photos trashed in the viewer leave it with a shorter copy of the list.
+    if (ids.length >= given.length) return false;
+    const givenSet = new Set(given);
+    return ids.every((id) => givenSet.has(id));
+  }, []);
+  React.useEffect(
+    () =>
+      useAppStore.subscribe((state, prev) => {
+        if (state.lightboxAssetId === null && prev.lightboxAssetId !== null) {
+          viewerIdsRef.current = null;
+        }
+      }),
+    [],
+  );
+  // More results loaded while the viewer is open from here: add them to the viewer's list.
+  React.useEffect(() => {
+    const state = useAppStore.getState();
+    if (state.lightboxAssetId === null || !viewerShowsResults(state.lightboxAssetIds)) return;
+    const have = new Set(state.lightboxAssetIds);
+    let firstNew = allHitIds.length;
+    while (firstNew > 0 && !have.has(allHitIds[firstNew - 1])) firstNew -= 1;
+    // Nothing new at the end, or a different list altogether: leave the viewer be.
+    if (firstNew === allHitIds.length || firstNew === 0) return;
+    const next = [...state.lightboxAssetIds, ...allHitIds.slice(firstNew)];
+    viewerIdsRef.current = next;
+    useAppStore.setState({ lightboxAssetIds: next });
+  }, [allHitIds, viewerShowsResults]);
+  // Load the next page when the viewer gets within a few photos of the end of the results.
+  // A page that fails or adds nothing is asked for again only after the next step in the
+  // viewer, so a lost connection never turns into a request loop.
+  const loadedCount = allHitIds.length;
+  React.useEffect(() => {
+    if (!hasMore || searchLoading || searchLoadingMore) return;
+    const check = (state: ReturnType<typeof useAppStore.getState>) => {
+      const currentId = state.lightboxAssetId;
+      if (currentId === null || !viewerShowsResults(state.lightboxAssetIds)) return false;
+      const ids = state.lightboxAssetIds;
+      const idx = ids.lastIndexOf(currentId);
+      if (idx >= 0 && idx >= ids.length - 1 - VIEWER_LOAD_MORE_THRESHOLD) {
+        const attempt = `${currentId}:${loadedCount}`;
+        if (lastLoadAttemptRef.current === attempt) return false;
+        lastLoadAttemptRef.current = attempt;
+        void loadMoreSearch().catch(() => {});
+        return true;
+      }
+      return false;
+    };
+    if (check(useAppStore.getState())) return;
+    let requested = false;
+    return useAppStore.subscribe((state, prev) => {
+      if (requested || state.lightboxAssetId === prev.lightboxAssetId) return;
+      requested = check(state);
+    });
+  }, [hasMore, loadMoreSearch, loadedCount, searchLoading, searchLoadingMore, viewerShowsResults]);
 
   return (
     <div>
@@ -229,7 +291,11 @@ export const SearchResultsView: React.FC = () => {
       {!searchSimilarTo && <SearchFilterBar />}
 
       {searchError && (
-        <div className="error-banner error-banner-dismissible" role="alert" style={{ marginBottom: 14 }}>
+        <div
+          className="error-banner error-banner-dismissible"
+          role="alert"
+          style={{ marginBottom: 14 }}
+        >
           <span>{searchError}</span>
           <button
             type="button"

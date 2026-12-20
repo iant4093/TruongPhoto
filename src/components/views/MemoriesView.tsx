@@ -1,6 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, CalendarHeart, FolderOutput, MapPin, Play } from 'lucide-react';
-import { faceThumbUrl, getRangeAssets, getTrips, getYearInReview, mediaThumbUrl } from '../../lib/api';
+import {
+  faceThumbUrl,
+  getRangeAssets,
+  getTrips,
+  getYearInReview,
+  mediaThumbUrl,
+} from '../../lib/api';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, TripSummary, YearInReviewResponse } from '../../types/api';
@@ -37,7 +43,11 @@ function formatTripDates(trip: TripSummary): string {
   if (trip.days <= 1) {
     return start.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
   }
-  const endText = end.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  const endText = end.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
   return `${startText} – ${endText}`;
 }
 
@@ -112,7 +122,10 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
                 className="button button-primary"
                 onClick={() =>
                   playSlideshow(
-                    items.filter((a) => a.kind !== 'video').map((a) => a.id).reverse(),
+                    items
+                      .filter((a) => a.kind !== 'video')
+                      .map((a) => a.id)
+                      .reverse(),
                     trip.title,
                   )
                 }
@@ -124,7 +137,12 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
                 <button
                   type="button"
                   className="button"
-                  onClick={() => void exportPhotosToFolder(items.map((a) => a.id), trip.title)}
+                  onClick={() =>
+                    void exportPhotosToFolder(
+                      items.map((a) => a.id),
+                      trip.title,
+                    )
+                  }
                 >
                   <FolderOutput size={14} />
                   <span>Export</span>
@@ -194,9 +212,15 @@ export const MemoriesView: React.FC = () => {
     void load();
   }, [load, libraryRevision]);
 
-  useEffect(() => {
+  // A trip opens at the top; Back returns to where Memories was scrolled.
+  const listScrollTopRef = useRef(0);
+  const showTrip = useCallback((trip: TripSummary) => {
+    listScrollTopRef.current = document.querySelector('.content-viewport')?.scrollTop ?? 0;
+    setOpenTrip(trip);
+  }, []);
+  useLayoutEffect(() => {
     const viewport = document.querySelector('.content-viewport');
-    if (viewport) viewport.scrollTop = 0;
+    if (viewport) viewport.scrollTop = openTrip ? 0 : listScrollTopRef.current;
   }, [openTrip]);
 
   if (openTrip) {
@@ -210,9 +234,7 @@ export const MemoriesView: React.FC = () => {
 
   return (
     <div>
-      <ViewHeader
-        title="Memories"
-      />
+      <ViewHeader title="Memories" />
 
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
@@ -228,11 +250,7 @@ export const MemoriesView: React.FC = () => {
           Gathering memories…
         </div>
       ) : !review || review.years.length === 0 ? (
-        <EmptyState
-          icon={<CalendarHeart size={28} strokeWidth={1.3} />}
-          title="No memories yet"
-
-        />
+        <EmptyState icon={<CalendarHeart size={28} strokeWidth={1.3} />} title="No memories yet" />
       ) : (
         <>
           <section className="memories-section" aria-label="Year in review">
@@ -388,7 +406,7 @@ export const MemoriesView: React.FC = () => {
               </div>
               <div className="trip-grid">
                 {visibleTrips.map((trip) => (
-                  <TripCard key={`${trip.start_ms}-${trip.end_ms}`} trip={trip} onOpen={setOpenTrip} />
+                  <TripCard key={`${trip.start_ms}-${trip.end_ms}`} trip={trip} onOpen={showTrip} />
                 ))}
               </div>
             </section>

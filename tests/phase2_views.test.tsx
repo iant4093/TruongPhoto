@@ -6,6 +6,7 @@ import { AiModelsPanel } from '../src/components/AiModelsPanel';
 import { FeedbackHost } from '../src/components/Feedback';
 import { Lightbox } from '../src/components/Lightbox';
 import { SearchResultsView } from '../src/components/SearchResultsView';
+import { VideoPlayer } from '../src/components/VideoPlayer';
 import { MergeSuggestionsPanel } from '../src/components/views/MergeSuggestionsPanel';
 import { PeopleView } from '../src/components/views/PeopleView';
 import { SettingsView } from '../src/components/views/SettingsView';
@@ -442,7 +443,8 @@ describe('SearchResultsView & SearchFilterBar', () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === '/api/auth/status') return jsonResponse(authStatus);
-        if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+        if (url === '/api/auth/me')
+          return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
         if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
         if (url === '/api/folders') return jsonResponse({ items: [sampleFolder] });
         if (url === '/api/admin/users') return jsonResponse({ items: [] });
@@ -608,8 +610,12 @@ describe('PeopleView RBAC & Interactions', () => {
     const view = render(<MergeSuggestionsPanel />);
     await screen.findByText(`Are these also ${samplePeople[0].name}?`);
     // The confident match starts ticked, the unsure one doesn't.
-    expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+    expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe(
+      'false',
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Merge 1' }));
     await screen.findByText('Nothing to check');
     expect(calls.find((c) => c.url === '/api/people/merge')?.body).toEqual({
@@ -761,7 +767,7 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
       </>,
     );
 
-    await screen.findByText(/36\.00 GB of memory/i);
+    await screen.findByText(/36\.0 GB of memory/i);
     expect(screen.getByText(/Suggested: Smart Search/i)).toBeTruthy();
     expect(screen.getByTestId('ai-ep-badge').textContent).toBe('CoreML ANE');
 
@@ -824,17 +830,13 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
     await act(async () => {
       fireEvent.click(within(baseCard).getByRole('button', { name: 'Download' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/ai/models/siglip2-base/download'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/ai/models/siglip2-base/download')).toBe(true);
 
     const auraCard = container.querySelector('[data-model-id="auraface-v1"]') as HTMLElement;
     await act(async () => {
       fireEvent.click(within(auraCard).getByRole('button', { name: 'Cancel' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/ai/models/auraface-v1/cancel'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/ai/models/auraface-v1/cancel')).toBe(true);
 
     const largeCard = container.querySelector('[data-model-id="siglip2-large"]') as HTMLElement;
     await act(async () => {
@@ -881,5 +883,83 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
       expect(screen.queryByTestId('ai-ep-badge')).toBeNull();
       view.unmount();
     }
+  });
+});
+
+describe('SearchResultsView viewer', () => {
+  it('loads the next page of results when the viewer nears the end', async () => {
+    const searchCalls: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/people') return jsonResponse({ items: samplePeople });
+        if (url === '/api/search') {
+          searchCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return jsonResponse({
+            ...sampleSearchResponse,
+            items: sampleSearchResponse.items.slice(1),
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      searchActive: true,
+      searchQuery: 'sunset',
+      searchResponse: { ...sampleSearchResponse, items: sampleSearchResponse.items.slice(0, 1) },
+    });
+    render(<SearchResultsView />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Open Beach Sunset Clip/i }));
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().lightboxAssetIds).toEqual(['asset-vid-24', 'asset-ocr-1']),
+    );
+    expect(searchCalls[0]?.offset).toBe(1);
+  });
+});
+
+describe('VideoPlayer', () => {
+  const hideWith = (coarse: boolean) => {
+    const original = window.matchMedia;
+    window.matchMedia = ((query: string) => ({ matches: coarse, media: query })) as never;
+    const { container } = render(
+      <VideoPlayer
+        playback={{
+          mode: 'direct',
+          direct_url: '/api/media/v/original',
+          hls_url: null,
+          live_video_url: null,
+          has_raw: false,
+          preview_url: '/p',
+          thumb_url: '/t',
+          original_url: '/api/media/v/original',
+        }}
+      />,
+    );
+    const video = container.querySelector('video')!;
+    const pause = vi.fn();
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => false });
+    Object.defineProperty(video, 'pause', { configurable: true, value: pause });
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+    } finally {
+      hidden.mockRestore();
+      window.matchMedia = original;
+    }
+    return pause;
+  };
+
+  it('pauses on a phone when the tab is hidden', () => {
+    expect(hideWith(true)).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps playing in a desktop browser when the tab is hidden', () => {
+    expect(hideWith(false)).not.toHaveBeenCalled();
   });
 });

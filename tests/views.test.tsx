@@ -312,7 +312,8 @@ describe('SetupWizardView', () => {
         });
         return jsonResponse({ user: sampleAdmin, session_expires_at_ms: 9999999999999 }, 201);
       }
-      if (url === '/api/auth/me') return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
       if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
@@ -350,7 +351,7 @@ describe('SetupWizardView', () => {
 
     // Step 1: Smart features
     expect(screen.getByText(/^Smart Features$/i)).toBeTruthy();
-    expect(screen.getByText('32.00 GB')).toBeTruthy();
+    expect(screen.getByText('32.0 GB')).toBeTruthy();
     expect(screen.getByText('tier2')).toBeTruthy();
     expect(screen.getByText('tier3')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -475,9 +476,9 @@ describe('MobileTabBar', () => {
       expect(screen.getByRole('button', { name: label })).toBeTruthy();
     }
 
-    expect(
-      screen.getByRole('button', { name: 'Timeline' }).getAttribute('aria-current'),
-    ).toBe('page');
+    expect(screen.getByRole('button', { name: 'Timeline' }).getAttribute('aria-current')).toBe(
+      'page',
+    );
 
     fireEvent.click(screen.getByRole('button', { name: 'Ask AI' }));
     expect(useAppStore.getState().activeNav).toBe('chat');

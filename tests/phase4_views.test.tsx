@@ -2,7 +2,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FeedbackHost } from '../src/components/Feedback';
-import { Sidebar } from '../src/components/Sidebar';
+import { PhotoSidebar } from '../src/components/PhotoSidebar';
 import { SettingsView } from '../src/components/views/SettingsView';
 import { GB, MB, formatBytes } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
@@ -295,7 +295,7 @@ describe('Sidebar Phase 4 throttle pill', () => {
       throttleStatus: batteryThrottle,
     });
 
-    const { container } = render(<Sidebar />);
+    const { container } = render(<PhotoSidebar />);
     const pill = container.querySelector('.throttle-pill');
     expect(pill).not.toBeNull();
     expect(pill?.textContent).toBe('Paused · Battery');
@@ -460,9 +460,9 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/tailscale/enable' && c.method === 'POST'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/tailscale/enable' && c.method === 'POST')).toBe(
+      true,
+    );
     expect(await screen.findByRole('button', { name: 'Disable Tailscale HTTPS' })).toBeTruthy();
     expect(
       (screen.getByAltText('Remote access QR code') as HTMLImageElement).getAttribute('src'),
@@ -472,9 +472,9 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Disable Tailscale HTTPS' }));
     });
-    expect(
-      calls.some((c) => c.url === '/api/admin/tailscale/disable' && c.method === 'POST'),
-    ).toBe(true);
+    expect(calls.some((c) => c.url === '/api/admin/tailscale/disable' && c.method === 'POST')).toBe(
+      true,
+    );
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' })).toBeTruthy();
     });

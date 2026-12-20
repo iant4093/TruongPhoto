@@ -942,6 +942,57 @@ pub fn reconcile_ingested_file(conn: &Connection, data: &IngestedFileData) -> Db
     })
 }
 
+/// The thumbnails of the photos that ingesting a file could change: the photo already at
+/// `(folder_id, rel_path)`, and the same-name or same-Live-Photo partners in the folder it may
+/// join or merge with. As `(asset_id, thumb_rel_path)`. Read before [`reconcile_ingested_file`]
+/// and compared with [`current_thumbs`] after it, so a thumbnail no photo uses any more can be
+/// deleted from disk.
+pub fn thumbs_ingest_may_replace(
+    conn: &Connection,
+    folder_id: &str,
+    rel_path: &str,
+    parent_dir: &str,
+    lower_stem: &str,
+    content_identifier: Option<&str>,
+) -> DbResult<Vec<(String, String)>> {
+    let stack_key = stem_stack_key(parent_dir, lower_stem);
+    let cid = non_empty_cid(content_identifier);
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, thumb_rel_path FROM assets
+         WHERE thumb_rel_path IS NOT NULL
+           AND id IN (
+               SELECT asset_id FROM asset_files WHERE folder_id = ?1 AND rel_path = ?2
+               UNION
+               SELECT id FROM assets WHERE folder_id = ?1 AND stack_key = ?3
+               UNION
+               SELECT asset_id FROM asset_files WHERE folder_id = ?1 AND content_identifier = ?4
+           )",
+    )?;
+    let rows = stmt
+        .query_map(params![folder_id, rel_path, stack_key, cid], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The thumbnail each of `asset_ids` uses now, `None` when it has none or no longer exists.
+pub fn current_thumbs(
+    conn: &Connection,
+    asset_ids: &[String],
+) -> DbResult<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare_cached("SELECT thumb_rel_path FROM assets WHERE id = ?1")?;
+    let mut out = Vec::with_capacity(asset_ids.len());
+    for id in asset_ids {
+        let thumb: Option<String> = stmt
+            .query_row(params![id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        out.push((id.clone(), thumb));
+    }
+    Ok(out)
+}
+
 /// When a file's modified time changed but its size and content fingerprint did not (a drive
 /// re-dating files after a daylight-saving change, a copy tool touching dates), records the new
 /// time and returns its asset id, so nothing is decoded again. `None` when the file is new or

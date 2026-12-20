@@ -52,7 +52,7 @@ import {
 } from './lightbox/lightboxCache';
 import { AssetInspector } from './AssetInspector';
 import { LightboxActionsMenu } from './lightbox/LightboxActionsMenu';
-import { openContextMenu, useContextMenuStore } from './ContextMenu';
+import { openContextMenu, useContextMenuStore } from './PhotoMenu';
 import { VideoPlayer } from './VideoPlayer';
 import { WindowsCaptionButtons, isWindowsPlatform } from './WindowControls';
 
@@ -190,6 +190,17 @@ export const Lightbox: React.FC = () => {
     }
     mq.addListener(onChange);
     return () => mq.removeListener(onChange);
+  }, []);
+
+  // Stop a playing Live Photo clip when the window is closed to the tray or the tab is hidden.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (!document.hidden) return;
+      setLivePlaying(false);
+      setLiveVideoReady(false);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
   useEffect(() => {
@@ -441,24 +452,29 @@ export const Lightbox: React.FC = () => {
       .map((delta) => lightboxAssetIds[currentIndex + delta])
       .filter((id): id is string => Boolean(id) && id !== lightboxAssetId);
 
-    for (const id of neighbors) {
-      const cached = getCachedDetail(id);
-      preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, id));
-      if (!cached) {
-        void getAssetDetail(id)
-          .then((res) => {
-            if (cancelled) return;
-            setCachedDetail(id, res);
-            if (res.playback.preview_url) {
-              preloadPreviewUrl(sizedPreviewUrl(res.playback.preview_url));
-            }
-          })
-          .catch(() => {});
+    // Wait until stepping pauses: holding an arrow key would otherwise start a burst of
+    // requests for photos that are skipped past before they arrive.
+    const timer = window.setTimeout(() => {
+      for (const id of neighbors) {
+        const cached = getCachedDetail(id);
+        preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, id));
+        if (!cached) {
+          void getAssetDetail(id)
+            .then((res) => {
+              if (cancelled) return;
+              setCachedDetail(id, res);
+              if (res.playback.preview_url) {
+                preloadPreviewUrl(sizedPreviewUrl(res.playback.preview_url));
+              }
+            })
+            .catch(() => {});
+        }
       }
-    }
+    }, 120);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [currentIndex, lightboxAssetId, lightboxAssetIds, navDir]);
 
@@ -512,12 +528,18 @@ export const Lightbox: React.FC = () => {
     [displayedAssetId, lightboxAssetId],
   );
 
+  const handleInspectorAssetUpdated = useCallback((updated: AssetDetail) => {
+    setCachedDetail(updated.summary.id, updated);
+    setDetail(updated);
+  }, []);
+
   const toggleBeforeAfterVersion = useCallback(() => {
     if (stackMembers.length <= 1 || !displayedAssetId) return;
     const coverMember = stackMembers.find((m) => m.is_cover) ?? stackMembers[0];
     const compareMember =
-      stackMembers.find((m) => (m.stack_role === 'raw' || m.is_raw) && m.asset_id !== coverMember.asset_id) ??
-      stackMembers.find((m) => m.asset_id !== coverMember.asset_id);
+      stackMembers.find(
+        (m) => (m.stack_role === 'raw' || m.is_raw) && m.asset_id !== coverMember.asset_id,
+      ) ?? stackMembers.find((m) => m.asset_id !== coverMember.asset_id);
     if (!compareMember) return;
     const nextId =
       displayedAssetId === coverMember.asset_id ? compareMember.asset_id : coverMember.asset_id;
@@ -794,8 +816,8 @@ export const Lightbox: React.FC = () => {
           }
           const isLivePhoto = Boolean(
             activeDetail?.playback.live_video_url ||
-              activeDetail?.summary.kind === 'live_photo' ||
-              activeDetail?.summary.kind === 'motion_photo',
+            activeDetail?.summary.kind === 'live_photo' ||
+            activeDetail?.summary.kind === 'motion_photo',
           );
           if (isLivePhoto) {
             event.preventDefault();
@@ -842,14 +864,14 @@ export const Lightbox: React.FC = () => {
 
   const hasRaw = Boolean(
     activeDetail?.playback.has_raw ||
-      activeDetail?.summary.kind === 'raw_jpg_stack' ||
-      activeDetail?.files.some((f) => f.file_role === 'raw'),
+    activeDetail?.summary.kind === 'raw_jpg_stack' ||
+    activeDetail?.files.some((f) => f.file_role === 'raw'),
   );
 
   const hasLiveClip = Boolean(
     activeDetail?.playback.live_video_url ||
-      activeDetail?.summary.kind === 'live_photo' ||
-      activeDetail?.summary.kind === 'motion_photo',
+    activeDetail?.summary.kind === 'live_photo' ||
+    activeDetail?.summary.kind === 'motion_photo',
   );
 
   const primaryFile =
@@ -922,7 +944,7 @@ export const Lightbox: React.FC = () => {
     : null;
   const activePreviewReady = Boolean(
     activePreviewUrl &&
-      (previewLoadedUrl === activePreviewUrl || decodedUrlSet.has(activePreviewUrl)),
+    (previewLoadedUrl === activePreviewUrl || decodedUrlSet.has(activePreviewUrl)),
   );
   useEffect(() => {
     if (!activePreviewUrl || !activePreviewReady || underlayDismissedUrl === activePreviewUrl) {
@@ -1377,6 +1399,13 @@ export const Lightbox: React.FC = () => {
   };
 
   const handleMediaContextMenu = (e: React.MouseEvent) => {
+    // On touch screens a long press is hold-to-play for Live Photos, not a menu; other photos
+    // keep the phone's own image menu.
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) {
+      if (!(hasLiveClip && !isVideo)) return;
+      e.preventDefault();
+      return;
+    }
     if (!displayedAssetId) return;
     openContextMenu(e, [
       ...(stackMembers.length > 1
@@ -1388,7 +1417,10 @@ export const Lightbox: React.FC = () => {
               shortcut: '\\',
               onSelect: () => toggleBeforeAfterVersion(),
             },
-            ...(canMutate && currentStackGroupId && currentStackMember && !currentStackMember.is_cover
+            ...(canMutate &&
+            currentStackGroupId &&
+            currentStackMember &&
+            !currentStackMember.is_cover
               ? [
                   {
                     id: 'lb-set-cover',
@@ -1434,7 +1466,9 @@ export const Lightbox: React.FC = () => {
         ? [
             {
               id: 'lb-fav',
-              label: activeDetail.summary.is_favorite ? 'Remove from Favorites' : 'Add to Favorites',
+              label: activeDetail.summary.is_favorite
+                ? 'Remove from Favorites'
+                : 'Add to Favorites',
               icon: <Star size={14} />,
               shortcut: 'F',
               onSelect: () => handleToggleFavorite(),
@@ -1474,7 +1508,8 @@ export const Lightbox: React.FC = () => {
   const subtitleText = titleDetail
     ? [
         formatDateTime(titleDetail.summary.capture_at_ms),
-        titleDetail.photo_meta?.focal_length_mm != null && titleDetail.photo_meta.focal_length_mm > 0
+        titleDetail.photo_meta?.focal_length_mm != null &&
+        titleDetail.photo_meta.focal_length_mm > 0
           ? `${Math.round(titleDetail.photo_meta.focal_length_mm)}mm`
           : null,
         titleDetail.photo_meta?.aperture_f != null && titleDetail.photo_meta.aperture_f > 0
@@ -1512,10 +1547,7 @@ export const Lightbox: React.FC = () => {
       aria-label="Media lightbox"
     >
       <header className="lightbox-toolbar" data-tauri-drag-region="deep">
-        <div
-          className="row lightbox-toolbar-left"
-          style={{ gap: 10, minWidth: 0, flex: '1 1 0%' }}
-        >
+        <div className="row lightbox-toolbar-left" style={{ gap: 10, minWidth: 0, flex: '1 1 0%' }}>
           <button
             type="button"
             className="icon-button lightbox-close-btn"
@@ -1525,7 +1557,15 @@ export const Lightbox: React.FC = () => {
           >
             <X size={16} />
           </button>
-          <div style={{ minWidth: 0, minHeight: 31, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+          <div
+            style={{
+              minWidth: 0,
+              minHeight: 31,
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'center',
+            }}
+          >
             <div
               style={{
                 fontSize: 13,
@@ -1724,7 +1764,7 @@ export const Lightbox: React.FC = () => {
       <div className="lightbox-body">
         <div
           ref={stageRef}
-          className={`lightbox-stage${isVideo ? ' is-video' : ''}`}
+          className={`lightbox-stage${isVideo ? ' is-video' : ''}${hasLiveClip && !isVideo ? ' is-live' : ''}`}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
@@ -1964,7 +2004,10 @@ export const Lightbox: React.FC = () => {
               <>
                 {stackMembers.length > 1 && (
                   <div className="lightbox-stack-inspector-card">
-                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                    <div
+                      className="row"
+                      style={{ justifyContent: 'space-between', marginBottom: 6 }}
+                    >
                       <span className="row workspace-label" style={{ gap: 6 }}>
                         <Layers size={12} />
                         <span>Stacked Versions ({stackMembers.length})</span>
@@ -2004,7 +2047,10 @@ export const Lightbox: React.FC = () => {
                                 {member.folder_name} / {member.filename}
                               </div>
                             </div>
-                            <span className="view-subtitle" style={{ marginTop: 0, fontSize: 11, flexShrink: 0 }}>
+                            <span
+                              className="view-subtitle"
+                              style={{ marginTop: 0, fontSize: 11, flexShrink: 0 }}
+                            >
                               {member.extension.toUpperCase()}
                             </span>
                           </button>
@@ -2041,10 +2087,7 @@ export const Lightbox: React.FC = () => {
                   assetId={displayedAssetId}
                   initialDetail={activeDetail}
                   loadingInitialDetail={detailLoading}
-                  onAssetUpdated={(updated) => {
-                    setCachedDetail(updated.summary.id, updated);
-                    setDetail(updated);
-                  }}
+                  onAssetUpdated={handleInspectorAssetUpdated}
                 />
               </>
             )}

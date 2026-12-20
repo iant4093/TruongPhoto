@@ -93,7 +93,9 @@ const downloadWindowsBuild = (dest) => {
     download(WIN_URL, dest, WIN_SHA256);
     return;
   } catch (err) {
-    console.warn(`[ffmpeg-runtime] Pinned build unavailable (${err.message}); using ${WIN_LATEST_ARCHIVE}`);
+    console.warn(
+      `[ffmpeg-runtime] Pinned build unavailable (${err.message}); using ${WIN_LATEST_ARCHIVE}`,
+    );
   }
   const sums = join(workDir, 'checksums.sha256');
   run('curl', ['-fSL', '--retry', '3', '-o', sums, `${WIN_LATEST_BASE}/checksums.sha256`]);

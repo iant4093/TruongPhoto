@@ -63,13 +63,13 @@ button svg { flex-shrink: 0; }
 
 .app-window-frame { width: 100%; height: 100vh; height: 100dvh; background: var(--surface-main); border: 0; border-radius: 0; overflow: hidden; }
 .tauri-frameless:not(.is-maximized):not(.is-fullscreen) .app-window-frame { border: 1px solid var(--n-3a, #3a3a3a); border-radius: 10px; contain: layout paint; }
-.studio-shell { display: grid; grid-template-columns: 208px minmax(0, 1fr); }
+.studio-shell { display: grid; grid-template-columns: calc(208px + env(safe-area-inset-left)) minmax(0, 1fr); }
 .app-window-frame.native-titlebar { border: 0; border-radius: 0; }
 .is-fullscreen .native-titlebar .sidebar-titlebar { height: 14px; }
 .is-fullscreen .native-titlebar .lightbox-toolbar { padding-left: 16px; }
 .is-fullscreen .native-titlebar .lightbox-toolbar-left { padding-left: 0; border-left: 0; }
 .is-fullscreen .native-titlebar .workspace-header { padding-left: 24px; }
-.app-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface-sidebar); border-right: 1px solid var(--border-subtle); }
+.app-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface-sidebar); border-right: 1px solid var(--border-subtle); padding-left: env(safe-area-inset-left); padding-bottom: env(safe-area-inset-bottom); }
 .sidebar-titlebar { height: 51px; display: flex; align-items: center; padding: 0 20px; flex-shrink: 0; }
 .app-brand { display: flex; align-items: center; gap: 10px; padding: 16px 19px 26px; font-size: 14px; font-weight: 600; letter-spacing: -.2px; }
 .app-brand svg { color: var(--n-bb, #bbb); }
@@ -109,7 +109,8 @@ button svg { flex-shrink: 0; }
 .omnibar-status { flex-basis: 100%; font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
 
 .workspace-body { --drawer-width: 296px; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; flex: 1; }
-.content-viewport { overflow-y: auto; overflow-x: hidden; min-width: 0; padding: 28px; }
+/* The right inset keeps content clear of a landscape phone's notch (0 everywhere else). */
+.content-viewport { overflow-y: auto; overflow-x: hidden; min-width: 0; padding: 28px calc(28px + env(safe-area-inset-right)) 28px 28px; }
 .view-content { max-width: 1020px; margin: 0 auto; }
 .view-content.is-full-bleed { max-width: none; }
 .settings-view { max-width: 740px; margin: 0 auto; }
@@ -211,6 +212,17 @@ input.button { cursor: text; }
 .dropdown-menu li:hover, .dropdown-menu .is-highlighted { background: var(--n-44, #444); }
 .dropdown-menu li svg { flex-shrink: 0; }
 
+/* Shared right-click menu (ContextMenu.tsx) */
+.context-menu { min-width: 180px; outline: none; }
+.context-menu .context-menu-label { display: flex; align-items: center; gap: 8px; }
+.context-menu li.is-disabled { color: var(--text-muted); cursor: default; }
+.context-menu li.is-disabled:hover { background: transparent; }
+.context-menu li.context-menu-separator { min-height: 0; height: 1px; padding: 0; margin: 4px 2px; background: var(--n-44, #444); cursor: default; }
+
+/* Layout helpers the shared cards use (UpdateSettingsCard.tsx) */
+.row-between { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
+.muted { color: var(--text-muted); }
+
 /* Feedback: Toast stack, Confirm dialog, Sidebar status banner */
 .toast-stack { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: 2000; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; width: min(520px, calc(100vw - 32px)); }
 .toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; max-width: 100%; padding: 8px 8px 8px 14px; border-radius: 8px; border: 1px solid var(--n-4a, #4a4a4a); background: var(--n-2b, #2b2b2b); color: var(--text-primary); font-size: 13px; box-shadow: 0 8px 24px #0009; animation: toast-in 140ms ease-out both; }
@@ -295,16 +307,16 @@ input[type='number'].text-input { width: 90px; }
 
 /* Responsive breakpoints */
 @media (max-width: 1150px) {
-  .studio-shell { grid-template-columns: 184px minmax(0, 1fr); }
+  .studio-shell { grid-template-columns: calc(184px + env(safe-area-inset-left)) minmax(0, 1fr); }
   .workspace-body { --drawer-width: 270px; }
-  .content-viewport { padding: 24px; }
+  .content-viewport { padding: 24px calc(24px + env(safe-area-inset-right)) 24px 24px; }
 }
 @media (max-width: 850px) {
   .view-header { flex-direction: column; }
 }
 @media (max-width: 800px) and (min-width: 768px) {
   /* Narrow tablet icon-only sidebar */
-  .studio-shell { grid-template-columns: 56px minmax(0, 1fr); }
+  .studio-shell { grid-template-columns: calc(56px + env(safe-area-inset-left)) minmax(0, 1fr); }
   .nav-item span, .app-brand span, .sidebar-resources, .resource-readout { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .nav-item { justify-content: center; padding: 10px 0; }
   .app-brand { justify-content: center; padding: 14px 0 24px; }
@@ -322,7 +334,7 @@ input[type='number'].text-input { width: 90px; }
     padding-top: calc(24px + env(safe-area-inset-top));
     padding-bottom: calc(24px + env(safe-area-inset-bottom));
   }
-  .content-viewport { padding: 18px 14px calc(76px + env(safe-area-inset-bottom)); }
+  .content-viewport { padding: 18px calc(14px + env(safe-area-inset-right)) calc(76px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left)); }
   .toast-stack { bottom: calc(72px + env(safe-area-inset-bottom)); }
   .status-banner-slot { position: fixed; left: 14px; right: 14px; bottom: calc(64px + env(safe-area-inset-bottom)); z-index: 2000; }
   .mobile-tabbar {
@@ -611,6 +623,13 @@ input[type='number'].text-input { width: 90px; }
 
 .lightbox-stage.is-video {
   touch-action: auto;
+}
+
+/* Phones open their own image menu on a long press, which steals hold-to-play for Live Photos.
+   Other photos keep it (Save to Photos, Copy). */
+.lightbox-stage.is-live img,
+.lightbox-stage.is-live video.lightbox-media {
+  -webkit-touch-callout: none;
 }
 
 .lightbox-nav-btn {

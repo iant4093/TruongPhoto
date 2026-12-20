@@ -107,7 +107,9 @@ const DuplicateGroupsPanel: React.FC = () => {
               return {
                 ...g,
                 items: keep.map(([a]) => a),
-                sharpness: g.sharpness ? keep.map(([, i]) => g.sharpness?.[i] ?? null) : g.sharpness,
+                sharpness: g.sharpness
+                  ? keep.map(([, i]) => g.sharpness?.[i] ?? null)
+                  : g.sharpness,
               };
             })
             .filter((g) => g.items.length > 1),
@@ -161,7 +163,10 @@ const DuplicateGroupsPanel: React.FC = () => {
     try {
       const res = await trashAssets(ids);
       notifySuccess(`Moved ${plural(res.trashed_count, 'photo')} to Trash`);
-      removeGroup(key, group.items.map((a) => a.id));
+      removeGroup(
+        key,
+        group.items.map((a) => a.id),
+      );
       bumpLibraryRevision();
       // This list already removed the group: skip the re-check the new revision would start.
       seenRevision.current = useAppStore.getState().libraryRevision;
@@ -177,7 +182,10 @@ const DuplicateGroupsPanel: React.FC = () => {
     setBusyGroup(key);
     try {
       await dismissDuplicates(group.items.map((a) => a.id));
-      removeGroup(key, group.items.map((a) => a.id));
+      removeGroup(
+        key,
+        group.items.map((a) => a.id),
+      );
     } catch (err) {
       notifyError(err, 'Could not save your answer');
     } finally {
@@ -213,7 +221,12 @@ const DuplicateGroupsPanel: React.FC = () => {
               : 'Burst shots and copies of the same photo show up here.'
         }
         actions={
-          <button type="button" className="button" onClick={() => void load()} disabled={loading || refreshing}>
+          <button
+            type="button"
+            className="button"
+            onClick={() => void load()}
+            disabled={loading || refreshing}
+          >
             <RefreshCw size={13} />
             <span>Refresh</span>
           </button>
@@ -234,11 +247,7 @@ const DuplicateGroupsPanel: React.FC = () => {
           Looking for duplicates…
         </div>
       ) : groups.length === 0 ? (
-        <EmptyState
-          icon={<Copy size={28} strokeWidth={1.3} />}
-          title="No duplicates found"
-
-        />
+        <EmptyState icon={<Copy size={28} strokeWidth={1.3} />} title="No duplicates found" />
       ) : (
         <div className="duplicate-groups">
           {groups.slice(0, visibleCount).map((group) => {

@@ -1,282 +1,243 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { create } from 'zustand';
-import { RefreshCw, Settings, Sparkles, Upload } from 'lucide-react';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { isTauri } from '../lib/tauri';
-import { useAppStore } from '../store/useAppStore';
+// The app's own right-click menu, replacing the web view's (Reload, Back, Print, Inspect): Cut,
+// Copy, Paste and Select all in text fields, Copy on selected text, then the app's own items.
+// Mount <ContextMenuHost /> once per window. Without it, appShell.ts still blocks the web view's
+// menu outside text fields. Apps keep it at src/components/ContextMenu.tsx.
+//
+//   <ContextMenuHost
+//     appItems={(target) => [{ label: 'Settings', icon: <Settings size={14} />, run: openSettings }]}
+//     onError={(err, title) => toast.error(err, title)}
+//   />
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ClipboardPaste, Copy, Scissors, TextSelect } from 'lucide-react';
+import { popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
-export type ContextMenuEntry =
-  | {
-      type?: 'item';
-      id: string;
-      label: string;
-      icon?: React.ReactNode;
-      shortcut?: string;
-      danger?: boolean;
-      disabled?: boolean;
-      onSelect: () => void | Promise<void>;
-    }
-  | {
-      type: 'separator';
-      id: string;
-    };
-
-interface ContextMenuState {
-  open: boolean;
-  x: number;
-  y: number;
-  items: ContextMenuEntry[];
-  openAt: (x: number, y: number, items: ContextMenuEntry[]) => void;
-  close: () => void;
+export interface ContextMenuItem {
+  label: string;
+  icon?: React.ReactNode;
+  run: () => void | Promise<void>;
+  disabled?: boolean;
 }
 
-export const useContextMenuStore = create<ContextMenuState>((set) => ({
-  open: false,
-  x: 0,
-  y: 0,
-  items: [],
-  openAt: (x, y, items) => set({ open: true, x, y, items }),
-  close: () => set({ open: false, items: [] }),
-}));
+type Editable = HTMLInputElement | HTMLTextAreaElement;
 
-export function openContextMenu(
-  event: React.MouseEvent,
-  items: ContextMenuEntry[],
-): void {
-  event.preventDefault();
-  event.stopPropagation();
-  if (items.length === 0) return;
-  useContextMenuStore.getState().openAt(event.clientX, event.clientY, items);
+const TEXT_INPUT_TYPES = new Set([
+  'text',
+  'search',
+  'url',
+  'email',
+  'tel',
+  'password',
+  'number',
+  '',
+]);
+
+/** The text field the click landed in, if any. */
+export function editableTarget(target: EventTarget | null): Editable | null {
+  if (target instanceof HTMLTextAreaElement) return target;
+  if (target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(target.type)) return target;
+  return null;
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  if (tag === 'TEXTAREA') return true;
-  if (tag === 'INPUT') {
-    const input = target as HTMLInputElement;
-    const type = (input.type || 'text').toLowerCase();
-    return ['text', 'search', 'password', 'email', 'url', 'tel', 'number'].includes(type);
+function hasSelection(field: Editable): boolean {
+  try {
+    return (field.selectionStart ?? 0) !== (field.selectionEnd ?? 0);
+  } catch {
+    return false; // number inputs have no selection API
   }
-  return false;
 }
 
-export const ContextMenuHost: React.FC = () => {
-  const open = useContextMenuStore((s) => s.open);
-  const x = useContextMenuStore((s) => s.x);
-  const y = useContextMenuStore((s) => s.y);
-  const items = useContextMenuStore((s) => s.items);
-  const close = useContextMenuStore((s) => s.close);
+/** Replaces the field's selection with `text` the way typing would (React sees the change). */
+function insertText(field: Editable, text: string) {
+  field.focus();
+  if (!document.execCommand('insertText', false, text)) {
+    const start = field.selectionStart ?? field.value.length;
+    const end = field.selectionEnd ?? start;
+    field.setRangeText(text, start, end, 'end');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
 
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const [measuredCoords, setMeasuredCoords] = useState<{
-    key: string;
-    left: number;
-    top: number;
+/** The text-editing items for a right-click on `target`. */
+export function editItems(
+  target: EventTarget | null,
+  onError?: (err: unknown, title: string) => void,
+): ContextMenuItem[] {
+  const field = editableTarget(target);
+  if (field) {
+    const readOnly = field.readOnly || field.disabled;
+    const some = hasSelection(field);
+    const secret = field.type === 'password';
+    return [
+      {
+        label: 'Cut',
+        icon: <Scissors size={14} />,
+        disabled: readOnly || !some || secret,
+        run: () => {
+          field.focus();
+          document.execCommand('cut');
+        },
+      },
+      {
+        label: 'Copy',
+        icon: <Copy size={14} />,
+        disabled: !some || secret,
+        run: () => {
+          field.focus();
+          document.execCommand('copy');
+        },
+      },
+      {
+        label: 'Paste',
+        icon: <ClipboardPaste size={14} />,
+        disabled: readOnly,
+        run: async () => {
+          try {
+            insertText(field, await navigator.clipboard.readText());
+          } catch (err) {
+            onError?.(err, 'Could not paste');
+          }
+        },
+      },
+      {
+        label: 'Select all',
+        icon: <TextSelect size={14} />,
+        run: () => {
+          field.focus();
+          field.select();
+        },
+      },
+    ];
+  }
+  const selected = window.getSelection()?.toString() ?? '';
+  if (!selected.trim()) return [];
+  return [
+    {
+      label: 'Copy',
+      icon: <Copy size={14} />,
+      run: () => {
+        navigator.clipboard.writeText(selected).catch((err) => onError?.(err, 'Could not copy'));
+      },
+    },
+  ];
+}
+
+export const ContextMenuHost: React.FC<{
+  /** The app's own items for this click (after a line, below the editing items). */
+  appItems?: (target: EventTarget | null) => ContextMenuItem[];
+  onError?: (err: unknown, title: string) => void;
+}> = ({ appItems, onError }) => {
+  const [menu, setMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+    split: number;
   } | null>(null);
-  const [activeIdx, setActiveIdx] = useState<number>(-1);
-  const openKey = `${x}:${y}:${items.length}`;
+  const [highlight, setHighlight] = useState(-1);
+  const listRef = useRef<HTMLUListElement>(null);
+  const close = useCallback(() => setMenu(null), []);
 
-  const clampEstimate = () => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-    const pad = 8;
-    const estW = 216;
-    const estH = Math.min(340, items.length * 34 + 12);
-    return {
-      left: Math.max(pad, Math.min(x, vw - estW - pad)),
-      top: Math.max(pad, Math.min(y, vh - estH - pad)),
-    };
-  };
-  const coords =
-    measuredCoords && measuredCoords.key === openKey ? measuredCoords : clampEstimate();
-
-  // Global right-click interceptor: replace raw browser context menu on desktop surfaces
-  // while preserving native copy/image menus on touch devices and when text is selected.
   useEffect(() => {
-    const onGlobalContextMenu = (event: MouseEvent) => {
+    const onContextMenu = (event: MouseEvent) => {
+      // A part of the page with its own menu handled the click already.
       if (event.defaultPrevented) return;
-      if (isEditableTarget(event.target)) return;
-      if (
-        !isTauri() &&
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(pointer: coarse)').matches
-      ) {
-        return;
-      }
-      if (typeof window !== 'undefined' && (window.getSelection?.()?.toString().trim().length ?? 0) > 0) {
-        return;
-      }
-
       event.preventDefault();
-      const store = useAppStore.getState();
-      if (!store.authenticated) return;
-
-      // Same rule as the header's Upload button: contributors need the uploads folder.
-      const canUpload =
-        store.user?.role === 'admin' ||
-        (store.user?.role === 'contributor' && store.folders.some((f) => f.is_managed_uploads));
-      const defaultItems: ContextMenuEntry[] = [
-        {
-          id: 'ctx-ask-ai',
-          label: 'Ask AI Assistant',
-          icon: <Sparkles size={14} />,
-          shortcut:
-            typeof navigator !== 'undefined' && /Mac/.test(navigator.platform) ? '⌘K' : 'Ctrl+K',
-          onSelect: () => store.setActiveNav('chat'),
-        },
-        {
-          id: 'ctx-refresh',
-          label: 'Refresh Library',
-          icon: <RefreshCw size={14} />,
-          onSelect: () => {
-            store.bumpLibraryRevision();
-            void store.refreshSystemInfo().catch(() => {});
-          },
-        },
-      ];
-
-      if (canUpload) {
-        defaultItems.push({
-          id: 'ctx-upload',
-          label: 'Upload Photos & Videos…',
-          icon: <Upload size={14} />,
-          onSelect: () => store.setUploadModalOpen(true),
-        });
-      }
-
-      defaultItems.push(
-        { type: 'separator', id: 'ctx-sep-nav' },
-        {
-          id: 'ctx-settings',
-          label: 'Open Settings',
-          icon: <Settings size={14} />,
-          onSelect: () => store.setActiveNav('settings'),
-        },
-      );
-
-      useContextMenuStore.getState().openAt(event.clientX, event.clientY, defaultItems);
+      const edit = editItems(event.target, onError);
+      const own = appItems?.(event.target) ?? [];
+      const items = [...edit, ...own];
+      if (items.length === 0) return;
+      setHighlight(-1);
+      setMenu({ x: event.clientX, y: event.clientY, items, split: edit.length });
     };
+    document.addEventListener('contextmenu', onContextMenu);
+    return () => document.removeEventListener('contextmenu', onContextMenu);
+  }, [appItems, onError]);
 
-    document.addEventListener('contextmenu', onGlobalContextMenu);
-    return () => document.removeEventListener('contextmenu', onGlobalContextMenu);
-  }, []);
-
+  // Keep the menu inside the window.
   useLayoutEffect(() => {
-    if (!open) return;
-    setActiveIdx(-1);
-    const el = menuRef.current;
-    const width = el?.offsetWidth ?? 216;
-    const height = el?.offsetHeight ?? Math.min(340, items.length * 34 + 12);
-    const pad = 8;
-    const left = Math.max(pad, Math.min(x, window.innerWidth - width - pad));
-    const top = Math.max(pad, Math.min(y, window.innerHeight - height - pad));
-    setMeasuredCoords({ key: openKey, left, top });
-  }, [open, openKey, x, y, items.length]);
-
-  const activeIdxRef = useRef(activeIdx);
-  activeIdxRef.current = activeIdx;
+    const list = listRef.current;
+    if (!menu || !list) return;
+    const rect = list.getBoundingClientRect();
+    list.style.left = `${Math.max(4, Math.min(menu.x, window.innerWidth - rect.width - 4))}px`;
+    list.style.top = `${Math.max(4, Math.min(menu.y, window.innerHeight - rect.height - 4))}px`;
+    list.focus();
+  }, [menu]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!menu) return;
+    // While the menu is open it is the top Escape layer, so Escape closes only the menu.
     const layer = pushEscapeLayer();
-
-    const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && menuRef.current?.contains(event.target)) {
-        return;
-      }
-      close();
+    const onPointer = (event: PointerEvent) => {
+      if (!listRef.current?.contains(event.target as Node)) close();
     };
-
-    const onScrollOrResize = () => close();
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
-        event.preventDefault();
-        event.stopPropagation();
-        close();
-        return;
-      }
-      const actionIndices = items
-        .map((it, idx) => (it.type !== 'separator' && !it.disabled ? idx : -1))
-        .filter((idx) => idx >= 0);
-      if (actionIndices.length === 0) return;
-
-      if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        const curPos = actionIndices.indexOf(activeIdxRef.current);
-        const nextPos = curPos < 0 ? 0 : (curPos + 1) % actionIndices.length;
-        setActiveIdx(actionIndices[nextPos]);
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        const curPos = actionIndices.indexOf(activeIdxRef.current);
-        const nextPos =
-          curPos < 0 ? actionIndices.length - 1 : (curPos - 1 + actionIndices.length) % actionIndices.length;
-        setActiveIdx(actionIndices[nextPos]);
-      } else if (event.key === 'Enter' && activeIdxRef.current >= 0) {
-        const entry = items[activeIdxRef.current];
-        if (entry && entry.type !== 'separator' && !entry.disabled) {
-          event.preventDefault();
-          close();
-          void entry.onSelect();
-        }
-      }
-    };
-
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
-    window.addEventListener('scroll', onScrollOrResize, true);
-    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('pointerdown', onPointer, true);
+    window.addEventListener('blur', close);
+    window.addEventListener('resize', close);
+    document.addEventListener('scroll', close, true);
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('scroll', onScrollOrResize, true);
-      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('pointerdown', onPointer, true);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('resize', close);
+      document.removeEventListener('scroll', close, true);
       popEscapeLayer(layer);
     };
-  }, [close, items, open]);
+  }, [menu, close]);
 
-  if (!open || items.length === 0) return null;
-
-  return createPortal(
-    <div
-      ref={menuRef}
+  if (!menu) return null;
+  const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
+  const run = (item: ContextMenuItem) => {
+    if (item.disabled) return;
+    close();
+    void Promise.resolve(item.run()).catch((err) =>
+      onError?.(err, `Could not ${item.label.toLowerCase()}`),
+    );
+  };
+  const onKeyDown = (event: React.KeyboardEvent) => {
+    // Keys the menu uses stop here, so a viewer or dialog behind it doesn't react too.
+    if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key))
+      event.stopPropagation();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      close();
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const at = enabled.indexOf(highlight);
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      setHighlight(enabled[(at + step + enabled.length) % enabled.length] ?? -1);
+    }
+    if ((event.key === 'Enter' || event.key === ' ') && highlight >= 0) {
+      event.preventDefault();
+      run(menu.items[highlight]);
+    }
+  };
+  return (
+    <ul
+      ref={listRef}
       role="menu"
-      aria-label="Context actions"
-      className="context-menu"
-      style={{ left: coords.left, top: coords.top }}
-      onContextMenu={(e) => e.preventDefault()}
+      aria-label="Context menu"
+      tabIndex={-1}
+      className="dropdown-menu context-menu"
+      style={{ left: menu.x, top: menu.y }}
+      onKeyDown={onKeyDown}
     >
-      {items.map((entry, idx) => {
-        if (entry.type === 'separator') {
-          return <div key={entry.id} role="separator" className="context-menu-separator" />;
-        }
-        return (
-          <button
-            key={entry.id}
-            type="button"
+      {menu.items.map((item, i) => (
+        <React.Fragment key={`${i}-${item.label}`}>
+          {i === menu.split && i > 0 && <li role="separator" className="context-menu-separator" />}
+          <li
             role="menuitem"
-            disabled={entry.disabled}
-            className={`context-menu-item${entry.danger ? ' is-danger' : ''}${idx === activeIdx ? ' is-highlighted' : ''}`}
-            onMouseEnter={() => setActiveIdx(idx)}
-            onClick={() => {
-              if (entry.disabled) return;
-              close();
-              void entry.onSelect();
-            }}
+            aria-disabled={item.disabled || undefined}
+            className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
+            onMouseEnter={() => setHighlight(item.disabled ? -1 : i)}
+            onClick={() => run(item)}
           >
-            <span className="context-menu-item-main">
-              {entry.icon && <span className="context-menu-icon">{entry.icon}</span>}
-              <span>{entry.label}</span>
+            <span className="context-menu-label">
+              {item.icon}
+              {item.label}
             </span>
-            {entry.shortcut && <span className="context-menu-shortcut">{entry.shortcut}</span>}
-          </button>
-        );
-      })}
-    </div>,
-    document.body,
+          </li>
+        </React.Fragment>
+      ))}
+    </ul>
   );
 };

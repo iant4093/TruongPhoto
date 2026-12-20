@@ -35,7 +35,7 @@ use tower_http::compression::{
     CompressionLayer,
 };
 use tower_http::set_header::SetResponseHeaderLayer;
-use tower_http::trace::TraceLayer;
+use tower_http::trace::{DefaultOnFailure, TraceLayer};
 use truongphoto_core::{PowerState, ServerConfig, StoragePaths, WsServerEvent};
 use truongphoto_db::{repo, DbHandle};
 
@@ -176,7 +176,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                  frame-ancestors 'none';",
             ),
         ))
-        .layer(TraceLayer::new_for_http())
+        // A failed request is a warning, not an error: routine ones (a photo that can't be
+        // decoded, a drive that went to sleep) would otherwise fill the error log.
+        .layer(
+            TraceLayer::new_for_http()
+                .on_failure(DefaultOnFailure::new().level(tracing::Level::WARN)),
+        )
         .with_state(state)
 }
 
