@@ -1399,31 +1399,17 @@ async fn process_candidate_file(
     };
 
     // Thumbnails this file may take the place of (an edit saved over a photo, a Live Photo video
-    // or RAW joining its still): compared after the write so unused ones are deleted from disk.
+    // or RAW joining its still): read in the same write as this file, so a companion written a
+    // moment earlier (a RAW and its JPG scanned side by side) is seen, and compared after it so
+    // unused ones are deleted from disk.
     let own_thumb = thumb_rel_path.clone();
-    let thumbs_before = {
-        let (fid, rel, dir, stem) = (
-            folder.id.clone(),
-            cand.rel_path.clone(),
-            parent_dir.clone(),
-            lower_stem.clone(),
-        );
-        let cid = meta.content_identifier.clone();
-        state
-            .db
-            .read(move |conn| {
-                repo::ingest::thumbs_ingest_may_replace(
-                    conn,
-                    &fid,
-                    &rel,
-                    &dir,
-                    &stem,
-                    cid.as_deref(),
-                )
-            })
-            .await?
-    };
-
+    let before_key = (
+        folder.id.clone(),
+        cand.rel_path.clone(),
+        parent_dir.clone(),
+        lower_stem.clone(),
+        meta.content_identifier.clone(),
+    );
     let ingest_data = repo::ingest::IngestedFileData {
         asset_id_hint: Some(cand_id),
         folder_id: folder.id.clone(),
@@ -1457,23 +1443,24 @@ async fn process_candidate_file(
 
     let out_id = Arc::new(Mutex::new(None));
     let out_id_clone = out_id.clone();
+    let thumbs_before: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let thumbs_before_clone = thumbs_before.clone();
+    let write_file =
+        move |conn: &truongphoto_db::rusqlite::Connection| -> truongphoto_db::DbResult<()> {
+            let (fid, rel, dir, stem, cid) = &before_key;
+            *thumbs_before_clone.lock() =
+                repo::ingest::thumbs_ingest_may_replace(conn, fid, rel, dir, stem, cid.as_deref())?;
+            let id = repo::ingest::reconcile_ingested_file(conn, &ingest_data)?;
+            *out_id_clone.lock() = Some(id);
+            Ok(())
+        };
 
     let written = if use_batched_write {
-        state
-            .db
-            .write_batched(move |tx| {
-                let id = repo::ingest::reconcile_ingested_file(tx, &ingest_data)?;
-                *out_id_clone.lock() = Some(id);
-                Ok(())
-            })
-            .await
+        state.db.write_batched(move |tx| write_file(tx)).await
     } else {
-        state
-            .db
-            .write(move |conn| repo::ingest::reconcile_ingested_file(conn, &ingest_data))
-            .await
-            .map(|id| *out_id.lock() = Some(id))
+        state.db.write(move |conn| write_file(conn)).await
     };
+    let thumbs_before = std::mem::take(&mut *thumbs_before.lock());
     if let Err(err) = written {
         if own_thumb.is_some() {
             let _ = tokio::fs::remove_file(&thumb_abs).await;
