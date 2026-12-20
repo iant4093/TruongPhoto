@@ -24,3 +24,8 @@ runs:
           export PATH="$FFMPEG_BIN:$PATH"
         fi
         ffmpeg -version | head -n 1
+    - name: Template copies
+      # Lists shared files edited here or changed in TruongTemplate since (warnings only).
+      if: runner.os == 'macOS'
+      shell: bash
+      run: node scripts/template-sync.mjs check --ci

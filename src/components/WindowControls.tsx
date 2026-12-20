@@ -83,8 +83,7 @@ export function ensureWindowStateWatcher(): void {
 
 /**
  * Custom Windows 11 caption buttons for frameless Tauri windows.
- * Close asks the window to close; the Rust close handler saves its size and hides it to the
- * tray (a direct hide skipped that save).
+ * Close asks the window to close; `main_window.rs` catches that, saves the size and position, and hides to the tray.
  */
 export const WindowsCaptionButtons: React.FC = () => {
   const [maximized, setMaximized] = useState(sharedMaximized);

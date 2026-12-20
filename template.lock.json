@@ -1,6 +1,6 @@
 {
   "template": "iant4093/TruongTemplate",
-  "commit": "840970f8b2bbd691c7b372400752523025a9e6cd",
+  "commit": "bae6dfe06dc715f313177ac36dd6f01bb549820d",
   "values": {
     "APP_NAME": "TruongPhoto",
     "PRODUCT_NAME": "TruongPhoto",
@@ -19,7 +19,7 @@
     },
     "src-tauri/src/command_check.rs": {
       "from": "desktop-shell/command_check.rs",
-      "sha256": "711b0074bc4067c45a4dc7000188843f6be5442163d7ffc0b3b591085d0fb160"
+      "sha256": "bcd8025eb1775a3d029183757014b329f13a92ee91377389b08015acebbf5148"
     },
     "src-tauri/src/data_home.rs": {
       "from": "desktop-shell/data_home.rs",
@@ -63,11 +63,11 @@
     },
     "src/components/AboutCard.tsx": {
       "from": "desktop-shell/AboutCard.tsx",
-      "sha256": "5f864bbdfe8cec763ef099178f36a6de835554cecd0b088d8e34c25aa9da14fc"
+      "sha256": "39b336e8f7709d7c3e424a6723600700068d33393cb18f63caa1e6f2fa3c9e7c"
     },
     "src/components/ContextMenu.tsx": {
       "from": "desktop-shell/ContextMenu.tsx",
-      "sha256": "e159e7d02243bba08d22f5622d3588ca86e5f22cfc437c4789a24e0f5c28192a"
+      "sha256": "5aae45856b1a41d0e38a800286a4ecc7dfbc1490a3435d0d4d99aa505ddc8808"
     },
     "src/components/Dropdown.tsx": {
       "from": "desktop-shell/Dropdown.tsx",
@@ -91,7 +91,7 @@
     },
     "src/components/WindowControls.tsx": {
       "from": "desktop-shell/WindowControls.tsx",
-      "sha256": "c5ec19f44136367ea6a2a638a0c2f159ea42108187da8ae9f04412677015e5b6"
+      "sha256": "3890bfdfbfa0b76006a0eb039073483d1dd6040218d333562d065ac356879f78"
     },
     "src/components/ui.tsx": {
       "from": "desktop-shell/ui.tsx",
