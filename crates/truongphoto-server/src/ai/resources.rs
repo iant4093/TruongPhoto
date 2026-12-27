@@ -147,7 +147,7 @@ pub struct Resources {
     /// profile ID is resolved against the current caller on the next turn.
     pub pending_plan: Mutex<Option<(std::time::Instant, String, truongphoto_core::RouterPlan)>>,
     pub(crate) search_pages: Mutex<std::collections::VecDeque<crate::routes::search::Snapshot>>,
-    pub health_lock: tokio::sync::Mutex<()>,
+    pub health_lock: Arc<tokio::sync::Mutex<()>>,
     pub dashboard: tokio::sync::Mutex<Option<QueueSample>>,
     pub available: std::sync::atomic::AtomicU64,
     pub gpu_requested: std::sync::atomic::AtomicBool,

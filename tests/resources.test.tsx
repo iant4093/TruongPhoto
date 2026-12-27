@@ -118,6 +118,7 @@ describe('AI resources and browser memory', () => {
         missing_vision_vectors: 2,
         missing_face_vectors: 1,
         missing_thumbnails: 0,
+        unreadable_thumbnails: 3,
         pending_thumbnails: 0,
         empty_people: 0,
         incomplete: 0,
@@ -134,6 +135,7 @@ describe('AI resources and browser memory', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check library' }));
     const repair = await screen.findByRole('button', { name: 'Queue repairs for 2 items' });
     expect(calls).toEqual(['GET']);
+    expect(screen.getByText(/Skipped 3 unreadable thumbnails/)).toBeTruthy();
     fireEvent.click(repair);
     await screen.findByText(/Queued 2 items/);
     expect(calls).toEqual(['GET', 'POST']);

@@ -672,7 +672,9 @@ function HealthDetails({ paused }: { paused: boolean }) {
             missing vectors and reset missing thumbnails. A face must be detected again to restore
             its vector.
           </small>
-          {!report.affected_assets && <p role="status">No repairs needed for the checked items.</p>}
+          {!report.affected_assets && !report.unreadable_thumbnails && (
+            <p role="status">No repairs needed for the checked items.</p>
+          )}
         </>
       )}
       {report && repaired && (
@@ -680,6 +682,12 @@ function HealthDetails({ paused }: { paused: boolean }) {
           Queued {report.queued.toLocaleString()} items for analysis and reset{' '}
           {report.reset_thumbnails.toLocaleString()} thumbnails.{' '}
           {paused ? 'Analysis will wait until it resumes.' : 'Check again after indexing finishes.'}
+        </p>
+      )}
+      {!!report?.unreadable_thumbnails && (
+        <p role="status">
+          Skipped {report.unreadable_thumbnails.toLocaleString()} unreadable thumbnails. Check the
+          thumbnail drive and folder permissions, then run the check again.
         </p>
       )}
       {error && <p role="alert">{error}</p>}

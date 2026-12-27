@@ -1758,6 +1758,7 @@ export interface LibraryHealth {
   missing_vision_vectors: number;
   missing_face_vectors: number;
   missing_thumbnails: number;
+  unreadable_thumbnails?: number;
   pending_thumbnails: number;
   empty_people: number;
   incomplete: number;
