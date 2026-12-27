@@ -91,11 +91,36 @@ pub(crate) fn sync_assets_geo(conn: &Connection, asset_ids: &[String]) -> DbResu
 
 /// Counts active, geotagged assets visible under `scope`.
 pub fn count_geotagged_assets(conn: &Connection, scope: &RbacScope) -> DbResult<u64> {
+    if matches!(scope, RbacScope::AdminAll) {
+        return all_locations_count(conn);
+    }
     let mut params: Vec<Value> = Vec::new();
     let rbac_clause = rbac_sql::folder_clause("g", scope, &mut params);
     let sql = format!("SELECT COUNT(*) FROM asset_geo_index g WHERE {rbac_clause}");
     let count: i64 = conn.query_row(&sql, params_from_iter(params), |row| row.get(0))?;
     Ok(u64::try_from(count).unwrap_or(0))
+}
+
+fn all_locations_count(conn: &Connection) -> DbResult<u64> {
+    // COUNT(*) with no WHERE lets SQLite count B-tree pages directly.
+    Ok(conn.query_row("SELECT COUNT(*) FROM asset_geo_index", [], |row| row.get(0))?)
+}
+
+fn count_in_bounds(conn: &Connection, clause: &str, args: &[Value]) -> DbResult<u64> {
+    let sql = format!("SELECT COUNT(*) FROM asset_geo_index g WHERE {clause}");
+    Ok(conn.query_row(&sql, params_from_iter(args), |row| row.get(0))?)
+}
+
+// The coordinate and folder indexes cover the count. Fetching names or
+// asset IDs through them requires a second lookup per match in random
+// order. A sequential pass wins on broad views of large libraries. Use the
+// unfiltered count only to pick a plan, never for a response or its WHERE.
+fn scan_hint(conn: &Connection, matches: u64) -> DbResult<&'static str> {
+    if matches >= 8192 && matches.saturating_mul(8) >= all_locations_count(conn)? {
+        Ok(" NOT INDEXED")
+    } else {
+        Ok("")
+    }
 }
 
 fn append_bbox_clause(
@@ -191,9 +216,28 @@ pub fn list_map_clusters(
         });
     };
 
+    // Opening the map as admin always asks for the whole Mercator
+    // world. Avoid counting the same points a second time at startup.
+    let hint = if matches!(scope, RbacScope::AdminAll)
+        && min_lat <= -85.0
+        && max_lat >= 85.0
+        && min_lng <= -180.0
+        && max_lng >= 180.0
+    {
+        " NOT INDEXED"
+    } else {
+        let count = count_in_bounds(conn, &where_clause, &params)?;
+        if count == 0 {
+            return Ok(MapClustersResponse {
+                clusters: Vec::new(),
+                total_in_view: 0,
+            });
+        }
+        scan_hint(conn, count)?
+    };
     let sql = format!(
         "SELECT g.asset_id, g.lat, g.lon, g.capture_at_ms, g.geo_city, g.geo_country
-         FROM asset_geo_index g
+         FROM asset_geo_index g{hint}
          WHERE {where_clause}"
     );
 
@@ -359,11 +403,15 @@ pub fn list_map_points_page(
         });
     };
 
-    let count_sql = format!("SELECT COUNT(*) FROM asset_geo_index g WHERE {where_clause}");
-    let total_count_i64: i64 =
-        conn.query_row(&count_sql, params_from_iter(params.clone()), |row| {
-            row.get(0)
-        })?;
+    let total_count = count_in_bounds(conn, &where_clause, &params)?;
+    if total_count == 0 {
+        return Ok(MapPointsResponse {
+            items: Vec::new(),
+            total_count,
+            next_cursor: None,
+        });
+    }
+    let hint = scan_hint(conn, total_count)?;
 
     let after = if let Some((time, id)) = cursor {
         let time_idx = params.len() + 1;
@@ -382,7 +430,7 @@ pub fn list_map_points_page(
     // even while a metadata correction is being propagated.
     let list_sql = format!(
         "WITH page AS MATERIALIZED (
-            SELECT g.asset_id, g.capture_at_ms FROM asset_geo_index g
+            SELECT g.asset_id, g.capture_at_ms FROM asset_geo_index g{hint}
             WHERE {where_clause}{after}
             ORDER BY g.capture_at_ms DESC, g.asset_id DESC
             LIMIT ?{limit_idx}
@@ -408,6 +456,6 @@ pub fn list_map_points_page(
     Ok(MapPointsResponse {
         items,
         next_cursor,
-        total_count: u64::try_from(total_count_i64).unwrap_or(0),
+        total_count,
     })
 }

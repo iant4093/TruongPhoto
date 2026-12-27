@@ -628,6 +628,39 @@ async fn soak_500k() {
     assert_eq!(ids.len(), 200);
     println!("[soak_500k] Two scoped location pages (200 distinct photos): {points_ms:.2} ms");
 
+    // A broad admin view can read the location table sequentially, while a
+    // small folder should keep its index even for the same world bounds.
+    for (scope, expected) in [
+        (RbacScope::AdminAll, total_assets),
+        (
+            RbacScope::from_role_and_folders(Role::Viewer, vec![folder_ids[0].clone()]),
+            total_assets / 100,
+        ),
+    ] {
+        let world_start = Instant::now();
+        let (count, world) = db
+            .read(move |conn| {
+                let count = repo::map::count_geotagged_assets(conn, &scope)?;
+                let world =
+                    repo::map::list_map_clusters(conn, &scope, -85.0, 85.0, -180.0, 180.0, 2)?;
+                Ok((count, world))
+            })
+            .await
+            .expect("initial map");
+        let world_ms = world_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(count, expected as u64);
+        assert_eq!(world.total_in_view, count);
+        assert_eq!(
+            world
+                .clusters
+                .iter()
+                .map(|cluster| cluster.count)
+                .sum::<u64>(),
+            count
+        );
+        println!("[soak_500k] Initial map ({count} visible points): {world_ms:.2} ms");
+    }
+
     // SLO 4: Narrow 1% RBAC semantic query (5,000 allowed -> ExactSimd) < 15 ms, 100.0% recall@10
     let query = centroids[0].clone();
     let t3 = Instant::now();
