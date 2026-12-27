@@ -27,7 +27,8 @@ import {
   getSimilarAssets,
 } from '../lib/api';
 import { exportJobFinished } from '../lib/exportJobs';
-import { clearProfileMemory } from '../lib/profileCache';
+import { clearProfileMemory, profileGeneration } from '../lib/profileCache';
+import { assignNewChatDraft, clearSentChatDraft, setChatDraft } from './chatDrafts';
 import { clearCachedLayouts } from '../lib/layoutCache';
 import { useSlideshow } from '../components/Slideshow';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
@@ -904,10 +905,13 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     removeChatSession: async (sessionId) => {
+      const generation = profileGeneration();
       if (get().activeChatSessionId === sessionId && get().chatSending) {
         get().abortChatPrompt();
       }
       await deleteChatSession(sessionId);
+      if (generation !== profileGeneration()) return;
+      setChatDraft(sessionId, '');
       chatListRequest?.abort();
       // A thumbnail click in another panel may have started opening the
       // thread while deletion was in flight. Never restore it from a late GET.
@@ -1001,6 +1005,7 @@ export const useAppStore = create<AppState>((set, get) => {
             throw new Error('Chat session reset while sending message');
           }
           sessionId = created.id;
+          assignNewChatDraft(sessionId);
           set((state) => ({
             chatSessions: [created, ...state.chatSessions.filter((s) => s.id !== created.id)],
             activeChatSessionId: created.id,
@@ -1026,6 +1031,7 @@ export const useAppStore = create<AppState>((set, get) => {
           chatAbortController = null;
         }
         if (seq === chatSeq) {
+          clearSentChatDraft(sessionId, content);
           // Preserve stable React key from optimistic user bubble so it never remounts/re-animates on reply.
           const confirmedUserMsg = Object.assign({}, res.user_message, {
             _clientKey: optimisticId,

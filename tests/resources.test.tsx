@@ -22,6 +22,7 @@ import { getRuntime, trashAssets } from '../src/lib/api';
 import { notifyTrashed, trashedTiles } from '../src/lib/trashFeedback';
 import { useFeedback } from '../src/store/feedback';
 import type { ResourcePolicy, RuntimeStatus } from '../src/lib/api';
+import { MAX_CHAT_DRAFTS, setChatDraft, useChatDrafts } from '../src/store/chatDrafts';
 import { useAppStore } from '../src/store/useAppStore';
 import type { AssetDetail, ChatMessageView, PersonSummary } from '../src/types/api';
 
@@ -603,6 +604,74 @@ describe('AI resources and browser memory', () => {
     expect(store().chatOpeningId).toBeNull();
     expect(store().activeChatSessionId).toBe('old');
     expect(store().chatMessages[0].id).toBe('saved');
+  });
+
+  it('keeps unsent text with its own chat across navigation and clears it when the profile changes', async () => {
+    const session = { id: 'saved', title: 'Saved chat', created_at_ms: 1, updated_at_ms: 1 };
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/chat/runtime?compact=true') return json(status);
+      if (url === '/api/chat/sessions') return json({ items: [session] });
+      if (url.startsWith('/api/chat/sessions/saved')) return json({ session, messages: [] });
+      return new Response(null, { status: 204 });
+    });
+    const input = () => screen.getByLabelText('Ask AI prompt') as HTMLTextAreaElement;
+    const view = render(<ChatView />);
+    fireEvent.change(input(), { target: { value: 'a new question' } });
+    await act(async () => store().selectChatSession('saved'));
+    expect(input().value).toBe('');
+    fireEvent.change(input(), { target: { value: 'a follow up' } });
+    view.unmount();
+    render(<ChatView />);
+    expect(input().value).toBe('a follow up');
+    await act(async () => store().selectChatSession(null));
+    expect(input().value).toBe('a new question');
+    act(() => clearProfileMemory());
+    expect(input().value).toBe('');
+    expect(useChatDrafts.getState().drafts.size).toBe(0);
+  });
+
+  it('keeps a failed first question editable, then clears only the successfully submitted text', async () => {
+    const session = { id: 's', title: 'Snow', created_at_ms: 1, updated_at_ms: 1 };
+    let fail = true;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/chat/sessions') return json({ session });
+      if (fail) throw new Error('Unavailable');
+      return json({ user_message: message('user'), assistant_message: message('reply') });
+    });
+    setChatDraft(null, ' snow ');
+    await expect(store().sendChatPrompt('snow')).rejects.toThrow();
+    expect(store().activeChatSessionId).toBe('s');
+    expect(useChatDrafts.getState().drafts.get('s')).toBe(' snow ');
+    expect(useChatDrafts.getState().drafts.has(null)).toBe(false);
+    fail = false;
+    await store().sendChatPrompt('Clear filters');
+    expect(useChatDrafts.getState().drafts.get('s')).toBe(' snow ');
+    await store().sendChatPrompt('snow');
+    expect(useChatDrafts.getState().drafts.size).toBe(0);
+  });
+
+  it('caps drafts without evicting unsent text and counts Unicode characters like the server', async () => {
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/chat/runtime?compact=true') return json(status);
+      if (url === '/api/chat/sessions') return json({ items: [] });
+      return new Response(null, { status: 204 });
+    });
+    for (let i = 0; i < MAX_CHAT_DRAFTS; i++) expect(setChatDraft(String(i), 'saved')).toBe(true);
+    expect(setChatDraft(null, 'over the limit')).toBe(false);
+    expect(useChatDrafts.getState().drafts.get('0')).toBe('saved');
+    render(<ChatView />);
+    const input = screen.getByLabelText('Ask AI prompt') as HTMLTextAreaElement;
+    expect(input.disabled).toBe(true);
+    act(() => {
+      setChatDraft('0', '');
+    });
+    expect(input.disabled).toBe(false);
+    const send = screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: '🗻'.repeat(2000) } });
+    expect(send.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: 'a'.repeat(2001) } });
+    expect(send.disabled).toBe(true);
+    expect(await screen.findByText(/Shorten your question/)).toBeTruthy();
   });
 
   it('leaves New Chat unsaved and protects conversations from accidental deletion', async () => {

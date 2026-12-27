@@ -26,6 +26,8 @@ import type { NavTab } from './types/api';
 import { SkeletonList } from './components/Skeleton';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
 import { rememberPage } from './lib/lastPage';
+import { useAutoUpdateBusy } from './lib/autoUpdate';
+import { useChatDrafts } from './store/chatDrafts';
 
 // Views other than the timeline load the first time they are opened, keeping start-up small.
 const AlbumsView = lazyPage(() =>
@@ -167,6 +169,10 @@ export const App: React.FC = () => {
   const bootstrapError = useAppStore((s) => s.bootstrapError);
   const initialized = useAppStore((s) => s.initialized);
   const authenticated = useAppStore((s) => s.authenticated);
+  const hasDrafts = useChatDrafts((s) =>
+    Array.from(s.drafts.values()).some((text) => text.trim().length > 0),
+  );
+  useAutoUpdateBusy(hasDrafts ? 'Send or clear your unsent drafts in Ask AI' : null);
 
   useEffect(() => {
     if (isTauri()) return trackDesktopVisibility();

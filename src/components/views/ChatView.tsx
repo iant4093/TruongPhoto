@@ -26,7 +26,14 @@ import {
   triggerAssetDownload,
 } from '../../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
-import { formatLocalDate } from '../../lib/format';
+import { formatLocalDate, plural } from '../../lib/format';
+import {
+  CHAT_PROMPT_LIMIT,
+  MAX_CHAT_DRAFTS,
+  clearChatDrafts,
+  setChatDraft,
+  useChatDrafts,
+} from '../../store/chatDrafts';
 import { isTauri } from '../../lib/tauri';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
@@ -430,7 +437,12 @@ export const ChatView: React.FC = () => {
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const runSearch = useAppStore((s) => s.runSearch);
 
-  const [promptInput, setPromptInput] = useState('');
+  const drafts = useChatDrafts((s) => s.drafts);
+  const promptInput = chatSending ? '' : (drafts.get(activeChatSessionId) ?? '');
+  const draftLimit = drafts.size >= MAX_CHAT_DRAFTS && !drafts.has(activeChatSessionId);
+  const promptTooLong =
+    promptInput.length > CHAT_PROMPT_LIMIT &&
+    Array.from(promptInput.trim()).length > CHAT_PROMPT_LIMIT;
   const [threadsOpen, setThreadsOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth > 960 : true,
   );
@@ -624,17 +636,13 @@ export const ChatView: React.FC = () => {
   const submitPrompt = React.useCallback(
     async (text: string, choices?: Record<string, string>) => {
       const trimmed = text.trim();
-      if (!trimmed || composerDisabled) return;
+      if (!trimmed || composerDisabled || Array.from(trimmed).length > CHAT_PROMPT_LIMIT) return;
       const epoch = sessionEpochRef.current;
-      setPromptInput('');
       try {
         if (choices) await sendChatPrompt(trimmed, undefined, choices);
         else await sendChatPrompt(trimmed);
       } catch {
-        // The failure shows inline with a Retry button; no extra toast.
-        if (epoch === sessionEpochRef.current) {
-          setPromptInput((cur) => (cur.trim().length === 0 ? trimmed : cur));
-        }
+        // The failure shows inline. Drafts are only cleared on a successful reply.
       } finally {
         if (epoch === sessionEpochRef.current) {
           focusComposerIfFinePointer();
@@ -847,13 +855,22 @@ export const ChatView: React.FC = () => {
     focusComposerIfFinePointer();
   };
 
+  const discardDrafts = async () => {
+    const ok = await confirmAction(
+      `Discard ${plural(drafts.size, 'draft')}?`,
+      'Discard drafts',
+      'This clears unsent prompts in all conversations on this device. Sent messages stay in your history.',
+    );
+    if (ok && useChatDrafts.getState().drafts === drafts) clearChatDrafts();
+  };
+
   const handleDeleteSession = async (sessionId: string) => {
     const title = chatSessions.find((session) => session.id === sessionId)?.title;
     if (
       !(await confirmAction(
         'Delete conversation?',
         'Delete',
-        `All messages in “${title || 'New Conversation'}” will be permanently deleted. Your photos will stay in the library.`,
+        `All messages and any unsent draft in “${title || 'New Conversation'}” will be permanently deleted. Your photos will stay in the library.`,
       ))
     )
       return;
@@ -882,7 +899,9 @@ export const ChatView: React.FC = () => {
               onClick={() => void handleNewChat()}
             >
               <Plus size={14} />
-              <span>New Chat</span>
+              <span>
+                New Chat{drafts.has(null) && activeChatSessionId !== null ? ' · Draft' : ''}
+              </span>
             </button>
             <button
               type="button"
@@ -944,6 +963,7 @@ export const ChatView: React.FC = () => {
                     >
                       <span className="chat-thread-title">{session.title}</span>
                       <span className="chat-thread-time">
+                        {drafts.has(session.id) && !(isActive && chatSending) ? 'Draft · ' : ''}
                         {formatShortTime(session.updated_at_ms)}
                       </span>
                     </button>
@@ -982,6 +1002,16 @@ export const ChatView: React.FC = () => {
           </div>
 
           <div className="chat-threads-footer">
+            {drafts.size > 0 && !chatSending && (
+              <button
+                type="button"
+                className="button button-quiet"
+                disabled={composerDisabled}
+                onClick={() => void discardDrafts()}
+              >
+                Discard drafts ({drafts.size})
+              </button>
+            )}
             <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
               <span
                 className="row"
@@ -1052,7 +1082,9 @@ export const ChatView: React.FC = () => {
                 onClick={() => void handleNewChat()}
               >
                 <Plus size={14} />
-                <span>New Chat</span>
+                <span>
+                  New Chat{drafts.has(null) && activeChatSessionId !== null ? ' · Draft' : ''}
+                </span>
               </button>
             )}
           </div>
@@ -1239,6 +1271,13 @@ export const ChatView: React.FC = () => {
               </button>
             </div>
           )}
+          {(promptTooLong || draftLimit) && (
+            <div role="alert" className="view-subtitle" id="chat-input-warning">
+              {draftLimit
+                ? `You have ${MAX_CHAT_DRAFTS} drafts. Send one or clear a draft in Conversations to continue typing.`
+                : `Shorten your question to ${CHAT_PROMPT_LIMIT.toLocaleString()} characters or fewer.`}
+            </div>
+          )}
           <form className="chat-composer-shell" onSubmit={handleFormSubmit}>
             <textarea
               ref={textareaRef}
@@ -1251,8 +1290,16 @@ export const ChatView: React.FC = () => {
                   : 'Ask about your photos, people, places, or text…'
               }
               value={promptInput}
-              disabled={composerDisabled}
-              onChange={(e) => setPromptInput(e.target.value)}
+              aria-invalid={promptTooLong}
+              aria-describedby={promptTooLong || draftLimit ? 'chat-input-warning' : undefined}
+              disabled={composerDisabled || draftLimit}
+              onChange={(e) => {
+                if (!setChatDraft(activeChatSessionId, e.target.value)) {
+                  notifyError(
+                    `Your draft was unchanged. Use at most ${CHAT_PROMPT_LIMIT.toLocaleString()} characters.`,
+                  );
+                }
+              }}
               onKeyDown={handleComposerKeyDown}
             />
             {chatSending ? (
@@ -1270,7 +1317,7 @@ export const ChatView: React.FC = () => {
                 type="submit"
                 className="chat-send-btn"
                 aria-label="Send"
-                disabled={composerDisabled || !promptInput.trim()}
+                disabled={composerDisabled || promptTooLong || !promptInput.trim()}
                 title="Send (Enter)"
               >
                 <ArrowUp size={16} strokeWidth={2.2} />
