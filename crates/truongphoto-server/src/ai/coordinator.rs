@@ -143,7 +143,6 @@ pub struct AiCoordinator {
     pub(crate) downloads: Arc<super::downloads::Downloads>,
     decode_backoff: Mutex<DecodeBackoff>,
     pub vision_requeue: Mutex<VisionRequeue>,
-    pub(crate) people_cache: tokio::sync::Mutex<Option<crate::routes::insights::CachedGraph>>,
     pub(crate) cursor: Mutex<Option<(AnalysisQueue, AnalysisPosition)>>,
     pub wake: Arc<Notify>,
     pub compact_retry: Mutex<Option<Instant>>,
@@ -192,7 +191,6 @@ impl AiCoordinator {
             downloads: Arc::default(),
             decode_backoff: Mutex::new(HashMap::new()),
             vision_requeue: Mutex::new(VisionRequeue::Due),
-            people_cache: tokio::sync::Mutex::new(None),
             cursor: Mutex::new(None),
             wake: Arc::new(Notify::new()),
             compact_retry: Mutex::new(None),
@@ -367,13 +365,6 @@ impl AiCoordinator {
         *self.vision_requeue.lock() = VisionRequeue::Due;
     }
 
-    pub fn people_changed(&self) {
-        // Concurrent readers also check the database generation before reuse.
-        if let Ok(mut cached) = self.people_cache.try_lock() {
-            cached.take();
-        }
-    }
-
     /// Wakes the Stage 2 background indexing worker.
     pub fn notify_work(&self) {
         self.wake.notify_one();
@@ -440,7 +431,6 @@ impl AiCoordinator {
 
     /// Clears all in-memory AI runtime caches and CPU-fallback latches (e.g. after model delete/install).
     pub fn clear_runtime_caches(&self) {
-        self.people_changed();
         self.release_idle_graphs();
         let _ = self.pipeline.ort.evict_all_sessions();
         self.pipeline.ort.clear_cpu_fallbacks();

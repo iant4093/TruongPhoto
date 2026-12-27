@@ -2075,14 +2075,6 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                 _ = state.shutdown_token.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
-            if let Ok(mut cache) = state.ai.people_cache.try_lock() {
-                if cache
-                    .as_ref()
-                    .is_some_and(|graph| graph.expired() || state.resources.constrained())
-                {
-                    cache.take();
-                }
-            }
             state.resources.expire_previews();
             let fullscreen = fullscreen_active(&state);
             if (state.ai.pipeline().chat.is_loaded()

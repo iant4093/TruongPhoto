@@ -441,7 +441,7 @@ pub async fn update_person(
         .await?
         .ok_or_else(|| AppError::not_found("Person not found."))?;
     // A rename can merge people and hiding takes a person out of matching.
-    state.ai.people_changed();
+    state.resources.insights.people_changed();
     Ok(Json(updated))
 }
 
@@ -539,7 +539,7 @@ pub async fn merge_people(
             )
         })
         .await?;
-    state.ai.people_changed();
+    state.resources.insights.people_changed();
 
     Ok(Json(MergePeopleResponse {
         merged_ids,
@@ -602,7 +602,7 @@ pub async fn reassign_face(
             })
         })
         .await?;
-    state.ai.people_changed();
+    state.resources.insights.people_changed();
 
     Ok(Json(res))
 }
@@ -614,7 +614,7 @@ pub async fn cluster_people(
 ) -> Result<(StatusCode, Json<ClusterFacesResponse>), AppError> {
     let _worker_guard = state.ai.worker_lock.lock().await;
     // Asked for by hand: look at every unassigned face again, not only new ones.
-    state.ai.people_changed();
+    state.resources.insights.people_changed();
     let mut res = run_face_clustering(&state).await?;
     // Asked for by hand: merge waiting groups now rather than on the background schedule.
     res.people_merged += crate::ai::worker::maybe_auto_merge_people(&state, false, true).await;

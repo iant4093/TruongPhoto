@@ -225,7 +225,8 @@ const Lookalikes: React.FC<{
     return () => request.abort();
   }, [person.id]);
 
-  if (!person.name || !items || items.length === 0) return null;
+  if (!person.name || !items?.length || items[0].keep.updated_at_ms !== person.updated_at_ms)
+    return null;
 
   return (
     <section className="lookalikes" aria-label={`Is this also ${person.name}?`}>
@@ -463,7 +464,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 
       {isAdmin && !person.is_hidden && !!person.name?.trim() && (
         <Lookalikes
-          key={person.id}
+          key={`${person.id}:${person.updated_at_ms}`}
           person={person}
           onMerged={(updated) => {
             onPersonUpdated(updated);

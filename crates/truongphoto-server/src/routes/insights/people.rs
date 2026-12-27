@@ -52,24 +52,12 @@ const AUTO_MERGE_MAX_ROUNDS: usize = 4;
 const AGREEMENT_SAMPLE_FACES: usize = 24;
 /// A face only counts towards another person when at least this similar to them.
 const AGREEMENT_MIN_FACE_SIMILARITY: f32 = 0.45;
+const AGREEMENT_MARGIN: f32 = 0.04;
 /// People this far from a group's average face can't be any of its faces' closest match.
 const AGREEMENT_COMPETITOR_SIMILARITY: f32 = 0.35;
 
 fn curated(person: &PersonSummary) -> bool {
     person.is_pinned || person.name.as_deref().is_some_and(|n| !n.trim().is_empty())
-}
-
-/// Share one read-only graph between detail cards for a short visit to People.
-/// Merge operations still take a fresh snapshot and recheck inside the transaction.
-pub(crate) struct CachedGraph {
-    generation: u64,
-    last_used: std::time::Instant,
-    graph: Arc<PeopleGraph>,
-}
-impl CachedGraph {
-    pub(crate) fn expired(&self) -> bool {
-        self.last_used.elapsed() >= std::time::Duration::from_secs(60)
-    }
 }
 
 type Pair = (usize, usize, f32);
@@ -98,39 +86,6 @@ struct PeopleGraph {
 }
 
 impl PeopleGraph {
-    async fn shared(state: &AppState) -> Result<Arc<Self>, AppError> {
-        let epoch = state
-            .resources
-            .release_epoch
-            .load(std::sync::atomic::Ordering::Acquire);
-        let mut cache = state.ai.people_cache.lock().await;
-        let generation = state.db.any_generation();
-        if let Some(hit) = cache
-            .as_mut()
-            .filter(|c| c.generation == generation && !c.expired())
-        {
-            hit.last_used = std::time::Instant::now();
-            return Ok(Arc::clone(&hit.graph));
-        }
-        cache.take();
-        let graph = Arc::new(Self::load(state).await?);
-        if !state.resources.constrained()
-            && generation == state.db.any_generation()
-            && epoch
-                == state
-                    .resources
-                    .release_epoch
-                    .load(std::sync::atomic::Ordering::Acquire)
-        {
-            *cache = Some(CachedGraph {
-                generation,
-                last_used: std::time::Instant::now(),
-                graph: Arc::clone(&graph),
-            });
-        }
-        Ok(graph)
-    }
-
     async fn load(state: &AppState) -> Result<Self, AppError> {
         state
             .db
@@ -291,7 +246,7 @@ impl PeopleGraph {
                 }
             }
             if let Some((j, s)) = best {
-                if s >= AGREEMENT_MIN_FACE_SIMILARITY && s - runner_up >= 0.04 {
+                if s >= AGREEMENT_MIN_FACE_SIMILARITY && s - runner_up >= AGREEMENT_MARGIN {
                     *counts.entry(j).or_insert(0) += 1;
                 }
             }
@@ -433,7 +388,7 @@ pub async fn list_merge_suggestions(
         .resources
         .release_epoch
         .load(std::sync::atomic::Ordering::Acquire);
-    let graph = PeopleGraph::shared(&state).await?;
+    let graph = PeopleGraph::load(&state).await?;
     let faces = Arc::clone(state.ai.faces_index());
     let disconnected = tokio_util::sync::CancellationToken::new();
     let _request = disconnected.clone().drop_guard();
@@ -744,7 +699,7 @@ async fn apply_checked_plan(
         })
         .await?;
     if outcome.merged > 0 {
-        state.ai.people_changed();
+        state.resources.insights.people_changed();
     }
     Ok(outcome)
 }
@@ -960,86 +915,8 @@ const LOOKALIKE_MIN_SIMILARITY: f32 = 0.42;
 
 const MAX_LOOKALIKES: usize = 24;
 
-/// `GET /api/people/{id}/lookalikes` (RequireAdmin): groups that may be the same person.
-pub async fn person_lookalikes(
-    RequireAdmin(_auth): RequireAdmin,
-    State(state): State<Arc<AppState>>,
-    AxumPath(person_id): AxumPath<String>,
-) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
-    let epoch = state
-        .resources
-        .release_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
-    let graph = PeopleGraph::shared(&state).await?;
-    let faces = Arc::clone(state.ai.faces_index());
-    let disconnected = tokio_util::sync::CancellationToken::new();
-    let _request = disconnected.clone().drop_guard();
-    let items = tokio::task::spawn_blocking(move || {
-        let stop = || {
-            disconnected.is_cancelled()
-                || state.shutdown_token.is_cancelled()
-                || epoch
-                    != state
-                        .resources
-                        .release_epoch
-                        .load(std::sync::atomic::Ordering::Acquire)
-        };
-        let Some(t) = graph.people.iter().position(|p| p.id == person_id) else {
-            return Some(Vec::new());
-        };
-        let target = &graph.people[t];
-        let target_name = name_key(target.name.as_deref());
-        let mut agreement = Agreement::new(&graph, &faces);
-        let mut candidates = Vec::with_capacity(MAX_LOOKALIKES * 2);
-        let rank = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-        for i in 0..graph.people.len() {
-            if i % 128 == 0 && stop() {
-                return None;
-            }
-            if i == t {
-                continue;
-            }
-            let similarity = graph.sim(t, i);
-            if !similarity.is_finite() || similarity < LOOKALIKE_MIN_SIMILARITY {
-                continue;
-            }
-            let name = name_key(graph.people[i].name.as_deref());
-            if name.is_some() && name != target_name
-                || graph.seen_together(t, i)
-                || repo::insights::is_dismissed_pair(
-                    &graph.dismissed,
-                    &target.id,
-                    &graph.people[i].id,
-                )
-            {
-                continue;
-            }
-            candidates.push((i, similarity));
-            if candidates.len() == MAX_LOOKALIKES * 2 {
-                candidates.select_nth_unstable_by(MAX_LOOKALIKES, rank);
-                candidates.truncate(MAX_LOOKALIKES);
-            }
-        }
-        candidates.sort_unstable_by(rank);
-        let mut items = Vec::new();
-        for (i, similarity) in candidates.into_iter().take(MAX_LOOKALIKES) {
-            if stop() {
-                return None;
-            }
-            items.push(PersonMergeSuggestion {
-                keep: target.clone(),
-                merge: graph.people[i].clone(),
-                similarity,
-                confidence: agreement.towards(i, t, 2),
-            });
-        }
-        Some(items)
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("Lookalike worker panicked: {e}")))?
-    .ok_or_else(|| AppError::conflict("People review was interrupted. Try again when ready."))?;
-    Ok(Json(PersonMergeSuggestionsResponse { items }))
-}
+mod lookalikes;
+pub(crate) use lookalikes::person_lookalikes;
 
 #[cfg(test)]
 mod auto_merge_tests {

@@ -26,7 +26,8 @@ pub fn l2_normalize(vec: &[f32]) -> Vec<f32> {
     normalized
 }
 
-pub(crate) fn normalize_in_place(vec: &mut [f32]) {
+/// L2-normalize in the original allocation. Invalid or zero inputs yield zeros.
+pub fn normalize_in_place(vec: &mut [f32]) {
     let mut norm_sq: f64 = 0.0;
     for &x in vec.iter() {
         let xf = x as f64;
