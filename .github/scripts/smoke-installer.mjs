@@ -7,7 +7,8 @@
 // Usage: node .github/scripts/smoke-installer.mjs <path/to/tauri.conf.json> <bundle dir>
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { verifyResources, verifyWebApp } from '../../scripts/verify-package.mjs';
 
 const [confPath, bundleDir] = process.argv.slice(2);
 if (!confPath || !bundleDir) {
@@ -73,10 +74,14 @@ for (const t of targets) {
 if (missing.length) fail(`Installed app is missing bundled files: ${missing.join(', ')}`);
 console.log(`Bundled helpers and resources present (${targets.length + (conf.bundle?.externalBin?.length ?? 0)} checked)`);
 
-// Launch and make sure it stays up.
+await verifyResources(join(dirname(confPath), 'resources'), resourceRoot);
+
+// Launch the desktop server on loopback only and check its embedded frontend.
+const host = '127.0.0.1';
+const port = '38420';
 const logPath = join(process.env.RUNNER_TEMP || '.', 'smoke-launch.log');
 const log = openSync(logPath, 'w');
-const child = spawn(exe, [], { stdio: ['ignore', log, log], detached: process.platform !== 'win32' });
+const child = spawn(exe, [], { env: { ...process.env, TP_BIND_HOST: host, TP_PORT: port }, stdio: ['ignore', log, log], detached: process.platform !== 'win32' });
 let exited = null;
 child.on('exit', (code, signal) => { exited = { code, signal }; });
 child.on('error', (err) => { exited = { code: -1, signal: String(err) }; });
@@ -86,7 +91,14 @@ if (exited) {
   tail();
   fail(`App exited ${SETTLE_SECONDS}s after launch (code ${exited.code}, signal ${exited.signal})`);
 }
+let failure;
+try {
+  await verifyWebApp(`http://${host}:${port}`);
+} catch (error) {
+  failure = error;
+}
 console.log(`App still running after ${SETTLE_SECONDS}s, stopping it`);
 if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
 else { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
+if (failure) fail(String(failure));
 process.exit(0);

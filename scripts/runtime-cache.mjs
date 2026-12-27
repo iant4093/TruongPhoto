@@ -15,6 +15,18 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+export const basemap = {
+  name: 'world-z0-z6.pmtiles',
+  sha256: 'c3cfa55ab04da34648c8b32884ed0448b49c7406715cad9c9bebfa711c389265',
+};
+
+export async function fileDigest(path) {
+  const hash = createHash('sha256');
+  for await (const data of createReadStream(path, { highWaterMark: 1024 * 1024 }))
+    hash.update(data);
+  return hash.digest('hex');
+}
+
 const info = 'runtime-info.json';
 
 // Cache only the exact set staged from a verified archive. A missing DLL, a
@@ -33,10 +45,7 @@ async function inventory(dir) {
       continue;
     }
     if (!stat.isFile() || !stat.size) throw new Error(`Invalid runtime file: ${path}`);
-    const hash = createHash('sha256');
-    for await (const data of createReadStream(path, { highWaterMark: 1024 * 1024 }))
-      hash.update(data);
-    files[name] = hash.digest('hex');
+    files[name] = await fileDigest(path);
   }
   return files;
 }

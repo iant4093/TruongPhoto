@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { verifyRuntime, verifyWebApp } from '../scripts/verify-package.mjs';
 import { runtimeCache } from '../scripts/runtime-cache.mjs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -136,5 +137,41 @@ describe('Bundled runtime cache', () => {
       }),
     ).rejects.toThrow('Copy interrupted');
     expect(await original.ready()).toBe(true);
+  });
+});
+
+describe('Installed application', () => {
+  it('rejects a missing or modified helper even if the directory and manifest are present', async () => {
+    const root = temporaryRoot();
+    const cache = runtimeCache(root, 'llama', 'pin', ['tool']);
+    await cache.stage('tool.zip', (dir) => writeFileSync(join(dir, 'tool'), 'complete'));
+    const installed = join(root, 'installed');
+    mkdirSync(installed);
+    const manifest = JSON.parse(readFileSync(join(cache.dest, 'runtime-info.json'), 'utf8'));
+    writeFileSync(join(installed, 'runtime-info.json'), JSON.stringify(manifest));
+    await expect(verifyRuntime(cache.dest, installed, true)).rejects.toThrow();
+    writeFileSync(join(installed, 'tool'), 'damaged');
+    await expect(verifyRuntime(cache.dest, installed, false)).rejects.toThrow(/bytes differ/);
+    writeFileSync(join(installed, 'tool'), 'complete');
+    expect(await verifyRuntime(cache.dest, installed, false)).toBe(1);
+  });
+  it('requires working setup JSON and the actual JS referenced by the packaged page', async () => {
+    const origin = 'http://127.0.0.1:38420';
+    const page = () =>
+      new Response('<script type="module" crossorigin src="/assets/main-abc.js"></script>', {
+        headers: { 'Content-Type': 'text/html', 'Cache-Control': 'no-cache' },
+      });
+    const site = (url) => {
+      if (url.pathname === '/api/setup/status') return Response.json({ initialized: false });
+      if (url.pathname === '/') return page();
+      if (url.pathname === '/assets/main-abc.js')
+        return new Response('export {};', { headers: { 'Content-Type': 'text/javascript' } });
+      throw new Error('Unexpected URL');
+    };
+    await verifyWebApp(origin, site);
+    await expect(
+      verifyWebApp(origin, (url) => (url.pathname.endsWith('.js') ? page() : site(url))),
+    ).rejects.toThrow();
+    await expect(verifyWebApp(origin, () => Response.json({}))).rejects.toThrow();
   });
 });
