@@ -73,7 +73,7 @@ pub async fn system_info(
             } else {
                 repo::folders::list_folders(conn, &scope)?.len() as u64
             };
-            let has_locations = repo::insights::library_has_locations(conn)?;
+            let has_locations = repo::insights::library_has_locations(conn, &scope)?;
             Ok((settings, asset_count, folder_count, has_locations))
         })
         .await?;

@@ -545,9 +545,6 @@ fn year_month_from_unix_ms(ms: i64) -> (i32, u32) {
     (year, m)
 }
 
-/// Lists non-deleted, non-hidden assets with effective metadata overrides scoped by `scope`.
-///
-/// Returns `(items, next_cursor, total_count)`.
 /// Builds the shared `WHERE` clause (RBAC, folder, subfolder, favorite, `before_ms`, stack
 /// collapse) for timeline listings. Returns `None` when the requested folder is not visible.
 pub(crate) fn build_asset_list_filter(
@@ -606,6 +603,49 @@ pub(crate) fn build_asset_list_filter(
     Ok(Some((base_params, where_clauses.join(" AND "))))
 }
 
+/// Count the same visible rows as the page query using the per-folder
+/// totals maintained by migration 21. With stacks collapsed, subtract only
+/// the additional visible members in each group. A global cover can be
+/// outside a viewer's folders or outside Favorites, so apply those filters
+/// before grouping. Both parts of the count share a single SQLite snapshot.
+fn count_by_facets(
+    conn: &Connection,
+    scope: &RbacScope,
+    folder_id: Option<&str>,
+    favorite: Option<bool>,
+    collapse: bool,
+) -> DbResult<i64> {
+    let mut params = Vec::new();
+    let mut folders = rbac_sql::folder_clause("a", scope, &mut params);
+    if let Some(id) = folder_id {
+        params.push(Value::Text(id.to_owned()));
+        folders.push_str(&format!(" AND a.folder_id = ?{}", params.len()));
+    }
+    let (amount, stack_filter) = match favorite {
+        Some(true) => ("favorites", "AND a.is_favorite = 1"),
+        Some(false) => ("items - favorites", "AND a.is_favorite = 0"),
+        None => ("items", ""),
+    };
+    let mut sql = format!("SELECT COALESCE(SUM({amount}), 0) FROM chat_facets a WHERE {folders}");
+    if collapse {
+        // idx_assets_stack_group only contains active stacked rows. Avoid
+        // looking through ordinary files, even for a library with no stacks.
+        sql = format!(
+            "SELECT ({sql}) - COALESCE((
+                SELECT SUM(n - 1) FROM (
+                    SELECT COUNT(*) AS n FROM assets a
+                    WHERE a.stack_group_id IS NOT NULL AND a.deleted_at_ms IS NULL
+                      AND a.is_hidden = 0 AND {folders} {stack_filter}
+                    GROUP BY a.stack_group_id
+                )
+             ), 0)"
+        );
+    }
+    Ok(conn.query_row(&sql, params_from_iter(params), |row| row.get(0))?)
+}
+
+/// Lists visible assets with effective metadata overrides. The total
+/// includes previous pages, even when a keyset cursor is supplied.
 pub fn list_assets(
     conn: &Connection,
     scope: &RbacScope,
@@ -620,17 +660,27 @@ pub fn list_assets(
     let Some((base_params, base_where)) = build_asset_list_filter(scope, query)? else {
         return Ok((Vec::new(), None, 0));
     };
-    let count_sql = format!(
-        "SELECT COUNT(*)
-         FROM assets a
-         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
-         LEFT JOIN asset_files af ON af.id = a.primary_file_id
-         WHERE {base_where}"
-    );
-    let total_count: i64 =
-        conn.query_row(&count_sql, params_from_iter(base_params.clone()), |row| {
-            row.get(0)
-        })?;
+    let total_count =
+        if query.path_prefix.is_none() && query.before_ms.is_none() && query.person_id.is_none() {
+            count_by_facets(
+                conn,
+                scope,
+                query.folder_id.as_deref(),
+                query.favorite,
+                query.collapse_stacks,
+            )?
+        } else {
+            // Only the scoped stack comparison needs metadata. In particular,
+            // the People gallery always requests individual matching photos.
+            let joins = if query.collapse_stacks {
+                "LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+                 LEFT JOIN asset_files af ON af.id = a.primary_file_id"
+            } else {
+                ""
+            };
+            let sql = format!("SELECT COUNT(*) FROM assets a {joins} WHERE {base_where}");
+            conn.query_row(&sql, params_from_iter(&base_params), |row| row.get(0))?
+        };
 
     let mut page_params = base_params;
     let mut page_where = base_where;
@@ -640,9 +690,7 @@ pub fn list_assets(
         let id_idx = page_params.len() + 2;
         page_params.push(Value::Integer(cursor_ts));
         page_params.push(Value::Text(cursor_id));
-        page_where = format!(
-            "{page_where} AND (a.capture_at_ms < ?{ts_idx} OR (a.capture_at_ms = ?{ts_idx} AND a.id < ?{id_idx}))"
-        );
+        page_where = format!("{page_where} AND (a.capture_at_ms, a.id) < (?{ts_idx}, ?{id_idx})");
     }
 
     let limit_idx = page_params.len() + 1;
@@ -1145,16 +1193,7 @@ pub fn list_trash(conn: &Connection, scope: &RbacScope) -> DbResult<(Vec<AssetSu
 
 /// Counts active (non-deleted, non-hidden) assets visible under `scope`.
 pub fn count_active_assets(conn: &Connection, scope: &RbacScope) -> DbResult<u64> {
-    let mut params: Vec<Value> = Vec::new();
-    let rbac_clause = rbac_sql::folder_clause("a", scope, &mut params);
-    let sql = format!(
-        "SELECT COUNT(*)
-         FROM assets a
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND {rbac_clause}"
-    );
-    let count: i64 = conn.query_row(&sql, params_from_iter(params), |row| row.get(0))?;
+    let count = count_by_facets(conn, scope, None, None, false)?;
     Ok(u64::try_from(count).unwrap_or(0))
 }
 
@@ -1787,5 +1826,109 @@ pub fn delete_purged_asset_records(
             params![asset_id],
         )?;
         Ok(affected > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_library() -> DbResult<Connection> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        crate::migrations::run_migrations(&mut conn)?;
+        conn.execute_batch(
+            "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+                VALUES ('f','Family','/f',1,1),('p','Personal','/p',1,1);
+             INSERT INTO assets(id,folder_id,kind,is_favorite,stack_group_id,capture_at_ms,created_at_ms,updated_at_ms)
+                VALUES ('a','f','photo',0,'stack',1,1,1),('b','f','photo',1,'stack',2,1,1),
+                       ('c','p','photo',1,'stack',3,1,1),('d','f','video',0,NULL,3,1,1),
+                       ('e','p','photo',1,NULL,3,1,1),('h','p','photo',0,'stack',4,1,1),
+                       ('t','f','photo',1,NULL,5,1,1);
+             UPDATE assets SET is_hidden=1 WHERE id='h';
+             UPDATE assets SET deleted_at_ms=20 WHERE id='t';
+             INSERT INTO deterministic_photo_meta(asset_id,camera_model,lens_model,gps_lat,gps_lon)
+                VALUES ('c','Example','Lens',30.0,10.0);",
+        )?;
+        Ok(conn)
+    }
+
+    #[test]
+    fn timeline_counts_match_scoped_pages_and_stack_covers() -> DbResult<()> {
+        let conn = sample_library()?;
+        for scope in [
+            RbacScope::AdminAll,
+            RbacScope::RestrictedFolders(vec!["f".into()]),
+            RbacScope::RestrictedFolders(vec!["p".into(), "f".into()]),
+            RbacScope::RestrictedFolders(vec![]),
+        ] {
+            let folders = folders::list_folders(&conn, &scope)?;
+            let count = count_active_assets(&conn, &scope)?;
+            assert_eq!(count, folders.iter().map(|f| f.asset_count).sum::<u64>());
+            for folder_id in [None, Some("f"), Some("p")] {
+                for favorite in [None, Some(false), Some(true)] {
+                    for collapse_stacks in [true, false] {
+                        let query = AssetListQuery {
+                            folder_id: folder_id.map(str::to_owned),
+                            favorite,
+                            collapse_stacks,
+                            ..Default::default()
+                        };
+                        let (items, next, total) = list_assets(&conn, &scope, &query)?;
+                        assert_eq!(total, items.len() as i64, "{scope:?} {query:?}");
+                        assert!(next.is_none());
+                        if folder_id.is_none() && favorite.is_none() && !collapse_stacks {
+                            assert_eq!(count, items.len() as u64);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_cursor_keeps_total_and_visits_tied_timestamps_once() -> DbResult<()> {
+        let conn = sample_library()?;
+        let mut query = AssetListQuery {
+            limit: 1,
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        loop {
+            let (items, next, total) = list_assets(&conn, &RbacScope::AdminAll, &query)?;
+            assert_eq!(total, 3);
+            ids.extend(items.into_iter().map(|item| item.id));
+            assert!(ids.len() <= 3);
+            query.cursor = next;
+            if query.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids, ["e", "d", "c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn map_navigation_follows_visible_indexed_photos() -> DbResult<()> {
+        use crate::repo::{insights::library_has_locations, map::sync_asset_geo};
+        let conn = sample_library()?;
+        sync_asset_geo(&conn, "c")?;
+        assert!(library_has_locations(&conn, &RbacScope::AdminAll)?);
+        assert!(!library_has_locations(
+            &conn,
+            &RbacScope::RestrictedFolders(vec!["f".into()])
+        )?);
+        conn.execute("UPDATE assets SET deleted_at_ms=42 WHERE id='c'", [])?;
+        sync_asset_geo(&conn, "c")?;
+        assert!(!library_has_locations(&conn, &RbacScope::AdminAll)?);
+        assert_eq!(count_active_assets(&conn, &RbacScope::AdminAll)?, 4);
+        assert_eq!(
+            folders::get_folder_view_by_id(&conn, "p")?
+                .unwrap()
+                .asset_count,
+            1
+        );
+        Ok(())
     }
 }

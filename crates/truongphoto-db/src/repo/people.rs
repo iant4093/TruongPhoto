@@ -451,7 +451,7 @@ pub fn list_person_assets(
          )"
     );
 
-    let count_sql = format!("SELECT COUNT(*) FROM v_assets_effective v WHERE {base_where}");
+    let count_sql = format!("SELECT COUNT(*) FROM assets v WHERE {base_where}");
     let total_count: i64 =
         conn.query_row(&count_sql, params_from_iter(base_params.clone()), |row| {
             row.get(0)
@@ -469,9 +469,8 @@ pub fn list_person_assets(
         let id_idx = page_params.len() + 2;
         page_params.push(Value::Integer(cursor_ts));
         page_params.push(Value::Text(cursor_id));
-        page_where = format!(
-            "{page_where} AND (v.effective_capture_at_ms < ?{ts_idx} OR (v.effective_capture_at_ms = ?{ts_idx} AND v.id < ?{id_idx}))"
-        );
+        page_where =
+            format!("{page_where} AND (v.effective_capture_at_ms, v.id) < (?{ts_idx}, ?{id_idx})");
     }
 
     let limit_idx = page_params.len() + 1;

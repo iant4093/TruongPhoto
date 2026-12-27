@@ -84,11 +84,8 @@ pub fn list_folders(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<Folder
             f.is_offline,
             f.last_scanned_at_ms,
             (
-                SELECT COUNT(*)
-                FROM assets a
-                WHERE a.folder_id = f.id
-                  AND a.deleted_at_ms IS NULL
-                  AND a.is_hidden = 0
+                SELECT COALESCE(SUM(c.items), 0)
+                FROM chat_facets c WHERE c.folder_id = f.id
             ) AS asset_count,
             f.created_at_ms
          FROM folders f
@@ -124,11 +121,8 @@ pub fn get_folder_view_by_id(conn: &Connection, folder_id: &str) -> DbResult<Opt
             f.is_offline,
             f.last_scanned_at_ms,
             (
-                SELECT COUNT(*)
-                FROM assets a
-                WHERE a.folder_id = f.id
-                  AND a.deleted_at_ms IS NULL
-                  AND a.is_hidden = 0
+                SELECT COALESCE(SUM(c.items), 0)
+                FROM chat_facets c WHERE c.folder_id = f.id
             ) AS asset_count,
             f.created_at_ms
          FROM folders f

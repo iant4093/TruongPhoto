@@ -766,15 +766,13 @@ pub fn event_folder_title<'a>(paths: impl IntoIterator<Item = &'a str>) -> Optio
         .map(|(name, _)| name.trim().to_string())
 }
 
-/// Whether any photo or video has a location (camera GPS or one the user set).
-pub fn library_has_locations(conn: &Connection) -> DbResult<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM deterministic_photo_meta WHERE gps_lat IS NOT NULL)
-             OR EXISTS(SELECT 1 FROM deterministic_video_meta WHERE gps_lat IS NOT NULL)
-             OR EXISTS(SELECT 1 FROM user_overrides WHERE gps_lat IS NOT NULL)",
-        [],
-        |row| row.get::<_, i64>(0),
-    )? != 0)
+/// The Map tab follows the same active, geotagged items and folders as
+/// the map itself. An empty map only needs a single indexed existence check.
+pub fn library_has_locations(conn: &Connection, scope: &RbacScope) -> DbResult<bool> {
+    let mut params = Vec::new();
+    let folders = crate::rbac_sql::folder_clause("g", scope, &mut params);
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM asset_geo_index g WHERE {folders})");
+    Ok(conn.query_row(&sql, params_from_iter(params), |row| row.get(0))?)
 }
 
 /// Decisions to respect in both merge suggestions and automatic grouping.
