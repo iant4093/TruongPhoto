@@ -132,11 +132,11 @@ pub fn spawn_load_monitor(
                     // once the in-flight operation releases its lock, even
                     // when the normal idle timeout is disabled.
                     if state.ai.pipeline().ort.cached_session_count() > 0
-                        || state.ai.has_idle_vision_index()
+                        || state.ai.has_idle_graph()
                     {
                         let ai = state.ai.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            ai.release_idle_vision();
+                            ai.release_idle_graphs();
                             ai.pipeline()
                                 .ort
                                 .evict_idle_sessions(Duration::from_millis(1))

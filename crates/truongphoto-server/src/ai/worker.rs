@@ -1504,12 +1504,11 @@ async fn group_faces(
         Sensitivity::Aggressive => (0.50, 0.04, 0.53),
     };
     let slots = if incremental {
-        let ready = faces_idx.has_base() || faces_idx.delta_len() as u64 >= faces_idx.flat_count();
         let (pending,allowed)=state.db.read(move|db|{
             let pending=db.prepare("SELECT f.vector_id FROM pending_face_groups p JOIN faces f ON f.id=p.face_id
                 WHERE f.person_id IS NULL AND f.ignored=0 AND f.assigned_by!='manual' AND f.vector_id IS NOT NULL")?
                 .query_map([],|r|r.get::<_,u32>(0))?.collect::<Result<roaring::RoaringBitmap,_>>()?;
-            let allowed=if ready && !pending.is_empty() && pending.len()<1024 {
+            let allowed=if !pending.is_empty() && pending.len()<1024 {
                 db.prepare("SELECT f.vector_id FROM faces f JOIN assets a ON a.id=f.asset_id
                     WHERE f.person_id IS NULL AND f.assigned_by!='manual' AND f.ignored=0
                       AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND f.vector_id IS NOT NULL")?
@@ -1524,6 +1523,14 @@ async fn group_faces(
             let idx = faces_idx.clone();
             let monitor = state.clone();
             tokio::task::spawn_blocking(move || {
+                let stop = || analysis_interrupted(&monitor, epoch);
+                match idx.prepare_grouping(&allowed, stop) {
+                    Ok(true) => {}
+                    Err(AiError::Cancelled) => {
+                        return Err(AppError::conflict("Face grouping paused."))
+                    }
+                    Ok(false) | Err(_) => return Ok(None),
+                }
                 let mut affected = pending.clone();
                 for slot in &pending {
                     if analysis_interrupted(&monitor, epoch) {
