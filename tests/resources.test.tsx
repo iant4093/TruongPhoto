@@ -182,6 +182,30 @@ describe('AI resources and browser memory', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('aborts an unfinished people comparison when its panel closes', async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/history')) return json(null);
+      if (url.endsWith('/merge-suggestions') && init?.signal) {
+        signals.push(init.signal);
+        return new Promise<Response>((_resolve, reject) =>
+          init.signal?.addEventListener(
+            'abort',
+            () => {
+              reject(new DOMException('Closed', 'AbortError'));
+            },
+            { once: true },
+          ),
+        );
+      }
+      throw new Error(url);
+    });
+    const panel = render(<MergeSuggestionsPanel />);
+    await waitFor(() => expect(signals.length).toBeGreaterThan(0));
+    panel.unmount();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+
   it('offers retry for an invalid sample response and survives the next comparison', async () => {
     let first = true;
     vi.stubGlobal('fetch', async (url: string) => {

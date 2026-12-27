@@ -213,18 +213,16 @@ const Lookalikes: React.FC<{
   const [items, setItems] = useState<PersonMergeSuggestion[] | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
+    const request = new AbortController();
     setItems(null);
-    getPersonLookalikes(person.id)
+    getPersonLookalikes(person.id, request.signal)
       .then((res) => {
-        if (!cancelled) setItems(Array.isArray(res?.items) ? res.items : []);
+        if (!request.signal.aborted) setItems(Array.isArray(res?.items) ? res.items : []);
       })
       .catch(() => {
-        if (!cancelled) setItems([]);
+        if (!request.signal.aborted) setItems([]);
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => request.abort();
   }, [person.id]);
 
   if (!person.name || !items || items.length === 0) return null;
@@ -463,8 +461,9 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
         )}
       </div>
 
-      {isAdmin && (
+      {isAdmin && !person.is_hidden && !!person.name?.trim() && (
         <Lookalikes
+          key={person.id}
           person={person}
           onMerged={(updated) => {
             onPersonUpdated(updated);

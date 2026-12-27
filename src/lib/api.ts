@@ -1167,10 +1167,13 @@ export const publicOriginalUrl = (token: string, assetId: string, download = fal
   `/api/public/albums/${encodeURIComponent(token)}/original/${encodeURIComponent(assetId)}${download ? '?download=1' : ''}`;
 
 /** Unnamed groups that may be the same person as `personId`. */
-export const getPersonLookalikes = (personId: string): Promise<PersonMergeSuggestionsResponse> =>
+export const getPersonLookalikes = (
+  personId: string,
+  signal?: AbortSignal,
+): Promise<PersonMergeSuggestionsResponse> =>
   request<PersonMergeSuggestionsResponse>(
     `/api/people/${encodeURIComponent(personId)}/lookalikes`,
-    { method: 'GET' },
+    { method: 'GET', signal },
   );
 
 export const getBlurryPhotos = (): Promise<BlurryPhotosResponse> =>
@@ -1769,8 +1772,10 @@ export interface DetectedFace {
 }
 export const getFaces = (asset: string) =>
   request<DetectedFace[]>(`/api/assets/${encodeURIComponent(asset)}/faces`);
-export async function getSampleFaces(id: string): Promise<string[]> {
-  const samples = await request<unknown>(`/api/people/${encodeURIComponent(id)}/samples`);
+export async function getSampleFaces(id: string, signal?: AbortSignal): Promise<string[]> {
+  const samples = await request<unknown>(`/api/people/${encodeURIComponent(id)}/samples`, {
+    signal,
+  });
   if (
     !Array.isArray(samples) ||
     !samples.every((item) => typeof item === 'string' && item.length > 0)
@@ -1793,7 +1798,8 @@ export const mergeReviewedPeople = (groups: [string, string[]][], profiles: Pers
     }),
   });
 
-export const previewPeople = () => request<[string, string[]][]>('/api/people/rebuild');
+export const previewPeople = (signal?: AbortSignal) =>
+  request<[string, string[]][]>('/api/people/rebuild', { signal });
 export const rebuildPeople = (groups: [string, string[]][]) =>
   request<number>('/api/people/rebuild', { method: 'POST', body: JSON.stringify(groups) });
 

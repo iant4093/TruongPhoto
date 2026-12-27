@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ApiClientError,
   getAssignmentConflicts,
@@ -356,19 +356,34 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
 }
 
 export function FaceSamples({ person }: { person: PersonSummary }) {
-  const [ids, setIds] = useState<string[]>();
+  const [open, setOpen] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [samples, setSamples] = useState<{ id: string; rows: string[] }>();
+  const ids = samples?.id === person.id ? samples.rows : undefined;
+  useEffect(() => {
+    if (!open || ids) return;
+    const request = new AbortController();
+    setFailed(false);
+    void getSampleFaces(person.id, request.signal)
+      .then((rows) => {
+        if (!request.signal.aborted) setSamples({ id: person.id, rows });
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setFailed(true);
+      });
+    return () => request.abort();
+  }, [person.id, open, ids, retry]);
   return (
-    <details
-      onToggle={(e) => {
-        if (e.currentTarget.open && !ids)
-          void getSampleFaces(person.id)
-            .then((rows) => setIds(Array.isArray(rows) ? rows : []))
-            .catch(() => setIds([]));
-      }}
-    >
+    <details onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
         {person.name || 'Unnamed'} · {person.face_count} faces
       </summary>
+      {failed && (
+        <button type="button" className="button" onClick={() => setRetry((n) => n + 1)}>
+          Retry samples
+        </button>
+      )}
       {ids?.map((id) => (
         <img
           key={id}
@@ -387,22 +402,31 @@ export function RebuildPeople({ items }: { items: PersonSummary[] }) {
   const [plan, setPlan] = useState<[string, string[]][]>();
   const [busy, setBusy] = useState(false);
   const [extra, setExtra] = useState<PersonSummary[]>([]);
+  const preview = useRef<AbortController | null>(null);
+  useEffect(() => () => preview.current?.abort(), []);
   const names = new Map(plan ? [...items, ...extra].map((p) => [p.id, p] as const) : []);
   const missing = plan?.some(([id, sources]) =>
     [id, ...sources].some((person) => !names.has(person)),
   );
   const run = async () => {
     setBusy(true);
+    const pending = plan ? null : new AbortController();
+    preview.current = pending;
     try {
       if (!plan) {
-        const res = await previewPeople();
+        const res = await previewPeople(pending?.signal);
+        if (pending?.signal.aborted) return;
         const loaded = new Set(items.map((p) => p.id));
         const missing = Array.from(
           new Set(res.flatMap(([id, sources]) => [id, ...sources])),
         ).filter((id) => !loaded.has(id));
         const rest: PersonSummary[] = [];
         for (let i = 0; i < missing.length; i += 100) {
-          const page = await listPeople({ ids: missing.slice(i, i + 100) });
+          const page = await listPeople({
+            ids: missing.slice(i, i + 100),
+            signal: pending?.signal,
+          });
+          if (pending?.signal.aborted) return;
           rest.push(...page.items);
         }
         setExtra(rest);
@@ -414,14 +438,22 @@ export function RebuildPeople({ items }: { items: PersonSummary[] }) {
         notifySuccess(`Merged ${n} duplicate ${n === 1 ? 'group' : 'groups'}`);
       }
     } catch (err) {
-      setPlan(undefined);
-      notifyError(err, 'Could not rebuild people');
+      if (!pending?.signal.aborted) {
+        setPlan(undefined);
+        notifyError(err, 'Could not rebuild people');
+      }
     } finally {
+      preview.current = null;
       setBusy(false);
     }
   };
   return (
-    <details className="rebuild-people">
+    <details
+      className="rebuild-people"
+      onToggle={(e) => {
+        if (!e.currentTarget.open) preview.current?.abort();
+      }}
+    >
       <summary>Repair existing groups</summary>
       <p>
         Compare saved faces without running a model. Expand a person to check sample photos. The

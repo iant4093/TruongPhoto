@@ -23,18 +23,16 @@ function ProfileSamples({ person, label }: { person: PersonSummary; label: strin
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    let current = true;
+    const request = new AbortController();
     setFailed(false);
-    void getSampleFaces(person.id)
+    void getSampleFaces(person.id, request.signal)
       .then((items) => {
-        if (current) setSamples(items);
+        if (!request.signal.aborted) setSamples(items);
       })
       .catch(() => {
-        if (current) setFailed(true);
+        if (!request.signal.aborted) setFailed(true);
       });
-    return () => {
-      current = false;
-    };
+    return () => request.abort();
   }, [person.id, retry]);
   const ids = [
     ...new Set([...(person.cover_face_id ? [person.cover_face_id] : []), ...(samples ?? [])]),
@@ -142,30 +140,28 @@ export const MergeSuggestionsPanel: React.FC = () => {
   // Loaded once per visit: answering a card removes it in place instead of reloading, so the
   // rest of the list doesn't jump around while you work through it.
   useEffect(() => {
-    let cancelled = false;
+    const request = new AbortController();
     setFailed(false);
     setLoading(true);
-    getMergeSuggestions()
+    getMergeSuggestions(false, request.signal)
       .then((res) => {
-        if (cancelled) return;
+        if (request.signal.aborted) return;
         const list = Array.isArray(res?.items) ? res.items : [];
         setItems(list);
         setWasFull(list.length >= SERVER_PAGE);
         setAnsweredSinceFetch(false);
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!request.signal.aborted) {
           setFailed(true);
           setWasFull(false);
           setItems([]);
         }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!request.signal.aborted) setLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => request.abort();
   }, [round]);
 
   const groups = useMemo(
