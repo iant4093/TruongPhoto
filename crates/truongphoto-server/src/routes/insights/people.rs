@@ -1,7 +1,7 @@
 //! People: merge suggestions, automatic merging of people who are clearly the same person, and
 //! "Is this also …?".
 
-use super::{keep_first, memo_get, memo_put, MemoMap};
+use super::keep_first;
 use crate::ai::resources::Sensitivity;
 use crate::error::{ApiJson, AppError};
 use crate::extractors::RequireAdmin;
@@ -54,9 +54,6 @@ const AGREEMENT_SAMPLE_FACES: usize = 24;
 const AGREEMENT_MIN_FACE_SIMILARITY: f32 = 0.45;
 /// People this far from a group's average face can't be any of its faces' closest match.
 const AGREEMENT_COMPETITOR_SIMILARITY: f32 = 0.35;
-
-static SUGGESTIONS_MEMO: std::sync::LazyLock<MemoMap<PersonMergeSuggestionsResponse>> =
-    std::sync::LazyLock::new(Default::default);
 
 fn curated(person: &PersonSummary) -> bool {
     person.is_pinned || person.name.as_deref().is_some_and(|n| !n.trim().is_empty())
@@ -319,6 +316,8 @@ impl<'a> Agreement<'a> {
 pub struct SuggestionQuery {
     #[serde(default)]
     pub cached_only: bool,
+    #[serde(default)]
+    pub count_only: bool,
 }
 
 fn review_candidates(graph: &PeopleGraph, faces: &HybridVectorIndex) -> Vec<PersonMergeSuggestion> {
@@ -349,17 +348,37 @@ pub async fn list_merge_suggestions(
     RequireAdmin(_auth): RequireAdmin,
     State(state): State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<SuggestionQuery>,
-) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
-    let generation = state.db.any_generation();
-    let key = format!("{:?}:admin", state.db.db_path());
-    if let Some(hit) = memo_get(&SUGGESTIONS_MEMO, &key, generation) {
-        return Ok(Json(hit));
+) -> Result<axum::response::Response, AppError> {
+    use axum::response::IntoResponse;
+    let memo = &state.resources.insights.suggestions;
+    if query.count_only {
+        let count = memo
+            .project(&(), state.db.any_generation(), |response| {
+                response
+                    .items
+                    .iter()
+                    .map(|pair| &pair.keep.id)
+                    .collect::<HashSet<_>>()
+                    .len()
+            })
+            .unwrap_or(0);
+        return Ok(Json(serde_json::json!({ "items": [], "match_count": count })).into_response());
     }
-    // The People header only shows an optional hint. Building all face
-    // relationships is reserved for the explicit Review action.
+    // The optional People header hint must never wait for a full review.
     if query.cached_only {
-        return Ok(Json(PersonMergeSuggestionsResponse { items: Vec::new() }));
+        return Ok(
+            Json(memo.get(&(), state.db.any_generation()).unwrap_or_default()).into_response(),
+        );
     }
+    let _building = memo.building.lock().await;
+    let generation = state.db.any_generation();
+    if let Some(hit) = memo.get(&(), generation) {
+        return Ok(Json(hit).into_response());
+    }
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let graph = PeopleGraph::shared(&state).await?;
     let faces = Arc::clone(state.ai.faces_index());
     let items = tokio::task::spawn_blocking(move || review_candidates(&graph, &faces))
@@ -367,8 +386,17 @@ pub async fn list_merge_suggestions(
         .map_err(|e| AppError::internal(format!("Merge suggestion worker panicked: {e}")))?;
 
     let response = PersonMergeSuggestionsResponse { items };
-    memo_put(&SUGGESTIONS_MEMO, key, generation, response.clone());
-    Ok(Json(response))
+    if !state.resources.constrained()
+        && generation == state.db.any_generation()
+        && epoch
+            == state
+                .resources
+                .release_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+    {
+        memo.put((), generation, &response);
+    }
+    Ok(Json(response).into_response())
 }
 
 /// Merges people who are clearly the same person (see [`plan_auto_merges`]). Returns how many

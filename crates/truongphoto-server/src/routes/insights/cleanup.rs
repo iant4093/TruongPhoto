@@ -1,6 +1,5 @@
 //! Clean up: duplicate photos and possibly blurry photos.
 
-use super::{memo_get, memo_put, MemoMap};
 use crate::error::{ApiJson, AppError};
 use crate::extractors::RbacContext;
 use crate::state::AppState;
@@ -18,9 +17,6 @@ use truongphoto_db::repo;
 
 const MAX_DUPLICATE_GROUPS: usize = 1_000;
 
-static DUPLICATES_MEMO: std::sync::LazyLock<MemoMap<DuplicatesResponse>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// A duplicate group as `(asset ids, identical fingerprints, sharpness per asset)`.
 type DuplicateGroupIds = (Vec<String>, bool, Vec<Option<f32>>);
 
@@ -30,11 +26,17 @@ pub async fn list_duplicates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DuplicatesResponse>, AppError> {
     let scope = rbac.scope;
+    let memo = &state.resources.insights.duplicates;
+    let key = scope.clone();
+    let _building = memo.building.lock().await;
     let generation = state.db.any_generation();
-    let memo_key = format!("{:?}:{scope:?}", state.db.db_path());
-    if let Some(hit) = memo_get(&DUPLICATES_MEMO, &memo_key, generation) {
+    if let Some(hit) = memo.get(&key, generation) {
         return Ok(Json(hit));
     }
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let scope_for_load = scope.clone();
     let (candidates, dismissed, tier) = state
         .db
@@ -131,7 +133,17 @@ pub async fn list_duplicates(
         total_assets,
         total_groups,
     };
-    memo_put(&DUPLICATES_MEMO, memo_key, generation, response.clone());
+    if response.total_assets <= 4_000
+        && !state.resources.constrained()
+        && generation == state.db.any_generation()
+        && epoch
+            == state
+                .resources
+                .release_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+    {
+        memo.put(key, generation, &response);
+    }
     Ok(Json(response))
 }
 

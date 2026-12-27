@@ -1,6 +1,5 @@
 //! Memories: On this day, trips and days out, year in review.
 
-use super::{memo_get, memo_put, MemoMap};
 use crate::error::AppError;
 use crate::extractors::RbacContext;
 use crate::state::AppState;
@@ -18,12 +17,6 @@ use truongphoto_core::{
 use truongphoto_db::repo;
 
 const MAX_ON_THIS_DAY_ITEMS_PER_YEAR: usize = 60;
-
-static TRIPS_MEMO: std::sync::LazyLock<MemoMap<TripsResponse>> =
-    std::sync::LazyLock::new(Default::default);
-
-static YEAR_MEMO: std::sync::LazyLock<MemoMap<YearInReviewResponse>> =
-    std::sync::LazyLock::new(Default::default);
 
 /// Query string for `GET /api/memories/on-this-day` (the viewer's local date).
 #[derive(Debug, Deserialize)]
@@ -232,11 +225,17 @@ pub async fn list_trips(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TripsResponse>, AppError> {
     let scope = rbac.scope;
+    let memo = &state.resources.insights.trips;
+    let key = scope.clone();
+    let _building = memo.building.lock().await;
     let generation = state.db.write_generation();
-    let memo_key = format!("{:?}:{scope:?}", state.db.db_path());
-    if let Some(hit) = memo_get(&TRIPS_MEMO, &memo_key, generation) {
+    if let Some(hit) = memo.get(&key, generation) {
         return Ok(Json(hit));
     }
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let scope_load = scope.clone();
     let moments = state
         .db
@@ -247,7 +246,17 @@ pub async fn list_trips(
         .map_err(|e| AppError::internal(format!("Trips worker panicked: {e}")))?;
     let trips = finish_trips(&state, scope_load, drafts).await?;
     let response = TripsResponse { trips };
-    memo_put(&TRIPS_MEMO, memo_key, generation, response.clone());
+    if response.trips.len() <= 1_000
+        && !state.resources.constrained()
+        && generation == state.db.write_generation()
+        && epoch
+            == state
+                .resources
+                .release_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+    {
+        memo.put(key, generation, &response);
+    }
     Ok(Json(response))
 }
 
@@ -300,11 +309,17 @@ pub async fn year_in_review(
 ) -> Result<Json<YearInReviewResponse>, AppError> {
     let scope = rbac.scope;
     // People and tags in the review come from AI results.
+    let memo = &state.resources.insights.year;
+    let key = (scope.clone(), q.year);
+    let _building = memo.building.lock().await;
     let generation = state.db.any_generation();
-    let memo_key = format!("{:?}:{scope:?}|{:?}", state.db.db_path(), q.year);
-    if let Some(hit) = memo_get(&YEAR_MEMO, &memo_key, generation) {
+    if let Some(hit) = memo.get(&key, generation) {
         return Ok(Json(hit));
     }
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let scope_moments = scope.clone();
     let moments = state
         .db
@@ -445,6 +460,15 @@ pub async fn year_in_review(
         trips,
         highlights,
     };
-    memo_put(&YEAR_MEMO, memo_key, generation, response.clone());
+    if !state.resources.constrained()
+        && generation == state.db.any_generation()
+        && epoch
+            == state
+                .resources
+                .release_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+    {
+        memo.put(key, generation, &response);
+    }
     Ok(Json(response))
 }

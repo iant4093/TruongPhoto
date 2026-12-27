@@ -146,6 +146,7 @@ pub struct Resources {
     /// At most one local follow-up can reuse the just-routed prompt. Every
     /// profile ID is resolved against the current caller on the next turn.
     pub pending_plan: Mutex<Option<(std::time::Instant, String, truongphoto_core::RouterPlan)>>,
+    pub(crate) insights: crate::routes::insights::InsightCache,
     pub(crate) search_pages: Mutex<std::collections::VecDeque<crate::routes::search::Snapshot>>,
     pub health_lock: Arc<tokio::sync::Mutex<()>>,
     pub dashboard: tokio::sync::Mutex<Option<QueueSample>>,
@@ -396,6 +397,7 @@ impl Resources {
         }
     }
     pub fn expire_previews(&self) {
+        self.insights.expire(self.constrained());
         let mut summary = self.chat_summary.lock();
         if summary.as_ref().is_some_and(|s| s.expired()) {
             summary.take();

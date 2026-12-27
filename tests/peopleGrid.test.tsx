@@ -85,6 +85,23 @@ describe('peopleGridColumns', () => {
 });
 
 describe('People grid', () => {
+  it('uses a compact cached match count without requesting the full review', async () => {
+    const queries: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/people/merge-suggestions')) {
+        queries.push(url);
+        return jsonResponse({ match_count: 3, items: [] });
+      }
+      if (url.startsWith('/api/people')) return jsonResponse({ items: [person(1)] });
+      return jsonResponse({});
+    });
+    useAppStore.setState({ initialized: true, authenticated: true, user: admin });
+    render(<PeopleView />);
+    await screen.findByText('3 matches to check');
+    expect(queries).toEqual(['/api/people/merge-suggestions?cached_only=true&count_only=true']);
+  });
+
   it('redraws only the card being renamed while typing its new name', async () => {
     const people = Array.from({ length: 40 }, (_, i) => person(i));
     vi.stubGlobal(

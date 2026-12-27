@@ -1058,6 +1058,17 @@ export const updatePerson = (id: string, req: UpdatePersonRequest): Promise<Pers
     body: JSON.stringify(req),
   });
 
+export const getCachedMatchCount = async (signal: AbortSignal): Promise<number> => {
+  const res = await request<PersonMergeSuggestionsResponse & { match_count?: number }>(
+    '/api/people/merge-suggestions?cached_only=true&count_only=true',
+    { method: 'GET', signal },
+  );
+  if (typeof res?.match_count === 'number') return res.match_count;
+  // Desktop servers before the compact count returned all cached pairs.
+  const items = Array.isArray(res?.items) ? res.items : [];
+  return new Set(items.filter((s) => s?.keep?.id && s?.merge?.id).map((s) => s.keep.id)).size;
+};
+
 export const getMergeSuggestions = (
   cachedOnly = false,
   signal?: AbortSignal,

@@ -1891,6 +1891,7 @@ pub async fn stop(
 }
 pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<(), AppError> {
     if !idle_only {
+        state.resources.insights.expire(true);
         state.resources.search_pages.lock().clear();
         state.resources.pending_plan.lock().take();
     }

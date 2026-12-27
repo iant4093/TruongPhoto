@@ -18,7 +18,7 @@ import {
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   faceThumbUrl,
-  getMergeSuggestions,
+  getCachedMatchCount,
   getPersonLookalikes,
   applyTimelinePlaceholders,
   getTimelineLayout,
@@ -1050,7 +1050,7 @@ export const PeopleView: React.FC = () => {
   useEffect(() => observeAssetsTrashed(() => void load()), [load]);
 
   // "These look like the same person" suggestions (admins only, since merging is admin-only).
-  const [suggestions, setSuggestions] = useState<PersonMergeSuggestion[]>([]);
+  const [matchCount, setMatchCount] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -1082,12 +1082,10 @@ export const PeopleView: React.FC = () => {
     suggestionRequest.current = controller;
     const { signal } = controller;
     try {
-      const res = await getMergeSuggestions(true, signal);
-      if (signal.aborted) return;
-      const items = Array.isArray(res?.items) ? res.items : [];
-      setSuggestions(items.filter((s) => s?.keep?.id && s?.merge?.id));
+      const count = await getCachedMatchCount(signal);
+      if (!signal.aborted) setMatchCount(count);
     } catch {
-      if (!signal.aborted) setSuggestions([]);
+      if (!signal.aborted) setMatchCount(0);
     }
   }, [isAdmin]);
   useEffect(() => {
@@ -1166,8 +1164,6 @@ export const PeopleView: React.FC = () => {
     setSelectedPersonSnapshot((prev) => (prev?.id === updated.id ? updated : prev));
     useAppStore.getState().bumpLibraryRevision();
   }, []);
-
-  const matchCount = useMemo(() => new Set(suggestions.map((s) => s.keep.id)).size, [suggestions]);
 
   // Card handlers read the latest state through a ref, so cards keep the same handlers and
   // only redraw when their own person, selection or rename state changes.
@@ -1382,7 +1378,7 @@ export const PeopleView: React.FC = () => {
             <>
               {/* In the header (not above the grid) so it can appear after the people load
                   without pushing the grid down. */}
-              {!mergeMode && !query && suggestions.length > 0 && (
+              {!mergeMode && !query && matchCount > 0 && (
                 <button
                   type="button"
                   className="button"
