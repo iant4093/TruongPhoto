@@ -164,7 +164,9 @@ export const TrashView: React.FC = () => {
     }));
     const disk = new Set<string>();
     const libraryOnly = new Set<string>();
+    let diskItems = 0;
     for (const item of reviewed) {
+      if (item.allow_disk_delete) diskItems++;
       (item.allow_disk_delete ? disk : libraryOnly).add(
         folderById.get(item.folder_id)?.name ?? item.folder_id,
       );
@@ -175,16 +177,20 @@ export const TrashView: React.FC = () => {
     };
     const destination = systemTrashName(serverPlatform);
     const scope = [];
-    if (disk.size) scope.push(`Original files from ${names(disk)} will move to ${destination}.`);
+    if (disk.size)
+      scope.push(
+        `Original files for ${plural(diskItems, 'item')} in ${names(disk)} will move to ${destination}.`,
+      );
     if (libraryOnly.size)
       scope.push(
-        `Original files from ${names(libraryOnly)} will stay on disk. These items will be hidden from your library.`,
+        `Original files for ${plural(reviewed.length - diskItems, 'item')} in ${names(libraryOnly)} will stay on disk and be hidden from the library.`,
       );
+    scope.push('You can’t restore removed items from TruongPhoto.');
     const ok = await confirmAction(
       empty
         ? `Empty Trash (${plural(reviewed.length, 'item')})?`
-        : `Permanently purge ${plural(reviewed.length, 'item')}?`,
-      empty ? 'Empty Trash' : 'Permanently Purge',
+        : `Remove ${plural(reviewed.length, 'item')} from Trash?`,
+      empty ? 'Empty Trash' : 'Remove from Trash',
       scope.join(' '),
     );
     if (!ok || generation !== profileGeneration()) return;
@@ -216,7 +222,7 @@ export const TrashView: React.FC = () => {
         subtitle={
           loading && items.length === 0
             ? '\u00A0'
-            : `${plural(totalCount, 'trashed item')} in your allowed folders · Auto-purged after 30 days`
+            : `${plural(totalCount, 'trashed item')} in your allowed folders · Automatic cleanup after 30 days`
         }
         actions={
           items.length > 0 ? (
@@ -251,7 +257,7 @@ export const TrashView: React.FC = () => {
                     onClick={() => void handlePurge(selection())}
                   >
                     <Trash2 size={14} />
-                    <span>Permanently Purge</span>
+                    <span>Remove from Trash</span>
                   </button>
                   <button
                     type="button"
@@ -340,7 +346,7 @@ export const TrashView: React.FC = () => {
                       }
                       entries.push({
                         id: 'trash-purge',
-                        label: 'Delete Permanently',
+                        label: 'Remove from Trash',
                         icon: <Trash2 size={14} />,
                         danger: true,
                         onSelect: () => handlePurge([asset]),
@@ -365,7 +371,7 @@ export const TrashView: React.FC = () => {
                         type="button"
                         className={`tile-select-btn${isSelected ? ' is-selected' : ''}`}
                         style={{ opacity: 1 }}
-                        aria-label={isSelected ? 'Deselect trashed item' : 'Select trashed item'}
+                        aria-label={`${isSelected ? 'Deselect' : 'Select'} ${asset.title || formatDateTime(asset.capture_at_ms)} from ${folder?.name || 'Trash'}`}
                         aria-pressed={isSelected}
                         disabled={busy}
                         onClick={(e) => {

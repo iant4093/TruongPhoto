@@ -419,6 +419,40 @@ describe('App Upload button RBAC', () => {
 });
 
 describe('Trash cleanup', () => {
+  it('explains mixed cleanup by folder before acting and leaves both items alone on cancel', async () => {
+    const items = [
+      { ...rawLiveAssetSummary, id: 'a', deleted_at_ms: 100, allow_disk_delete: true },
+      {
+        ...rawLiveAssetSummary,
+        id: 'b',
+        deleted_at_ms: 101,
+        folder_id: 'card',
+        allow_disk_delete: false,
+      },
+    ];
+    const fetch = vi.fn(async () => jsonResponse({ items, total_count: items.length }));
+    vi.stubGlobal('fetch', fetch);
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      folders: [
+        { ...sampleFolder, name: 'Imports' },
+        { ...sampleFolder, id: 'card', name: 'Camera' },
+      ],
+    });
+    render(<TrashView />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Select All' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove from Trash' }));
+    const prompt = useFeedback.getState().confirm;
+    expect(prompt?.title).toBe('Remove 2 items from Trash?');
+    expect(prompt?.message).toContain('for 1 item in Imports will move');
+    expect(prompt?.message).toContain('for 1 item in Camera will stay on disk');
+    await act(async () => useFeedback.getState().answer(false));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Restore (2)' })).toBeTruthy();
+  });
+
   it('uses the reviewed disk policy, warns about skipped items and keeps the warning on refresh', async () => {
     const items = [
       { ...rawLiveAssetSummary, id: 'a', deleted_at_ms: 100, allow_disk_delete: true },
@@ -463,7 +497,8 @@ describe('Trash cleanup', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Select All' }));
     expect(screen.getByRole('button', { name: 'Restore (1)' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Empty Trash' }));
-    expect(useFeedback.getState().confirm?.message).toMatch(/will move/i);
+    expect(useFeedback.getState().confirm?.message).toMatch(/for 2 items .*will move/i);
+    expect(useFeedback.getState().confirm?.message).toContain('can’t restore');
     act(() => useFeedback.getState().answer(true));
     await waitFor(() => expect(loads).toBeGreaterThan(1));
     expect(posted).toEqual({
@@ -515,7 +550,7 @@ describe('Trash cleanup', () => {
 });
 
 describe('TrashView RBAC', () => {
-  it('hides Permanently Purge and Empty Trash for contributor and displays them for admin', async () => {
+  it('hides Remove from Trash and Empty Trash for contributor and displays them for admin', async () => {
     const trashedAsset: AssetSummary = {
       ...rawLiveAssetSummary,
       id: 'asset-trashed-1',
@@ -533,7 +568,7 @@ describe('TrashView RBAC', () => {
       }),
     );
 
-    // Contributor: sees Restore + countdown, NEVER Permanently Purge / Empty Trash
+    // Contributor: sees Restore + countdown, NEVER Remove from Trash / Empty Trash
     useAppStore.setState({
       initialized: true,
       authenticated: true,
@@ -543,11 +578,11 @@ describe('TrashView RBAC', () => {
     const contribView = render(<TrashView />);
     await screen.findByText(/days left/i);
     expect(screen.getByRole('button', { name: /Restore/i })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /Permanently Purge/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Remove from Trash/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /Empty Trash/i })).toBeNull();
     contribView.unmount();
 
-    // Admin: sees Permanently Purge + Empty Trash
+    // Admin: sees Remove from Trash + Empty Trash
     useAppStore.setState({
       initialized: true,
       authenticated: true,
@@ -561,7 +596,7 @@ describe('TrashView RBAC', () => {
       </>,
     );
     await screen.findByText(/days left/i);
-    expect(screen.getByRole('button', { name: /Permanently Purge/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Remove from Trash/i })).toBeTruthy();
     expect(screen.getByRole('button', { name: /Empty Trash/i })).toBeTruthy();
   });
 });
