@@ -18,7 +18,7 @@ Gaming keeps ordinary browsing, metadata filters and searches of previously inde
 
 Closing to the tray stops AI status polling, preview preloading and slideshow playback until the window returns. Opening Ask AI fetches status and the newest 50 conversation titles. Use **Earlier conversations** for more. Selecting a past conversation fetches the newest 20 messages and up to eight preview results per reply. Use **Earlier messages** or **Show all results** to see more. A new question uses a six-message history window and saved filters. There is one active chat slot for the server.
 
-Ask AI keeps up to eight unsent drafts in the current window. Each stays with its conversation when you switch pages. A failed or stopped question stays editable. Automatic updates wait for unsent drafts. Send them, erase the text or use **Discard drafts** in Conversations. Signing out or closing the app completely clears them.
+Ask AI keeps up to eight unsent drafts in the current window. Each stays with its conversation when you switch pages. A failed or stopped question stays editable. Desktop updates wait for unsent drafts. Send them, erase the text or use **Discard drafts** in Conversations. Signing out or closing the app completely clears them.
 
 On Windows, **Switch to Gaming automatically** is optional. It checks for full-screen Direct3D games every five seconds. Add executable names such as `game.exe` for borderless games or other foreground apps. Automatic resume waits for three consecutive checks outside the game. A manual Gaming selection stays in effect until you change it.
 

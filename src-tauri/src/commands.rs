@@ -253,6 +253,14 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
 /// Apply the same server activity checks before and after a manual download.
 async fn refuse_while_busy(app: &tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
+    // The manual installer also restarts the window. Preserve any unsent
+    // drafts, including those created while the download was in progress.
+    if let Some(reason) = app
+        .try_state::<std::sync::Arc<crate::auto_update::AutoUpdater>>()
+        .and_then(|updater| updater.quit_blocker())
+    {
+        return Err(format!("Update paused. {reason}."));
+    }
     let Some(state) = app
         .try_state::<crate::ShutdownCoordinator>()
         .and_then(|coord| coord.server_state())
