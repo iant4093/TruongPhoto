@@ -2543,6 +2543,7 @@ fn sanitize_sidecar_plan_with_tz(
         return;
     }
 
+    let mut rolling_period = None;
     // Keep explicit rolling periods grounded in the user's local calendar.
     // Small models may guess the wrong year or turn the date into a place.
     // Leave quoted, negated and compound ranges to the model.
@@ -2568,18 +2569,7 @@ fn sanitize_sidecar_plan_with_tz(
         {
             plan.date_from_ms = Some(start);
             plan.date_to_ms = Some(end);
-            let short = phrase
-                .split_once(' ')
-                .map_or(phrase, |(_, rest)| rest.trim());
-            for field in [&mut plan.location_query, &mut plan.semantic_query] {
-                if field.as_deref().is_some_and(|value| {
-                    let clean = value.trim().to_ascii_lowercase();
-                    let clean = clean.strip_prefix("the ").unwrap_or(&clean);
-                    clean == phrase || clean == short
-                }) {
-                    *field = None;
-                }
-            }
+            rolling_period = Some(phrase);
         }
     }
 
@@ -3402,32 +3392,6 @@ fn sanitize_sidecar_plan_with_tz(
         }
     }
 
-    // A date already represented in SQL is not an image subject or place.
-    if plan.ocr_terms.is_none() && (plan.date_from_ms.is_some() || plan.date_to_ms.is_some()) {
-        for field in [&mut plan.location_query, &mut plan.semantic_query] {
-            if field.as_deref().is_some_and(|value| {
-                let value = value.trim().to_ascii_lowercase();
-                let label = value.strip_prefix("the ").unwrap_or(&value);
-                matches!(
-                    label,
-                    "today"
-                        | "yesterday"
-                        | "this week"
-                        | "last week"
-                        | "last weekend"
-                        | "this month"
-                        | "last month"
-                        | "this year"
-                        | "last year"
-                        | "two months ago"
-                        | "2 months ago"
-                ) && lower.contains(label)
-            }) {
-                *field = None;
-            }
-        }
-    }
-
     if let Some(loc) = plan.location_query.as_deref() {
         let loc_trimmed = loc.trim().to_ascii_lowercase();
         let loc_low = loc_trimmed
@@ -3487,6 +3451,13 @@ fn sanitize_sidecar_plan_with_tz(
                 Some(s)
             }
         });
+    }
+
+    // Run after speculative tag promotion and filler removal: the model can
+    // return "last two weeks" as a tag, or "photos from the last two weeks"
+    // as a subject. Searching the vectors for either loses valid matches.
+    if plan.ocr_terms.is_none() && (plan.date_from_ms.is_some() || plan.date_to_ms.is_some()) {
+        strip_applied_dates(plan, &lower, rolling_period);
     }
 
     // Broad people request rescue ("show me people" / "show me my friends" with no specific name).
@@ -3552,6 +3523,51 @@ fn sanitize_sidecar_plan_with_tz(
         } else if wants_exploratory {
             plan.sort_by = Some("best".to_string());
             plan.clear_prior_filters = true;
+        }
+    }
+}
+
+fn strip_applied_dates(plan: &mut RouterPlan, lower: &str, rolling_period: Option<&str>) {
+    let is_period = |value: &str| {
+        let value = value.trim();
+        let value = value.strip_prefix("the ").unwrap_or(value);
+        rolling_period.is_some_and(|phrase| {
+            phrase == value
+                || phrase
+                    .split_once(' ')
+                    .is_some_and(|(_, rest)| rest.trim() == value)
+        }) || (matches!(
+            value,
+            "today"
+                | "yesterday"
+                | "this week"
+                | "last week"
+                | "last weekend"
+                | "this month"
+                | "last month"
+                | "this year"
+                | "last year"
+                | "two months ago"
+                | "2 months ago"
+        ) && lower.contains(value))
+    };
+    for field in [&mut plan.location_query, &mut plan.semantic_query] {
+        if field
+            .as_deref()
+            .is_some_and(|value| is_period(&value.to_ascii_lowercase()))
+        {
+            *field = None;
+        }
+    }
+
+    // "Wildflowers from last year" still has a real visual subject. Only
+    // remove a trailing date, leaving named places and other words intact.
+    if let Some(subject) = plan.semantic_query.as_mut() {
+        let normalized = subject.to_ascii_lowercase();
+        if let Some((prefix, date)) = normalized.rsplit_once(" from ") {
+            if is_period(date) && !prefix.trim().is_empty() {
+                subject.truncate(prefix.trim_end().len());
+            }
         }
     }
 }
@@ -4099,6 +4115,50 @@ mod tests {
             );
             assert_eq!(ordered.sort_by.as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn applied_dates_do_not_turn_into_visual_subjects_after_normalization() {
+        for mut plan in [
+            RouterPlan {
+                semantic_query: Some("My photos from the last two weeks".into()),
+                ..Default::default()
+            },
+            RouterPlan {
+                tags: vec!["Last two weeks".into()],
+                ..Default::default()
+            },
+        ] {
+            sanitize_sidecar_plan(
+                "Show my photos from the last two weeks",
+                &RouterPlan::default(),
+                &[],
+                &[],
+                fixed_now(),
+                &mut plan,
+            );
+            assert!(plan.date_from_ms.is_some() && plan.date_to_ms.is_some());
+            assert_eq!(plan.semantic_query, None);
+            assert_eq!(plan.location_query, None);
+            assert!(plan.tags.is_empty());
+        }
+
+        let mut scene = RouterPlan {
+            semantic_query: Some("Wildflowers from last year".into()),
+            location_query: Some("Last Year Lake".into()),
+            ..Default::default()
+        };
+        sanitize_sidecar_plan(
+            "Find wildflowers from last year",
+            &RouterPlan::default(),
+            &[],
+            &[],
+            fixed_now(),
+            &mut scene,
+        );
+        assert!(scene.date_from_ms.is_some());
+        assert_eq!(scene.semantic_query.as_deref(), Some("Wildflowers"));
+        assert_eq!(scene.location_query.as_deref(), Some("Last Year Lake"));
     }
 
     #[test]
