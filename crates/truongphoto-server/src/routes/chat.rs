@@ -26,16 +26,20 @@ use truongphoto_core::{
 };
 use truongphoto_db::{repo, repo::people::NamedPerson, DbError};
 
-/// Camera/lens lists and library summary given to the chat, per access scope: rebuilt at most
-/// every few minutes instead of on every message.
-type ChatLibraryInfo = (
-    (Vec<String>, Vec<String>),
-    truongphoto_db::repo::search::LibraryChatSummary,
-);
-static CHAT_LIBRARY_MEMO: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, ChatLibraryInfo)>>,
-> = std::sync::LazyLock::new(Default::default);
-const CHAT_LIBRARY_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// One recent overview per host. A library change or a different folder
+/// scope invalidates it, while sending another chat message leaves it usable.
+pub(crate) struct CachedSummary {
+    at: Instant,
+    generation: u64,
+    scope: truongphoto_core::RbacScope,
+    value: repo::search::LibraryChatSummary,
+}
+
+impl CachedSummary {
+    pub(crate) fn expired(&self) -> bool {
+        self.at.elapsed().as_secs() >= 300
+    }
+}
 
 const DEFAULT_CHAT_LIMIT: usize = 60;
 const MAX_CHAT_LIMIT: usize = 500;
@@ -482,7 +486,7 @@ pub async fn create_session(
 
     let session = state
         .db
-        .write(move |conn| repo::chat::create_chat_session(conn, &user_id, &title, now_ms))
+        .write_chat(move |conn| repo::chat::create_chat_session(conn, &user_id, &title, now_ms))
         .await?;
 
     Ok((
@@ -609,7 +613,7 @@ pub async fn delete_session(
     let user_id = auth.user.id;
     let deleted = state
         .db
-        .write(move |conn| repo::chat::delete_chat_session(conn, &user_id, &session_id))
+        .write_chat(move |conn| repo::chat::delete_chat_session(conn, &user_id, &session_id))
         .await?;
 
     if !deleted {
@@ -998,8 +1002,8 @@ pub async fn send_message(
         || ["folder", "trip", "places", "album"]
             .iter()
             .any(|s| lower.contains(s));
-    let library_generation = state.db.write_generation();
-    let db_path = state.db.db_path().to_owned();
+    let host = state.clone();
+    let cancel = turn.lease.cancel.clone();
     let default_paths = state.default_paths.clone();
 
     let (
@@ -1024,32 +1028,34 @@ pub async fn send_message(
                 |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
             // The full place, date and tag breakdown is useful for overview
             // questions only. Never make a basic search wait for those scans.
-            let ((cameras, lenses), library_summary) = if detailed {
-                let memo_key = format!("{db_path:?}:{scope:?}:{library_generation}");
-                let cached = CHAT_LIBRARY_MEMO
+            let cameras = names(&quick.camera_counts);
+            let lenses = names(&quick.lens_counts);
+            let library_summary = if detailed && !cancel.is_cancelled() {
+                let generation = host.db.any_generation();
+                let cached = host
+                    .resources
+                    .chat_summary
                     .lock()
-                    .get(&memo_key)
-                    .filter(|(at, _)| at.elapsed() < CHAT_LIBRARY_MEMO_TTL)
-                    .map(|(_, v)| v.clone());
+                    .as_ref()
+                    .filter(|m| m.generation == generation && m.scope == scope && !m.expired())
+                    .map(|m| m.value.clone());
                 if let Some(info) = cached {
                     info
                 } else {
-                    let fresh = (
-                        (names(&quick.camera_counts), names(&quick.lens_counts)),
-                        repo::search::load_library_chat_summary(conn, &scope)?,
-                    );
-                    let mut memo = CHAT_LIBRARY_MEMO.lock();
-                    if memo.len() >= 32 {
-                        memo.clear();
+                    let fresh = repo::search::load_library_chat_summary(conn, &scope)?;
+                    let mut memo = host.resources.chat_summary.lock();
+                    if !cancel.is_cancelled() && generation == host.db.any_generation() {
+                        *memo = Some(CachedSummary {
+                            at: Instant::now(),
+                            generation,
+                            scope,
+                            value: fresh.clone(),
+                        });
                     }
-                    memo.insert(memo_key, (Instant::now(), fresh.clone()));
                     fresh
                 }
             } else {
-                (
-                    (names(&quick.camera_counts), names(&quick.lens_counts)),
-                    quick,
-                )
+                quick
             };
             let ai_state = repo::ai::get_ai_index_state(conn)?;
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
@@ -1610,7 +1616,7 @@ pub async fn send_message(
     let save_lease = turn.lease.clone();
     let (stored_user, stored_asst) = state
         .db
-        .write(move |conn| {
+        .write_chat(move |conn| {
             if save_lease.cancel.is_cancelled() {
                 return Err(DbError::InvalidArgument("Request stopped.".into()));
             }
@@ -1899,6 +1905,7 @@ pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<()
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         state.resources.interrupt_analysis();
         state.resources.stop(None);
+        state.resources.chat_summary.lock().take();
     }
     let st = state.clone();
     tokio::task::spawn_blocking(move || {

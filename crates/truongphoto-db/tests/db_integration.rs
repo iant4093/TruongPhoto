@@ -786,3 +786,80 @@ fn wall_clock_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
+
+#[tokio::test]
+async fn conversation_writes_only_invalidate_backups() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write_chat(|_| Ok(())).await.unwrap();
+    assert_eq!(db.write_generation(), 0);
+    assert_eq!(db.any_generation(), 0);
+    assert_eq!(db.backup_generation(), 1);
+
+    db.write_batched_ai(|_| Ok(())).await.unwrap();
+    assert_eq!(db.write_generation(), 0);
+    assert_eq!(db.any_generation(), 1);
+    assert_eq!(db.backup_generation(), 2);
+    db.write_batched(|_| Ok(())).await.unwrap();
+    assert_eq!(db.write_generation(), 1);
+    assert_eq!(db.any_generation(), 2);
+    assert_eq!(db.backup_generation(), 3);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_committed_batch_invalidates_caches_after_its_caller_disconnects() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let writer = db.clone();
+    let caller = tokio::spawn(async move {
+        writer
+            .write_batched(move |tx| {
+                insert_test_folder(tx, "b1", "Batched", "/tmp/batched");
+                start.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                Ok(())
+            })
+            .await
+    });
+    started.await.unwrap();
+    assert_eq!(db.any_generation(), 0);
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    // A command behind the batch is a fence, even without its response.
+    let count: i64 = db
+        .write_bookkeeping(|conn| {
+            let sql = "SELECT COUNT(*) FROM folders WHERE id='b1'";
+            Ok(conn.query_row(sql, [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(db.write_generation(), 1);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_uncommitted_write_reports_failure_and_leaves_the_writer_usable() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    let result = db
+        .write(|conn| {
+            conn.execute_batch("BEGIN")?;
+            insert_test_folder(conn, "f1", "Rolled back", "/tmp/rollback");
+            Ok(())
+        })
+        .await;
+    assert!(matches!(result, Err(DbError::Transaction(_))));
+    db.write(|conn| {
+        insert_test_folder(conn, "f1", "Second attempt", "/tmp/rollback");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.shutdown().await.unwrap();
+}

@@ -157,7 +157,8 @@ pub struct Resources {
     pub analysis_epoch: std::sync::atomic::AtomicU64,
     pub last_reply_ms: std::sync::atomic::AtomicU64,
     pub pressure: std::sync::atomic::AtomicBool,
-    pub backup_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) backup_lock: Arc<tokio::sync::Mutex<crate::backup_scheduler::SnapshotRecord>>,
+    pub(crate) chat_summary: Mutex<Option<crate::routes::chat::CachedSummary>>,
     pub config_lock: tokio::sync::Mutex<()>,
     active: Mutex<Weak<Lease>>,
     // The regular two-second sweep consumes this hint. No per-tab timers or tasks.
@@ -395,6 +396,11 @@ impl Resources {
         }
     }
     pub fn expire_previews(&self) {
+        let mut summary = self.chat_summary.lock();
+        if summary.as_ref().is_some_and(|s| s.expired()) {
+            summary.take();
+        }
+        drop(summary);
         self.search_pages
             .lock()
             .retain(crate::routes::search::Snapshot::fresh);
