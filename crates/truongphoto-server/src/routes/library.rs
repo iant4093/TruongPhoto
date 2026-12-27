@@ -625,10 +625,14 @@ pub async fn purge_trash(
     // Run to completion even if the browser goes away mid-way (closed tab, phone asleep): a
     // purge stopped between moving files and updating records would leave photos half-gone.
     // The audit entry is written in the same task, so it's kept even then.
+    let guard = state.trash_lock.clone().try_lock_owned().map_err(|_| {
+        AppError::conflict("Another Trash cleanup is in progress. Try again when it finishes.")
+    })?;
     let purge_state = Arc::clone(&state);
     let actor_id = auth.user.id;
     let ip_addr = Some(auth.peer.ip_string());
     let report = tokio::spawn(async move {
+        let _guard = guard;
         let report = purge_assets_inner(
             &purge_state.db,
             Path::new(&settings.thumbnails_dir),

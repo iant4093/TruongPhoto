@@ -659,17 +659,27 @@ pub fn spawn_trash_gc_task(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
                         })
                         .await;
 
-                    if let Err(err) = run_trash_retention_sweep(
-                        &state.db,
-                        Path::new(&settings.thumbnails_dir),
-                        Path::new(&settings.cache_dir),
-                        &state.cache_mgr,
-                        Some(&state.ai),
-                        DEFAULT_RETENTION_DAYS,
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = ?err, "trash retention sweep failed");
+                    if let Ok(_guard) = state.trash_lock.try_lock() {
+                        match run_trash_retention_sweep(
+                            &state.db,
+                            Path::new(&settings.thumbnails_dir),
+                            Path::new(&settings.cache_dir),
+                            &state.cache_mgr,
+                            Some(&state.ai),
+                            DEFAULT_RETENTION_DAYS,
+                        ).await {
+                            Ok(report) => {
+                                if report.purged_count > 0 || report.disk_deleted_files > 0 {
+                                    let _ = state.ws_tx.send(truongphoto_core::WsServerEvent::FolderChanged {
+                                        folder_id: "all".into(), action: "purged".into()
+                                    });
+                                }
+                                if !report.partial_errors.is_empty() {
+                                    tracing::warn!(issues=report.partial_errors.len(), "trash retention sweep skipped some files");
+                                }
+                            }
+                            Err(err) => tracing::warn!(error = ?err, "trash retention sweep failed"),
+                        }
                     }
 
                     let uploads_dir = PathBuf::from(&settings.managed_uploads_dir);

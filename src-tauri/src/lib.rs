@@ -329,7 +329,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         auto_updater,
         auto_update::busy_check(move |_app| {
             let state = Arc::clone(&server_state);
-            async move { photo_busy_reason(&state).await }
+            async move {
+                if state.resources.gaming() {
+                    return Some("Gaming mode is active".into());
+                }
+                photo_busy_reason(&state).await
+            }
         }),
         auto_update::installer(|app| commands::install_update(app, true)),
     );
@@ -481,22 +486,21 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// What an automatic update must not cut short: imports, scans and other library jobs (a
-/// restart cancels them), and uploads from any device.
+/// The same check protects automatic and manual restarts, and gives
+/// someone explicitly quitting the opportunity to finish active work.
 async fn photo_busy_reason(state: &truongphoto_server::state::AppState) -> Option<String> {
-    if state
-        .uploads_in_flight
-        .load(std::sync::atomic::Ordering::Relaxed)
-        > 0
-    {
-        return Some("Photos are uploading".into());
+    if let Some(reason) = state.restart_blocker() {
+        return Some(reason.to_owned());
     }
-    let active = state
+    match state
         .db
         .read(truongphoto_db::repo::jobs::count_active_jobs)
         .await
-        .unwrap_or(0);
-    (active > 0).then(|| "Photos are being imported, exported or scanned".into())
+    {
+        Ok(0) => state.restart_blocker().map(str::to_owned),
+        Ok(_) => Some("Photos are being imported, exported or scanned".into()),
+        Err(_) => Some("Could not check for active photo jobs".into()),
+    }
 }
 
 fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf {

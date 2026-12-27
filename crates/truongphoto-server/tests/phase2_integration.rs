@@ -1403,6 +1403,33 @@ async fn ai_admin_endpoints_rbac_and_pause_resume_settings() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn desktop_restart_checks_cover_non_job_activity_without_blocking_idle_models() {
+    let app = TestHarness::new_deterministic();
+    let state = &app.state;
+    assert!(state.restart_blocker().is_none());
+    {
+        let _guard = state.resources.health_lock.lock().await;
+        assert!(state.restart_blocker().unwrap().contains("health"));
+    }
+    {
+        let _guard = state.resources.config_lock.lock().await;
+        assert!(state.restart_blocker().unwrap().contains("settings"));
+    }
+    let chat = state
+        .resources
+        .begin(
+            state.ai.pipeline(),
+            "user".into(),
+            "message".into(),
+            "session".into(),
+        )
+        .unwrap();
+    assert!(state.restart_blocker().unwrap().contains("Ask AI"));
+    drop(chat);
+    assert!(state.restart_blocker().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gaming_defers_vector_cleanup_and_multi_page_person_repairs_without_warming_search() {
     let app = TestHarness::new_deterministic();

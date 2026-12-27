@@ -50,6 +50,10 @@ impl Downloads {
         })
     }
 
+    pub(crate) fn in_progress(&self) -> bool {
+        !self.0.lock().is_empty()
+    }
+
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.0.lock().contains_key(id)
     }
@@ -85,6 +89,7 @@ mod tests {
         let waiting = tokio::spawn(async move { stopping.cancel_and_wait("first").await });
         token.cancelled().await;
         assert!(!waiting.is_finished());
+        assert!(active.in_progress());
         assert!(active.register("first", CancellationToken::new()).is_none());
         drop(writer);
         assert!(waiting.await.unwrap());
@@ -94,6 +99,7 @@ mod tests {
         assert!(!active.cancel_and_wait("second").await);
         assert!(active.contains("first"));
         drop(retry);
+        assert!(!active.in_progress());
     }
 
     #[tokio::test]

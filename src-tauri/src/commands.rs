@@ -91,6 +91,19 @@ impl Drop for InstallLock {
     }
 }
 
+/// Opting out while the installer downloads must also prevent the restart.
+/// The existing busy result postpones the update without recording a failure.
+fn require_automatic_updates(enabled: bool) -> Result<(), String> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}Automatic updates are off",
+            crate::auto_update::BUSY_ERROR_PREFIX
+        ))
+    }
+}
+
 /// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
 /// An automatic update checks that it can finish on its own before downloading, checks again
 /// that nothing started meanwhile before stopping anything, and reopens the app as it was.
@@ -104,7 +117,10 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
     let auto_updater = app
         .try_state::<Arc<crate::auto_update::AutoUpdater>>()
         .map(|s| Arc::clone(s.inner()));
+    let require_enabled =
+        || require_automatic_updates(auto_updater.as_ref().is_some_and(|au| au.enabled()));
     if auto {
+        require_enabled()?;
         crate::auto_update::can_install_unattended(&app)?;
     } else {
         refuse_while_busy(&app).await?;
@@ -185,6 +201,7 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
         } {
             return Err(format!("{}{reason}", crate::auto_update::BUSY_ERROR_PREFIX));
         }
+        require_enabled()?;
         Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
     } else {
         // An upload or import may have started during the download.
@@ -233,8 +250,7 @@ pub(crate) async fn install_update(app: tauri::AppHandle, auto: bool) -> Result<
     crate::updater::relaunch_after_update(&app, auto);
 }
 
-/// An install from Settings waits until uploads and imports finish, since the restart would
-/// cut them off.
+/// Apply the same server activity checks before and after a manual download.
 async fn refuse_while_busy(app: &tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
     let Some(state) = app
@@ -244,7 +260,9 @@ async fn refuse_while_busy(app: &tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     };
     match crate::photo_busy_reason(&state).await {
-        Some(reason) => Err(format!("{reason}. Install the update when they're done.")),
+        Some(reason) => Err(format!(
+            "{reason}. Try installing the update again when the library is idle."
+        )),
         None => Ok(()),
     }
 }
@@ -264,3 +282,13 @@ fn save_window_size(app: &tauri::AppHandle) {
 
 /// The relaunch marker's name, the same as `updater.rs` reads.
 const POST_UPDATE_MARKER: &str = "post_update_relaunch";
+
+#[cfg(test)]
+mod update_tests {
+    #[test]
+    fn opting_out_while_downloading_postpones_installation() {
+        assert!(super::require_automatic_updates(true).is_ok());
+        let stopped = super::require_automatic_updates(false).unwrap_err();
+        assert!(stopped.starts_with(crate::auto_update::BUSY_ERROR_PREFIX));
+    }
+}

@@ -32,6 +32,9 @@ pub struct AppState {
     pub db: DbHandle,
     /// Upload requests being received right now (an automatic update waits for them).
     pub uploads_in_flight: std::sync::atomic::AtomicUsize,
+    /// Shared by user-initiated and scheduled purges. Held through disk
+    /// moves and database finalization, even if the caller disconnects.
+    pub(crate) trash_lock: Arc<tokio::sync::Mutex<()>>,
     pub config: ServerConfig,
     pub default_paths: StoragePaths,
     pub started_at: Instant,
@@ -57,6 +60,37 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Operations which can outlive the requesting window and don't appear
+    /// in the import/export queue. Idle models and cached replies are safe.
+    pub fn restart_blocker(&self) -> Option<&'static str> {
+        if self
+            .uploads_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return Some("Photos are uploading");
+        }
+        if self.trash_lock.try_lock().is_err() {
+            return Some("Trash cleanup is in progress");
+        }
+        if self.resources.backup_lock.try_lock().is_err() {
+            return Some("A library backup is running");
+        }
+        if self.resources.busy() {
+            return Some("Ask AI is answering a question");
+        }
+        if self.ai.downloads.in_progress() {
+            return Some("An AI model is downloading");
+        }
+        if self.resources.health_lock.try_lock().is_err() {
+            return Some("A library health check or repair is in progress");
+        }
+        if self.resources.config_lock.try_lock().is_err() {
+            return Some("AI settings are being applied");
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbHandle,
@@ -108,6 +142,7 @@ impl AppState {
 
         Ok(Self {
             db,
+            trash_lock: Arc::default(),
             uploads_in_flight: std::sync::atomic::AtomicUsize::new(0),
             config,
             default_paths,
