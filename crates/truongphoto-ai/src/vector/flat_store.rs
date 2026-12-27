@@ -163,8 +163,14 @@ impl FlatVectorStore {
             let new_len = (FLAT_HEADER_BYTES as u64) + chunks * (CHUNK_VECTORS as u64) * row_bytes;
             // Drop mmap before resizing so Windows and POSIX remaps remain clean.
             guard.mmap = None;
-            guard.file.set_len(new_len)?;
-            guard.allocated_bytes = new_len;
+            let growth = guard.file.set_len(new_len);
+            if growth.is_ok() {
+                guard.allocated_bytes = new_len;
+            }
+            // Even a failed extension (e.g. a full disk) must restore access
+            // to earlier rows. No reader runs while the write guard is held.
+            guard.mmap = Some(unsafe { Mmap::map(&guard.file)? });
+            growth?;
         }
 
         guard.file.seek(SeekFrom::Start(offset))?;
@@ -207,7 +213,7 @@ impl FlatVectorStore {
             return false;
         };
         let values = bytes_to_f16_slice(bytes);
-        values.iter().any(|x| *x != f16::ZERO) && values.iter().all(|x| x.is_finite())
+        valid_row(values)
     }
 
     /// Reads and decodes slot `vector_id` as `Vec<f32>`, returning `None` if `vector_id >= count`.
@@ -225,7 +231,7 @@ impl FlatVectorStore {
             return None;
         }
         let slice_f16 = bytes_to_f16_slice(&mmap[start..end]);
-        Some(slice_f16.to_f32_vec())
+        valid_row(slice_f16).then(|| slice_f16.to_f32_vec())
     }
 
     /// Parallel SIMD exact cosine dot-product scan over `allowed` vector IDs.
@@ -275,7 +281,12 @@ impl FlatVectorStore {
                             let f16_slice = bytes_to_f16_slice(row_bytes_slice);
                             f16_slice.convert_to_f32_slice(&mut scratch);
                             let score = dot_f32(&norm_query, &scratch);
-                            local.push((id, score));
+                            // A gap left by an incomplete restore is not a zero-score match.
+                            if score.is_finite()
+                                && (score != 0.0 || scratch.iter().any(|x| *x != 0.0))
+                            {
+                                local.push((id, score));
+                            }
                         }
                     }
                     if local.len() > k {
@@ -289,6 +300,11 @@ impl FlatVectorStore {
         top_k_sort(&mut scored, k);
         scored
     }
+}
+
+#[inline]
+fn valid_row(values: &[f16]) -> bool {
+    values.iter().any(|x| *x != f16::ZERO) && values.iter().all(|x| x.is_finite())
 }
 
 #[inline]
@@ -405,7 +421,7 @@ impl FlatReader {
         self.file
             .read_exact(bytemuck::cast_slice_mut(&mut self.row))?;
         self.next = slot + 1;
-        if self.row.iter().any(|x| !x.is_finite()) || self.row.iter().all(|x| *x == f16::ZERO) {
+        if !valid_row(&self.row) {
             return Ok(None);
         }
         Ok(Some(extract(&self.row)))
@@ -429,6 +445,28 @@ fn read_header(file: &mut File) -> Result<(u32, u64), AiError> {
 #[cfg(test)]
 mod dot_tests {
     use super::dot_f32;
+
+    #[test]
+    fn failed_growth_restores_mapping_and_sparse_search_skips_empty_slots() {
+        use super::{File, FlatVectorStore, CHUNK_VECTORS};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.f16");
+        let store = FlatVectorStore::open(&path, 4).unwrap();
+        store.write_vector(3, &[1., 0., 0., 0.]).unwrap();
+        // A read-only handle deterministically rejects set_len on both desktop OSes.
+        store.inner.write().file = File::open(path).unwrap();
+        assert!(store
+            .write_vector(CHUNK_VECTORS as u32, &[0., 1., 0., 0.])
+            .is_err());
+        assert_eq!(store.count(), 4);
+        assert_eq!(store.get_f32(3).unwrap(), [1., 0., 0., 0.]);
+        assert!(store.get_f32(1).is_none());
+        let allowed = (0..5).collect();
+        assert_eq!(
+            store.exact_top_k(&[0., 1., 0., 0.], &allowed, 5),
+            vec![(3, 0.)]
+        );
+    }
 
     #[test]
     fn dot_matches_scalar_for_face_and_unaligned_vectors() {

@@ -122,18 +122,16 @@ impl HybridVectorIndex {
                     continue;
                 }
                 if let Some(vec_f32) = flat.get_f32(id) {
-                    if vec_f32.iter().any(|&v| v != 0.0) && vec_f32.iter().all(|v| v.is_finite()) {
-                        if delta.size() >= delta.capacity() {
-                            let next_cap = (delta.capacity().saturating_mul(2)).max(1024);
-                            delta
-                                .reserve(next_cap)
-                                .map_err(|e| AiError::VectorIndex(format!("delta reserve: {e}")))?;
-                        }
+                    if delta.size() >= delta.capacity() {
+                        let next_cap = (delta.capacity().saturating_mul(2)).max(1024);
                         delta
-                            .add(id_u64, &vec_f32)
-                            .map_err(|e| AiError::VectorIndex(format!("delta replay add: {e}")))?;
-                        delta_ids.insert(id);
+                            .reserve(next_cap)
+                            .map_err(|e| AiError::VectorIndex(format!("delta reserve: {e}")))?;
                     }
+                    delta
+                        .add(id_u64, &vec_f32)
+                        .map_err(|e| AiError::VectorIndex(format!("delta replay add: {e}")))?;
+                    delta_ids.insert(id);
                 }
             }
         }
@@ -238,12 +236,21 @@ impl HybridVectorIndex {
         }
         {
             let mut tombstones = self.tombstones.write();
-            let mut changed = false;
+            let mut inserted = Vec::new();
             for &id in &ids {
-                changed |= tombstones.insert(id);
+                if tombstones.insert(id) {
+                    inserted.push(id);
+                }
             }
-            if changed {
-                persist_tombstones(&self.tombstone_path, &tombstones)?;
+            if !inserted.is_empty() {
+                if let Err(err) = persist_tombstones(&self.tombstone_path, &tombstones) {
+                    // No commit. The next journal drain must try the disk again,
+                    // including when the original batch repeated an ID.
+                    for id in inserted {
+                        tombstones.remove(id);
+                    }
+                    return Err(err);
+                }
             }
         }
         // Acquire `delta` before `delta_ids` (matching `add` and `rebuild_from_flat`) to prevent AB-BA deadlocks.
@@ -267,7 +274,7 @@ impl HybridVectorIndex {
     /// base after each 20k additions makes long imports increasingly slow.
     pub fn needs_compaction(&self) -> bool {
         let threshold = (self.flat.count() / 10).clamp(DELTA_COMPACT_THRESHOLD as u64, 100_000);
-        self.delta_ids.read().len() >= threshold
+        self.delta_len() as u64 >= threshold
             || (!self.has_base()
                 && self.flat.count().saturating_sub(self.tombstone_len()) >= threshold)
     }
@@ -371,18 +378,18 @@ impl HybridVectorIndex {
         })?;
         drop(rebuilt);
 
-        // Hold base write lock while dropping old mmap view, atomically renaming, and re-viewing.
+        // Publish the base and delta as a pair. Searches take the same
+        // base -> delta -> delta_ids lock order and never see a half-swap.
+        let mut base_guard = self.base.write();
+        *base_guard = None;
+        if let Err(e) =
+            truongphoto_core::process::rename_with_windows_retry(&tmp_path, &self.base_path)
         {
-            let mut base_guard = self.base.write();
-            *base_guard = None;
-            if let Err(e) =
-                truongphoto_core::process::rename_with_windows_retry(&tmp_path, &self.base_path)
-            {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e.into());
-            }
-            *base_guard = Some(open_base_view(&self.base_path)?);
+            let _ = std::fs::remove_file(&tmp_path);
+            *base_guard = open_base_view(&self.base_path).ok();
+            return Err(e.into());
         }
+        *base_guard = Some(open_base_view(&self.base_path)?);
 
         // Preserve any vectors added concurrently while the base index was rebuilding (id >= count).
         let mut delta_guard = self.delta.write();
@@ -444,12 +451,13 @@ impl HybridVectorIndex {
             return Ok(Vec::new());
         }
 
-        let delta_ids = self.delta_ids.read().clone();
+        let base_guard = self.base.read();
+        let delta_guard = self.delta.read();
+        let delta_ids = self.delta_ids.read();
         let cap = k.min(effective.len() as usize).saturating_mul(2);
         let mut merged: HashMap<u32, f32> = HashMap::with_capacity(cap);
 
         {
-            let base_guard = self.base.read();
             if let Some(base) = base_guard.as_ref() {
                 if base.size() > 0 {
                     let matches = base
@@ -467,7 +475,6 @@ impl HybridVectorIndex {
         }
 
         {
-            let delta_guard = self.delta.read();
             if delta_guard.size() > 0 {
                 let matches = delta_guard
                     .filtered_search(&norm_query, k, |key| effective.contains(key as u32))
@@ -479,6 +486,9 @@ impl HybridVectorIndex {
             }
         }
 
+        drop(delta_ids);
+        drop(delta_guard);
+        drop(base_guard);
         let mut results: Vec<(u32, f32)> = merged.into_iter().collect();
         top_k_sort(&mut results, k);
         Ok(results)

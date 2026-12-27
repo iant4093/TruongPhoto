@@ -235,14 +235,29 @@ impl AiCoordinator {
         Ok(opened)
     }
 
+    fn unused(index: &Arc<HybridVectorIndex>) -> bool {
+        Arc::strong_count(index) == 1 && Arc::strong_count(index.flat()) == 1
+    }
+
+    pub(crate) fn has_idle_vision_index(&self) -> bool {
+        self.vision_indices
+            .try_read()
+            .is_some_and(|indices| indices.values().any(Self::unused))
+    }
+
+    /// Unmap the search graph and its in-memory delta. Leave the persistent
+    /// files intact, and keep the single shared writer for every index in use.
+    pub(crate) fn release_idle_vision(&self) {
+        if let Some(mut indices) = self.vision_indices.try_write() {
+            indices.retain(|_, index| !Self::unused(index));
+        }
+    }
+
     /// Called under the worker lock after all mappings for the superseded
     /// tier have been removed. An in-progress search may still own its index.
     pub(super) fn retire_vision_index(&self, tier: AiTier) {
         let mut indices = self.vision_indices.write();
-        if indices
-            .get(&tier)
-            .is_some_and(|idx| Arc::strong_count(idx) > 1)
-        {
+        if indices.get(&tier).is_some_and(|idx| !Self::unused(idx)) {
             return;
         }
         indices.remove(&tier);
@@ -338,6 +353,7 @@ impl AiCoordinator {
     /// Clears all in-memory AI runtime caches and CPU-fallback latches (e.g. after model delete/install).
     pub fn clear_runtime_caches(&self) {
         self.people_changed();
+        self.release_idle_vision();
         let _ = self.pipeline.ort.evict_all_sessions();
         self.pipeline.ort.clear_cpu_fallbacks();
         self.pipeline.vision.clear_caches();
@@ -420,6 +436,34 @@ mod tests {
         // Results seen when no chunk is out change nothing.
         state.note_vision(true);
         assert_eq!(state, VisionRequeue::Stopped(t2));
+    }
+
+    #[test]
+    fn release_unmaps_only_idle_graphs_and_the_next_search_reopens_saved_data() {
+        let root = tempfile::tempdir().unwrap();
+        let ai = AiCoordinator::new(
+            root.path().to_path_buf(),
+            root.path().join("models"),
+            Arc::new(AiPipeline::deterministic_test()),
+        );
+        let tier = AiTier::Tier1;
+        let query = ai.vision_index(tier).unwrap();
+        let mut vector = vec![0.; tier.dim()];
+        vector[0] = 1.;
+        query.add(3, &vector).unwrap();
+        let flat = Arc::clone(query.flat());
+        ai.release_idle_vision();
+        assert!(Arc::ptr_eq(&query, &ai.vision_index(tier).unwrap()));
+        drop(query);
+        assert!(!ai.has_idle_vision_index());
+        ai.release_idle_vision();
+        assert!(!ai.vision_indices.read().is_empty());
+        drop(flat);
+        assert!(ai.has_idle_vision_index());
+        ai.clear_runtime_caches();
+        assert!(ai.vision_indices.read().is_empty());
+        assert!(root.path().join("vision_tier1.f16").is_file());
+        assert!(ai.vision_index(tier).unwrap().has_embedding(3));
     }
 
     #[test]

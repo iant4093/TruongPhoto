@@ -124,17 +124,22 @@ pub fn spawn_load_monitor(
                     || (avail > 0
                         && avail < reserve + if old { (reserve / 2).min(2 << 30) } else { 0 });
                 pressure.store(low, std::sync::atomic::Ordering::Relaxed);
-                if low && !gaming && state.resources.constrained() {
-                    if !old {
+                if (low || gaming) && state.resources.constrained() {
+                    if low && !gaming && !old {
                         state.resources.interrupt_analysis();
                     }
                     // The first sweep can skip an active session. Revisit it
                     // once the in-flight operation releases its lock, even
                     // when the normal idle timeout is disabled.
-                    if state.ai.pipeline().ort.cached_session_count() > 0 {
-                        let pipeline = state.ai.pipeline().clone();
+                    if state.ai.pipeline().ort.cached_session_count() > 0
+                        || state.ai.has_idle_vision_index()
+                    {
+                        let ai = state.ai.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            pipeline.ort.evict_idle_sessions(Duration::from_millis(1))
+                            ai.release_idle_vision();
+                            ai.pipeline()
+                                .ort
+                                .evict_idle_sessions(Duration::from_millis(1))
                         })
                         .await;
                     }

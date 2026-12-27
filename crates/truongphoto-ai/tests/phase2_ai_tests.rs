@@ -680,6 +680,28 @@ fn diagnostic_snapshot_and_cancelled_rebuild_preserve_live_vectors() {
 }
 
 #[test]
+fn failed_tombstone_writes_retry_without_losing_old_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = HybridVectorIndex::open(dir.path(), "items", 4).unwrap();
+    index.add(1, &[0., 1., 0., 0.]).unwrap();
+    index.add(2, &[0., 0., 1., 0.]).unwrap();
+    index.mark_deleted(1).unwrap();
+    let blocked = dir.path().join("items.tombstones.roar.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(index.mark_deleted_many([1, 2, 2]).is_err());
+    assert!(!index.has_embedding(1));
+    assert!(index.has_embedding(2));
+    assert!(index.mark_deleted(2).is_err());
+    std::fs::remove_dir(&blocked).unwrap();
+    index.mark_deleted(2).unwrap();
+    drop(index);
+    let reopened = HybridVectorIndex::open(dir.path(), "items", 4).unwrap();
+    assert_eq!(reopened.tombstone_len(), 2);
+    assert!(!reopened.has_embedding(1));
+    assert!(!reopened.has_embedding(2));
+}
+
+#[test]
 fn a_read_only_scan_does_not_block_live_file_growth_or_expose_new_slots() {
     use truongphoto_ai::VectorCoverage;
     let dir = tempfile::tempdir().unwrap();
