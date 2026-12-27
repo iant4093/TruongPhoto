@@ -1537,6 +1537,7 @@ async fn group_faces(
             return Ok(ClusterFacesResponse::default());
         }
         if allowed.len() > 1024 {
+            state.ai.note_face_grouping();
             let idx = faces_idx.clone();
             let monitor = state.clone();
             tokio::task::spawn_blocking(move || {
@@ -2050,8 +2051,11 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                     };
                     if idle_unload_secs > 0 {
                         let max_idle = Duration::from_secs(idle_unload_secs);
-                        let pipeline = evict_state.ai.pipeline().clone();
-                        let _ = tokio::task::spawn_blocking(move || pipeline.ort.evict_idle_sessions(max_idle)).await;
+                        let ai = evict_state.ai.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            ai.evict_idle_graphs(max_idle,false);
+                            ai.pipeline().ort.evict_idle_sessions(max_idle)
+                        }).await;
                     }
                 }
             }
@@ -2075,12 +2079,19 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
             state.resources.expire_previews();
             let fullscreen = fullscreen_active(&state);
             if (state.ai.pipeline().chat.is_loaded()
-                || state.resources.text_release_due(fullscreen))
+                || state.resources.text_release_due(fullscreen)
+                || state
+                    .ai
+                    .chat_index_due(state.resources.idle_timeout(fullscreen)))
                 && !state.resources.busy()
             {
                 let st = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     st.resources.idle_evict(st.ai.pipeline(), fullscreen);
+                    if !st.resources.busy() {
+                        st.ai
+                            .evict_idle_graphs(st.resources.idle_timeout(fullscreen), true);
+                    }
                 })
                 .await;
             }

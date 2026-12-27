@@ -477,7 +477,7 @@ impl Resources {
         }
     }
 
-    fn idle_timeout(&self, fullscreen: bool) -> std::time::Duration {
+    pub(super) fn idle_timeout(&self, fullscreen: bool) -> std::time::Duration {
         if self.constrained() {
             return std::time::Duration::ZERO;
         }

@@ -687,12 +687,12 @@ async fn rank(
                         return Err(AiError::Cancelled);
                     }
                     let _span = host.resources.activity.search.start();
-                    host.ai.vision_index(active_tier)?.search_hybrid_until(
-                        &q_vec,
-                        &allowed_vids,
-                        fetch_k,
-                        stop,
-                    )
+                    let chat_timeout = chat.is_some()
+                        && host.resources.policy.read().mode
+                            == crate::ai::resources::Mode::Balanced;
+                    host.ai
+                        .vision_for_search(active_tier, chat_timeout)?
+                        .search_hybrid_until(&q_vec, &allowed_vids, fetch_k, stop)
                 })
                 .await
                 .map_err(|e| AppError::internal(format!("Vector search worker panicked: {e}")))?

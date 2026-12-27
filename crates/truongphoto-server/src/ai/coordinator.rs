@@ -112,13 +112,30 @@ fn tier_index_name(tier: AiTier) -> &'static str {
     }
 }
 
+/// The most recent consumer chooses the applicable idle policy. An active
+/// reader or a retained flat-store writer always wins over either timeout.
+struct VisionIndex {
+    data: Arc<HybridVectorIndex>,
+    accessed: Instant,
+    chat: bool,
+}
+
+impl VisionIndex {
+    fn expired(&self, timeout: Duration, chat_only: bool) -> bool {
+        (!chat_only || self.chat)
+            && self.accessed.elapsed() >= timeout
+            && AiCoordinator::unused(&self.data)
+    }
+}
+
 /// Coordinates local AI inference pipelines, per-tier hybrid vector indices,
 /// active model download cancellation tokens, and Stage 2 background worker wakeups.
 pub struct AiCoordinator {
     pipeline: Arc<AiPipeline>,
     vectors_dir: PathBuf,
     models_dir: PathBuf,
-    vision_indices: RwLock<HashMap<AiTier, Arc<HybridVectorIndex>>>,
+    vision_indices: RwLock<HashMap<AiTier, VisionIndex>>,
+    last_face_grouping: Mutex<Instant>,
     faces_index: Arc<HybridVectorIndex>,
     pub(crate) downloads: Arc<super::downloads::Downloads>,
     decode_backoff: Mutex<DecodeBackoff>,
@@ -166,6 +183,7 @@ impl AiCoordinator {
             vectors_dir,
             models_dir,
             vision_indices: RwLock::new(HashMap::new()),
+            last_face_grouping: Mutex::new(Instant::now()),
             faces_index,
             downloads: Arc::default(),
             decode_backoff: Mutex::new(HashMap::new()),
@@ -220,7 +238,7 @@ impl AiCoordinator {
             return false;
         };
         if let Some(index) = cache.get(&tier) {
-            return index.needs_compaction();
+            return index.data.needs_compaction();
         }
         drop(cache);
         let name = tier_index_name(tier);
@@ -234,13 +252,19 @@ impl AiCoordinator {
     /// Share one writer per tier. Opening the flat store for cleanup, journal
     /// replay or a narrow search must never build or map a search graph.
     pub fn vision_index(&self, tier: AiTier) -> Result<Arc<HybridVectorIndex>, AiError> {
-        if let Some(idx) = self.vision_indices.read().get(&tier) {
-            return Ok(Arc::clone(idx));
-        }
+        self.vision_for_search(tier, false)
+    }
 
+    pub(crate) fn vision_for_search(
+        &self,
+        tier: AiTier,
+        chat: bool,
+    ) -> Result<Arc<HybridVectorIndex>, AiError> {
         let mut guard = self.vision_indices.write();
-        if let Some(idx) = guard.get(&tier) {
-            return Ok(Arc::clone(idx));
+        if let Some(idx) = guard.get_mut(&tier) {
+            idx.accessed = Instant::now();
+            idx.chat = chat;
+            return Ok(Arc::clone(&idx.data));
         }
 
         let opened = Arc::new(HybridVectorIndex::open_deferred(
@@ -248,7 +272,14 @@ impl AiCoordinator {
             tier_index_name(tier),
             tier.dim(),
         )?);
-        guard.insert(tier, Arc::clone(&opened));
+        guard.insert(
+            tier,
+            VisionIndex {
+                data: Arc::clone(&opened),
+                accessed: Instant::now(),
+                chat,
+            },
+        );
         Ok(opened)
     }
 
@@ -261,17 +292,35 @@ impl AiCoordinator {
             || self
                 .vision_indices
                 .try_read()
-                .is_some_and(|indices| indices.values().any(Self::unused))
+                .is_some_and(|indices| indices.values().any(|idx| Self::unused(&idx.data)))
     }
 
     /// Unmap the search graph and its in-memory delta. Leave the persistent
     /// files intact, and keep the single shared writer for every index in use.
     pub(crate) fn release_idle_graphs(&self) {
-        if Self::unused(&self.faces_index) {
+        self.evict_idle_graphs(Duration::ZERO, false);
+    }
+
+    pub(super) fn note_face_grouping(&self) {
+        *self.last_face_grouping.lock() = Instant::now();
+    }
+
+    pub(super) fn chat_index_due(&self, timeout: Duration) -> bool {
+        self.vision_indices
+            .try_read()
+            .is_some_and(|cache| cache.values().any(|item| item.expired(timeout, true)))
+    }
+
+    pub(super) fn evict_idle_graphs(&self, timeout: Duration, chat_only: bool) {
+        if !chat_only
+            && Self::unused(&self.faces_index)
+            && self.last_face_grouping.lock().elapsed() >= timeout
+        {
             self.faces_index.release_graph();
         }
         if let Some(mut indices) = self.vision_indices.try_write() {
-            indices.retain(|_, index| !Self::unused(index));
+            // Re-check last access under the same lock used by readers.
+            indices.retain(|_, item| !item.expired(timeout, chat_only));
         }
     }
 
@@ -279,7 +328,10 @@ impl AiCoordinator {
     /// tier have been removed. An in-progress search may still own its index.
     pub(super) fn retire_vision_index(&self, tier: AiTier) {
         let mut indices = self.vision_indices.write();
-        if indices.get(&tier).is_some_and(|idx| !Self::unused(idx)) {
+        if indices
+            .get(&tier)
+            .is_some_and(|idx| !Self::unused(&idx.data))
+        {
             return;
         }
         indices.remove(&tier);
@@ -486,6 +538,33 @@ mod tests {
         assert!(ai.vision_indices.read().is_empty());
         assert!(root.path().join("vision_tier1.f16").is_file());
         assert!(ai.vision_index(tier).unwrap().has_embedding(3));
+    }
+
+    #[test]
+    fn chat_timeout_leaves_newer_searches_and_live_flat_readers_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let ai = AiCoordinator::new(
+            root.path().to_path_buf(),
+            root.path().join("models"),
+            Arc::new(AiPipeline::deterministic_test()),
+        );
+        let tier = AiTier::Tier1;
+        let borrowed = ai.vision_for_search(tier, true).unwrap();
+        let reader = borrowed.flat().clone();
+        ai.evict_idle_graphs(Duration::ZERO, true);
+        assert!(!ai.chat_index_due(Duration::ZERO));
+        drop(borrowed);
+        assert!(!ai.chat_index_due(Duration::ZERO));
+        drop(reader);
+        assert!(ai.chat_index_due(Duration::ZERO));
+        assert!(!ai.chat_index_due(Duration::from_secs(60)));
+        // Ordinary search became the last consumer while the timer was queued.
+        drop(ai.vision_index(tier).unwrap());
+        ai.evict_idle_graphs(Duration::ZERO, true);
+        assert!(!ai.vision_indices.read().is_empty());
+        drop(ai.vision_for_search(tier, true).unwrap());
+        ai.evict_idle_graphs(Duration::ZERO, true);
+        assert!(ai.vision_indices.read().is_empty());
     }
 
     #[test]
