@@ -2082,7 +2082,7 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                 || state.resources.text_release_due(fullscreen)
                 || state
                     .ai
-                    .chat_index_due(state.resources.idle_timeout(fullscreen)))
+                    .graph_release_due(state.resources.idle_timeout(fullscreen)))
                 && !state.resources.busy()
             {
                 let st = state.clone();

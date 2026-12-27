@@ -673,6 +673,9 @@ async fn rank(
                 let allowed_vids = vector_ids;
 
                 let (raw_vec_hits, mode) = tokio::task::spawn_blocking(move || {
+                    // Unload drains vector readers as well as text inference. Recheck
+                    // the epoch after acquiring the guard in case we were queued.
+                    let _gate = host.resources.inference.read();
                     let stop = || {
                         disconnected.is_cancelled()
                             || host.resources.constrained()

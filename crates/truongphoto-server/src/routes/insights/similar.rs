@@ -60,6 +60,7 @@ pub async fn similar_assets(
     let disconnected = tokio_util::sync::CancellationToken::new();
     let _request = disconnected.clone().drop_guard();
     let (hits, mode) = tokio::task::spawn_blocking(move || {
+        let _gate = host.resources.inference.read();
         let stop = || {
             disconnected.is_cancelled()
                 || host.resources.constrained()

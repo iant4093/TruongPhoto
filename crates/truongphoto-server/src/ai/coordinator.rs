@@ -121,9 +121,9 @@ struct VisionIndex {
 }
 
 impl VisionIndex {
-    fn expired(&self, timeout: Duration, chat_only: bool) -> bool {
-        (!chat_only || self.chat)
-            && self.accessed.elapsed() >= timeout
+    fn expired(&self, timeout: Duration, chat_only: bool, release: Option<Instant>) -> bool {
+        (release.is_some_and(|requested| self.accessed <= requested)
+            || ((!chat_only || self.chat) && self.accessed.elapsed() >= timeout))
             && AiCoordinator::unused(&self.data)
     }
 }
@@ -136,6 +136,9 @@ pub struct AiCoordinator {
     models_dir: PathBuf,
     vision_indices: RwLock<HashMap<AiTier, VisionIndex>>,
     last_face_grouping: Mutex<Instant>,
+    // A live reader may outlast an explicit Unload. Retry when it drops,
+    // but never evict a graph acquired again after that request.
+    graph_release: Mutex<Option<Instant>>,
     faces_index: Arc<HybridVectorIndex>,
     pub(crate) downloads: Arc<super::downloads::Downloads>,
     decode_backoff: Mutex<DecodeBackoff>,
@@ -184,6 +187,7 @@ impl AiCoordinator {
             models_dir,
             vision_indices: RwLock::new(HashMap::new()),
             last_face_grouping: Mutex::new(Instant::now()),
+            graph_release: Mutex::new(None),
             faces_index,
             downloads: Arc::default(),
             decode_backoff: Mutex::new(HashMap::new()),
@@ -298,29 +302,39 @@ impl AiCoordinator {
     /// Unmap the search graph and its in-memory delta. Leave the persistent
     /// files intact, and keep the single shared writer for every index in use.
     pub(crate) fn release_idle_graphs(&self) {
-        self.evict_idle_graphs(Duration::ZERO, false);
+        *self.graph_release.lock() = Some(Instant::now());
+        self.evict_idle_graphs(Duration::MAX, false);
     }
 
     pub(super) fn note_face_grouping(&self) {
         *self.last_face_grouping.lock() = Instant::now();
     }
 
-    pub(super) fn chat_index_due(&self, timeout: Duration) -> bool {
-        self.vision_indices
-            .try_read()
-            .is_some_and(|cache| cache.values().any(|item| item.expired(timeout, true)))
+    pub(super) fn graph_release_due(&self, timeout: Duration) -> bool {
+        let release = *self.graph_release.lock();
+        (release.is_some_and(|requested| *self.last_face_grouping.lock() <= requested)
+            && Self::unused(&self.faces_index)
+            && self.faces_index.graph_loaded())
+            || self.vision_indices.try_read().is_some_and(|cache| {
+                cache
+                    .values()
+                    .any(|item| item.expired(timeout, true, release))
+            })
     }
 
     pub(super) fn evict_idle_graphs(&self, timeout: Duration, chat_only: bool) {
-        if !chat_only
-            && Self::unused(&self.faces_index)
-            && self.last_face_grouping.lock().elapsed() >= timeout
-        {
-            self.faces_index.release_graph();
+        let release = *self.graph_release.lock();
+        if Self::unused(&self.faces_index) {
+            let last = *self.last_face_grouping.lock();
+            if release.is_some_and(|requested| last <= requested)
+                || (!chat_only && last.elapsed() >= timeout)
+            {
+                self.faces_index.release_graph();
+            }
         }
         if let Some(mut indices) = self.vision_indices.try_write() {
             // Re-check last access under the same lock used by readers.
-            indices.retain(|_, item| !item.expired(timeout, chat_only));
+            indices.retain(|_, item| !item.expired(timeout, chat_only, release));
         }
     }
 
@@ -541,6 +555,29 @@ mod tests {
     }
 
     #[test]
+    fn unload_retries_after_a_reader_leaves_even_if_idle_unload_is_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let ai = AiCoordinator::new(
+            root.path().to_path_buf(),
+            root.path().join("models"),
+            Arc::new(AiPipeline::deterministic_test()),
+        );
+        let old = ai.vision_index(AiTier::Tier1).unwrap().flat().clone();
+        let other = ai.vision_index(AiTier::Tier2).unwrap();
+        ai.release_idle_graphs();
+        assert!(!ai.graph_release_due(Duration::MAX));
+        // A more recent user request supersedes the old Unload for Tier 2.
+        drop(ai.vision_index(AiTier::Tier2).unwrap());
+        drop(other);
+        drop(old);
+        assert!(ai.graph_release_due(Duration::MAX));
+        ai.evict_idle_graphs(Duration::MAX, true);
+        let cache = ai.vision_indices.read();
+        assert!(!cache.contains_key(&AiTier::Tier1));
+        assert!(cache.contains_key(&AiTier::Tier2));
+    }
+
+    #[test]
     fn chat_timeout_leaves_newer_searches_and_live_flat_readers_intact() {
         let root = tempfile::tempdir().unwrap();
         let ai = AiCoordinator::new(
@@ -552,12 +589,12 @@ mod tests {
         let borrowed = ai.vision_for_search(tier, true).unwrap();
         let reader = borrowed.flat().clone();
         ai.evict_idle_graphs(Duration::ZERO, true);
-        assert!(!ai.chat_index_due(Duration::ZERO));
+        assert!(!ai.graph_release_due(Duration::ZERO));
         drop(borrowed);
-        assert!(!ai.chat_index_due(Duration::ZERO));
+        assert!(!ai.graph_release_due(Duration::ZERO));
         drop(reader);
-        assert!(ai.chat_index_due(Duration::ZERO));
-        assert!(!ai.chat_index_due(Duration::from_secs(60)));
+        assert!(ai.graph_release_due(Duration::ZERO));
+        assert!(!ai.graph_release_due(Duration::from_secs(60)));
         // Ordinary search became the last consumer while the timer was queued.
         drop(ai.vision_index(tier).unwrap());
         ai.evict_idle_graphs(Duration::ZERO, true);
