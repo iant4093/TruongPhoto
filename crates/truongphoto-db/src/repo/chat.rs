@@ -293,6 +293,32 @@ pub fn recent_text(
     Ok(out)
 }
 
+/// Continue before a message in this session. A newer turn from another
+/// window cannot shift the page. Row order also breaks timestamp ties.
+pub fn chat_before(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+    limit: i64,
+) -> DbResult<Vec<StoredChatMessage>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, session_id, role, content, plan_json, result_asset_ids,
+                reranked, planner_mode, elapsed_ms, created_at_ms
+         FROM chat_messages
+         WHERE session_id=?1 AND (created_at_ms,rowid) < (
+             SELECT created_at_ms,rowid FROM chat_messages WHERE session_id=?1 AND id=?2
+         )
+         ORDER BY created_at_ms DESC, rowid DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![session_id, message_id, limit],
+        row_to_stored_chat_message,
+    )?;
+    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+    out.reverse();
+    Ok(out)
+}
+
 pub fn chat_page(
     conn: &Connection,
     session_id: &str,

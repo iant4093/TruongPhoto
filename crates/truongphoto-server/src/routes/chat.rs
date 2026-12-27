@@ -498,6 +498,7 @@ pub async fn create_session(
 #[derive(Default, serde::Deserialize)]
 pub struct History {
     pub offset: Option<u32>,
+    pub before_message_id: Option<String>,
 }
 
 /// `GET /api/chat/sessions/{id}` (AuthSession + RbacContext; `404` if missing or owned by another user).
@@ -518,8 +519,11 @@ pub async fn get_session(
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &session_id)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
-            let mut stored =
-                repo::chat::chat_page(conn, &session_id, 21, history.offset.unwrap_or(0).into())?;
+            let mut stored = if let Some(anchor) = history.before_message_id {
+                repo::chat::chat_before(conn, &session_id, &anchor, 21)?
+            } else {
+                repo::chat::chat_page(conn, &session_id, 21, history.offset.unwrap_or(0).into())?
+            };
             let has_older = stored.len() > 20;
             if has_older {
                 stored.remove(0);
@@ -611,9 +615,16 @@ pub async fn delete_session(
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<StatusCode, AppError> {
     let user_id = auth.user.id;
+    let host = Arc::clone(&state);
     let deleted = state
         .db
-        .write_chat(move |conn| repo::chat::delete_chat_session(conn, &user_id, &session_id))
+        .write_chat(move |conn| {
+            let deleted = repo::chat::delete_chat_session(conn, &user_id, &session_id)?;
+            if deleted {
+                host.resources.stop_session(&user_id, &session_id);
+            }
+            Ok(deleted)
+        })
         .await?;
 
     if !deleted {
@@ -986,7 +997,7 @@ pub async fn send_message(
             state.ai.pipeline(),
             rbac.auth.user.id.clone(),
             request_id,
-            false,
+            session_id.clone(),
         )?
     };
     let user_ts_ms = Utc::now().timestamp_millis();
@@ -1549,7 +1560,11 @@ pub async fn send_message(
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let asst_ts_ms = Utc::now().timestamp_millis().max(user_ts_ms + 1);
+    // Keep turns ordered through wall-clock corrections or a rapid follow-up.
+    let user_ts_ms = user_ts_ms.max(session.updated_at_ms.saturating_add(1));
+    let asst_ts_ms = Utc::now()
+        .timestamp_millis()
+        .max(user_ts_ms.saturating_add(1));
     let hit_refs: Vec<ChatHitRef> = search_resp
         .items
         .iter()

@@ -517,7 +517,7 @@ describe('AI resources and browser memory', () => {
     const recent = Array.from({ length: 40 }, (_, i) => message(String(i)));
     useAppStore.setState({ activeChatSessionId: 's', chatMessages: recent, chatHasOlder: true });
     vi.stubGlobal('fetch', async (url: string) => {
-      if (url === '/api/chat/sessions/s?offset=40')
+      if (url === '/api/chat/sessions/s?offset=40&before_message_id=0')
         return json({ messages: [message('older'), message('0')], has_older: false });
       if (url.endsWith('/messages'))
         return json({
@@ -557,6 +557,25 @@ describe('AI resources and browser memory', () => {
     expect(requests[1].signal.aborted).toBe(true);
     requests[1].send(json({ session: { id: 'late' }, messages: [] }));
     await late;
+    expect(store().chatOpeningId).toBeNull();
+    expect(store().activeChatSessionId).toBe('old');
+    expect(store().chatMessages[0].id).toBe('saved');
+  });
+
+  it('does not revive a deleted conversation when opening it finishes late', async () => {
+    let finish!: (res: Response) => void;
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) =>
+      init.method === 'DELETE'
+        ? Promise.resolve(new Response(null, { status: 204 }))
+        : new Promise<Response>((send) => {
+            finish = send;
+          }),
+    );
+    useAppStore.setState({ activeChatSessionId: 'old', chatMessages: [message('saved')] });
+    const opening = store().selectChatSession('gone');
+    await store().removeChatSession('gone');
+    finish(json({ session: { id: 'gone' }, messages: [] }));
+    await opening;
     expect(store().chatOpeningId).toBeNull();
     expect(store().activeChatSessionId).toBe('old');
     expect(store().chatMessages[0].id).toBe('saved');

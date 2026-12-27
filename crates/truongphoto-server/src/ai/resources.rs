@@ -177,6 +177,7 @@ pub struct Resources {
 pub struct Lease {
     user: String,
     id: String,
+    session: String,
     pub(crate) cancel: CancellationToken,
     pipeline: Arc<AiPipeline>,
 }
@@ -408,7 +409,7 @@ impl Resources {
         pipeline: &Arc<AiPipeline>,
         user: String,
         id: String,
-        visual: bool,
+        session: String,
     ) -> Result<Turn, AppError> {
         let mut active = self.active.lock();
         if active.strong_count() != 0 {
@@ -416,12 +417,13 @@ impl Resources {
                 "The local assistant is busy. Try again shortly.",
             ));
         }
-        let options = self.policy.read().options(visual);
+        let options = self.policy.read().options(false);
         self.interrupt_analysis();
         pipeline.chat.prepare(options);
         let lease = Arc::new(Lease {
             user,
             id,
+            session,
             pipeline: pipeline.clone(),
             cancel: CancellationToken::new(),
         });
@@ -433,9 +435,15 @@ impl Resources {
         })
     }
     pub fn stop(&self, owner: Option<(&str, &str)>) -> bool {
+        self.stop_when(|turn| owner.is_none_or(|(user, id)| user == turn.user && id == turn.id))
+    }
+    pub(crate) fn stop_session(&self, user: &str, session: &str) -> bool {
+        self.stop_when(|turn| user == turn.user && session == turn.session)
+    }
+    fn stop_when(&self, matches: impl FnOnce(&Lease) -> bool) -> bool {
         let active = self.active.lock();
         if let Some(turn) = active.upgrade() {
-            if owner.is_some_and(|(user, id)| user != turn.user || id != turn.id) {
+            if !matches(&turn) {
                 return false;
             }
             turn.cancel.cancel();
@@ -596,6 +604,20 @@ mod tests {
             recommended_chat_tier: ChatTier::Tier2,
         }
     }
+    #[test]
+    fn deleting_a_conversation_only_interrupts_its_own_active_request() {
+        let host = Resources::default();
+        let pipeline = Arc::new(AiPipeline::deterministic_test());
+        let turn = host
+            .begin(&pipeline, "alice".into(), "request".into(), "thread".into())
+            .unwrap();
+        assert!(!host.stop_session("bob", "thread"));
+        assert!(!host.stop_session("alice", "different"));
+        assert!(turn.check().is_ok());
+        assert!(host.stop_session("alice", "thread"));
+        assert!(turn.check().is_err());
+    }
+
     #[test]
     fn balanced_search_obeys_chat_timeout_without_touching_other_tiers() {
         use std::time::{Duration, Instant};

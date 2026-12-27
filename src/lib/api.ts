@@ -1316,9 +1316,14 @@ export const getChatSession = async (
   id: string,
   offset = 0,
   signal?: AbortSignal,
+  beforeMessageId?: string,
 ): Promise<ChatSessionWithMessagesResponse> => {
+  const params = new URLSearchParams();
+  // Older hosts still understand offset. Current hosts prefer the stable anchor.
+  if (offset) params.set('offset', String(offset));
+  if (beforeMessageId) params.set('before_message_id', beforeMessageId);
   const page = await request<ChatSessionWithMessagesResponse>(
-    `/api/chat/sessions/${encodeURIComponent(id)}${offset ? `?offset=${offset}` : ''}`,
+    `/api/chat/sessions/${encodeURIComponent(id)}${params.size ? `?${params}` : ''}`,
     {
       method: 'GET',
       headers: { 'X-Chat-Preview': '1' },

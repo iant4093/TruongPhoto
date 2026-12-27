@@ -474,6 +474,30 @@ async fn chat_sessions_and_messages_enforce_strict_user_id_isolation() {
         let text = repo::chat::recent_text(conn, &alice_s1.id, 1)?;
         assert_eq!(text, vec![(ChatRole::Assistant, msgs[1].content.clone())]);
 
+        // Another device posts in the same millisecond before Alice asks for
+        // an older page. The original page's anchor still identifies its edge.
+        let extra = repo::chat::append_chat_message(
+            conn,
+            &alice_s1.id,
+            ChatRole::User,
+            "Another turn",
+            None,
+            None,
+            false,
+            None,
+            None,
+            2200,
+        )?;
+        assert_eq!(
+            repo::chat::chat_before(conn, &alice_s1.id, &extra.id, 1)?,
+            msgs[1..]
+        );
+        assert_eq!(
+            repo::chat::chat_before(conn, &alice_s1.id, &latest[0].id, 1)?,
+            msgs[..1]
+        );
+        assert!(repo::chat::chat_before(conn, &alice_s2.id, &extra.id, 1)?.is_empty());
+
         // Deleting Alice's session by Alice succeeds and cascades messages.
         assert!(repo::chat::delete_chat_session(
             conn,

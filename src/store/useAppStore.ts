@@ -364,12 +364,12 @@ function cancelChatHistory(): void {
   chatPageRequest = null;
 }
 
-async function readChatPage(id: string, offset = 0) {
+async function readChatPage(id: string, offset = 0, beforeMessageId?: string) {
   chatPageRequest?.abort();
   const request = new AbortController();
   chatPageRequest = request;
   try {
-    const page = await getChatSession(id, offset, request.signal);
+    const page = await getChatSession(id, offset, request.signal, beforeMessageId);
     if (!request.signal.aborted) return page;
   } catch (err) {
     if (!request.signal.aborted) throw err;
@@ -894,7 +894,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const { activeChatSessionId: id, chatMessages, chatSending, chatHasOlder } = get();
       if (!id || chatSending || !chatHasOlder || get().chatOpeningId) return;
       const seq = chatSeq;
-      const page = await readChatPage(id, chatMessages.length);
+      const page = await readChatPage(id, chatMessages.length, chatMessages[0]?.id);
       if (!page || seq !== chatSeq || get().chatMessages !== chatMessages) return;
       const seen = new Set(chatMessages.map((m) => m.id));
       set({
@@ -904,13 +904,21 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     removeChatSession: async (sessionId) => {
-      const removingActive = get().activeChatSessionId === sessionId;
-      if (removingActive) {
-        abortActiveChatRequest();
-        chatSeq += 1;
+      if (get().activeChatSessionId === sessionId && get().chatSending) {
+        get().abortChatPrompt();
       }
       await deleteChatSession(sessionId);
       chatListRequest?.abort();
+      // A thumbnail click in another panel may have started opening the
+      // thread while deletion was in flight. Never restore it from a late GET.
+      if (get().chatOpeningId === sessionId) {
+        chatPageRequest?.abort();
+        set({ chatOpeningId: null });
+      }
+      if (get().activeChatSessionId === sessionId) {
+        if (get().chatSending) get().abortChatPrompt();
+        if (!get().chatOpeningId) chatPageRequest?.abort();
+      }
       set((state) => {
         const remaining = state.chatSessions.filter((s) => s.id !== sessionId);
         const isActive = state.activeChatSessionId === sessionId;
