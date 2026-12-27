@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use truongphoto_core::PlannerMode;
 use usearch::ffi::{IndexOptions, MetricKind, ScalarKind};
@@ -36,6 +37,9 @@ pub struct HybridVectorIndex {
     // Publish or release both halves of the accelerator in one step. Flat
     // reads, profile review and recovery never require a resident graph.
     graph: RwLock<Option<Graph>>,
+    // Rewrites below a rebuild's high-water mark cannot be picked up by
+    // the appended-ID filter. Only publish if no such write intervened.
+    rewrite_epoch: AtomicU64,
     tombstones: RwLock<RoaringBitmap>,
 }
 
@@ -100,7 +104,7 @@ impl VectorCoverage {
             return Ok(None);
         }
         let flat = parking_lot::Mutex::new(FlatReader::open(&path, dim)?);
-        let tombstones = load_tombstones(&dir.join(format!("{name}.tombstones.roar")))?;
+        let tombstones = load_id_set(&dir.join(format!("{name}.tombstones.roar")))?;
         Ok(Some(Self { flat, tombstones }))
     }
     pub fn has_embedding(&self, id: u32) -> std::io::Result<bool> {
@@ -136,7 +140,7 @@ impl HybridVectorIndex {
         // The tombstone list and HNSW base are derived data. If either was damaged (for example
         // by a power cut mid-write), carry on without it rather than fail to start: search falls
         // back to the exact scan, and which photos may be returned always comes from the database.
-        let tombstones = load_tombstones(&tombstone_path).unwrap_or_else(|err| {
+        let tombstones = load_id_set(&tombstone_path).unwrap_or_else(|err| {
             tracing::warn!(error = %err, "vector tombstones unreadable; starting with none");
             RoaringBitmap::new()
         });
@@ -146,6 +150,7 @@ impl HybridVectorIndex {
             tombstone_path,
             flat,
             graph: RwLock::new(None),
+            rewrite_epoch: AtomicU64::new(0),
             tombstones: RwLock::new(tombstones),
         })
     }
@@ -168,18 +173,21 @@ impl HybridVectorIndex {
             return Err(AiError::Cancelled);
         }
         let count = self.flat.count();
-        let base = if count > 0 && self.base_path.is_file() {
-            match open_base_view(&self.base_path, self.dim) {
-                Ok(view) => Some(view),
+        let (base, replaced) = if count > 0 && self.base_path.is_file() {
+            let saved = load_id_set(&self.replaced_path()).and_then(|ids| {
+                open_base_view(&self.base_path, self.dim).map(|view| (Some(view), ids))
+            });
+            match saved {
+                Ok(pair) => pair,
                 Err(err) => {
                     tracing::warn!(error = %err, path = %self.base_path.display(),
                         "vector base index unreadable; it will be rebuilt");
                     let _ = std::fs::remove_file(&self.base_path);
-                    None
+                    (None, RoaringBitmap::new())
                 }
             }
         } else {
-            None
+            (None, RoaringBitmap::new())
         };
         // Reopening a saved graph after an idle release must not replay
         // thousands of HNSW insertions on the first photo search.
@@ -200,7 +208,10 @@ impl HybridVectorIndex {
                     return Err(AiError::Cancelled);
                 }
                 let id = key as u32;
-                if tombstones.contains(id) || graph.base.as_ref().is_some_and(|b| b.contains(key)) {
+                if tombstones.contains(id)
+                    || (!replaced.contains(id)
+                        && graph.base.as_ref().is_some_and(|b| b.contains(key)))
+                {
                     continue;
                 }
                 if graph.delta.is_none() {
@@ -305,7 +316,13 @@ impl HybridVectorIndex {
         self.tombstones.read().len()
     }
 
-    /// L2-normalizes `vec_f32`, writes to `vectors.f16`, and inserts into the in-RAM delta index.
+    // This small side file belongs to the derived base, not to backups.
+    // An index rebuilt from the canonical flat rows needs no overrides.
+    fn replaced_path(&self) -> PathBuf {
+        self.base_path.with_extension("replaced.roar")
+    }
+
+    /// L2-normalizes `vec_f32`, updates the flat store and any resident delta.
     pub fn add(&self, vector_id: u32, vec_f32: &[f32]) -> Result<(), AiError> {
         if vec_f32.len() != self.dim {
             return Err(AiError::InvalidInput(format!(
@@ -316,6 +333,27 @@ impl HybridVectorIndex {
         }
         let norm = l2_normalize(vec_f32);
         let mut graph = self.graph.write();
+        if u64::from(vector_id) < self.flat.count() {
+            // Normal imports append. A replay or in-place repair can reuse
+            // a key still in the saved graph. Shadow it before the write so
+            // even a cold reopen uses the canonical row, never the old one.
+            self.rewrite_epoch.fetch_add(1, Ordering::Relaxed);
+            let in_base = graph.as_ref().map_or_else(
+                || self.base_path.is_file(),
+                |g| {
+                    g.base
+                        .as_ref()
+                        .is_some_and(|b| b.contains(u64::from(vector_id)))
+                },
+            );
+            if in_base {
+                let path = self.replaced_path();
+                let mut replaced = load_id_set(&path)?;
+                if replaced.insert(vector_id) {
+                    persist_id_set(&path, &replaced)?;
+                }
+            }
+        }
         self.flat.write_vector(vector_id, &norm)?;
         if let Some(graph) = graph.as_mut() {
             graph.insert(vector_id, &norm)?;
@@ -323,7 +361,7 @@ impl HybridVectorIndex {
 
         let mut tombstones = self.tombstones.write();
         if tombstones.remove(vector_id) {
-            if let Err(err) = persist_tombstones(&self.tombstone_path, &tombstones) {
+            if let Err(err) = persist_id_set(&self.tombstone_path, &tombstones) {
                 // Journal replay must retry the bitmap write before acknowledging the add.
                 tombstones.insert(vector_id);
                 return Err(err);
@@ -357,7 +395,7 @@ impl HybridVectorIndex {
                 }
             }
             if !inserted.is_empty() {
-                if let Err(err) = persist_tombstones(&self.tombstone_path, &tombstones) {
+                if let Err(err) = persist_id_set(&self.tombstone_path, &tombstones) {
                     // No commit. The next journal drain must try the disk again,
                     // including when the original batch repeated an ID.
                     for id in inserted {
@@ -427,8 +465,14 @@ impl HybridVectorIndex {
     /// and incoming vectors stay searchable while reconstruction is running.
     pub fn rebuild_until(&self, cancelled: impl Fn() -> bool + Sync) -> Result<(), AiError> {
         self.load_graph_until(false, &cancelled)?;
-        let count = self.flat.count();
-        let tombstones_snapshot = self.tombstones.read().clone();
+        let (count, rewrite_epoch, tombstones_snapshot) = {
+            let _guard = self.graph.read();
+            (
+                self.flat.count(),
+                self.rewrite_epoch.load(Ordering::Relaxed),
+                self.tombstones.read().clone(),
+            )
+        };
 
         let mut active_ids = Vec::new();
         for id_u64 in 0..count {
@@ -518,7 +562,7 @@ impl HybridVectorIndex {
                 .filter(|&id| u64::from(id) >= count)
                 .collect(),
         };
-        if cancelled() {
+        if cancelled() || self.rewrite_epoch.load(Ordering::Relaxed) != rewrite_epoch {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(AiError::Cancelled);
         }
@@ -530,6 +574,8 @@ impl HybridVectorIndex {
             current.base = open_base_view(&self.base_path, self.dim).ok();
             return Err(e.into());
         }
+        // A crash before cleanup only causes redundant exact scoring.
+        let _ = std::fs::remove_file(self.replaced_path());
         next.base = Some(open_base_view(&self.base_path, self.dim)?);
         *current = next;
         Ok(())
@@ -602,7 +648,14 @@ impl HybridVectorIndex {
         let delta_count = wanted.min(graph.delta_ids.len() as usize);
         // The base filter skips every ID in the delta, so no per-query
         // deduplication table is needed for either delta representation.
-        let mut hits = Vec::with_capacity(base_count + delta_count);
+        let mut hits = Vec::with_capacity(
+            base_count
+                + if graph.delta.is_some() {
+                    delta_count
+                } else {
+                    0
+                },
+        );
         if let Some(base) = graph.base.as_ref().filter(|_| base_count > 0) {
             let matches = base
                 .filtered_search(&norm_query, base_count, |key| {
@@ -618,7 +671,6 @@ impl HybridVectorIndex {
                     .map(|(key, dist)| (key as u32, 1.0 - dist)),
             );
         }
-        let mut scan = None;
         if delta_count > 0 {
             if cancelled() {
                 return Err(AiError::Cancelled);
@@ -637,16 +689,19 @@ impl HybridVectorIndex {
                         .map(|(key, dist)| (key as u32, 1.0 - dist)),
                 );
             } else {
-                scan = Some(&graph.delta_ids & effective);
+                // USearch cosine distances and flat f16 dot products can
+                // differ even for identical vectors. Score the short list
+                // and recent imports together so ties always use the ID.
+                let mut ids = &graph.delta_ids & effective;
+                drop(resident);
+                ids.extend(hits.into_iter().map(|(id, _)| id));
+                return self
+                    .flat
+                    .exact_top_k_until(query, &ids, wanted, cancelled)
+                    .map(Some);
             }
         }
         drop(resident);
-        if let Some(ids) = scan {
-            hits.extend(
-                self.flat
-                    .exact_top_k_until(query, &ids, wanted, cancelled)?,
-            );
-        }
         if cancelled() {
             return Err(AiError::Cancelled);
         }
@@ -709,12 +764,17 @@ impl HybridVectorIndex {
 }
 
 pub(crate) fn create_rw_index(dim: usize, capacity: usize) -> Result<Index, AiError> {
+    // Spend more time choosing neighbours during large photo rebuilds.
+    // This improves filtered recall without a larger resident graph or
+    // extra work on each query. Face grouping retains its cheaper build.
+    let large_photos =
+        dim >= truongphoto_core::AiTier::Tier1.dim() && capacity as u64 > EXACT_SCAN_THRESHOLD;
     let options = IndexOptions {
         dimensions: dim,
         metric: MetricKind::Cos,
         quantization: ScalarKind::F16,
         connectivity: 16,
-        expansion_add: 128,
+        expansion_add: if large_photos { 384 } else { 128 },
         expansion_search: HNSW_EF_SEARCH,
         multi: false,
     };
@@ -748,18 +808,18 @@ fn open_base_view(path: &Path, dim: usize) -> Result<Index, AiError> {
     Ok(index)
 }
 
-fn load_tombstones(path: &Path) -> Result<RoaringBitmap, AiError> {
-    if !path.is_file() {
+fn load_id_set(path: &Path) -> Result<RoaringBitmap, AiError> {
+    if !path.try_exists()? {
         return Ok(RoaringBitmap::new());
     }
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     RoaringBitmap::deserialize_from(reader).map_err(|e| {
-        AiError::VectorIndex(format!("deserialize tombstones {}: {e}", path.display()))
+        AiError::VectorIndex(format!("deserialize vector IDs {}: {e}", path.display()))
     })
 }
 
-fn persist_tombstones(path: &Path, tombstones: &RoaringBitmap) -> Result<(), AiError> {
+fn persist_id_set(path: &Path, ids: &RoaringBitmap) -> Result<(), AiError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -767,8 +827,8 @@ fn persist_tombstones(path: &Path, tombstones: &RoaringBitmap) -> Result<(), AiE
     {
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::new(file);
-        tombstones.serialize_into(&mut writer).map_err(|e| {
-            AiError::VectorIndex(format!("serialize tombstones {}: {e}", path.display()))
+        ids.serialize_into(&mut writer).map_err(|e| {
+            AiError::VectorIndex(format!("serialize vector IDs {}: {e}", path.display()))
         })?;
         use std::io::Write;
         writer.flush()?;
@@ -923,6 +983,47 @@ mod deferred_tests {
         ids.remove(1);
         assert!(matches!(idx.live_ids(&ids), Cow::Borrowed(_)));
         assert_eq!(idx.search_hybrid(&query, &ids, 10).unwrap().0, hits);
+    }
+
+    #[test]
+    fn replacement_survives_idle_release_restart_and_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = [1., 0., 0., 0.];
+        let other = [0., 1., 0., 0.];
+        let mut ids = RoaringBitmap::new();
+        ids.insert_range(0..40_000);
+        let idx = HybridVectorIndex::open(dir.path(), "repairs", 4).unwrap();
+        idx.add(0, &q).unwrap();
+        idx.add(1, &other).unwrap();
+        idx.add(2, &[0.8, 0.6, 0., 0.]).unwrap();
+        idx.rebuild_from_flat().unwrap();
+        idx.add(0, &other).unwrap();
+        idx.release_graph();
+        assert_eq!(idx.search_hybrid(&q, &ids, 1).unwrap().0[0].0, 2);
+        idx.release_graph();
+        idx.add(1, &q).unwrap();
+        assert!(!idx.graph_loaded());
+        idx.sync_data().unwrap();
+        drop(idx);
+        let idx = HybridVectorIndex::open(dir.path(), "repairs", 4).unwrap();
+        assert_eq!(idx.search_hybrid(&q, &ids, 1).unwrap().0[0].0, 1);
+
+        // Simulate a write after the snapshot, while building off-lock.
+        let injected = std::sync::atomic::AtomicBool::new(false);
+        let result = idx.rebuild_until(|| {
+            if !injected.swap(true, Ordering::Relaxed) {
+                idx.add(1, &other).unwrap();
+            }
+            false
+        });
+        assert!(matches!(result, Err(AiError::Cancelled)));
+        assert!(idx.replaced_path().is_file());
+        idx.release_graph();
+        assert_eq!(idx.search_hybrid(&q, &ids, 1).unwrap().0[0].0, 2);
+        idx.rebuild_from_flat().unwrap();
+        assert!(!idx.replaced_path().exists());
+        idx.release_graph();
+        assert_eq!(idx.search_hybrid(&q, &ids, 1).unwrap().0[0].0, 2);
     }
 
     #[test]

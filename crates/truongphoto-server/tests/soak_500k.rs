@@ -288,6 +288,21 @@ async fn run_concurrent_wal_soak(db: &DbHandle, total_assets: usize) -> usize {
         h.await.expect("wal soak task join");
     }
 
+    // Each writer favorites eight distinct rows. A successful write to
+    // the wrong ID or a stale aggregate would otherwise pass this soak.
+    let totals = db
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM assets WHERE is_favorite = 1),
+                    (SELECT SUM(favorites) FROM chat_facets)",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await
+        .expect("favorite totals after concurrent updates");
+    assert_eq!(totals, (64, 64));
+
     busy_errors.load(Ordering::Relaxed)
 }
 
@@ -622,6 +637,40 @@ async fn soak_500k() {
         "50% HNSW recall@10 SLO failed: {:.1}% < 95%",
         recall_50pct * 100.0
     );
+
+    // Exercise the first query after idle release, then all clusters with
+    // the same 500-candidate window as a normal photo search. Compare the
+    // top ten to a full scan and reject duplicates or out-of-scope results.
+    index.release_graph();
+    assert!(!index.graph_loaded());
+    let reopen = Instant::now();
+    let (again, mode) = index.search_hybrid(&query, &allowed_50pct, 10).unwrap();
+    let reopen_ms = reopen.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(mode, PlannerMode::Hnsw);
+    assert_eq!(again, hits_50pct);
+    let mut timings = Vec::with_capacity(centroids.len());
+    let mut recall = 0.;
+    for center in &centroids {
+        let truth = index.search_exact(center, &allowed_50pct, 10);
+        let start = Instant::now();
+        let (results, mode) = index.search_hybrid(center, &allowed_50pct, 500).unwrap();
+        timings.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(mode, PlannerMode::Hnsw);
+        let mut seen = HashSet::new();
+        assert_eq!(results.len(), 500);
+        for &(id, _) in &results {
+            assert!(seen.insert(id) && allowed_50pct.contains(id) && !tombstones.contains(&id));
+        }
+        recall += recall_at_k(&truth, &results, 10);
+    }
+    timings.sort_unstable_by(f64::total_cmp);
+    let n = timings.len();
+    let avg_recall = recall / n as f64;
+    println!(
+        "[soak_500k] First search after release {reopen_ms:.2} ms, {n} queries of 500 hits, median {:.2} ms, p95 {:.2} ms, mean recall@10 {:.2}%",
+        timings[n / 2], timings[n * 95 / 100], avg_recall * 100.0
+    );
+    assert!(avg_recall >= 0.95);
 
     // SLO 6: 16 concurrent readers + 8 concurrent writers soak -> 0 SQLITE_BUSY errors
     let t5 = Instant::now();
