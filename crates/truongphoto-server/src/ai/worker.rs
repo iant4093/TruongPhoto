@@ -1653,27 +1653,29 @@ async fn group_faces(
         return Ok(ClusterFacesResponse::default());
     }
 
-    let existing_centroids: Vec<(String, Vec<f32>)> = existing_centroids_raw
-        .into_iter()
-        .filter_map(|(pid, _cnt, blob)| {
-            let vec = decode_centroid_le(&blob)?;
-            if vec.is_empty() {
-                None
-            } else {
-                Some((pid, vec))
-            }
-        })
-        .collect();
-
     // The full gallery can have millions of detections. The representative
     // query must only sort faces for people whose samples we might consult.
     let monitor = state.clone();
     let idx = faces_idx.clone();
     let (known, unassigned, existing_centroids, relevant) =
         tokio::task::spawn_blocking(move || {
-            let known = truongphoto_ai::clustering::FaceNeighbors::new_until(
+            // Keep profile decoding off the async executor. Use the same
+            // normalized vectors to pick samples and to make the final match.
+            let stop = || grouping_interrupted(&monitor, epoch, incremental);
+            let mut existing_centroids = Vec::with_capacity(existing_centroids_raw.len());
+            for (i, (id, _, blob)) in existing_centroids_raw.into_iter().enumerate() {
+                if i % 128 == 0 && stop() {
+                    return Err(AppError::conflict("Face grouping paused."));
+                }
+                if let Some(mut row) = decode_centroid_le(&blob) {
+                    truongphoto_ai::vector::flat_store::normalize_in_place(&mut row);
+                    existing_centroids.push((id, row));
+                }
+            }
+            let known = truongphoto_ai::clustering::FaceNeighbors::for_queries_until(
                 existing_centroids.iter().map(|(_, v)| v.as_slice()),
-                &|| grouping_interrupted(&monitor, epoch, incremental),
+                unassigned.len(),
+                &stop,
             )
             .ok_or_else(|| AppError::conflict("Face grouping paused."))?;
             let mut relevant = std::collections::HashSet::new();
@@ -1743,8 +1745,8 @@ async fn group_faces(
             loaded.insert(id.to_owned(), rows.clone());
             Some(rows)
         };
-        for (i, face) in unassigned.into_iter().enumerate() {
-            if i % 32 == 0 && grouping_interrupted(&host, epoch, incremental) {
+        for face in unassigned {
+            if grouping_interrupted(&host, epoch, incremental) {
                 return None;
             }
             let Some(vec) = faces_idx.flat().get_f32(face.vid) else {

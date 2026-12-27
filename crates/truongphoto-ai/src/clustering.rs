@@ -166,13 +166,24 @@ impl FaceNeighbors {
         vectors: impl ExactSizeIterator<Item = &'a [f32]>,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Self> {
+        let queries = vectors.len();
+        Self::for_queries_until(vectors, queries, cancelled)
+    }
+
+    /// For a small batch, use exact comparisons instead of paying to
+    /// index every profile before matching even a single new face.
+    pub fn for_queries_until<'a>(
+        vectors: impl ExactSizeIterator<Item = &'a [f32]>,
+        queries: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Self> {
         if cancelled() {
             return None;
         }
         let count = vectors.len();
         let mut vectors = vectors.peekable();
         let dim = vectors.peek().map_or(0, |v| v.len());
-        let mut index = if count > 1024 && dim > 0 {
+        let mut index = if count > 1024 && queries > 512 && dim > 0 {
             crate::vector::hybrid_index::create_rw_index(dim, count).ok()
         } else {
             None
@@ -988,6 +999,23 @@ mod representative_tests {
 #[cfg(test)]
 mod interruption_tests {
     use super::*;
+
+    #[test]
+    fn one_import_skips_preparing_an_index_of_every_profile() {
+        let vector = [1_f32, 0., 0., 0.];
+        let inspected = std::cell::Cell::new(0);
+        let known = FaceNeighbors::for_queries_until(
+            (0..24_000).map(|_| {
+                inspected.set(inspected.get() + 1);
+                vector.as_slice()
+            }),
+            1,
+            &|| false,
+        )
+        .unwrap();
+        assert!(known.candidates(&vector).is_none());
+        assert!(inspected.get() <= 1);
+    }
 
     #[test]
     fn interrupted_grouping_never_returns_partial_assignments() {
