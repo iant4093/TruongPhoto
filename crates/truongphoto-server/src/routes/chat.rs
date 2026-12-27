@@ -1381,17 +1381,16 @@ pub async fn send_message(
 
         turn.check()?;
         let lease = turn.lease.clone();
+        let host = Arc::clone(&state);
         let rerank_outcome = tokio::task::spawn_blocking(move || {
-            let _lease = lease;
             let candidates: Vec<RerankCandidate> = candidate_meta
                 .into_iter()
-                .take_while(|_| !_lease.cancel.is_cancelled())
+                .take_while(|_| !lease.cancel.is_cancelled())
                 .map(|(asset_id, score, thumb_rel, caption_hint)| {
                     let thumb_bytes = thumb_rel
                         .as_deref()
                         .and_then(|rel| safe_join_relative(&thumbs_dir, rel))
-                        .and_then(|p| std::fs::read(p).ok())
-                        .and_then(|raw| transcode_thumb_to_jpeg_for_vlm(&raw))
+                        .and_then(read_vlm_thumbnail)
                         .unwrap_or_default();
                     RerankCandidate {
                         asset_id,
@@ -1401,7 +1400,13 @@ pub async fn send_message(
                     }
                 })
                 .collect();
-            if _lease.cancel.is_cancelled() {
+            if lease.cancel.is_cancelled()
+                || host.resources.visual_limited(
+                    &host.hardware,
+                    active_chat_tier,
+                    pipeline.chat.is_loaded(),
+                )
+            {
                 return Ok(None);
             }
             let result =
@@ -1705,17 +1710,48 @@ pub async fn send_message(
     }))
 }
 
-/// Converts WebP/PNG thumbnails into JPEG bytes so `llama-server`'s `stb_image` multimodal decoder
-/// can reliably parse every Tier 3 VLM rerank candidate.
-fn transcode_thumb_to_jpeg_for_vlm(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some(raw.to_vec());
+// Library thumbnails are normally 400 px. A stale path or damaged cache entry
+// must not turn a ten-thumbnail comparison into a full-resolution import.
+const MAX_VLM_THUMB_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_vlm_thumbnail(path: PathBuf) -> Option<Vec<u8>> {
+    use std::io::{Cursor, Read};
+
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_VLM_THUMB_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_VLM_THUMB_BYTES {
+        return None;
     }
-    let img = image::load_from_memory(raw).ok()?;
-    let rgb = img.to_rgb8();
+
+    let format = image::guess_format(&raw).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(&raw), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(16 << 20);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let rgb = if img.width() > 512 || img.height() > 512 {
+        img.thumbnail(512, 512).into_rgb8()
+    } else if format == image::ImageFormat::Jpeg && raw.len() <= 512 * 1024 {
+        return Some(raw);
+    } else {
+        img.into_rgb8()
+    };
     let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
-    enc.encode_image(&rgb).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+        .encode_image(&rgb)
+        .ok()?;
     Some(out)
 }
 
@@ -2027,4 +2063,46 @@ pub async fn resolve_plan(
         exclude.person_ids,
         60,
     )))
+}
+
+#[cfg(test)]
+mod visual_thumbnail_tests {
+    use super::{read_vlm_thumbnail, MAX_VLM_THUMB_BYTES};
+    use image::{ImageFormat, RgbImage};
+
+    #[test]
+    fn only_small_decodable_thumbnails_reach_the_visual_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("cached");
+        assert!(read_vlm_thumbnail(file.clone()).is_none());
+        std::fs::write(&file, [0xff, 0xd8, 0xff]).unwrap();
+        assert!(read_vlm_thumbnail(file.clone()).is_none());
+        for (width, height) in [(1025, 5), (5, 1025)] {
+            RgbImage::new(width, height)
+                .save_with_format(&file, ImageFormat::Png)
+                .unwrap();
+            assert!(read_vlm_thumbnail(file.clone()).is_none());
+        }
+        RgbImage::new(640, 320)
+            .save_with_format(&file, ImageFormat::Png)
+            .unwrap();
+        let jpeg = read_vlm_thumbnail(file.clone()).unwrap();
+        assert_eq!(image::guess_format(&jpeg).unwrap(), ImageFormat::Jpeg);
+        assert_eq!(
+            image::load_from_memory(&jpeg)
+                .unwrap()
+                .into_rgb8()
+                .dimensions(),
+            (512, 256)
+        );
+        std::fs::write(&file, &jpeg).unwrap();
+        assert_eq!(read_vlm_thumbnail(file.clone()).unwrap(), jpeg);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(MAX_VLM_THUMB_BYTES + 1)
+            .unwrap();
+        assert!(read_vlm_thumbnail(file).is_none());
+    }
 }

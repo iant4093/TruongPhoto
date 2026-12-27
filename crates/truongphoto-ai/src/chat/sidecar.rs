@@ -157,7 +157,7 @@ impl Drop for SidecarProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.pid_file);
+        forget_sidecar_pid(&self.pid_file, self.child.id());
     }
 }
 
@@ -166,8 +166,25 @@ impl Drop for SidecarProcess {
 /// none: its kill-on-close job stops the server with the app.
 const SIDECAR_PID_FILE: &str = "llama-server.pid";
 
+static PID_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+// Stop can reap one server while the following turn starts its replacement.
+// A delayed drop must leave the new process's recovery record intact.
+fn forget_sidecar_pid(pid_file: &Path, pid: u32) {
+    if cfg!(unix) {
+        let _file_guard = PID_FILE_LOCK.lock();
+        let recorded = std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|s| s.lines().next()?.parse::<u32>().ok());
+        if recorded == Some(pid) {
+            let _ = std::fs::remove_file(pid_file);
+        }
+    }
+}
+
 fn record_sidecar_pid(pid_file: &Path, child: &Child, bin_path: &Path) {
     if cfg!(unix) {
+        let _file_guard = PID_FILE_LOCK.lock();
         let _ = std::fs::write(
             pid_file,
             format!("{}\n{}\n", child.id(), bin_path.display()),
@@ -497,7 +514,7 @@ impl SidecarLlamaRouter {
         if let Err(e) = ready {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&pid_file);
+            forget_sidecar_pid(&pid_file, child.id());
             let raw_stderr = {
                 let q = stderr_tail.lock();
                 q.iter().cloned().collect::<Vec<_>>().join(" ; ")
@@ -693,9 +710,9 @@ impl SidecarLlamaRouter {
             return false;
         }
         drop(set);
-        let mut guard = self.process.lock();
-        *guard = None;
+        let old = self.process.lock().take();
         self.loaded.store(false, Ordering::Release);
+        drop(old);
         true
     }
 
@@ -855,7 +872,15 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         user_message: &str,
         candidates: &[RerankCandidate],
     ) -> Result<Option<RerankResult>, AiError> {
-        if self.stopped() || !tier.supports_visual_rerank() || candidates.is_empty() {
+        if self.stopped() || !tier.supports_visual_rerank() {
+            return Ok(None);
+        }
+        let valid_candidates: Vec<&RerankCandidate> = candidates
+            .iter()
+            .filter(|c| !c.thumb_bytes.is_empty())
+            .collect();
+        // One usable image cannot change relative order. Keep the text model.
+        if valid_candidates.len() < 2 {
             return Ok(None);
         }
         let Some((_, mmproj)) = self.resolve_model_paths(tier) else {
@@ -866,13 +891,6 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let _in_flight_guard = InFlightGuard(&self.in_flight);
-        let valid_candidates: Vec<&RerankCandidate> = candidates
-            .iter()
-            .filter(|c| !c.thumb_bytes.is_empty())
-            .collect();
-        if valid_candidates.is_empty() {
-            return Ok(None);
-        }
 
         // Switch processes only after we have actual images. Do not call
         // prepare() here: Stop may have cancelled the turn in the meantime.
@@ -881,8 +899,13 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             options.visual = true;
             options.context = options.context.max(16384);
         }
-        let Some(port) = self.ensure_server_port(tier)? else {
-            return Ok(None);
+        let port = match self.ensure_server_port(tier) {
+            Ok(Some(port)) => port,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                self.defer_failed_start(tier);
+                return Err(e);
+            }
         };
 
         // Interleave short 1-based integer indices + metadata caption_hints directly before each
@@ -950,7 +973,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             }
         });
 
-        let payload = json!({
+        let mut payload = json!({
             "model": tier.chat_model_id().unwrap_or("gemma4-26b-a4b"),
             "temperature": 0.0,
             "repeat_penalty": 1.05,
@@ -963,7 +986,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
                 },
                 {
                     "role": "user",
-                    "content": user_parts
+                    "content": null
                 }
             ],
             "response_format": {
@@ -976,10 +999,12 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             }
         });
 
-        let content = match post_chat_completion(port, &payload, Duration::from_secs(150)) {
+        payload["messages"][1]["content"] = Value::Array(user_parts);
+        let content = match post_chat_completion(port, payload, Duration::from_secs(150)) {
             Ok(c) => c,
             Err(e) => {
                 self.clear_if_dead();
+                self.defer_failed_start(tier);
                 return Err(e);
             }
         };
@@ -3382,6 +3407,8 @@ fn sidecar_http_client() -> Result<&'static (tokio::runtime::Runtime, reqwest::C
             .build()
             .map_err(|e| format!("tokio runtime: {e}"))?;
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(2)
             .build()
@@ -3457,16 +3484,24 @@ fn wait_for_server_health(
     }
 }
 
-fn post_chat_completion(port: u16, payload: &Value, timeout: Duration) -> Result<String, AiError> {
+fn post_chat_completion(
+    port: u16,
+    payload: impl serde::Serialize,
+    timeout: Duration,
+) -> Result<String, AiError> {
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let body = payload.clone();
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| AiError::InvalidInput(format!("encode llama-server request: {e}")))?;
+    // Release the large base64 fields before waiting for a visual response.
+    drop(payload);
 
     run_blocking_http(move |client| {
         Box::pin(async move {
             let resp = client
                 .post(&url)
                 .timeout(timeout)
-                .json(&body)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
                 .send()
                 .await
                 .map_err(|e| AiError::ExternalTool(format!("POST {url}: {e}")))?;
@@ -3526,6 +3561,35 @@ fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn late_reaper_preserves_the_new_servers_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SIDECAR_PID_FILE);
+        std::fs::write(&path, "222\n/another/server\n").unwrap();
+        forget_sidecar_pid(&path, 111);
+        assert!(path.exists());
+        forget_sidecar_pid(&path, 222);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn visual_cooldown_does_not_prevent_text_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = SidecarLlamaRouter::new(dir.path());
+        let visual = ChatOptions {
+            visual: true,
+            context: 16384,
+            ..Default::default()
+        };
+        router.prepare(visual);
+        router.defer_failed_start(ChatTier::Tier3);
+        router.prepare(ChatOptions::default());
+        assert!(!router.retry_deferred(ChatTier::Tier3));
+        router.prepare(visual);
+        assert!(router.retry_deferred(ChatTier::Tier3));
+    }
 
     #[test]
     fn failed_starts_back_off_only_for_the_same_balanced_configuration() {
