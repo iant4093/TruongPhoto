@@ -26,7 +26,7 @@ type RankedHits = Vec<(u32, f32)>;
 /// Hybrid vector index combining:
 /// - `FlatVectorStore` (`<name>.f16`): canonical mmap-backed `f16` vectors for exact SIMD scan & full recovery
 /// - `base` (`<name>.usearch`): read-only `Index::view` mmap HNSW graph
-/// - `delta`: mutable in-RAM USearch HNSW graph for recent inserts/updates
+/// - `delta_ids`: newer rows scored from the flat store, indexed for repeated face lookups
 /// - `tombstones` (`<name>.tombstones.roar`): persistent `RoaringBitmap` of deleted vector IDs
 pub struct HybridVectorIndex {
     dim: usize,
@@ -41,26 +41,30 @@ pub struct HybridVectorIndex {
 
 struct Graph {
     base: Option<Index>,
-    delta: Index,
+    // Interactive searches scan just these rows in the flat store. A
+    // neighbour graph pays off when grouping many faces in one batch.
+    delta: Option<Index>,
     delta_ids: RoaringBitmap,
 }
 
 impl Graph {
     fn insert(&mut self, id: u32, vector: &[f32]) -> Result<(), AiError> {
-        if self.delta_ids.contains(id) {
-            self.delta
-                .remove(u64::from(id))
-                .map_err(|e| AiError::VectorIndex(format!("delta replace: {e}")))?;
+        if let Some(delta) = &self.delta {
+            if self.delta_ids.contains(id) {
+                delta
+                    .remove(u64::from(id))
+                    .map_err(|e| AiError::VectorIndex(format!("delta replace: {e}")))?;
+            }
+            if delta.size() >= delta.capacity() {
+                let capacity = delta.capacity().saturating_mul(2).max(1024);
+                delta
+                    .reserve(capacity)
+                    .map_err(|e| AiError::VectorIndex(format!("delta reserve: {e}")))?;
+            }
+            delta
+                .add(u64::from(id), vector)
+                .map_err(|e| AiError::VectorIndex(format!("delta add: {e}")))?;
         }
-        if self.delta.size() >= self.delta.capacity() {
-            let capacity = self.delta.capacity().saturating_mul(2).max(1024);
-            self.delta
-                .reserve(capacity)
-                .map_err(|e| AiError::VectorIndex(format!("delta reserve: {e}")))?;
-        }
-        self.delta
-            .add(u64::from(id), vector)
-            .map_err(|e| AiError::VectorIndex(format!("delta add: {e}")))?;
         self.delta_ids.insert(id);
         Ok(())
     }
@@ -150,7 +154,7 @@ impl HybridVectorIndex {
     /// drops its private graph without publishing partial search results.
     fn load_graph_until(
         &self,
-        small_store: bool,
+        for_grouping: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), AiError> {
         if self.graph.read().is_some() {
@@ -177,14 +181,19 @@ impl HybridVectorIndex {
         } else {
             None
         };
+        // Reopening a saved graph after an idle release must not replay
+        // thousands of HNSW insertions on the first photo search.
+        let delta = (for_grouping || base.is_none())
+            .then(|| create_rw_index(self.dim, 1024))
+            .transpose()?;
         let mut graph = Graph {
             base,
-            delta: create_rw_index(self.dim, 1024)?,
+            delta,
             delta_ids: RoaringBitmap::new(),
         };
         // A small face library may never reach the compaction threshold.
         // Only rebuild its in-memory graph for an actual grouping request.
-        if graph.base.is_some() || (small_store && count < DELTA_COMPACT_THRESHOLD as u64) {
+        if graph.base.is_some() || (for_grouping && count < DELTA_COMPACT_THRESHOLD as u64) {
             let tombstones = self.tombstones.read();
             for key in 0..count {
                 if key.is_multiple_of(128) && cancelled() {
@@ -194,7 +203,11 @@ impl HybridVectorIndex {
                 if tombstones.contains(id) || graph.base.as_ref().is_some_and(|b| b.contains(key)) {
                     continue;
                 }
-                if let Some(vector) = self.flat.get_f32(id) {
+                if graph.delta.is_none() {
+                    if self.flat.has_embedding(id) {
+                        graph.delta_ids.insert(id);
+                    }
+                } else if let Some(vector) = self.flat.get_f32(id) {
                     graph.insert(id, &vector)?;
                 }
             }
@@ -221,7 +234,30 @@ impl HybridVectorIndex {
         cancelled: impl Fn() -> bool,
     ) -> Result<bool, AiError> {
         self.load_graph_until(true, &cancelled)?;
-        Ok(self.hnsw_ready(allowed))
+        let mut resident = self.graph.write();
+        let Some(graph) = resident.as_mut() else {
+            return Ok(false);
+        };
+        // A compaction or earlier photo-style lookup can leave only flat
+        // IDs. Build once before the repeated lookups, never once per face.
+        if graph.delta.is_none() && !graph.delta_ids.is_empty() {
+            let delta = create_rw_index(self.dim, graph.delta_ids.len() as usize)?;
+            for (i, id) in graph.delta_ids.iter().enumerate() {
+                if i.is_multiple_of(128) && cancelled() {
+                    return Err(AiError::Cancelled);
+                }
+                if let Some(vector) = self.flat.get_f32(id) {
+                    delta
+                        .add(u64::from(id), &vector)
+                        .map_err(|e| AiError::VectorIndex(format!("delta grouping: {e}")))?;
+                }
+            }
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            graph.delta = Some(delta);
+        }
+        Ok(graph.covers(allowed))
     }
 
     pub fn graph_loaded(&self) -> bool {
@@ -334,7 +370,9 @@ impl HybridVectorIndex {
         if let Some(graph) = graph.as_mut() {
             for id in ids {
                 if graph.delta_ids.remove(id) {
-                    let _ = graph.delta.remove(u64::from(id));
+                    if let Some(delta) = &graph.delta {
+                        let _ = delta.remove(u64::from(id));
+                    }
                 }
             }
         }
@@ -445,7 +483,7 @@ impl HybridVectorIndex {
         let tmp_str = tmp_path
             .to_str()
             .ok_or_else(|| AiError::InvalidInput("non-UTF8 base index tmp path".to_string()))?;
-        let persist = || -> Result<Index, AiError> {
+        let persist = || -> Result<(), AiError> {
             rebuilt
                 .save(tmp_str)
                 .map_err(|e| AiError::VectorIndex(format!("save tmp base index: {e}")))?;
@@ -457,15 +495,15 @@ impl HybridVectorIndex {
             if cancelled() {
                 return Err(AiError::Cancelled);
             }
-            create_rw_index(self.dim, 1024)
+            Ok(())
         };
-        let new_delta = persist().inspect_err(|_| {
+        persist().inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp_path);
         })?;
         drop(rebuilt);
 
-        // Preserve inserts that arrived while building. Prepare their delta
-        // before replacing the current file so allocation errors are harmless.
+        // Preserve new rows without copying their vectors or creating a
+        // second graph. The flat store already contains the appended rows.
         let mut slot = self.graph.write();
         let Some(current) = slot.as_mut() else {
             let _ = std::fs::remove_file(&tmp_path);
@@ -473,20 +511,13 @@ impl HybridVectorIndex {
         };
         let mut next = Graph {
             base: None,
-            delta: new_delta,
-            delta_ids: RoaringBitmap::new(),
+            delta: None,
+            delta_ids: current
+                .delta_ids
+                .iter()
+                .filter(|&id| u64::from(id) >= count)
+                .collect(),
         };
-        for id in current
-            .delta_ids
-            .iter()
-            .filter(|&id| u64::from(id) >= count)
-        {
-            if let Some(vector) = self.flat.get_f32(id) {
-                next.insert(id, &vector).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&tmp_path);
-                })?;
-            }
-        }
         if cancelled() {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(AiError::Cancelled);
@@ -529,7 +560,7 @@ impl HybridVectorIndex {
         self.flat.exact_top_k(query, &effective, k)
     }
 
-    /// HNSW filtered search over Base (read-only mmap view) + Delta (in-RAM RW), excluding tombstones.
+    /// Filtered search over the saved base and current rows, excluding deleted vectors.
     pub fn search_hnsw(
         &self,
         query: &[f32],
@@ -556,7 +587,7 @@ impl HybridVectorIndex {
         query: &[f32],
         effective: &RoaringBitmap,
         wanted: usize,
-        cancelled: &impl Fn() -> bool,
+        cancelled: &(impl Fn() -> bool + Sync),
     ) -> Result<Option<RankedHits>, AiError> {
         let resident = self.graph.read();
         let Some(graph) = resident.as_ref().filter(|g| g.covers(effective)) else {
@@ -568,9 +599,9 @@ impl HybridVectorIndex {
         let norm_query = l2_normalize(query);
         let wanted = wanted.min(effective.len() as usize);
         let base_count = graph.base.as_ref().map_or(0, |b| wanted.min(b.size()));
-        let delta_count = wanted.min(graph.delta.size());
-        // Both indexes have unique keys. The base filter skips every ID
-        // present in the delta, so no per-query deduplication table is needed.
+        let delta_count = wanted.min(graph.delta_ids.len() as usize);
+        // The base filter skips every ID in the delta, so no per-query
+        // deduplication table is needed for either delta representation.
         let mut hits = Vec::with_capacity(base_count + delta_count);
         if let Some(base) = graph.base.as_ref().filter(|_| base_count > 0) {
             let matches = base
@@ -587,25 +618,35 @@ impl HybridVectorIndex {
                     .map(|(key, dist)| (key as u32, 1.0 - dist)),
             );
         }
+        let mut scan = None;
         if delta_count > 0 {
             if cancelled() {
                 return Err(AiError::Cancelled);
             }
-            let matches = graph
-                .delta
-                .filtered_search(&norm_query, delta_count, |key| {
-                    effective.contains(key as u32)
-                })
-                .map_err(|e| AiError::VectorIndex(format!("delta filtered_search: {e}")))?;
-            hits.extend(
-                matches
-                    .keys
-                    .into_iter()
-                    .zip(matches.distances)
-                    .map(|(key, dist)| (key as u32, 1.0 - dist)),
-            );
+            if let Some(delta) = &graph.delta {
+                let matches = delta
+                    .filtered_search(&norm_query, delta_count, |key| {
+                        effective.contains(key as u32)
+                    })
+                    .map_err(|e| AiError::VectorIndex(format!("delta filtered_search: {e}")))?;
+                hits.extend(
+                    matches
+                        .keys
+                        .into_iter()
+                        .zip(matches.distances)
+                        .map(|(key, dist)| (key as u32, 1.0 - dist)),
+                );
+            } else {
+                scan = Some(&graph.delta_ids & effective);
+            }
         }
         drop(resident);
+        if let Some(ids) = scan {
+            hits.extend(
+                self.flat
+                    .exact_top_k_until(query, &ids, wanted, cancelled)?,
+            );
+        }
         if cancelled() {
             return Err(AiError::Cancelled);
         }
@@ -654,15 +695,6 @@ impl HybridVectorIndex {
 }
 
 impl HybridVectorIndex {
-    /// A deleted or never-allocated slot outside the requested set must
-    /// not force a full scan of every face on every query.
-    fn hnsw_ready(&self, allowed: &RoaringBitmap) -> bool {
-        self.graph
-            .read()
-            .as_ref()
-            .is_some_and(|g| g.covers(allowed))
-    }
-
     /// Nearest neighbours among `allowed` through HNSW whenever it covers every vector, however
     /// few ids are allowed (approximate, but no full scan per query); otherwise an exact scan.
     /// For many queries over the same large set, such as building a neighbour graph.
@@ -822,6 +854,46 @@ mod deferred_tests {
         assert_eq!(mode, PlannerMode::Hnsw);
         assert_eq!(hits[0].0, 2);
         assert_eq!(idx.delta_len(), 1);
+    }
+
+    #[test]
+    fn cold_photo_search_scans_recent_vectors_until_repeated_grouping_needs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = [1., 0., 0., 0.];
+        {
+            let idx = HybridVectorIndex::open(dir.path(), "mixed", 4).unwrap();
+            idx.add(0, &[0., 1., 0., 0.]).unwrap();
+            idx.add(1, &[0.8, 0.6, 0., 0.]).unwrap();
+            idx.compact_and_swap().unwrap();
+            idx.add(3, &q).unwrap();
+            idx.add(4, &q).unwrap();
+            idx.mark_deleted(4).unwrap();
+            idx.sync_data().unwrap();
+        }
+        let idx = HybridVectorIndex::open_deferred(dir.path(), "mixed", 4).unwrap();
+        let mut ids = RoaringBitmap::new();
+        ids.insert_range(0..40_000);
+        let indexed = || idx.graph.read().as_ref().is_some_and(|g| g.delta.is_some());
+        let (hits, mode) = idx.search_hybrid(&q, &ids, 2).unwrap();
+        assert_eq!(mode, PlannerMode::Hnsw);
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [3, 1]);
+        assert_eq!(idx.delta_len(), 1); // Skip both the gap and the tombstone.
+        assert!(!indexed());
+        idx.add(5, &q).unwrap();
+        idx.mark_deleted(3).unwrap();
+        assert_eq!(idx.search_hybrid(&q, &ids, 1).unwrap().0[0].0, 5);
+        assert!(!indexed());
+        assert!(matches!(
+            idx.prepare_grouping(&ids, || true),
+            Err(AiError::Cancelled)
+        ));
+        assert!(!indexed());
+        assert!(idx.prepare_grouping(&ids, || false).unwrap());
+        assert!(indexed());
+        assert_eq!(idx.search_approx(&q, &ids, 1).unwrap()[0].0, 5);
+        idx.release_graph();
+        assert_eq!(idx.search_hybrid(&q, &ids, 1).unwrap().0[0].0, 5);
+        assert!(!indexed());
     }
 
     #[test]
