@@ -3,7 +3,7 @@ use crate::AiError;
 use parking_lot::RwLock;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -18,8 +18,10 @@ pub const EXACT_SCAN_THRESHOLD: u64 = 35_000;
 /// Delta index size threshold recommending compaction into the mmap-backed base `.usearch` file.
 pub const DELTA_COMPACT_THRESHOLD: usize = 20_000;
 
-/// HNSW `efSearch` parameter for high-recall filtered queries.
+/// Default HNSW expansion, including per-face neighbour lookups.
 pub const HNSW_EF_SEARCH: usize = 256;
+
+type RankedHits = Vec<(u32, f32)>;
 
 /// Hybrid vector index combining:
 /// - `FlatVectorStore` (`<name>.f16`): canonical mmap-backed `f16` vectors for exact SIMD scan & full recovery
@@ -502,6 +504,17 @@ impl HybridVectorIndex {
         Ok(())
     }
 
+    // Face grouping repeats this operation for each face with the same set
+    // of live IDs. Avoid copying that bitmap on every neighbour lookup.
+    fn live_ids<'a>(&self, allowed: &'a RoaringBitmap) -> Cow<'a, RoaringBitmap> {
+        let removed = self.tombstones.read();
+        if removed.is_empty() || removed.is_disjoint(allowed) {
+            Cow::Borrowed(allowed)
+        } else {
+            Cow::Owned(allowed - &*removed)
+        }
+    }
+
     /// Exact parallel SIMD cosine scan over `allowed - tombstones`.
     pub fn search_exact(
         &self,
@@ -512,10 +525,7 @@ impl HybridVectorIndex {
         if k == 0 || query.len() != self.dim || allowed.is_empty() {
             return Vec::new();
         }
-        let effective = {
-            let tombstones = self.tombstones.read();
-            allowed - &*tombstones
-        };
+        let effective = self.live_ids(allowed);
         self.flat.exact_top_k(query, &effective, k)
     }
 
@@ -529,58 +539,78 @@ impl HybridVectorIndex {
         if k == 0 || query.len() != self.dim || allowed.is_empty() {
             return Ok(Vec::new());
         }
-        let norm_query = l2_normalize(query);
-        let tombstones = self.tombstones.read();
-        let effective = allowed - &*tombstones;
-        drop(tombstones);
+        let effective = self.live_ids(allowed);
         if effective.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(hits) = self.graph_candidates(query, &effective, k, &|| false)? {
+            return Ok(hits);
+        }
+        Ok(self.flat.exact_top_k(query, &effective, k))
+    }
 
+    // A concurrent unload can remove the accelerator between planning and
+    // scoring. Report that to the caller so its flat fallback stays cancellable.
+    fn graph_candidates(
+        &self,
+        query: &[f32],
+        effective: &RoaringBitmap,
+        wanted: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<RankedHits>, AiError> {
         let resident = self.graph.read();
-        let Some(graph) = resident.as_ref().filter(|g| g.covers(&effective)) else {
-            drop(resident);
-            return Ok(self.flat.exact_top_k(query, &effective, k));
+        let Some(graph) = resident.as_ref().filter(|g| g.covers(effective)) else {
+            return Ok(None);
         };
-        let base_guard = &graph.base;
-        let delta_guard = &graph.delta;
-        let delta_ids = &graph.delta_ids;
-        let cap = k.min(effective.len() as usize).saturating_mul(2);
-        let mut merged: HashMap<u32, f32> = HashMap::with_capacity(cap);
-
-        {
-            if let Some(base) = base_guard.as_ref() {
-                if base.size() > 0 {
-                    let matches = base
-                        .filtered_search(&norm_query, k, |key| {
-                            let id = key as u32;
-                            effective.contains(id) && !delta_ids.contains(id)
-                        })
-                        .map_err(|e| AiError::VectorIndex(format!("base filtered_search: {e}")))?;
-                    for (key, dist) in matches.keys.into_iter().zip(matches.distances) {
-                        let sim = 1.0 - dist;
-                        merged.insert(key as u32, sim);
-                    }
-                }
-            }
+        if cancelled() {
+            return Err(AiError::Cancelled);
         }
-
-        {
-            if delta_guard.size() > 0 {
-                let matches = delta_guard
-                    .filtered_search(&norm_query, k, |key| effective.contains(key as u32))
-                    .map_err(|e| AiError::VectorIndex(format!("delta filtered_search: {e}")))?;
-                for (key, dist) in matches.keys.into_iter().zip(matches.distances) {
-                    let sim = 1.0 - dist;
-                    merged.insert(key as u32, sim);
-                }
-            }
+        let norm_query = l2_normalize(query);
+        let wanted = wanted.min(effective.len() as usize);
+        let base_count = graph.base.as_ref().map_or(0, |b| wanted.min(b.size()));
+        let delta_count = wanted.min(graph.delta.size());
+        // Both indexes have unique keys. The base filter skips every ID
+        // present in the delta, so no per-query deduplication table is needed.
+        let mut hits = Vec::with_capacity(base_count + delta_count);
+        if let Some(base) = graph.base.as_ref().filter(|_| base_count > 0) {
+            let matches = base
+                .filtered_search(&norm_query, base_count, |key| {
+                    let id = key as u32;
+                    effective.contains(id) && !graph.delta_ids.contains(id)
+                })
+                .map_err(|e| AiError::VectorIndex(format!("base filtered_search: {e}")))?;
+            hits.extend(
+                matches
+                    .keys
+                    .into_iter()
+                    .zip(matches.distances)
+                    .map(|(key, dist)| (key as u32, 1.0 - dist)),
+            );
         }
-
+        if delta_count > 0 {
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            let matches = graph
+                .delta
+                .filtered_search(&norm_query, delta_count, |key| {
+                    effective.contains(key as u32)
+                })
+                .map_err(|e| AiError::VectorIndex(format!("delta filtered_search: {e}")))?;
+            hits.extend(
+                matches
+                    .keys
+                    .into_iter()
+                    .zip(matches.distances)
+                    .map(|(key, dist)| (key as u32, 1.0 - dist)),
+            );
+        }
         drop(resident);
-        let mut results: Vec<(u32, f32)> = merged.into_iter().collect();
-        top_k_sort(&mut results, k);
-        Ok(results)
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        top_k_sort(&mut hits, wanted);
+        Ok(Some(hits))
     }
 
     /// Hybrid query planner:
@@ -608,18 +638,11 @@ impl HybridVectorIndex {
         if k == 0 || query.len() != self.dim || allowed.is_empty() {
             return Ok((Vec::new(), PlannerMode::ExactSimd));
         }
-        let effective = {
-            let tombstones = self.tombstones.read();
-            allowed - &*tombstones
-        };
+        let effective = self.live_ids(allowed);
         // Small or highly filtered queries never need to open the graph.
         if effective.len() > EXACT_SCAN_THRESHOLD {
             self.prepare_updates(&cancelled)?;
-            if self.hnsw_ready(&effective) {
-                let hits = self.search_hnsw(query, allowed, k)?;
-                if cancelled() {
-                    return Err(AiError::Cancelled);
-                }
+            if let Some(hits) = self.graph_candidates(query, &effective, k, &cancelled)? {
                 return Ok((hits, PlannerMode::Hnsw));
             }
         }
@@ -649,11 +672,7 @@ impl HybridVectorIndex {
         allowed: &RoaringBitmap,
         k: usize,
     ) -> Result<Vec<(u32, f32)>, AiError> {
-        if self.hnsw_ready(allowed) {
-            self.search_hnsw(query, allowed, k)
-        } else {
-            Ok(self.search_exact(query, allowed, k))
-        }
+        self.search_hnsw(query, allowed, k)
     }
 }
 
@@ -803,6 +822,35 @@ mod deferred_tests {
         assert_eq!(mode, PlannerMode::Hnsw);
         assert_eq!(hits[0].0, 2);
         assert_eq!(idx.delta_len(), 1);
+    }
+
+    #[test]
+    fn broad_search_preserves_scope_and_keeps_only_current_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = HybridVectorIndex::open(dir.path(), "photos", 4).unwrap();
+        let query = [1., 0., 0., 0.];
+        for id in [0, 1, 2, 4] {
+            idx.add(id, &query).unwrap();
+        }
+        idx.add(3, &[0.8, 0.6, 0., 0.]).unwrap();
+        idx.compact_and_swap().unwrap();
+        idx.add(0, &[0., 1., 0., 0.]).unwrap(); // Supersedes a perfect match.
+        idx.add(5, &query).unwrap();
+        idx.add(6, &query).unwrap();
+        idx.mark_deleted(1).unwrap();
+
+        let mut ids = RoaringBitmap::new();
+        ids.insert_range(0..40_000);
+        ids.remove(2);
+        ids.remove(6);
+        let (hits, mode) = idx.search_hybrid(&query, &ids, 10).unwrap();
+        assert_eq!(mode, PlannerMode::Hnsw);
+        assert_eq!(hits.iter().map(|p| p.0).collect::<Vec<_>>(), [4, 5, 3, 0]);
+        assert_eq!(idx.search_hybrid(&query, &ids, 2).unwrap().0, hits[..2]);
+        assert_eq!(idx.search_approx(&query, &ids, 10).unwrap().len(), 4);
+        ids.remove(1);
+        assert!(matches!(idx.live_ids(&ids), Cow::Borrowed(_)));
+        assert_eq!(idx.search_hybrid(&query, &ids, 10).unwrap().0, hits);
     }
 
     #[test]
