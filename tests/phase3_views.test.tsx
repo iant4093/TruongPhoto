@@ -709,6 +709,21 @@ describe('MapView offline-first jsdom fallback & cluster strip', () => {
     expect(cursors).toEqual([null, '100:tokyo', '100:tokyo', null]);
   });
 
+  it('keeps places usable when WebGL 2 exists but context creation fails', async () => {
+    vi.stubGlobal('WebGL2RenderingContext', class {});
+    const contexts = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    try {
+      expect(hasWebGLSupport()).toBe(true);
+      expect(contexts).not.toHaveBeenCalled();
+      installMap(() => jsonResponse({ items: [tokyoPhotoAsset], total_count: 1 }));
+      const fallback = await screen.findByTestId('map-fallback-list');
+      fireEvent.click(await within(fallback).findByRole('button', { name: /Tokyo, Japan/i }));
+      expect(await screen.findByRole('button', { name: /Open Tokyo Ramen/i })).toBeTruthy();
+    } finally {
+      contexts.mockRestore();
+    }
+  });
+
   it('renders cleanly in jsdom without WebGL, shows Offline Map pill + geotagged count, loads cluster points, and opens Lightbox', async () => {
     expect(hasWebGLSupport()).toBe(false);
 

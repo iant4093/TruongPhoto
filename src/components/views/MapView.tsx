@@ -29,23 +29,11 @@ const INITIAL_BBOX = {
 };
 
 let pmtilesProtocolRegistered = false;
-let cachedWebGLSupport: boolean | null = null;
 
+// Avoid allocating a second GPU context to probe the first. The renderer
+// still has to request WebGL 2, which may fail on a busy or blocked GPU.
 export function hasWebGLSupport(): boolean {
-  if (typeof document === 'undefined') return false;
-  if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) return false;
-  if (cachedWebGLSupport !== null) return cachedWebGLSupport;
-  try {
-    const canvas = document.createElement('canvas');
-    const gl = (canvas.getContext('webgl2') || canvas.getContext('webgl')) as
-      WebGLRenderingContext | WebGL2RenderingContext | null;
-    cachedWebGLSupport = Boolean(gl);
-    gl?.getExtension('WEBGL_lose_context')?.loseContext();
-    return cachedWebGLSupport;
-  } catch {
-    cachedWebGLSupport = false;
-    return false;
-  }
+  return typeof WebGL2RenderingContext !== 'undefined';
 }
 
 function ensurePmtilesProtocol(): void {
@@ -216,7 +204,7 @@ export const MapView: React.FC = () => {
   const openLightbox = useAppStore((s) => s.openLightbox);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
 
-  const webglAvailable = useMemo(() => hasWebGLSupport(), []);
+  const [webglAvailable, setWebglAvailable] = useState(hasWebGLSupport);
 
   const [config, setConfig] = useState<MapConfigResponse | null>(null);
   const [clusters, setClusters] = useState<MapCluster[]>([]);
@@ -389,8 +377,6 @@ export const MapView: React.FC = () => {
   useEffect(() => {
     if (!webglAvailable || !mapTileMode || !mapOnlineStyleUrl || !mapContainerRef.current) return;
 
-    ensurePmtilesProtocol();
-
     const styleConfig: MapConfigResponse = {
       tile_mode: mapTileMode,
       available_pmtiles: [],
@@ -399,20 +385,29 @@ export const MapView: React.FC = () => {
       total_geotagged: 0,
     };
 
-    const map = new MapLibreMap({
-      container: mapContainerRef.current,
-      style: buildMapStyle(styleConfig),
-      center: [0, 20],
-      zoom: 2,
-      // OpenStreetMap data (offline Protomaps basemap and online OpenFreeMap) must be credited.
-      attributionControl: {
-        compact: true,
-        customAttribution:
-          mapPmtilesUrl || mapTileMode === 'online_openfreemap'
-            ? '© OpenStreetMap contributors'
-            : 'Natural Earth',
-      },
-    });
+    let map: MapLibreMap;
+    try {
+      ensurePmtilesProtocol();
+      map = new MapLibreMap({
+        container: mapContainerRef.current,
+        style: buildMapStyle(styleConfig),
+        center: [0, 20],
+        zoom: 2,
+        // OpenStreetMap data (offline Protomaps basemap and online OpenFreeMap) must be credited.
+        attributionControl: {
+          compact: true,
+          customAttribution:
+            mapPmtilesUrl || mapTileMode === 'online_openfreemap'
+              ? '© OpenStreetMap contributors'
+              : 'Natural Earth',
+        },
+      });
+    } catch {
+      // A browser can expose the API and still deny context creation.
+      // Keep the same place data and allow another attempt on next visit.
+      setWebglAvailable(false);
+      return;
+    }
     mapInstanceRef.current = map;
     setMapInstanceVersion((v) => v + 1);
 
