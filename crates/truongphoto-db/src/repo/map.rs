@@ -96,19 +96,20 @@ pub fn count_geotagged_assets(conn: &Connection, scope: &RbacScope) -> DbResult<
     }
     let mut params: Vec<Value> = Vec::new();
     let rbac_clause = rbac_sql::folder_clause("g", scope, &mut params);
-    let sql = format!("SELECT COUNT(*) FROM asset_geo_index g WHERE {rbac_clause}");
-    let count: i64 = conn.query_row(&sql, params_from_iter(params), |row| row.get(0))?;
-    Ok(u64::try_from(count).unwrap_or(0))
+    count_in_bounds(conn, &rbac_clause, &params)
 }
 
 fn all_locations_count(conn: &Connection) -> DbResult<u64> {
     // COUNT(*) with no WHERE lets SQLite count B-tree pages directly.
-    Ok(conn.query_row("SELECT COUNT(*) FROM asset_geo_index", [], |row| row.get(0))?)
+    let count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM asset_geo_index", [], |row| row.get(0))?;
+    Ok(u64::try_from(count).unwrap_or_default())
 }
 
 fn count_in_bounds(conn: &Connection, clause: &str, args: &[Value]) -> DbResult<u64> {
     let sql = format!("SELECT COUNT(*) FROM asset_geo_index g WHERE {clause}");
-    Ok(conn.query_row(&sql, params_from_iter(args), |row| row.get(0))?)
+    let count: i64 = conn.query_row(&sql, params_from_iter(args), |row| row.get(0))?;
+    Ok(u64::try_from(count).unwrap_or_default())
 }
 
 // The coordinate and folder indexes cover the count. Fetching names or
