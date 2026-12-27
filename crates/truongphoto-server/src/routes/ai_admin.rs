@@ -171,16 +171,23 @@ pub async fn download_ai_model(
     State(state): State<Arc<AppState>>,
     AxumPath(model_id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
+    state
+        .resources
+        .configure(start_download(state.clone(), model_id))
+        .await
+}
+
+async fn start_download(
+    state: Arc<AppState>,
+    model_id: String,
+) -> Result<(StatusCode, Json<Value>), AppError> {
     let spec = find_model_spec(&model_id)
         .ok_or_else(|| AppError::not_found(format!("Unknown AI model '{model_id}'.")))?;
 
     let cancel_token = state.shutdown_token.child_token();
-    // Serialize registration with removal. The network transfer runs outside
-    // this lock, and cleanup can always finish while a deletion is waiting.
-    let registration = {
-        let _config = state.resources.config_lock.lock().await;
-        state.ai.downloads.register(spec.id, cancel_token.clone())
-    };
+    // Only registration and the initial state write are serialized with
+    // removal. The network transfer owns its own lease outside this lock.
+    let registration = state.ai.downloads.register(spec.id, cancel_token.clone());
     let Some(lease) = registration else {
         return Ok((
             StatusCode::ACCEPTED,
@@ -479,52 +486,37 @@ pub async fn delete_ai_model(
     State(state): State<Arc<AppState>>,
     AxumPath(model_id): AxumPath<String>,
 ) -> Result<StatusCode, AppError> {
+    state
+        .resources
+        .configure(remove_model(state.clone(), model_id))
+        .await
+}
+
+async fn remove_model(state: Arc<AppState>, model_id: String) -> Result<StatusCode, AppError> {
     let spec = find_model_spec(&model_id)
         .ok_or_else(|| AppError::not_found(format!("Unknown AI model '{model_id}'.")))?;
 
     // Serialize removal with new chat requests and ongoing analysis. A
     // starting sidecar can still hold a GGUF open before it reports ready.
-    let _config = state.resources.config_lock.lock().await;
     state.ai.downloads.cancel_and_wait(spec.id).await;
     state.resources.interrupt_analysis();
     let _worker = state.ai.worker_lock.lock().await;
     state.resources.stop(None);
+    state
+        .resources
+        .release_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let host = state.clone();
     tokio::task::spawn_blocking(move || {
         host.ai.pipeline().chat.evict_idle(Duration::ZERO);
+        // Drain any text embedding and prevent search from reopening a model
+        // between releasing its sessions and deleting the files on Windows.
+        let _drained = host.resources.inference.write();
         host.ai.clear_runtime_caches();
+        remove_model_files(&model_dir(host.ai.models_dir(), spec.id))
     })
     .await
-    .map_err(|e| AppError::internal(e.to_string()))?;
-
-    let dir = model_dir(state.ai.models_dir(), spec.id);
-    if dir.exists() {
-        let mut last_err: Option<std::io::Error> = None;
-        let attempts = if cfg!(windows) { 6 } else { 2 };
-        for attempt in 0..attempts {
-            match tokio::fs::remove_dir_all(&dir).await {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt + 1 < attempts {
-                        tokio::time::sleep(Duration::from_millis(80 * (attempt as u64 + 1))).await;
-                    }
-                }
-            }
-        }
-        if let Some(e) = last_err {
-            return Err(AppError::internal(format!(
-                "Failed to delete model files: {e}"
-            )));
-        }
-    }
+    .map_err(|e| AppError::internal(e.to_string()))??;
 
     let id_str = spec.id.to_string();
     state
@@ -533,6 +525,23 @@ pub async fn delete_ai_model(
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn remove_model_files(dir: &std::path::Path) -> Result<(), AppError> {
+    let attempts = if cfg!(windows) { 6 } else { 2 };
+    for attempt in 1..=attempts {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if attempt < attempts => std::thread::sleep(Duration::from_millis(80 * attempt)),
+            Err(e) => {
+                return Err(AppError::internal(format!(
+                    "Failed to delete model files: {e}"
+                )))
+            }
+        }
+    }
+    unreachable!("at least one attempt")
 }
 
 /// `POST /api/admin/ai/tier` (RequireAdmin -> `202 Accepted`).
@@ -584,12 +593,30 @@ pub async fn set_chat_tier(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<SetChatTierRequest>,
 ) -> Result<Json<AiIndexStateView>, AppError> {
+    state
+        .resources
+        .configure(apply_chat_tier(state.clone(), req))
+        .await
+}
+
+async fn apply_chat_tier(
+    state: Arc<AppState>,
+    req: SetChatTierRequest,
+) -> Result<Json<AiIndexStateView>, AppError> {
     let now_ms = Utc::now().timestamp_millis();
     let tier = req.tier;
     let vlm_rerank_enabled = req.vlm_rerank_enabled;
-
-    let _guard = state.resources.config_lock.lock().await;
     let prev_state = state.db.read(repo::ai::get_ai_index_state).await?;
+    if prev_state.active_chat_tier == tier
+        && vlm_rerank_enabled.is_none_or(|v| v == prev_state.vlm_rerank_enabled)
+    {
+        return Ok(Json(prev_state));
+    }
+    if state.resources.busy() {
+        return Err(AppError::conflict(
+            "Wait for the current reply to finish or stop it before changing the chat model.",
+        ));
+    }
     let ai_state = state
         .db
         .write(move |conn| repo::ai::set_chat_tier(conn, tier, vlm_rerank_enabled, now_ms))
@@ -597,16 +624,14 @@ pub async fn set_chat_tier(
 
     // Evict any previously running llama-server sidecar when switching chat tiers so
     // switching Tier 3 -> Tier 0 (or Tier 2) doesn't strand a 4–15 GB model in memory.
-    if prev_state.active_chat_tier != tier
-        || prev_state.vlm_rerank_enabled != ai_state.vlm_rerank_enabled
-    {
-        state.resources.stop(None);
-        let pipeline = Arc::clone(state.ai.pipeline());
-        let _ = tokio::task::spawn_blocking(move || {
-            pipeline.chat.evict_idle(std::time::Duration::ZERO)
-        })
-        .await;
-    }
+    state.resources.pending_plan.lock().take();
+    let pipeline = Arc::clone(state.ai.pipeline());
+    tokio::task::spawn_blocking(move || {
+        pipeline.chat.evict_idle(Duration::ZERO);
+        pipeline.chat.clear_cpu_fallback();
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?;
 
     let _ = state.ws_tx.send(WsServerEvent::AiStateChanged {
         active_vision_tier: ai_state.active_vision_tier,

@@ -1975,18 +1975,32 @@ pub async fn unload(
     State(state): State<Arc<AppState>>,
     Query(q): Query<Unload>,
 ) -> Result<StatusCode, AppError> {
-    let _guard = state.resources.config_lock.lock().await;
-    if !q.hidden || state.resources.policy.read().release_on_hide {
-        release(&state, q.hidden).await?;
-    }
-    Ok(StatusCode::NO_CONTENT)
+    let host = state.clone();
+    state
+        .resources
+        .configure(async move {
+            if !q.hidden || host.resources.policy.read().release_on_hide {
+                release(&host, q.hidden).await?;
+            }
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 pub async fn set_resources(
     RequireAdmin(_): RequireAdmin,
     State(state): State<Arc<AppState>>,
     ApiJson(patch): ApiJson<serde_json::Map<String, Value>>,
 ) -> Result<Json<Policy>, AppError> {
-    let _guard = state.resources.config_lock.lock().await;
+    state
+        .resources
+        .configure(apply_resources(state.clone(), patch))
+        .await
+}
+
+async fn apply_resources(
+    state: Arc<AppState>,
+    patch: serde_json::Map<String, Value>,
+) -> Result<Json<Policy>, AppError> {
     let old = state.resources.policy.read().clone();
     let explicit = patch.contains_key("mode");
     // Tray and Settings can be open at the same time. Apply just the

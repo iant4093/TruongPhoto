@@ -134,6 +134,12 @@ type QueueSample = (
 );
 
 #[derive(Default)]
+struct GpuCheck {
+    started: Option<std::time::Instant>,
+    pending: Option<tokio::task::JoinHandle<Option<super::gpu::Memory>>>,
+}
+
+#[derive(Default)]
 pub struct Resources {
     pub policy: RwLock<Policy>,
     pub game: Mutex<super::gaming::GameState>,
@@ -153,14 +159,14 @@ pub struct Resources {
     pub available: std::sync::atomic::AtomicU64,
     pub gpu_requested: std::sync::atomic::AtomicBool,
     pub gpu: RwLock<Option<super::gpu::Memory>>,
-    gpu_check: tokio::sync::Mutex<Option<std::time::Instant>>,
+    gpu_check: tokio::sync::Mutex<GpuCheck>,
     pub usage: Mutex<Option<(std::time::Instant, Option<u32>, crate::state::ProcessUsage)>>,
     pub analysis_epoch: std::sync::atomic::AtomicU64,
     pub last_reply_ms: std::sync::atomic::AtomicU64,
     pub pressure: std::sync::atomic::AtomicBool,
     pub(crate) backup_lock: Arc<tokio::sync::Mutex<crate::backup_scheduler::SnapshotRecord>>,
     pub(crate) chat_summary: Mutex<Option<crate::routes::chat::CachedSummary>>,
-    pub config_lock: tokio::sync::Mutex<()>,
+    pub config_lock: Arc<tokio::sync::Mutex<()>>,
     active: Mutex<Weak<Lease>>,
     // The regular two-second sweep consumes this hint. No per-tab timers or tasks.
     left_chat: AtomicBool,
@@ -197,6 +203,22 @@ impl Drop for Turn {
     }
 }
 impl Resources {
+    /// A disconnected caller may abandon a queued change. Once admitted, the
+    /// database write, memory update and any eviction must finish together.
+    /// Otherwise closing a window can leave stale limits or evict a new reply.
+    pub(crate) async fn configure<T: Send + 'static>(
+        &self,
+        change: impl std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let guard = self.config_lock.clone().lock_owned().await;
+        tokio::spawn(async move {
+            let _guard = guard;
+            change.await
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("AI configuration task failed: {e}")))?
+    }
+
     pub fn gaming(&self) -> bool {
         self.automatic.load(Ordering::Acquire) || self.policy.read().gaming()
     }
@@ -210,20 +232,45 @@ impl Resources {
     /// Only active analysis, a server status panel, or an actual prompt
     /// may ask for driver counters. Opening Chat does not wake the GPU.
     pub async fn sample_gpu(&self, demand: bool, min_seconds: u64) {
-        let mut last = self.gpu_check.lock().await;
-        if self.gaming() || (!demand && last.is_some_and(|at| at.elapsed().as_secs() >= 40)) {
+        let mut check = self.gpu_check.lock().await;
+        let gaming = self.gaming();
+        if gaming || check.started.is_some_and(|at| at.elapsed().as_secs() >= 40) {
             *self.gpu.write() = None;
-            *last = None;
-        } else if demand && last.is_none_or(|at| at.elapsed().as_secs() >= min_seconds) {
-            self.gpu_requested
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            *last = Some(std::time::Instant::now());
-            let sample = tokio::task::spawn_blocking(super::gpu::sample)
-                .await
-                .ok()
-                .flatten();
-            if !self.gaming() {
-                *self.gpu.write() = sample;
+            check.started = None;
+        }
+        // Cancelling a request or timing out cannot cancel a blocking driver
+        // call. Keep its handle here and never start a second one beside it.
+        if check
+            .pending
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        if check.started.is_none() {
+            check.pending = None;
+        }
+        if gaming {
+            self.gpu_requested.store(false, Ordering::Relaxed);
+            return;
+        }
+        if demand
+            && check.pending.is_none()
+            && check
+                .started
+                .is_none_or(|at| at.elapsed().as_secs() >= min_seconds)
+        {
+            self.gpu_requested.store(false, Ordering::Relaxed);
+            check.started = Some(std::time::Instant::now());
+            check.pending = Some(tokio::task::spawn_blocking(super::gpu::sample));
+        }
+        if let Some(task) = check.pending.as_mut() {
+            let limit = std::time::Duration::from_millis(350);
+            if let Ok(result) = tokio::time::timeout(limit, task).await {
+                check.pending = None;
+                if !self.gaming() {
+                    *self.gpu.write() = result.ok().flatten();
+                }
             }
         }
     }
@@ -513,6 +560,71 @@ mod tests {
             recommended_chat_tier: ChatTier::Tier2,
         }
     }
+    #[tokio::test]
+    async fn late_driver_results_are_discarded_when_gaming_starts() {
+        let host = Resources::default();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            wait.await.unwrap();
+            Some(crate::ai::gpu::Memory { free: 42, used: 8 })
+        });
+        let id = task.id();
+        *host.gpu_check.lock().await = GpuCheck {
+            started: Some(std::time::Instant::now()),
+            pending: Some(task),
+        };
+        host.sample_gpu(true, 0).await;
+        assert_eq!(
+            host.gpu_check.lock().await.pending.as_ref().unwrap().id(),
+            id
+        );
+        host.policy.write().mode = Mode::Gaming;
+        host.sample_gpu(false, 0).await;
+        finish.send(()).unwrap();
+        while !host
+            .gpu_check
+            .lock()
+            .await
+            .pending
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        host.policy.write().mode = Mode::Balanced;
+        host.sample_gpu(false, 0).await;
+        assert!(host.gpu_check.lock().await.pending.is_none());
+        assert!(host.gpu.read().is_none());
+    }
+
+    #[tokio::test]
+    async fn accepted_configuration_owns_the_slot_after_a_disconnect() {
+        let host = Arc::new(Resources::default());
+        let first = host.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let applied = Arc::new(AtomicBool::new(false));
+        let saved = applied.clone();
+        let caller = tokio::spawn(async move {
+            first
+                .configure(async move {
+                    entered.send(()).unwrap();
+                    wait.await.unwrap();
+                    saved.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(host.config_lock.try_lock().is_err());
+        resume.send(()).unwrap();
+        let _next = host.config_lock.lock().await;
+        assert!(applied.load(Ordering::Acquire));
+    }
+
     #[test]
     fn admission_accounts_for_partial_offload_and_separate_reserves() {
         let r = Resources::default();

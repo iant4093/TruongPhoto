@@ -417,8 +417,9 @@ export function ResourceControls({
             Release idle models on desktop hide and shorten the chat timeout when leaving Ask AI
           </label>
           <small>
-            These settings apply to everyone on this server. Gaming or hardware changes stop active
-            chat. Only a visual double-check needs the larger context of at least 16,384 tokens.
+            These settings apply to everyone on this server. Gaming and Unload stop active chat.
+            Finish or stop a reply before changing chat hardware settings. A visual double-check
+            needs at least 16,384 tokens.
           </small>
         </>
       )}
