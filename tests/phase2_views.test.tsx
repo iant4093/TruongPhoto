@@ -609,7 +609,13 @@ describe('PeopleView RBAC & Interactions', () => {
 
   it('groups look-alike people into one card per person and answers a card in one click', async () => {
     const calls: Array<{ url: string; method: string; body?: unknown }> = [];
-    const twin: PersonSummary = { ...samplePeople[0], id: 'p-twin', name: null, face_count: 7 };
+    const twin: PersonSummary = {
+      ...samplePeople[0],
+      id: 'p-twin',
+      name: null,
+      is_pinned: false,
+      face_count: 7,
+    };
     const unsure: PersonSummary = { ...samplePeople[0], id: 'p-unsure', name: null, face_count: 3 };
     vi.stubGlobal(
       'fetch',

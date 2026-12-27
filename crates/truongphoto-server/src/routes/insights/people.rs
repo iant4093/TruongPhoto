@@ -20,7 +20,7 @@ use truongphoto_core::{
     DismissPersonMergeRequest, PersonMergeSuggestion, PersonMergeSuggestionsResponse,
     PersonSummary, RbacScope,
 };
-use truongphoto_db::repo;
+use truongphoto_db::repo::{self, people::name_key};
 
 /// People whose average faces are at least this similar may be suggested as the same person.
 const MERGE_SUGGESTION_MIN_SIMILARITY: f32 = 0.5;
@@ -58,9 +58,8 @@ const AGREEMENT_COMPETITOR_SIMILARITY: f32 = 0.35;
 static SUGGESTIONS_MEMO: std::sync::LazyLock<MemoMap<PersonMergeSuggestionsResponse>> =
     std::sync::LazyLock::new(Default::default);
 
-fn name_key(name: Option<&str>) -> Option<String> {
-    let name = name?.trim();
-    (!name.is_empty()).then(|| name.to_lowercase())
+fn curated(person: &PersonSummary) -> bool {
+    person.is_pinned || person.name.as_deref().is_some_and(|n| !n.trim().is_empty())
 }
 
 /// Share one read-only graph between detail cards for a short visit to People.
@@ -177,8 +176,10 @@ impl PeopleGraph {
     /// Two people the user named differently, or said are different, are never the same.
     fn may_be_same(&self, a: usize, b: usize) -> bool {
         let (pa, pb) = (&self.people[a], &self.people[b]);
-        let names_differ = matches!((&pa.name, &pb.name), (Some(x), Some(y)) if !x.trim().is_empty() && !y.trim().is_empty() && name_key(Some(x)) != name_key(Some(y)));
-        !names_differ && !repo::insights::is_dismissed_pair(&self.dismissed, &pa.id, &pb.id)
+        let left = name_key(pa.name.as_deref());
+        let right = name_key(pb.name.as_deref());
+        (left.is_none() || right.is_none() || left == right)
+            && !repo::insights::is_dismissed_pair(&self.dismissed, &pa.id, &pb.id)
     }
 
     fn neighbors(&self, i: usize) -> Option<Vec<usize>> {
@@ -390,10 +391,13 @@ pub(crate) async fn auto_merge_people(state: &Arc<AppState>) -> Result<u64, AppE
     Ok(total)
 }
 
-/// One pass of [`plan_auto_merges`] over the current people. Returns how many were merged away.
 type MergePlan = Vec<(String, Vec<String>)>;
+type EditRevision = (i64, i64);
 
-async fn build_plan(state: &Arc<AppState>) -> Result<MergePlan, AppError> {
+async fn build_plan(state: &Arc<AppState>) -> Result<(MergePlan, EditRevision), AppError> {
+    // Face corrections can run concurrently with planning. Recheck this
+    // revision inside the writer before applying the computed matches.
+    let revision = state.db.read(repo::people_history::revision).await?;
     let graph = PeopleGraph::load(state).await?;
     let faces = Arc::clone(state.ai.faces_index());
     let sensitivity = state.resources.policy.read().sensitivity;
@@ -411,7 +415,7 @@ async fn build_plan(state: &Arc<AppState>) -> Result<MergePlan, AppError> {
         sources.sort();
     }
     plan.sort();
-    Ok(plan)
+    Ok((plan, revision))
 }
 
 async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
@@ -427,7 +431,7 @@ async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
         state.ai.auto_merge.lock().1 = true;
         return Ok(0);
     }
-    let plan = build_plan(state).await?;
+    let (plan, revision) = build_plan(state).await?;
     // Planning can take time. Recheck the user's current choice immediately
     // before writing anything and leave interrupted work pending.
     if !state.resources.policy.read().auto_merge {
@@ -437,14 +441,14 @@ async fn auto_merge_round(state: &Arc<AppState>) -> Result<u64, AppError> {
         state.ai.auto_merge.lock().1 = true;
         return Ok(0);
     }
-    apply_plan(state, plan, false).await
+    apply_plan(state, plan, false, Some(revision)).await
 }
 
 pub async fn preview_rebuild(
     RequireAdmin(_): RequireAdmin,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<MergePlan>, AppError> {
-    Ok(Json(build_plan(&state).await?))
+    Ok(Json(build_plan(&state).await?.0))
 }
 pub async fn apply_rebuild(
     RequireAdmin(_): RequireAdmin,
@@ -452,7 +456,7 @@ pub async fn apply_rebuild(
     ApiJson(selected): ApiJson<MergePlan>,
 ) -> Result<Json<u64>, AppError> {
     let _guard = state.ai.worker_lock.lock().await;
-    let mut plan = build_plan(&state).await?;
+    let (mut plan, revision) = build_plan(&state).await?;
     let n = selected.len();
     let selected: HashSet<_> = selected.into_iter().collect();
     plan.retain(|p| selected.contains(p));
@@ -461,7 +465,7 @@ pub async fn apply_rebuild(
             "People changed. Preview the repair again.",
         ));
     }
-    Ok(Json(apply_plan(&state, plan, true).await?))
+    Ok(Json(apply_plan(&state, plan, true, Some(revision)).await?))
 }
 
 /// Save all reviewed cards in one undo entry. Unlike an automatic pass,
@@ -477,22 +481,45 @@ pub async fn merge_reviewed(
         return Err(AppError::validation("Too many suggestions in one batch."));
     }
     let plan = repo::people_history::reviewed_plan(&groups)?;
-    Ok(Json(apply_plan(&state, plan, true).await?))
+    Ok(Json(apply_plan(&state, plan, true, None).await?))
 }
 
 async fn apply_plan(
     state: &Arc<AppState>,
     plan: MergePlan,
     reviewed: bool,
+    revision: Option<EditRevision>,
 ) -> Result<u64, AppError> {
     if plan.is_empty() {
         return Ok(0);
     }
     let faces_idx = Arc::clone(state.ai.faces_index());
     let now_ms = Utc::now().timestamp_millis();
+    let host = state.clone();
     let merged = state
         .db
         .write(move |conn| {
+            let enabled = host.resources.policy.read().auto_merge;
+            if !reviewed
+                && (!enabled
+                    || host.resources.constrained()
+                    || host.resources.busy()
+                    || repo::ai::get_ai_index_state(conn)?.paused)
+            {
+                host.ai.auto_merge.lock().1 = enabled;
+                return Ok(0);
+            }
+            if let Some(expected) = revision {
+                if repo::people_history::revision(conn)? != expected {
+                    if !reviewed {
+                        host.ai.auto_merge.lock().1 = true;
+                        return Ok(0);
+                    }
+                    return Err(truongphoto_db::DbError::InvalidArgument(
+                        "People changed while comparing faces. Refresh and try again.".into(),
+                    ));
+                }
+            }
             let people = plan
                 .iter()
                 .flat_map(|(target, sources)| {
@@ -501,7 +528,7 @@ async fn apply_plan(
                 .collect();
             repo::people_history::record(
                 conn,
-                if reviewed {"Merge people"}else{"Automatic merges"},
+                if reviewed { "Merge people" } else { "Automatic merges" },
                 repo::people_history::Scope {
                     people,
                     faces: vec![],
@@ -518,20 +545,31 @@ async fn apply_plan(
                             }
                             continue;
                         }
-                        if repo::people::merge_people(conn, sources, target, now_ms, true)?
-                            .is_some()
-                        {
-                            crate::routes::people::recompute_person_centroid(
-                                conn, &faces_idx, target, now_ms,
-                            )?;
-                            merged += sources.len() as u64;
+                        let saved = repo::people::merge_people(conn, sources, target, now_ms, true)?;
+                        let remaining: bool = conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM people
+                             WHERE id IN (SELECT value FROM json_each(?1)))",
+                            [serde_json::to_string(sources)?],
+                            |row| row.get(0),
+                        )?;
+                        if saved.is_none() || remaining {
+                            return Err(truongphoto_db::DbError::InvalidArgument(
+                                "A selected group could not be merged. Refresh People.".into(),
+                            ));
                         }
+                        crate::routes::people::recompute_person_centroid(
+                            conn, &faces_idx, target, now_ms,
+                        )?;
+                        merged += sources.len() as u64;
                     }
                     Ok(merged)
                 },
             )
         })
         .await?;
+    if merged > 0 {
+        state.ai.people_changed();
+    }
     Ok(merged)
 }
 
@@ -548,13 +586,15 @@ fn group_still_mergeable(
         .chain(sources.iter().map(String::as_str))
         .collect();
     let mut names: HashSet<String> = HashSet::new();
+    let mut has_curated = false;
     for id in &members {
         let Some(person) = repo::people::get_person_admin_unfiltered(conn, id)? else {
             return Ok(false);
         };
-        if person.is_hidden {
+        if person.is_hidden || (automatic && has_curated && curated(&person)) {
             return Ok(false);
         }
+        has_curated |= curated(&person);
         if automatic
             && conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM faces WHERE person_id=?1 AND ignored=0
@@ -593,6 +633,7 @@ fn plan_auto_merges(
 ) -> Vec<(String, Vec<String>)> {
     let compatible = |a: usize, b: usize, min_sim: f32| {
         graph.may_be_same(a, b)
+            && !(curated(&graph.people[a]) && curated(&graph.people[b]))
             && graph.shared_photos(a, b) == 0
             && graph.shared_photos(a, a) == 0
             && graph.shared_photos(b, b) == 0
@@ -658,8 +699,8 @@ pub async fn merge_obvious_people(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let _guard = state.ai.worker_lock.lock().await;
-    let plan = build_plan(&state).await?;
-    let people_merged = apply_plan(&state, plan, true).await?;
+    let (plan, revision) = build_plan(&state).await?;
+    let people_merged = apply_plan(&state, plan, true, Some(revision)).await?;
     Ok(Json(serde_json::json!({ "people_merged": people_merged })))
 }
 
@@ -725,7 +766,7 @@ pub async fn person_lookalikes(
         let target = &graph.people[t];
         let target_name = name_key(target.name.as_deref());
         let mut agreement = Agreement::new(&graph, &faces);
-        let mut out: Vec<PersonMergeSuggestion> = (0..graph.people.len())
+        let mut candidates: Vec<_> = (0..graph.people.len())
             .filter(|&i| i != t)
             .filter(|&i| {
                 let name = name_key(graph.people[i].name.as_deref());
@@ -736,16 +777,19 @@ pub async fn person_lookalikes(
                 let similarity = graph.sim(t, i);
                 (similarity >= LOOKALIKE_MIN_SIMILARITY).then_some((i, similarity))
             })
+            .collect();
+        // Fetch and score example embeddings only for the cards we can display.
+        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        candidates.truncate(MAX_LOOKALIKES);
+        candidates
+            .into_iter()
             .map(|(i, similarity)| PersonMergeSuggestion {
                 keep: target.clone(),
                 merge: graph.people[i].clone(),
                 similarity,
                 confidence: agreement.towards(i, t, 2),
             })
-            .collect();
-        out.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
-        out.truncate(MAX_LOOKALIKES);
-        out
+            .collect()
     })
     .await
     .map_err(|e| AppError::internal(format!("Lookalike worker panicked: {e}")))?;
@@ -924,6 +968,23 @@ mod auto_merge_tests {
             g.shared.insert((index, index), 1);
             assert!(plan_auto_merges(&g, Sensitivity::Aggressive, &mut |_, _| 1.0).is_empty());
         }
+    }
+
+    #[test]
+    fn matching_names_and_pins_still_need_an_explicit_decision() {
+        let mut g = graph(vec![
+            (person("a", Some("Ánh"), 10), at(0.0)),
+            (person("b", Some("ánh"), 7), at(0.0)),
+            (person("c", None, 5), at(0.0)),
+        ]);
+        assert!(g.may_be_same(0, 1));
+        let plan = plan_auto_merges(&g, Sensitivity::Balanced, &mut |_, _| 1.0);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].1, vec!["c".to_string()]);
+        g.people[1].name = None;
+        g.people[1].is_pinned = true;
+        g.people[2].is_pinned = true;
+        assert!(plan_auto_merges(&g, Sensitivity::Aggressive, &mut |_, _| 1.0).is_empty());
     }
 
     #[test]

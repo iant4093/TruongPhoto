@@ -225,6 +225,24 @@ pub fn undo(db: &Connection, id: i64) -> DbResult<()> {
 mod tests {
     use super::*;
     #[test]
+    fn protected_merges_use_the_same_unicode_names_as_review() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch(
+            "INSERT INTO people(id,name,is_hidden,created_at_ms,updated_at_ms) VALUES
+             ('p','Ánh',0,1,1),('q',' ánh ',0,1,1),('r','Anh',0,1,1),('z','Ánh',1,1,1);",
+        )?;
+        let sources = ["q".into(), "r".into(), "z".into()];
+        crate::repo::people::merge_people(&db, &sources, "p", 2, true)?;
+        let exists = |id| crate::repo::people::get_person_admin_unfiltered(&db, id);
+        assert!(exists("q")?.is_none());
+        assert!(exists("r")?.is_some());
+        assert!(exists("z")?.is_some());
+        assert_eq!(exists("p")?.unwrap().name.as_deref(), Some("Ánh"));
+        Ok(())
+    }
+
+    #[test]
     fn one_undo_restores_all_reviewed_groups_and_late_conflicts_roll_back() -> DbResult<()> {
         let mut db = Connection::open_in_memory()?;
         crate::migrations::run_migrations(&mut db)?;

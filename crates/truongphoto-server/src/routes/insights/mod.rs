@@ -36,11 +36,11 @@ fn memo_put<T>(memo: &MemoMap<T>, key: String, generation: u64, value: T) {
     map.insert(key, (generation, std::time::Instant::now(), value));
 }
 
-/// Which of two people a merge should keep: a named person, otherwise the one with more faces.
+/// Prefer a user-chosen profile even when an unnamed group has more photos.
 fn keep_first(a: &PersonSummary, b: &PersonSummary) -> bool {
-    match (a.name.is_some(), b.name.is_some()) {
-        (true, false) => true,
-        (false, true) => false,
-        _ => a.face_count >= b.face_count,
-    }
+    let priority = |p: &PersonSummary| {
+        let named = p.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+        (named, p.is_pinned, p.face_count)
+    };
+    priority(a) >= priority(b)
 }

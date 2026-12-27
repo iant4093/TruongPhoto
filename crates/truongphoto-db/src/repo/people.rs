@@ -528,6 +528,13 @@ pub fn update_person(
     get_person_admin_unfiltered(conn, person_id)
 }
 
+/// Normalize names exactly as in review and chat, including non-ASCII
+/// letters that SQLite's built-in lower() would leave unchanged.
+pub fn name_key(name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    (!name.is_empty()).then(|| name.to_lowercase())
+}
+
 /// Merges `source_ids` into `target_id`, reassigning all faces and deleting source people & centroids.
 ///
 /// Returns `Ok(None)` if `target_id` does not exist.
@@ -549,12 +556,34 @@ pub fn merge_people(
         return Ok(None);
     }
 
+    // Load identity details once. Rechecking through SQLite's binary
+    // string comparison would silently skip a reviewed case-only match.
+    let mut visible = std::collections::HashMap::new();
+    if respect_not_same {
+        let ids = serde_json::to_string(source_ids)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name FROM people WHERE is_hidden=0
+             AND (id=?1 OR id IN (SELECT value FROM json_each(?2)))",
+        )?;
+        let mut rows = stmt.query(params![target_id, ids])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get::<_, Option<String>>(1)?;
+            visible.insert(row.get::<_, String>(0)?, name_key(name.as_deref()));
+        }
+    }
+
     // With `respect_not_same`, never merge people the user said are different ("not the
     // same"), with the target or with each other: following chains of suggestions ("Merge
     // all") could otherwise join them, and the merge would drop that answer.
     let said_different = |a: &str, b: &str| -> DbResult<bool> {
         if !respect_not_same {
             return Ok(false);
+        }
+        let (Some(left), Some(right)) = (visible.get(a), visible.get(b)) else {
+            return Ok(true);
+        };
+        if left.is_some() && right.is_some() && left != right {
+            return Ok(true);
         }
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         Ok(conn
@@ -565,10 +594,6 @@ pub fn merge_people(
                  UNION ALL
                  SELECT 1 FROM faces a JOIN faces b ON a.asset_id=b.asset_id
                     WHERE a.person_id=?1 AND b.person_id=?2
-                 UNION ALL
-                 SELECT 1 FROM people a JOIN people b ON a.id=?1 AND b.id=?2
-                    WHERE a.is_hidden OR b.is_hidden OR
-                    (NULLIF(trim(a.name),'') IS NOT NULL AND NULLIF(trim(b.name),'') IS NOT NULL AND a.name!=b.name)
                  LIMIT 1",
                 params![lo, hi],
                 |_| Ok(()),

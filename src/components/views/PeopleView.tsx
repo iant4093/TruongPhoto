@@ -118,14 +118,20 @@ async function mergeIfNameTaken(personId: string, name: string): Promise<PersonS
   return res.person;
 }
 
-/** Look-alikes at least this confident (share of their faces closest to the person) start ticked. */
+/** Only unnamed, unpinned look-alikes can start ticked. */
 const PRESELECT_CONFIDENCE = 0.85;
 
 /** The look-alikes ticked before anyone changes them. */
 export function defaultTicked(candidates: PersonMergeSuggestion[]): Set<string> {
   return new Set(
     candidates
-      .filter((c) => (c.confidence ?? 0) >= PRESELECT_CONFIDENCE && c.similarity >= 0.7)
+      .filter(
+        (c) =>
+          !c.merge.is_pinned &&
+          !c.merge.name?.trim() &&
+          (c.confidence ?? 0) >= PRESELECT_CONFIDENCE &&
+          c.similarity >= 0.7,
+      )
       .map((c) => c.merge.id),
   );
 }

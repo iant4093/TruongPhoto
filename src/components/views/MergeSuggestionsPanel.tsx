@@ -186,10 +186,11 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const tickedFor = (g: (typeof groups)[number]) =>
     tickEdits.get(g.keep.id) ?? defaultTicked(g.candidates);
   const plannedMerges = groups
-    .map((g) => ({
-      keep: g.keep,
-      ids: g.candidates.map((c) => c.merge.id).filter((id) => tickedFor(g).has(id)),
-    }))
+    .map((g) => {
+      const ticked = tickedFor(g);
+      const ids = g.candidates.map((c) => c.merge.id).filter((id) => ticked.has(id));
+      return { keep: g.keep, ids };
+    })
     .filter((m) => m.ids.length > 0);
   const plannedCount = plannedMerges.reduce((n, m) => n + m.ids.length, 0);
 
@@ -216,7 +217,8 @@ export const MergeSuggestionsPanel: React.FC = () => {
       setAnsweredSinceFetch(merged > 0);
       const gone = new Set(plannedMerges.flatMap((m) => m.ids));
       setItems((prev) => prev.filter((s) => !gone.has(s.keep.id) && !gone.has(s.merge.id)));
-      setTickEdits(new Map());
+      // Preserve deliberate unticks on the remaining cards, even when
+      // a high-confidence suggestion would otherwise default to selected.
       notifySuccess(`Merged ${plural(merged, 'group')} · Undo is available in People`);
       bumpLibraryRevision();
     } catch (err) {
@@ -256,11 +258,6 @@ export const MergeSuggestionsPanel: React.FC = () => {
           merged: merge ? [id] : [],
           dismissed: merge ? [] : [id],
           person: pair.keep,
-        });
-        setTickEdits((old) => {
-          const copy = new Map(old);
-          copy.delete(target);
-          return copy;
         });
         bumpLibraryRevision();
         notifySuccess(

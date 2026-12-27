@@ -649,9 +649,35 @@ describe('AI resources and browser memory', () => {
     await waitFor(() => expect(changes).toEqual([{ target_person_id: 'ann' }]));
   });
 
+  it('leaves named and pinned identities unticked even with perfect similarity', async () => {
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/people/history') return json(null);
+      if (url === '/api/people/merge-suggestions')
+        return json({
+          items: [
+            { id: 'b', name: 'ANA', face_count: 4 },
+            { id: 'c', is_pinned: true, face_count: 3 },
+          ].map((merge) => ({
+            keep: { id: 'a', name: 'Ana', face_count: 8 },
+            merge,
+            similarity: 1,
+            confidence: 1,
+          })),
+        });
+      throw new Error(url);
+    });
+    render(<MergeSuggestionsPanel />);
+    expect(await screen.findByText('Compare one pair at a time')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Merge all ticked/ })).toBeNull();
+  });
+
   it('saves a reviewed selection as a single undoable batch', async () => {
     const writes: unknown[] = [];
-    const person = (id: string, face_count: number) => ({ id, name: id, face_count });
+    const person = (id: string, face_count: number) => ({
+      id,
+      name: id.length > 1 ? id : null,
+      face_count,
+    });
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (url === '/api/people/history') return json(null);
       if (url === '/api/people/merge-suggestions')
