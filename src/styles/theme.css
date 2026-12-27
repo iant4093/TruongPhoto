@@ -2710,7 +2710,9 @@ input[type='number'].text-input { width: 90px; }
   outline: none;
   box-shadow: none;
   padding: 6px 0;
-  max-height: 180px;
+  field-sizing: content;
+  min-height: 44px;
+  max-height: min(180px, 25dvh);
 }
 
 .chat-composer-input:focus,
@@ -3097,6 +3099,22 @@ input[type='number'].text-input { width: 90px; }
 
 .status-url-link:hover .status-url-text {
   color: var(--text-primary);
+}
+
+/* A confirmation from another page can outlive navigation into chat.
+   Keep floating messages clear of the prompt and its Send/Stop control. */
+@media (max-width: 800px) {
+  [data-chat-open] > .toast-stack,
+  [data-chat-open] .status-banner-slot {
+    top: calc(env(safe-area-inset-top) + clamp(58px, 14dvh, 100px));
+    bottom: auto;
+    max-height: 30dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  [data-chat-open] .toast {
+    flex-shrink: 0;
+  }
 }
 
 @media (max-width: 767px) {
@@ -3573,6 +3591,9 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .chat-active-filters-bar {
+  max-height: max(44px, 18dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -3584,6 +3605,17 @@ input[type='number'].text-input { width: 90px; }
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: rgba(255, 255, 255, 0.03);
+}
+
+.chat-active-filters-bar .chat-filter-chips,
+.chat-workspace .chat-filter-chip {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-workspace .chat-filter-chip span {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .chat-active-filters-label {

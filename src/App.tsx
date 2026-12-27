@@ -604,6 +604,7 @@ export const App: React.FC = () => {
 
   return (
     <div
+      data-chat-open={hideWorkspaceHeader && lightboxAssetId === null ? '' : undefined}
       className={`app-window-frame studio-shell${macDesktop ? ' native-titlebar' : ''}${isTauri() && windowsCaption ? ' windows-caption' : ''}`}
       onDragEnter={(e) => {
         if (!canUpload || uploadModalOpen || !hasFileDrag(e)) return;

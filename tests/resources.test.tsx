@@ -606,6 +606,30 @@ describe('AI resources and browser memory', () => {
     expect(store().chatMessages[0].id).toBe('saved');
   });
 
+  it.each([true, false])(
+    'only measures prompt height without browser support (native %s)',
+    async (native) => {
+      vi.stubGlobal('CSS', {
+        ...globalThis.CSS,
+        supports: (key: string) => native && key === 'field-sizing',
+      });
+      vi.stubGlobal('fetch', async (url: string) =>
+        json(url.startsWith('/api/chat/runtime') ? status : { items: [] }),
+      );
+      render(<ChatView />);
+      const input = screen.getByLabelText('Ask AI prompt') as HTMLTextAreaElement;
+      const measure = vi.fn(() => 220);
+      Object.defineProperty(input, 'scrollHeight', { get: measure });
+      fireEvent.change(input, { target: { value: 'a very long question' } });
+      expect(measure).toHaveBeenCalledTimes(native ? 0 : 1);
+      expect(input.style.height).toBe(native ? '' : '180px');
+      measure.mockReturnValue(20);
+      fireEvent.change(input, { target: { value: '' } });
+      expect(input.style.height).toBe(native ? '' : '44px');
+      await screen.findByText('Loads on first message');
+    },
+  );
+
   it('keeps unsent text with its own chat across navigation and clears it when the profile changes', async () => {
     const session = { id: 'saved', title: 'Saved chat', created_at_ms: 1, updated_at_ms: 1 };
     vi.stubGlobal('fetch', async (url: string) => {

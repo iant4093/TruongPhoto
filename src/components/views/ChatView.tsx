@@ -614,10 +614,11 @@ export const ChatView: React.FC = () => {
     [runSearch],
   );
 
-  // Auto-resize composer textarea before paint to avoid 1-row collapse flashes.
+  // Native sizing avoids forcing layout on every keystroke. Keep the
+  // pre-paint fallback for webviews that still need an explicit height.
   useLayoutEffect(() => {
     const el = textareaRef.current;
-    if (!el) return;
+    if (!el || globalThis.CSS?.supports?.('field-sizing', 'content')) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
   }, [promptInput]);

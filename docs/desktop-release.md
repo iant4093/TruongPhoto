@@ -50,7 +50,7 @@ For pushes and manual runs in this repository, disposable GitHub-hosted desktops
 
 ## Check chat and People
 
-- Enter and leave Ask AI several times. A cold app should remain unloaded. On a narrow screen the resource status should be visible above the prompts. Verify that old messages and long result lists load on demand.
+- Enter and leave Ask AI several times. A cold app should remain unloaded. On a narrow screen the resource status should be visible above the prompts. Verify that old messages and long result lists load on demand. Switch from People to Ask AI while a confirmation is still visible. Check that you can tap the input and Send, including at phone width with the keyboard open and a multiline draft.
 - With spare GPU and memory capacity, send a local text query followed by an image query. Record process memory, committed memory and dedicated GPU usage before, during and after each turn. Check Stop during startup, Unload AI, the configured idle timer and closing to the tray.
 - Switch to Gaming during a turn and during background indexing. Check that Basic search still responds, the chat process exits and active analysis stops. Exit Gaming and verify that a separate indexing pause stays in effect.
 - Review two people with the same name, a photo with several faces and a stack with multiple versions. Confirm that Discover can include single-photo groups. Test an accepted match, a rejected match, a stale preview and Undo. Check a viewer with access to only one folder.
