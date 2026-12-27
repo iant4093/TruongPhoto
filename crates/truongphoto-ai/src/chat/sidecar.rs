@@ -819,11 +819,18 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         let schema_val: Value = serde_json::from_str(ROUTER_PLAN_JSON_SCHEMA)
             .map_err(|e| AiError::InvalidInput(format!("invalid ROUTER_PLAN_JSON_SCHEMA: {e}")))?;
 
-        let compact = self.options.lock().context <= 4096;
+        let options = *self.options.lock();
+        let compact = options.context <= 4096;
         let system_prompt = if compact {
             compact_router_prompt(input)
         } else {
-            build_router_system_prompt(tier, input)
+            let concise = options.balanced
+                && self
+                    .process
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|proc| proc.cpu_only);
+            build_router_system_prompt(tier, input, concise)
         };
         let mut messages = vec![json!({
             "role": "system",
@@ -1523,7 +1530,7 @@ fn compact_router_prompt(input: &ChatTurnInput) -> String {
     )
 }
 
-fn build_router_system_prompt(tier: ChatTier, input: &ChatTurnInput) -> String {
+fn build_router_system_prompt(tier: ChatTier, input: &ChatTurnInput, concise: bool) -> String {
     let prior_json = compact_prior_filters_json(&input.prior_filters, input.tz_offset_minutes);
     let today = input.current_date_utc.date_naive();
     let cur_y = today.year();
@@ -1631,17 +1638,30 @@ fn build_router_system_prompt(tier: ChatTier, input: &ChatTurnInput) -> String {
         .map(|(m, cnt)| format!("{m} ({cnt})"))
         .collect();
 
-    // Static instructions FIRST so llama-server reuses the KV prompt cache (>90% prefix hit) across turns!
-    format!(
+    // Keep static instructions first for slot reuse on follow-up questions.
+    // CPU inference spends much of the first request processing examples.
+    // Keep the same local calendar, scoped library facts and active filters.
+    let guidance = if concise {
+        "You are TruongPhoto's private offline photo assistant. Return one compact RouterPlan JSON object. \
+         Use intent search to show, find, browse or count filtered media. Answer library questions with intent answer using only the facts below. \
+         Use person_names for named people, has_people for groups, max_faces=1 for solo, location_query for named places or folders. \
+         Omit count suffixes from names. Put exclusions in exclude_person_names, exclude_location_query or exclude_kind. \
+         Use semantic_query only for visual subjects or scenes, ocr_terms for literal text. \
+         Only add kind, favorite, tags, orientation, camera_model, lens_model and EXIF constraints when requested. \
+         Exact EXIF values set both bounds. Shutter speed uses seconds. Use ISO dates for date_from and date_to. \
+         Set sort_by to capture_desc for newest, capture_asc for oldest, best for highlights. \
+         Set clear_prior_filters for a new topic or reset. Keep prior filters on refinements like only favorites. \
+         Give a brief assistant_reply with follow_up_suggestions. Never invent results or counts.\n"
+    } else {
         "You are TruongPhoto's private offline photo library assistant and query router. Convert the user's message into a compact RouterPlan JSON object. ALWAYS include the 7 required keys (intent, semantic_query, person_names, location_query, clear_prior_filters, assistant_reply, follow_up_suggestions), and include optional EXIF/date/sort/camera/lens/has_people/faces/exclude/ocr/kind/favorite keys whenever relevant (omit unused optional keys for speed).\n\
          Examples:\n\
-         - \"show me photos of Sebastian\" -> {{\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[\"Sebastian\"],\"location_query\":null,\"clear_prior_filters\":true,\"assistant_reply\":\"Here are your photos of Sebastian.\",\"follow_up_suggestions\":[\"Solo photos of Sebastian\",\"Sebastian at Portland Zoo\"]}}\n\
-         - \"just the vertical ones\" (narrowing prior filters) -> {{\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"orientation\":\"portrait\",\"clear_prior_filters\":false,\"assistant_reply\":\"Narrowing to vertical photos.\",\"follow_up_suggestions\":[\"Show favorites only\",\"Clear orientation filter\"]}}\n\
-         - \"photos shot with 56mm f/1.4\" -> {{\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"focal_length_min_mm\":56,\"focal_length_max_mm\":56,\"aperture_min_f\":1.4,\"aperture_max_f\":1.4,\"clear_prior_filters\":true,\"assistant_reply\":\"Here are your 56mm f/1.4 shots.\",\"follow_up_suggestions\":[\"Photos at 12mm\",\"Widest aperture shots\"]}}\n\
-         - \"cool pics\" / \"best photos\" -> {{\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"sort_by\":\"best\",\"clear_prior_filters\":true,\"assistant_reply\":\"Here are standout highlights from your library.\",\"follow_up_suggestions\":[\"Favorites only\",\"Wide-open portraits\"]}}\n\
-         - \"zoo pics not with Sebastian\" -> {{\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"exclude_person_names\":[\"Sebastian\"],\"location_query\":\"Portland Zoo\",\"clear_prior_filters\":true,\"assistant_reply\":\"Here are Portland Zoo photos without Sebastian.\",\"follow_up_suggestions\":[\"Solo photos of Sebastian\",\"Animals at Portland Zoo\"]}}\n\
-         - \"solo photo of Sebastian\" -> {{\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[\"Sebastian\"],\"max_faces\":1,\"location_query\":null,\"clear_prior_filters\":true,\"assistant_reply\":\"Here are solo photos of Sebastian.\",\"follow_up_suggestions\":[\"Group shots with Sebastian\",\"Wide-open portraits of Sebastian\"]}}\n\
-         - \"who are in my pics\" -> {{\"intent\":\"answer\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"clear_prior_filters\":true,\"assistant_reply\":\"Your library features ...\",\"follow_up_suggestions\":[\"Show me photos of ...\"]}}\n\
+         - \"show me photos of Sebastian\" -> {\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[\"Sebastian\"],\"location_query\":null,\"clear_prior_filters\":true,\"assistant_reply\":\"Here are your photos of Sebastian.\",\"follow_up_suggestions\":[\"Solo photos of Sebastian\",\"Sebastian at Portland Zoo\"]}\n\
+         - \"just the vertical ones\" (narrowing prior filters) -> {\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"orientation\":\"portrait\",\"clear_prior_filters\":false,\"assistant_reply\":\"Narrowing to vertical photos.\",\"follow_up_suggestions\":[\"Show favorites only\",\"Clear orientation filter\"]}\n\
+         - \"photos shot with 56mm f/1.4\" -> {\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"focal_length_min_mm\":56,\"focal_length_max_mm\":56,\"aperture_min_f\":1.4,\"aperture_max_f\":1.4,\"clear_prior_filters\":true,\"assistant_reply\":\"Here are your 56mm f/1.4 shots.\",\"follow_up_suggestions\":[\"Photos at 12mm\",\"Widest aperture shots\"]}\n\
+         - \"cool pics\" / \"best photos\" -> {\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"sort_by\":\"best\",\"clear_prior_filters\":true,\"assistant_reply\":\"Here are standout highlights from your library.\",\"follow_up_suggestions\":[\"Favorites only\",\"Wide-open portraits\"]}\n\
+         - \"zoo pics not with Sebastian\" -> {\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[],\"exclude_person_names\":[\"Sebastian\"],\"location_query\":\"Portland Zoo\",\"clear_prior_filters\":true,\"assistant_reply\":\"Here are Portland Zoo photos without Sebastian.\",\"follow_up_suggestions\":[\"Solo photos of Sebastian\",\"Animals at Portland Zoo\"]}\n\
+         - \"solo photo of Sebastian\" -> {\"intent\":\"search\",\"semantic_query\":null,\"person_names\":[\"Sebastian\"],\"max_faces\":1,\"location_query\":null,\"clear_prior_filters\":true,\"assistant_reply\":\"Here are solo photos of Sebastian.\",\"follow_up_suggestions\":[\"Group shots with Sebastian\",\"Wide-open portraits of Sebastian\"]}\n\
+         - \"who are in my pics\" -> {\"intent\":\"answer\",\"semantic_query\":null,\"person_names\":[],\"location_query\":null,\"clear_prior_filters\":true,\"assistant_reply\":\"Your library features ...\",\"follow_up_suggestions\":[\"Show me photos of ...\"]}\n\
          Rules:\n\
          - Choose \"intent\" FIRST:\n\
            * \"intent\": \"answer\" for ANY conversational message or meta-question ABOUT the library itself (e.g. \"who are in my pics\", \"what's in my library\", \"tell me about my photos\", \"what trips or folders do I have\", \"how many photos do I have\", \"what is my most used lens\", \"which month did I shoot the most\", \"do I have any videos\", \"what gear do I use\", \"when were my photos taken\", \"hi\", \"what can you do?\"). Answer concretely in \"assistant_reply\" using the exact names, counts, dates, folders, places, and gear in Library Overview below, set clear_prior_filters=true, and omit ALL filter keys so NO search runs.\n\
@@ -1668,8 +1688,10 @@ fn build_router_system_prompt(tier: ChatTier, input: &ChatTurnInput) -> String {
          - Dates: output ISO \"date_from\" / \"date_to\" (\"YYYY-MM-DD\"). Use Date reference below for \"today\", \"yesterday\", \"this week\", \"last weekend\", \"last week\", \"last 30 days\", \"this month\", \"last month\", \"two months ago\", \"this year\", \"last year\"; open-ended bounds like \"before October\" -> date_to only, \"after September\" -> date_from only; standalone month like \"in June\" -> that month in the most recent past/current year.\n\
          - Omit \"tags\" unless user explicitly asks for a tag (\"tagged X\" / \"#X\"). Omit \"kind\" unless explicitly asking for only videos/raw/live/motion/still photos. Omit \"favorite\" unless explicitly asking for favorites/starred.\n\
          - Follow-ups: Set clear_prior_filters=false ONLY when narrowing prior active filters (e.g. \"just the vertical ones\", \"only favorites\"). Set clear_prior_filters=true when switching topic, swapping person (\"what about AJ?\" -> re-emit non-person prior filters with new person), starting over, or removing a filter.\n\
-         - Write a crisp, natural \"assistant_reply\" (1–2 sentences for answers, 1 sentence for searches) and 2–3 short grounded \"follow_up_suggestions\". Never invent file paths or extra JSON keys.\n\
-         Library Overview (RBAC-visible):\n\
+         - Write a crisp, natural \"assistant_reply\" (1–2 sentences for answers, 1 sentence for searches) and 2–3 short grounded \"follow_up_suggestions\". Never invent file paths or extra JSON keys.\n"
+    };
+    format!(
+        "{guidance}Library Overview (RBAC-visible):\n\
          - Today: {} | \"yesterday\": {} | \"this week\": {}..{} | \"last weekend\": {}..{} | \"last week\": {}..{} | \"last 30 days\": {}..{}\n\
          - Calendar: \"this month\": {}..{} | \"last month\": {}..{} | \"two months ago\": {}..{} | \"this year\": {}-01-01..{}-12-31 | \"last year\": {}-01-01..{}-12-31\n\
          - Total items: {} | Favorites: {} | Kinds: {:?} | Capture span: {}\n\
@@ -3914,6 +3936,46 @@ mod tests {
         assert!(!pid_file.exists());
         let status = child.wait().expect("wait");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn shorter_cpu_instructions_preserve_all_scoped_library_facts() {
+        let input = ChatTurnInput {
+            user_message: "Only favorites".into(),
+            prior_filters: RouterPlan {
+                semantic_query: Some("beach".into()),
+                ..Default::default()
+            },
+            recent_turns: vec![],
+            known_person_names: vec!["Jess".into()],
+            known_cameras: vec!["Camera A".into()],
+            known_lenses: vec!["Wide lens".into()],
+            library: crate::chat::LibraryChatContext {
+                total_assets: 4301,
+                favorite_count: 29,
+                known_folders: vec!["Holiday".into()],
+                ..Default::default()
+            },
+            current_date_utc: fixed_now(),
+            tz_offset_minutes: Some(-480),
+        };
+        let full = build_router_system_prompt(ChatTier::Tier1, &input, false);
+        let cpu = build_router_system_prompt(ChatTier::Tier1, &input, true);
+        let marker = "Library Overview (RBAC-visible):";
+        let facts = cpu.split_once(marker).unwrap().1;
+        assert_eq!(facts, full.split_once(marker).unwrap().1);
+        for expected in [
+            "Jess",
+            "Camera A",
+            "Wide lens",
+            "beach",
+            "Holiday",
+            "4301",
+            "2026-11-22",
+        ] {
+            assert!(facts.contains(expected), "{expected}");
+        }
+        assert!(cpu.len() * 2 < full.len());
     }
 
     #[test]
