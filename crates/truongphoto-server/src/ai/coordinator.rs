@@ -129,6 +129,10 @@ pub struct AiCoordinator {
     pub compact_retry: Mutex<Option<Instant>>,
     pub auto_merge: Mutex<(Option<Instant>, bool)>,
     pub pending_faces: std::sync::atomic::AtomicBool,
+    /// The worker lock covers journal writes and compaction. Cleanup from
+    /// folder removal, scans or Trash runs outside that lock. Prevent those
+    /// later tombstones from leaking into an earlier paired snapshot.
+    pub(crate) vector_cleanup: Arc<tokio::sync::RwLock<()>>,
     pub worker_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -172,8 +176,20 @@ impl AiCoordinator {
             compact_retry: Mutex::new(None),
             auto_merge: Mutex::new((None, false)),
             pending_faces: std::sync::atomic::AtomicBool::new(false),
+            vector_cleanup: Arc::default(),
             worker_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    pub(crate) async fn lock_vector_snapshot(
+        &self,
+    ) -> (
+        tokio::sync::OwnedMutexGuard<()>,
+        tokio::sync::OwnedRwLockWriteGuard<()>,
+    ) {
+        let worker = self.worker_lock.clone().lock_owned().await;
+        let cleanup = self.vector_cleanup.clone().write_owned().await;
+        (worker, cleanup)
     }
 
     /// Returns the active `AiPipeline`.

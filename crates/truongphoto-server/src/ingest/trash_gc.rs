@@ -126,6 +126,11 @@ pub(crate) async fn reap_cleanup_artifacts(
     if artifacts.is_empty() {
         return;
     }
+    let vector_guard = if artifacts.face_vids.is_empty() && artifacts.vision_vids.is_empty() {
+        None
+    } else {
+        Some(ai.vector_cleanup.clone().read_owned().await)
+    };
     let _ = tokio::task::spawn_blocking(move || {
         // One tombstone file write per index, not one per vector.
         let mut vision_by_tier: std::collections::HashMap<_, Vec<u32>> =
@@ -139,6 +144,7 @@ pub(crate) async fn reap_cleanup_artifacts(
             }
         }
         let _ = ai.faces_index().mark_deleted_many(artifacts.face_vids);
+        drop(vector_guard);
         for rel in artifacts.thumb_rel_paths {
             if let Some(p) = safe_join_relative(&thumbnails_dir, &rel) {
                 let _ = std::fs::remove_file(p);
@@ -154,8 +160,7 @@ pub(crate) async fn reap_cleanup_artifacts(
             }
         }
         for face_id in artifacts.face_ids {
-            if face_id.len() >= 2 {
-                let p0 = &face_id[..2];
+            if let Some(p0) = face_id.get(..2) {
                 let rel = format!("faces/{p0}/{face_id}.webp");
                 if let Some(p) = safe_join_relative(&cache_dir, &rel) {
                     let _ = std::fs::remove_file(p);
@@ -860,6 +865,37 @@ fn delete_physical_file(root: &Path, file: &AssetFileView) -> std::io::Result<bo
 #[cfg(test)]
 mod purge_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn paired_snapshot_holds_back_later_deletions_until_the_copy_is_complete() {
+        let root = tempfile::tempdir().unwrap();
+        let ai = Arc::new(AiCoordinator::new(
+            root.path().join("vectors"),
+            root.path().join("models"),
+            Arc::new(truongphoto_ai::AiPipeline::deterministic_test()),
+        ));
+        let snapshot = ai.lock_vector_snapshot().await;
+        assert!(ai.worker_lock.try_lock().is_err());
+        let cleanup = reap_cleanup_artifacts(
+            ai.clone(),
+            root.path().join("thumbs"),
+            root.path().join("cache"),
+            AssetCleanupArtifacts {
+                face_vids: vec![4],
+                vision_vids: vec![(AiTier::Tier1, 7)],
+                ..Default::default()
+            },
+        );
+        tokio::pin!(cleanup);
+        assert!(futures_util::poll!(cleanup.as_mut()).is_pending());
+        assert_eq!(ai.faces_index().tombstone_len(), 0);
+        drop(snapshot);
+        cleanup.await;
+        assert_eq!(ai.faces_index().tombstone_len(), 1);
+        let idx = ai.vision_index(AiTier::Tier1).unwrap();
+        assert_eq!(idx.tombstone_len(), 1);
+        assert!(!idx.graph_loaded());
+    }
 
     #[test]
     fn only_preflighted_regular_files_with_unchanged_contents_can_move() {

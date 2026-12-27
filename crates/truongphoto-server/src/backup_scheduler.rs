@@ -234,14 +234,14 @@ pub async fn create_snapshot(
 ) -> Result<truongphoto_db::BackupResult, AppError> {
     let mut serial = state.resources.backup_lock.clone().lock_owned().await;
     let guard = if include_vectors {
-        Some(state.ai.worker_lock.clone().lock_owned().await)
+        Some(state.ai.lock_vector_snapshot().await)
     } else {
         None
     };
     let path = state.db.db_path().to_path_buf();
     let generation = state.db.backup_generation();
     let vectors = include_vectors.then(|| state.ai.vectors_dir().to_path_buf());
-    // Keep both locks alive if a browser disconnects during the file copy.
+    // Keep all guards alive if a browser disconnects during the file copy.
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let result = truongphoto_db::backup::backup_blocking(&path, &dir, keep, vectors.as_deref());
