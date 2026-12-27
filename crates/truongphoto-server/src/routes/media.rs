@@ -395,14 +395,14 @@ pub(crate) async fn generate_missing_thumb(
     let src_path = resolve_asset_file_path_async(folder, src_file).await?;
 
     let (p0, p1) = asset_prefix_two(asset_id);
-    let rel_path = format!("{p0}/{p1}/{asset_id}.webp");
-    let dest_path = thumbs_dir
-        .join(p0)
-        .join(p1)
-        .join(format!("{asset_id}.webp"));
+    let source = (src_file.id.clone(), src_file.partial_blake3.clone());
+    let digest = blake3::hash(source.1.as_bytes()).to_hex();
+    let rel_path = format!("{p0}/{p1}/{asset_id}-{}.webp", &digest[..16]);
+    let dest_path = thumbs_dir.join(&rel_path);
     let dest_clone = dest_path.clone();
 
     let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
+    let _activity = state.resources.activity.thumbs.start();
     let generated =
         tokio::task::spawn_blocking(move || generate_thumb_and_histogram(&src_path, &dest_clone))
             .await
@@ -427,12 +427,12 @@ pub(crate) async fn generate_missing_thumb(
     state
         .db
         .write(move |conn| {
-            conn.execute(
+            if conn.execute(
                 "UPDATE assets
                  SET thumb_rel_path = ?1, thumb_ready = 1, updated_at_ms = ?2
-                 WHERE id = ?3",
-                truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd],
-            )?;
+                 WHERE id = ?3 AND EXISTS(SELECT 1 FROM asset_files WHERE asset_id=?3 AND id=?4 AND partial_blake3=?5 AND is_missing=0)",
+                truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd,source.0,source.1],
+            )?==0{return Err(truongphoto_db::DbError::NotFound("Photo changed during thumbnail generation.".into()));}
             repo::assets::set_asset_thumb_stats(conn, &aid_upd, &stats)?;
             Ok(())
         })
@@ -603,6 +603,14 @@ pub struct PreviewQuery {
 
 /// Path of the cached preview of `asset_id` with long edge `edge` ([`PREVIEW_EDGE`] or
 /// [`PHONE_PREVIEW_EDGE`]), generating it first if needed.
+pub(crate) fn preview_name(asset_id: &str, revision: i64) -> String {
+    if revision == 0 {
+        format!("{asset_id}.webp")
+    } else {
+        format!("{asset_id}-r{revision}.webp")
+    }
+}
+
 pub(crate) async fn ensure_preview(
     state: &Arc<AppState>,
     scope: RbacScope,
@@ -614,7 +622,7 @@ pub(crate) async fn ensure_preview(
     let aid_lookup = asset_id.clone();
     let default_paths = state.default_paths.clone();
 
-    let (asset_opt, settings) = state
+    let (asset_opt, settings, revision) = state
         .db
         .read(move |conn| {
             let asset = repo::assets::get_asset_with_files_filtered(
@@ -624,7 +632,11 @@ pub(crate) async fn ensure_preview(
                 include_trashed,
             )?;
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((asset, settings))
+            Ok((
+                asset,
+                settings,
+                repo::ingest::media_revision(conn, &aid_lookup)?,
+            ))
         })
         .await?;
 
@@ -632,13 +644,18 @@ pub(crate) async fn ensure_preview(
         asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let p0 = asset_prefix(&asset_id);
+    let file_name = preview_name(&asset_id, revision);
     let rel_path = if edge == PREVIEW_EDGE {
-        format!("previews/{p0}/{asset_id}.webp")
+        format!("previews/{p0}/{file_name}")
     } else {
-        format!("previews_{edge}/{p0}/{asset_id}.webp")
+        format!("previews_{edge}/{p0}/{file_name}")
     };
     let dest_path = cache_dir.join(&rel_path);
-    let cache_key = format!("preview_{edge}:{asset_id}");
+    let cache_key = if revision == 0 {
+        format!("preview_{edge}:{asset_id}")
+    } else {
+        format!("preview_{edge}:{asset_id}:r{revision}")
+    };
 
     if dest_path.is_file() {
         state.cache_mgr.touch_throttled(&cache_key).await;
@@ -653,10 +670,7 @@ pub(crate) async fn ensure_preview(
     }
     // A smaller (phone) preview is cut from the full viewer preview when that is already
     // cached on the app drive: ~50 ms instead of decoding the original from a slow disk.
-    let full_preview = cache_dir
-        .join("previews")
-        .join(p0)
-        .join(format!("{asset_id}.webp"));
+    let full_preview = cache_dir.join("previews").join(p0).join(&file_name);
     let src_file = select_preview_source_file(&summary, &files)
         .ok_or_else(|| AppError::not_found("No physical media file available."))?;
     let original = resolve_asset_file_path_async(&folder, src_file).await?;
@@ -675,6 +689,7 @@ pub(crate) async fn ensure_preview(
         let from_cache = (edge < PREVIEW_EDGE && full_preview.is_file()).then_some(full_preview);
         let out = dest_clone.clone();
         let _decode_permit = st.cache_mgr.acquire_image_decode_permit().await;
+        let _activity = st.resources.activity.thumbs.start();
         let size_bytes = match tokio::task::spawn_blocking(move || {
             // If the cached preview was evicted in the meantime, use the original.
             match from_cache {

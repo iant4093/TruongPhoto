@@ -114,13 +114,33 @@ pub fn create_chat_session(
 
 /// Lists conversational search sessions owned by `user_id`, newest updated first.
 pub fn list_chat_sessions(conn: &Connection, user_id: &str) -> DbResult<Vec<ChatSessionSummary>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, title, created_at_ms, updated_at_ms
-         FROM chat_sessions
-         WHERE user_id = ?1
-         ORDER BY updated_at_ms DESC, id DESC",
-    )?;
-    let rows = stmt.query_map(params![user_id], row_to_chat_session_summary)?;
+    session_page(conn, user_id, None, -1)
+}
+
+/// Use the timestamp and ID together. Sessions can have identical timestamps
+/// and newer sessions may be created while an earlier page is open.
+pub fn session_page(
+    conn: &Connection,
+    user_id: &str,
+    before: Option<(i64, &str)>,
+    limit: i64,
+) -> DbResult<Vec<ChatSessionSummary>> {
+    let suffix = if before.is_some() {
+        " AND (updated_at_ms,id)<(?3,?4)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT id,title,created_at_ms,updated_at_ms FROM chat_sessions
+        WHERE user_id=?1{suffix} ORDER BY updated_at_ms DESC,id DESC LIMIT ?2"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = match before {
+        Some((ms, id)) => {
+            stmt.query_map(params![user_id, limit, ms, id], row_to_chat_session_summary)?
+        }
+        None => stmt.query_map(params![user_id, limit], row_to_chat_session_summary)?,
+    };
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -248,13 +268,69 @@ pub fn append_chat_message(
 
 /// Lists all persisted messages in `session_id` ordered chronologically.
 pub fn list_chat_messages(conn: &Connection, session_id: &str) -> DbResult<Vec<StoredChatMessage>> {
+    chat_page(conn, session_id, -1, 0)
+}
+
+/// The router only needs the conversation text, never the stored hits or plans.
+pub fn recent_text(
+    conn: &Connection,
+    session_id: &str,
+    limit: i64,
+) -> DbResult<Vec<(ChatRole, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT role, content FROM chat_messages WHERE session_id = ?1
+         ORDER BY created_at_ms DESC, rowid DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![session_id, limit], |row| {
+        let role = row
+            .get::<_, String>(0)?
+            .parse::<ChatRole>()
+            .map_err(|e| to_sql_err(e, 0))?;
+        Ok((role, row.get(1)?))
+    })?;
+    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+    out.reverse();
+    Ok(out)
+}
+
+pub fn chat_page(
+    conn: &Connection,
+    session_id: &str,
+    limit: i64,
+    offset: i64,
+) -> DbResult<Vec<StoredChatMessage>> {
     let mut stmt = conn.prepare(
         "SELECT id, session_id, role, content, plan_json, result_asset_ids,
                 reranked, planner_mode, elapsed_ms, created_at_ms
          FROM chat_messages
          WHERE session_id = ?1
-         ORDER BY created_at_ms ASC, rowid ASC",
+         ORDER BY created_at_ms DESC, rowid DESC LIMIT ?2 OFFSET ?3",
     )?;
-    let rows = stmt.query_map(params![session_id], row_to_stored_chat_message)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let rows = stmt.query_map(
+        params![session_id, limit, offset],
+        row_to_stored_chat_message,
+    )?;
+    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+    out.reverse();
+    Ok(out)
+}
+
+/// Read a single reply for the conversation owner. Hydration still applies
+/// the current folder grants and excludes trashed or hidden assets.
+pub fn message_hits(
+    db: &Connection,
+    user: &str,
+    session: &str,
+    message: &str,
+) -> DbResult<Option<Vec<ChatHitRef>>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT COALESCE(m.result_asset_ids,'[]') FROM chat_messages m
+         JOIN chat_sessions s ON s.id=m.session_id
+         WHERE m.id=?1 AND m.session_id=?2 AND s.user_id=?3 AND m.role='assistant'",
+            params![message, session, user],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|v| serde_json::from_str(&v)).transpose()?)
 }

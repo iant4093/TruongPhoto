@@ -69,6 +69,42 @@ pub struct RerankResult {
     pub observation: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatOptions {
+    pub gpu_layers: u8,
+    pub cpu_threads: u8,
+    pub context: u32,
+    pub visual: bool,
+    pub balanced: bool,
+    pub prefer_direct_load: bool,
+}
+
+impl Default for ChatOptions {
+    fn default() -> Self {
+        Self {
+            gpu_layers: 99,
+            cpu_threads: 4,
+            context: 8192,
+            visual: false,
+            balanced: true,
+            prefer_direct_load: cfg!(windows),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct RuntimeInfo {
+    pub pid: Option<u32>,
+    pub loading: bool,
+    pub cpu_only: bool,
+    pub model: Option<String>,
+    pub idle_secs: u64,
+    pub fallback: bool,
+    pub visual: bool,
+    pub context: Option<u32>,
+    pub direct_load: bool,
+}
+
 /// Pluggable conversational search router and Tier 3 VLM thumbnail reranker.
 pub trait ChatRouterBackend: Send + Sync {
     fn route_turn(&self, tier: ChatTier, input: &ChatTurnInput) -> Result<RouterPlan, AiError>;
@@ -83,6 +119,13 @@ pub trait ChatRouterBackend: Send + Sync {
     fn evict_idle(&self, max_idle: Duration) -> usize;
 
     fn is_loaded(&self) -> bool;
+
+    // The server serializes requests to the one llama.cpp slot.
+    fn prepare(&self, _options: ChatOptions) {}
+    fn interrupt(&self) {}
+    fn runtime_info(&self) -> RuntimeInfo {
+        RuntimeInfo::default()
+    }
 
     /// Checks whether the sidecar is currently alive and loaded for `tier`.
     fn is_loaded_for_tier(&self, tier: ChatTier) -> bool {

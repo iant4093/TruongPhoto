@@ -1,3 +1,4 @@
+import { notifyTrashed } from '../../lib/trashFeedback';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Focus, Trash2 } from 'lucide-react';
 import { getBlurryPhotos, keepBlurryPhotos, mediaThumbUrl, trashAssets } from '../../lib/api';
@@ -79,8 +80,9 @@ export const BlurryPanel: React.FC = () => {
     setBusy(true);
     try {
       const res = await trashAssets(chosen);
-      notifySuccess(`Moved ${plural(res.trashed_count, 'photo')} to Trash`);
-      removeChosen();
+      notifyTrashed(res, `Moved ${plural(res.trashed_count, 'photo')} to Trash`, load);
+      if (res.incomplete || res.trashed_count !== chosen.length) await load();
+      else removeChosen();
       bumpLibraryRevision();
     } catch (err) {
       notifyError(err, 'Could not move photos to Trash');

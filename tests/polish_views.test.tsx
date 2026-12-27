@@ -132,7 +132,43 @@ describe('Polished Native UX Features', () => {
     expect(useAppStore.getState().chatSending).toBe(false);
   });
 
-  it('lets the server unload the Ask AI model when Ask AI is hidden or left', async () => {
+  it('opens new chats at the resource status and existing threads at their most recent message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ items: [] })),
+    );
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(1200);
+    const { container } = render(<ChatView />);
+    await screen.findByLabelText('Ask AI prompt');
+    const stream = container.querySelector('.chat-stream-scroll')!;
+    expect(stream.scrollTop).toBe(0);
+    await act(async () => {
+      useAppStore.setState({
+        activeChatSessionId: 'history',
+        chatMessages: [
+          {
+            id: 'm1',
+            session_id: 'history',
+            role: 'user',
+            content: 'summer',
+            plan: null,
+            hits: [],
+            reranked: false,
+            planner_mode: null,
+            elapsed_ms: null,
+            created_at_ms: 1,
+          },
+        ],
+      });
+    });
+    expect(stream.scrollTop).toBe(1200);
+    await act(async () => {
+      useAppStore.setState({ activeChatSessionId: null, chatMessages: [] });
+    });
+    expect(stream.scrollTop).toBe(0);
+  });
+
+  it('opens and revisits Ask AI without warming a model and releases it when hidden or left', async () => {
     const calls: string[] = [];
     vi.stubGlobal(
       'fetch',
@@ -153,7 +189,7 @@ describe('Polished Native UX Features', () => {
 
     const { unmount } = render(<ChatView />);
     await screen.findByLabelText('Ask AI prompt');
-    expect(calls.filter((c) => c === 'POST /api/chat/warmup')).toHaveLength(1);
+    expect(calls).not.toContain('POST /api/chat/warmup');
 
     hidden.value = 'hidden';
     await act(async () => {
@@ -165,7 +201,7 @@ describe('Polished Native UX Features', () => {
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    expect(calls.filter((c) => c === 'POST /api/chat/warmup')).toHaveLength(2);
+    expect(calls).not.toContain('POST /api/chat/warmup');
 
     await act(async () => {
       unmount();

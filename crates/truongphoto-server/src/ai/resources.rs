@@ -1,0 +1,550 @@
+//! One chat slot per host. A detached blocking worker keeps its lease until it
+//! exits, so a late Stop can never kill the next user's request.
+use crate::error::AppError;
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Weak,
+};
+use tokio_util::sync::CancellationToken;
+use truongphoto_ai::{chat::ChatOptions, AiPipeline};
+
+pub const KEY: &str = "ai_resources_v1";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Gaming,
+    #[default]
+    Balanced,
+    Maximum,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    #[default]
+    Conservative,
+    Balanced,
+    Aggressive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub mode: Mode,
+    pub chat_idle_secs: u64,
+    pub cpu_threads: u8,
+    pub gpu_layers: u8,
+    pub context: u32,
+    pub release_on_hide: bool,
+    pub prefer_direct_load: bool,
+    pub min_appearances: u8,
+    pub auto_merge: bool,
+    pub sensitivity: Sensitivity,
+    /// Minimum headroom in Balanced mode. Zero selects the adaptive default.
+    pub ram_reserve_mib: u32,
+    pub vram_reserve_mib: u32,
+    pub auto_gaming: bool,
+    pub auto_resume: bool,
+    #[serde(default)]
+    pub game_apps: Vec<String>,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Balanced,
+            chat_idle_secs: 60,
+            cpu_threads: 4,
+            gpu_layers: 99,
+            context: 8192,
+            release_on_hide: true,
+            prefer_direct_load: cfg!(windows),
+            min_appearances: 3,
+            auto_merge: false,
+            sensitivity: Sensitivity::default(),
+            ram_reserve_mib: 0,
+            vram_reserve_mib: 0,
+            auto_gaming: false,
+            auto_resume: true,
+            game_apps: vec![],
+        }
+    }
+}
+impl Policy {
+    pub fn valid(&self) -> bool {
+        matches!(self.context, 4096 | 8192 | 16384 | 32768)
+            && matches!(self.chat_idle_secs, 0 | 30 | 60 | 300 | 900)
+            && (1..=32).contains(&self.cpu_threads)
+            && self.gpu_layers <= 99
+            && (2..=20).contains(&self.min_appearances)
+            && self.ram_reserve_mib <= 65536
+            && self.vram_reserve_mib <= 32768
+            && self.game_apps.len() <= 32
+            && self.game_apps.iter().all(|n| {
+                !n.trim().is_empty()
+                    && n.trim() == n
+                    && n.len() <= 140
+                    && !n.contains(['/', '\\', ':'])
+                    && !n.chars().any(char::is_control)
+            })
+    }
+    pub fn ram_reserve(&self, total: u64) -> u64 {
+        if self.ram_reserve_mib == 0 {
+            (total / 10).clamp(1 << 30, 4 << 30)
+        } else {
+            u64::from(self.ram_reserve_mib) << 20
+        }
+    }
+    pub fn vram_reserve(&self) -> u64 {
+        if self.vram_reserve_mib == 0 {
+            512 << 20
+        } else {
+            u64::from(self.vram_reserve_mib) << 20
+        }
+    }
+    pub fn gaming(&self) -> bool {
+        self.mode == Mode::Gaming
+    }
+    pub fn options(&self, visual: bool) -> ChatOptions {
+        ChatOptions {
+            gpu_layers: self.gpu_layers,
+            cpu_threads: self.cpu_threads,
+            context: if visual {
+                self.context.max(16384)
+            } else {
+                self.context
+            },
+            visual,
+            balanced: self.mode == Mode::Balanced,
+            prefer_direct_load: self.prefer_direct_load
+                && cfg!(windows)
+                && self.mode == Mode::Balanced,
+        }
+    }
+}
+
+type QueueSample = (
+    std::time::Instant,
+    u64,
+    Option<truongphoto_core::AiTier>,
+    Option<truongphoto_core::AiTier>,
+    truongphoto_core::AiQueueStats,
+);
+
+#[derive(Default)]
+pub struct Resources {
+    pub policy: RwLock<Policy>,
+    pub game: Mutex<super::gaming::GameState>,
+    pub automatic: AtomicBool,
+    /// Read only on inference threads. An exclusive guard drains all
+    /// prior work before clearing the last ONNX sessions and tag caches.
+    pub inference: RwLock<()>,
+    pub release_epoch: std::sync::atomic::AtomicU64,
+    pub activity: super::activity::Activity,
+    /// At most one local follow-up can reuse the just-routed prompt. Every
+    /// profile ID is resolved against the current caller on the next turn.
+    pub pending_plan: Mutex<Option<(std::time::Instant, String, truongphoto_core::RouterPlan)>>,
+    pub(crate) search_pages: Mutex<std::collections::VecDeque<crate::routes::search::Snapshot>>,
+    pub health_lock: tokio::sync::Mutex<()>,
+    pub dashboard: tokio::sync::Mutex<Option<QueueSample>>,
+    pub available: std::sync::atomic::AtomicU64,
+    pub gpu_requested: std::sync::atomic::AtomicBool,
+    pub gpu: RwLock<Option<super::gpu::Memory>>,
+    gpu_check: tokio::sync::Mutex<Option<std::time::Instant>>,
+    pub usage: Mutex<Option<(std::time::Instant, Option<u32>, crate::state::ProcessUsage)>>,
+    pub analysis_epoch: std::sync::atomic::AtomicU64,
+    pub last_reply_ms: std::sync::atomic::AtomicU64,
+    pub pressure: std::sync::atomic::AtomicBool,
+    pub backup_lock: Arc<tokio::sync::Mutex<()>>,
+    pub config_lock: tokio::sync::Mutex<()>,
+    active: Mutex<Weak<Lease>>,
+    // The regular two-second sweep consumes this hint. No per-tab timers or tasks.
+    left_chat: AtomicBool,
+}
+
+pub struct Lease {
+    user: String,
+    id: String,
+    pub(crate) cancel: CancellationToken,
+    pipeline: Arc<AiPipeline>,
+}
+pub struct Turn {
+    pub lease: Arc<Lease>,
+    finished: bool,
+}
+impl Turn {
+    pub fn check(&self) -> Result<(), AppError> {
+        if self.lease.cancel.is_cancelled() {
+            Err(AppError::conflict("Request stopped."))
+        } else {
+            Ok(())
+        }
+    }
+    pub fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if !self.finished && !self.lease.cancel.is_cancelled() {
+            self.lease.cancel.cancel();
+            self.lease.pipeline.chat.interrupt();
+        }
+    }
+}
+impl Resources {
+    pub fn gaming(&self) -> bool {
+        self.automatic.load(Ordering::Acquire) || self.policy.read().gaming()
+    }
+    pub fn constrained(&self) -> bool {
+        let policy = self.policy.read();
+        self.automatic.load(Ordering::Acquire)
+            || policy.gaming()
+            || (policy.mode == Mode::Balanced
+                && self.pressure.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    /// Only active analysis, a server status panel, or an actual prompt
+    /// may ask for driver counters. Opening Chat does not wake the GPU.
+    pub async fn sample_gpu(&self, demand: bool, min_seconds: u64) {
+        let mut last = self.gpu_check.lock().await;
+        if self.gaming() || (!demand && last.is_some_and(|at| at.elapsed().as_secs() >= 40)) {
+            *self.gpu.write() = None;
+            *last = None;
+        } else if demand && last.is_none_or(|at| at.elapsed().as_secs() >= min_seconds) {
+            self.gpu_requested
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            *last = Some(std::time::Instant::now());
+            let sample = tokio::task::spawn_blocking(super::gpu::sample)
+                .await
+                .ok()
+                .flatten();
+            if !self.gaming() {
+                *self.gpu.write() = sample;
+            }
+        }
+    }
+
+    /// Estimate the incremental cost of a cold chat start. Leave a reserve
+    /// for the OS and other apps. Never count a resident model twice.
+    pub fn cold_start_limited(
+        &self,
+        host: &truongphoto_core::HardwareInfo,
+        tier: truongphoto_core::ChatTier,
+        visual: bool,
+        resident: bool,
+    ) -> bool {
+        let policy = self.policy.read();
+        !resident
+            && policy.mode == Mode::Balanced
+            && self.exceeds_reserve(host, tier, visual, &policy)
+    }
+
+    /// An explicit alternative to Basic when the current settings would
+    /// exceed headroom. Never increase GPU offload, change the tier, use
+    /// CPU-only without consent or silently alter the user's saved policy.
+    pub fn lighter_layers(
+        &self,
+        host: &truongphoto_core::HardwareInfo,
+        tier: truongphoto_core::ChatTier,
+    ) -> Option<u8> {
+        if self.constrained() || self.available.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut p = self.policy.read().clone();
+        if p.mode != Mode::Balanced || !self.exceeds_reserve(host, tier, false, &p) {
+            return None;
+        }
+        let current = p.gpu_layers;
+        p.context = 4096;
+        [current, 16, 12, 8, 4]
+            .into_iter()
+            .filter(|&n| n <= current)
+            .find(|&n| {
+                p.gpu_layers = n;
+                !self.exceeds_reserve(host, tier, false, &p)
+            })
+    }
+
+    fn exceeds_reserve(
+        &self,
+        host: &truongphoto_core::HardwareInfo,
+        tier: truongphoto_core::ChatTier,
+        visual: bool,
+        policy: &Policy,
+    ) -> bool {
+        let Some(spec) = tier
+            .chat_model_id()
+            .and_then(truongphoto_ai::find_model_spec)
+        else {
+            return false;
+        };
+        let options = policy.options(visual && tier.supports_visual_rerank());
+        let weights = spec
+            .files
+            .first()
+            .map_or(spec.approx_bytes, |f| f.approx_bytes);
+        let projector = if options.visual {
+            spec.files
+                .get(1)
+                .map_or(0, |f| f.approx_bytes.max(256 << 20))
+        } else {
+            0
+        };
+        let overhead = (512 << 20) + u64::from(options.context) * (64 * 1024) + projector;
+        let available = self.available.load(Ordering::Relaxed);
+        // Partial offload still needs staging buffers and context. Budget a
+        // conservative 24-layer model and allow for larger non-uniform layers.
+        let gpu_weights = weights.saturating_mul(u64::from(options.gpu_layers).min(24)) / 24;
+        let gpu_cost = gpu_weights + overhead;
+        let ram_cost = weights + overhead;
+        let ram_low =
+            available != 0 && available < ram_cost + policy.ram_reserve(host.total_ram_bytes);
+        let gpu_low = options.gpu_layers > 0
+            && self
+                .gpu
+                .read()
+                .is_some_and(|m| m.free < gpu_cost + policy.vram_reserve());
+        ram_low || gpu_low
+    }
+
+    /// A visual pass replaces the text process. Only budget the extra
+    /// projector, context and image buffers for an already resident model.
+    pub fn visual_limited(
+        &self,
+        host: &truongphoto_core::HardwareInfo,
+        tier: truongphoto_core::ChatTier,
+    ) -> bool {
+        if self.constrained() {
+            return true;
+        }
+        let policy = self.policy.read();
+        if policy.mode != Mode::Balanced {
+            return false;
+        }
+        let projector = tier
+            .chat_model_id()
+            .and_then(truongphoto_ai::find_model_spec)
+            .and_then(|spec| spec.files.get(1))
+            .map_or(0, |p| p.approx_bytes);
+        let extra = projector
+            + (512 << 20)
+            + u64::from(16384_u32.saturating_sub(policy.context)) * (64 * 1024);
+        let free = self.available.load(Ordering::Relaxed);
+        (free > 0 && free < extra + policy.ram_reserve(host.total_ram_bytes))
+            || (policy.gpu_layers > 0
+                && self
+                    .gpu
+                    .read()
+                    .is_some_and(|m| m.free < extra + policy.vram_reserve()))
+    }
+
+    pub fn interrupt_analysis(&self) {
+        self.analysis_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    pub fn busy(&self) -> bool {
+        self.active.lock().strong_count() > 0
+    }
+    pub fn begin(
+        &self,
+        pipeline: &Arc<AiPipeline>,
+        user: String,
+        id: String,
+        visual: bool,
+    ) -> Result<Turn, AppError> {
+        let mut active = self.active.lock();
+        if active.strong_count() != 0 {
+            return Err(AppError::conflict(
+                "The local assistant is busy. Try again shortly.",
+            ));
+        }
+        let options = self.policy.read().options(visual);
+        self.interrupt_analysis();
+        pipeline.chat.prepare(options);
+        let lease = Arc::new(Lease {
+            user,
+            id,
+            pipeline: pipeline.clone(),
+            cancel: CancellationToken::new(),
+        });
+        self.left_chat.store(false, Ordering::Release);
+        *active = Arc::downgrade(&lease);
+        Ok(Turn {
+            lease,
+            finished: false,
+        })
+    }
+    pub fn stop(&self, owner: Option<(&str, &str)>) -> bool {
+        let active = self.active.lock();
+        if let Some(turn) = active.upgrade() {
+            if owner.is_some_and(|(user, id)| user != turn.user || id != turn.id) {
+                return false;
+            }
+            turn.cancel.cancel();
+            turn.pipeline.chat.interrupt();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn expire_previews(&self) {
+        self.search_pages
+            .lock()
+            .retain(crate::routes::search::Snapshot::fresh);
+        let mut pending = self.pending_plan.lock();
+        if pending
+            .as_ref()
+            .is_some_and(|(at, _, _)| at.elapsed().as_secs() >= 180)
+        {
+            pending.take();
+        }
+    }
+    pub fn left_chat(&self) {
+        if self.policy.read().release_on_hide {
+            self.left_chat.store(true, Ordering::Release);
+        }
+    }
+
+    fn idle_timeout(&self, fullscreen: bool) -> std::time::Duration {
+        if self.constrained() {
+            return std::time::Duration::ZERO;
+        }
+        let policy = self.policy.read();
+        let seconds =
+            if fullscreen || (policy.release_on_hide && self.left_chat.load(Ordering::Acquire)) {
+                policy.chat_idle_secs.min(30)
+            } else {
+                policy.chat_idle_secs
+            };
+        std::time::Duration::from_secs(seconds)
+    }
+
+    pub fn idle_evict(&self, pipeline: &AiPipeline, fullscreen: bool) {
+        // Serialize with begin/config changes without blocking status or Stop
+        // on a child process which is still being reaped.
+        let Ok(_guard) = self.config_lock.try_lock() else {
+            return;
+        };
+        if !self.busy() {
+            pipeline.chat.evict_idle(self.idle_timeout(fullscreen));
+        }
+    }
+}
+
+impl Resources {
+    /// Headroom estimate for an additional chat model, never an installation
+    /// instruction. Use a conservative allowance for context and the runtime.
+    pub fn suggested_tier(
+        &self,
+        host: &truongphoto_core::HardwareInfo,
+    ) -> truongphoto_core::ChatTier {
+        use truongphoto_core::ChatTier::*;
+        let available = self.available.load(std::sync::atomic::Ordering::Relaxed);
+        if self.constrained() {
+            return Tier0;
+        }
+        if available == 0 {
+            return host.recommended_chat_tier;
+        }
+        let gpu = self.gpu.read().map(|m| m.free);
+        let policy = self.policy.read();
+        let available = available.saturating_sub(policy.ram_reserve(host.total_ram_bytes));
+        let headroom = if policy.gpu_layers > 0 {
+            gpu.map_or(available, |free| {
+                free.saturating_sub(policy.vram_reserve()).min(available)
+            })
+        } else {
+            available
+        };
+        let gib = headroom / (1 << 30);
+        let total = host.total_ram_bytes / (1 << 30);
+        if gib >= 19 && total >= 48 {
+            Tier3
+        } else if gib >= 10 && total >= 28 {
+            Tier2Plus
+        } else if gib >= 5 && total >= 16 {
+            Tier2
+        } else if gib >= 3 && total >= 8 {
+            Tier1
+        } else {
+            Tier0
+        }
+    }
+}
+
+#[test]
+fn leaving_chat_shortens_only_long_idle_timeouts_and_respects_the_setting() {
+    let host = Resources::default();
+    host.policy.write().chat_idle_secs = 900;
+    assert_eq!(host.idle_timeout(false).as_secs(), 900);
+    assert_eq!(host.idle_timeout(true).as_secs(), 30);
+    host.left_chat();
+    assert_eq!(host.idle_timeout(false).as_secs(), 30);
+    host.policy.write().release_on_hide = false;
+    assert_eq!(host.idle_timeout(false).as_secs(), 900);
+    host.policy.write().chat_idle_secs = 0;
+    assert_eq!(host.idle_timeout(false).as_secs(), 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use truongphoto_core::{AiTier, ChatTier, HardwareInfo};
+    fn host() -> HardwareInfo {
+        HardwareInfo {
+            total_ram_bytes: 32 << 30,
+            cpu_cores: 8,
+            recommended_vision_tier: AiTier::Tier2,
+            recommended_chat_tier: ChatTier::Tier2,
+        }
+    }
+    #[test]
+    fn admission_accounts_for_partial_offload_and_separate_reserves() {
+        let r = Resources::default();
+        r.available.store(30 << 30, Ordering::Relaxed);
+        let limited = || r.cold_start_limited(&host(), ChatTier::Tier3, false, false);
+        *r.gpu.write() = Some(crate::ai::gpu::Memory {
+            free: 1 << 30,
+            used: 8 << 30,
+        });
+        r.policy.write().gpu_layers = 4;
+        assert!(limited());
+        r.policy.write().gpu_layers = 0;
+        assert!(!limited());
+        r.policy.write().gpu_layers = 12;
+        *r.gpu.write() = Some(crate::ai::gpu::Memory {
+            free: 12 << 30,
+            used: 4 << 30,
+        });
+        assert!(!limited());
+        r.policy.write().vram_reserve_mib = 11 * 1024;
+        assert!(limited());
+        r.policy.write().vram_reserve_mib = 0;
+        r.policy.write().gpu_layers = 99;
+        assert!(limited());
+        assert_eq!(r.lighter_layers(&host(), ChatTier::Tier3), Some(16));
+        assert_eq!(r.policy.read().gpu_layers, 99);
+        r.available.store(8 << 30, Ordering::Relaxed);
+        assert_eq!(r.lighter_layers(&host(), ChatTier::Tier3), None);
+        r.available.store(30 << 30, Ordering::Relaxed);
+        assert!(!r.cold_start_limited(&host(), ChatTier::Tier3, false, true));
+        r.policy.write().gpu_layers = 0;
+        r.policy.write().ram_reserve_mib = 24 * 1024;
+        assert!(limited());
+        assert!(!r.cold_start_limited(&host(), ChatTier::Tier0, false, false));
+    }
+    #[test]
+    fn old_policy_loads_new_defaults_without_changing_existing_user_choices() {
+        let mut p: Policy =
+            serde_json::from_value(serde_json::json!({"auto_merge":true,"cpu_threads":6})).unwrap();
+        assert!(p.valid() && p.auto_merge && !p.auto_gaming && p.auto_resume);
+        assert_eq!(p.sensitivity, Sensitivity::Conservative);
+        assert!(!Policy::default().auto_merge);
+        p.game_apps.push("example.exe".into());
+        assert!(p.valid());
+        p.game_apps.push("C:/games/other.exe".into());
+        assert!(!p.valid());
+    }
+}

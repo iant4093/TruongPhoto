@@ -19,6 +19,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runtimeCache } from './runtime-cache.mjs';
 
 const LLAMA_TAG = 'b12596';
 // SHA-256 of each pinned release archive; update together with LLAMA_TAG.
@@ -29,17 +30,9 @@ const ARCHIVE_SHA256 = {
     '355a1d3d7b3ec95ba1d9c5c1061461d35eb3e16df667ff09ee16840829fcd8c8',
 };
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const destDir = join(root, 'src-tauri', 'resources', 'llama');
-mkdirSync(destDir, { recursive: true });
-
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
 const serverBin = isWin ? 'llama-server.exe' : 'llama-server';
-
-if (existsSync(join(destDir, serverBin))) {
-  console.log(`[llama-runtime] Already present at ${join(destDir, serverBin)}`);
-  process.exit(0);
-}
 
 let url;
 let archiveName;
@@ -51,6 +44,19 @@ if (isMac && process.arch === 'arm64') {
   url = `https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/${archiveName}`;
 } else {
   console.log(`[llama-runtime] Skipping prebuilt download on ${process.platform}-${process.arch}`);
+  process.exit(0);
+}
+
+const runtime = runtimeCache(
+  root,
+  'llama',
+  ARCHIVE_SHA256[archiveName],
+  isWin
+    ? [serverBin, 'llama-server-impl.dll', 'llama.dll', 'ggml.dll', 'ggml-vulkan.dll', 'mtmd.dll']
+    : [serverBin],
+);
+if (await runtime.ready()) {
+  console.log(`[llama-runtime] Verified ${archiveName} at ${runtime.dest}`);
   process.exit(0);
 }
 
@@ -80,16 +86,11 @@ try {
     const untar = spawnSync('tar', ['-xzf', archivePath, '-C', extractDir], { stdio: 'inherit' });
     if (untar.status !== 0) throw new Error(`tar exited with status ${untar.status}`);
   } else {
-    const unzip = spawnSync(
-      'powershell',
-      [
-        '-NoProfile',
-        '-Command',
-        `Expand-Archive -Path '${archivePath}' -DestinationPath '${extractDir}' -Force`,
-      ],
-      { stdio: 'inherit' },
-    );
-    if (unzip.status !== 0) throw new Error(`Expand-Archive exited with status ${unzip.status}`);
+    // Windows ships bsdtar, which handles ZIPs without a PowerShell module dependency.
+    const tar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+    const unzip = spawnSync(tar, ['-xf', archivePath, '-C', extractDir], { stdio: 'inherit' });
+    if (unzip.error) throw unzip.error;
+    if (unzip.status !== 0) throw new Error(`tar exited with status ${unzip.status}`);
   }
 
   // Locate directory containing llama-server
@@ -124,26 +125,23 @@ try {
     return false;
   };
 
-  let copied = 0;
-  for (const name of readdirSync(binDir)) {
-    if (!keepFile(name)) continue;
-    const src = join(binDir, name);
-    const dst = join(destDir, name);
-    if (existsSync(dst)) rmSync(dst, { force: true });
+  await runtime.stage(archiveName, (destDir) => {
+    for (const name of readdirSync(binDir)) {
+      if (!keepFile(name)) continue;
+      const src = join(binDir, name);
+      const dst = join(destDir, name);
 
-    const stat = lstatSync(src);
-    if (stat.isSymbolicLink()) {
-      symlinkSync(readlinkSync(src), dst);
-    } else {
-      copyFileSync(src, dst);
-      if (isMac && name === serverBin) {
-        chmodSync(dst, 0o755);
+      const stat = lstatSync(src);
+      if (stat.isSymbolicLink()) {
+        symlinkSync(readlinkSync(src), dst);
+      } else {
+        copyFileSync(src, dst);
+        if (isMac && name === serverBin) {
+          chmodSync(dst, 0o755);
+        }
       }
     }
-    copied += 1;
-  }
-
-  console.log(`[llama-runtime] Staged ${copied} runtime files into ${destDir}`);
+  });
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

@@ -4182,12 +4182,15 @@ input[type="search"]::-webkit-search-decoration {
 }
 .merge-suggestions-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 10px;
 }
-.merge-suggestions-head > div {
+.merge-suggestions-head > div:first-child {
+  flex: 1 1 340px;
+  min-width: min(100%, 240px);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -5095,6 +5098,285 @@ input[type="search"]::-webkit-search-decoration {
   }
 }
 
+.resource-controls {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  padding: 15px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 12px;
+}
+.resource-controls small,
+.runtime-line {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.runtime-line {
+  text-align: center;
+  margin: 6px 0 12px;
+}
+.runtime-fit {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  text-align: center;
+  margin-bottom: 12px;
+}
+.runtime-fit [role="alert"] {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.resource-metrics,
+.resource-fields {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+}
+.resource-metrics span,
+.resource-fields label {
+  display: grid;
+  gap: 5px;
+  color: var(--text-secondary);
+}
+.resource-metrics b {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.resource-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.resource-modes .button[aria-pressed='true'],
+.resource-controls .button[aria-pressed='true'],
+.tray-actions .button[aria-pressed='true'] {
+  background: var(--text-primary);
+  color: var(--bg-base, #101010);
+}
+.resource-fields select {
+  min-width: 0;
+  width: 100%;
+  color-scheme: dark;
+}
+.chat-bubble-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+.chat-main-pane {
+  container-type: inline-size;
+}
+.chat-topbar-actions .button[aria-pressed='true'] {
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+@container (max-width: 640px) {
+  .chat-topbar-actions [aria-label='Unload AI now'] span,
+  .chat-topbar-actions .button[aria-pressed] span {
+    display: none;
+  }
+  .chat-main-topbar .badge {
+    display: none;
+  }
+}
+@container (max-width: 430px) {
+  .chat-topbar-actions .button span {
+    display: none;
+  }
+}
+
+.people-sections button[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.rebuild-people,
+.face-samples {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 8px 0 16px;
+}
+.rebuild-people summary,
+.face-samples summary {
+  cursor: pointer;
+  padding: 5px;
+}
+.repair-group {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 54px;
+}
+.rebuild-people .row {
+  flex-wrap: wrap;
+  padding: 6px;
+  border-top: 1px solid var(--border);
+}
+.face-review fieldset {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+}
+.move-face summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+.move-face-list {
+  display: grid;
+  max-height: 220px;
+  overflow-y: auto;
+  gap: 4px;
+  margin-block: 6px;
+}
+.move-face-list .button {
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.move-face-list img {
+  flex: none;
+  object-fit: cover;
+}
+.face-review img,
+.face-samples img,
+.rebuild-people img {
+  border-radius: 8px;
+  margin: 3px;
+}
+
+.engine-progress {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-block: 8px;
+  font-size: 13px;
+}
+.engine-progress progress {
+  flex: 1;
+  min-width: 65px;
+  height: 8px;
+  accent-color: var(--accent);
+}
+.resource-controls summary,
+.face-samples summary,
+.rebuild-people summary {
+  cursor: pointer;
+}
+
+.compare-tools,
+.compare-tools label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.duplicate-compare {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin-block: 12px;
+}
+.compare-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.compare-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.compare-panel select {
+  min-width: 0;
+  width: 100%;
+  color-scheme: dark;
+}
+.compare-photo {
+  background: #101010;
+  height: clamp(150px, 36vw, 480px);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.compare-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+.search-explanation {
+  color: var(--text-secondary);
+  margin-block: 8px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.search-explanation summary {
+  cursor: pointer;
+}
+
+.chat-person-choice {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+.chat-person-choice > .row { justify-content: space-between; }
+.chat-person-choice > div + div {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-block: 10px;
+}
+.chat-person-choice .button {
+  flex-direction: column;
+  height: auto;
+  flex: 0 0 auto;
+  padding: 12px;
+}
+.chat-person-choice img { border-radius: 50%; object-fit: cover; }
+
+.game-settings, .game-settings label:has(.text-input) { display: grid; gap: 8px; }
+.game-settings .button { justify-self: start; }
+.resource-controls details[open] > * + * { margin-block: 10px; }
+.resource-controls details > small { display: block; }
+.activity-table { overflow-x: auto; }
+.activity-table table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.activity-table th, .activity-table td { padding: 7px; text-align: right; white-space: nowrap; }
+.activity-table th:first-child { text-align: left; }
+.activity-table thead { color: var(--text-secondary); }
+
+.guided-people { max-width: 880px; margin-inline: auto; }
+.guided-people .row { flex-wrap: wrap; gap: 8px; margin-block: 14px; }
+.guided-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: clamp(8px,2vw,24px); }
+.guided-pair article { border: 1px solid var(--border); border-radius: 12px; padding: clamp(8px,1.5vw,16px); background: var(--surface-card); }
+.guided-pair h3 { margin-block: 6px 10px; overflow-wrap: anywhere; }
+.guided-pair article > div { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(85px,100%),1fr)); gap: 6px; }
+.guided-pair img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; max-width: 190px; }
+@media (max-width: 620px) {
+  .merge-suggestions-head > button { width: 100%; justify-content: center; white-space: normal; }
+  .guided-pair article > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .guided-pair h3 { font-size: 14px; }
+}
+.guided-pair img:first-child { grid-column: 1 / -1; justify-self: center; }
+.guided-people small { color: var(--text-secondary); }
+
+.discover-choices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 16px;
+  row-gap: 4px;
+  margin-block: 10px 14px;
+}
+.discover-choices p { margin: 0; }
+.discover-choices label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  min-height: 32px;
+  cursor: pointer;
+}
 
 /* Theme picker (styling/themes/ThemePicker.tsx). Rows are always even: 5 per row (2 rows),
  * or 2 per row (5 rows) when the panel is too narrow for 5. */

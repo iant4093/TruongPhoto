@@ -429,7 +429,10 @@ fn is_busy_throttle(throttle: &truongphoto_core::ThrottleStatus) -> bool {
 
 fn target_worker_concurrency(state: &AppState, power: PowerState) -> usize {
     let throttle = state.throttle_rx.borrow().clone();
-    if power.on_battery || is_busy_throttle(&throttle) {
+    if state.resources.constrained()
+        || power.on_battery
+        || (throttle.active && throttle.reason.as_deref() == Some("high_cpu"))
+    {
         1
     } else {
         state.hardware.cpu_cores.clamp(1, 4)
@@ -1343,6 +1346,7 @@ async fn process_candidate_file(
 
     let abs_for_media = cand.abs_path.clone();
     let thumb_out = thumb_abs.clone();
+    let _thumbnail = state.resources.activity.thumbs.start();
     let (meta, thumb_res) = tokio::task::spawn_blocking(move || {
         let _background = truongphoto_core::process::background_priority();
         let meta = extract_metadata(&abs_for_media);
@@ -1498,23 +1502,8 @@ async fn process_candidate_file(
                     .purge_asset_cache(id, Path::new(&settings.cache_dir))
                     .await;
             }
-            let (aid, now) = (id.clone(), Utc::now().timestamp_millis());
-            if let Ok(removed) = state
-                .db
-                .write(move |conn| repo::ingest::forget_vision_results(conn, &aid, now))
-                .await
-            {
-                // Drop the old picture's vectors from the in-memory search indexes too.
-                for (tier, vid) in removed {
-                    if let Ok(index) = tier
-                        .parse::<truongphoto_core::AiTier>()
-                        .map_err(|_| ())
-                        .and_then(|t| state.ai.vision_index(t).map_err(|_| ()))
-                    {
-                        let _ = index.mark_deleted(vid);
-                    }
-                }
-            }
+            state.ai.clear_decode_failure(id);
+            state.ai.notify_work();
         }
     }
     Ok(final_id)

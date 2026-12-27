@@ -1,3 +1,4 @@
+import { pageHidden } from '../lib/pageVisibility';
 import { create } from 'zustand';
 import {
   ApiClientError,
@@ -20,11 +21,13 @@ import {
   logout as apiLogout,
   searchLibrary,
   sendChatMessage,
+  stopChat,
   setUnauthorizedHandler,
   verifyServerPin,
   getSimilarAssets,
 } from '../lib/api';
 import { exportJobFinished } from '../lib/exportJobs';
+import { clearProfileMemory } from '../lib/profileCache';
 import { clearCachedLayouts } from '../lib/layoutCache';
 import { useSlideshow } from '../components/Slideshow';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
@@ -63,8 +66,11 @@ export interface LiveMetrics {
   updated_at_ms: number;
 }
 
+export type SettingsTarget = 'ai' | 'folders' | 'updates';
+
 export interface AppState {
   activeNav: NavTab;
+  settingsTarget: SettingsTarget | null;
   inspectorOpen: boolean;
   searchQuery: string;
 
@@ -117,16 +123,25 @@ export interface AppState {
   // Phase 3 Conversational Search state
   chatDrawerOpen: boolean;
   chatSessions: ChatSessionSummary[];
+  olderSessionsBefore: ChatSessionSummary | null;
+  releaseChatHistory: () => void;
   activeChatSessionId: string | null;
   chatMessages: ChatMessageView[];
+  chatHasOlder: boolean;
+  loadOlderMessages: () => Promise<void>;
   chatActiveFilters: RouterPlan | null;
   chatSending: boolean;
   chatPendingStartedAt: number | null;
   chatLastReranked: boolean;
   chatError: string | null;
   chatFailedPrompt: string | null;
+  chatChoice: {
+    key: string;
+    people: import('../types/api').PersonSummary[];
+    selected: Record<string, string>;
+  } | null;
 
-  setActiveNav: (nav: NavTab) => void;
+  setActiveNav: (nav: NavTab, target?: SettingsTarget) => void;
   toggleInspector: () => void;
   setInspectorOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
@@ -150,11 +165,15 @@ export interface AppState {
 
   setChatDrawerOpen: (open: boolean) => void;
   toggleChatDrawer: () => void;
-  loadChatSessions: () => Promise<void>;
+  loadChatSessions: (older?: boolean) => Promise<void>;
   createNewChatSession: (title?: string) => Promise<ChatSessionSummary>;
   selectChatSession: (sessionId: string) => Promise<void>;
   removeChatSession: (sessionId: string) => Promise<void>;
-  sendChatPrompt: (content: string, limit?: number) => Promise<SendChatMessageResponse>;
+  sendChatPrompt: (
+    content: string,
+    limit?: number,
+    choices?: Record<string, string>,
+  ) => Promise<SendChatMessageResponse>;
   abortChatPrompt: () => void;
   clearChatError: () => void;
 
@@ -187,6 +206,7 @@ const defaultSearchRequest = (): SearchRequest => ({
 
 const initialDataState = {
   activeNav: 'timeline' as NavTab,
+  settingsTarget: null as SettingsTarget | null,
   inspectorOpen: false,
   searchQuery: '',
   bootstrapping: true,
@@ -227,14 +247,17 @@ const initialDataState = {
   aiDashboard: null as AiModelsDashboardResponse | null,
   chatDrawerOpen: false,
   chatSessions: [] as ChatSessionSummary[],
+  olderSessionsBefore: null as ChatSessionSummary | null,
   activeChatSessionId: null as string | null,
   chatMessages: [] as ChatMessageView[],
+  chatHasOlder: false,
   chatActiveFilters: null as RouterPlan | null,
   chatSending: false,
   chatPendingStartedAt: null as number | null,
   chatLastReranked: false,
   chatError: null as string | null,
   chatFailedPrompt: null as string | null,
+  chatChoice: null,
 };
 
 let wsClient: WsClient | null = null;
@@ -252,6 +275,8 @@ const FOLDER_CHANGED_DELAY_MS = 1500;
 const FOLDER_CHANGED_MIN_INTERVAL_MS = 8000;
 let searchSeq = 0;
 let chatSeq = 0;
+let chatListSeq = 0;
+let chatRequestId: string | null = null;
 let chatAbortController: AbortController | null = null;
 let desktopReloginInFlight = false;
 
@@ -307,6 +332,12 @@ function createThrottledTask(task: () => void, intervalMs: number) {
   };
 }
 
+function chatPreview(message: ChatMessageView): ChatMessageView {
+  return message.hits.length > 8
+    ? { ...message, hits: message.hits.slice(0, 8), has_more_hits: true }
+    : message;
+}
+
 // Screens showing the AI queue numbers (status drawer, Settings AI panel). The queue is only
 // re-fetched on progress events while one of them is on screen and the window is visible.
 let aiDashboardWatchers = 0;
@@ -324,6 +355,8 @@ export function watchAiDashboard(): () => void {
 
 function abortActiveChatRequest(): void {
   if (chatAbortController) {
+    if (chatRequestId) void stopChat(chatRequestId).catch(() => {});
+    chatRequestId = null;
     chatAbortController.abort();
     chatAbortController = null;
   }
@@ -347,6 +380,7 @@ const signedOutState = () => ({
   tailscaleStatus: null as TailscaleStatus | null,
   inspectorOpen: false,
   activeNav: 'timeline' as NavTab,
+  settingsTarget: null as SettingsTarget | null,
   searchQuery: '',
   selectedAssetId: null as string | null,
   lightboxAssetId: null as string | null,
@@ -367,14 +401,17 @@ const signedOutState = () => ({
   aiDashboard: null as AiModelsDashboardResponse | null,
   chatDrawerOpen: false,
   chatSessions: [] as ChatSessionSummary[],
+  olderSessionsBefore: null as ChatSessionSummary | null,
   activeChatSessionId: null as string | null,
   chatMessages: [] as ChatMessageView[],
+  chatHasOlder: false,
   chatActiveFilters: null as RouterPlan | null,
   chatSending: false,
   chatPendingStartedAt: null as number | null,
   chatLastReranked: false,
   chatError: null as string | null,
   chatFailedPrompt: null as string | null,
+  chatChoice: null,
 });
 
 export function errorMessage(err: unknown): string {
@@ -415,7 +452,7 @@ export const useAppStore = create<AppState>((set, get) => {
   const liveAiQueue = createThrottledTask(() => {
     if (!get().authenticated || get().user?.role !== 'admin') return;
     if (aiDashboardWatchers === 0) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if (pageHidden()) return;
     void get()
       .refreshAiDashboard()
       .catch(() => {});
@@ -430,6 +467,20 @@ export const useAppStore = create<AppState>((set, get) => {
       [adminUsers, adminSettings] = await Promise.all([listAdminUsers(), getAdminSettings()]);
     }
 
+    const previous = get();
+    if (
+      previous.user &&
+      (previous.user.id !== me.user.id ||
+        previous.user.role !== me.user.role ||
+        JSON.stringify(previous.allowedFolderIds) !== JSON.stringify(me.allowed_folder_ids))
+    ) {
+      clearProfileMemory();
+      void clearCachedLayouts();
+      abortActiveChatRequest();
+      searchSeq++;
+      chatSeq++;
+      set(signedOutState());
+    }
     set({
       initialized: true,
       authenticated: true,
@@ -454,7 +505,7 @@ export const useAppStore = create<AppState>((set, get) => {
   return {
     ...initialDataState,
 
-    setActiveNav: (nav) =>
+    setActiveNav: (nav, target) =>
       set((s) => {
         const shouldClearSearch = s.searchActive || s.searchQuery.length > 0;
         if (shouldClearSearch) {
@@ -462,6 +513,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         return {
           activeNav: nav,
+          settingsTarget: nav === 'settings' ? (target ?? null) : null,
           selectedAssetId: null,
           ...(nav === 'chat' ? { chatDrawerOpen: false } : {}),
           ...(shouldClearSearch
@@ -539,7 +591,9 @@ export const useAppStore = create<AppState>((set, get) => {
       const merged: SearchRequest = {
         ...prev,
         ...partial,
+        offset: partial?.offset ?? 0,
       };
+      delete merged.cursor;
       if (merged.query === undefined) {
         const trimmed = get().searchQuery.trim();
         if (trimmed) {
@@ -580,27 +634,37 @@ export const useAppStore = create<AppState>((set, get) => {
       const state = get();
       if (state.searchLoading || state.searchLoadingMore || !state.searchResponse) return;
       const loadedCount = state.searchResponse.items.length;
-      if (loadedCount >= state.searchResponse.total_count) return;
+      const cursor = state.searchResponse.next_cursor;
+      if (
+        cursor === null ||
+        (cursor === undefined && loadedCount >= state.searchResponse.total_count)
+      )
+        return;
       const seq = searchSeq;
       const nextReq: SearchRequest = {
         ...state.searchRequest,
         offset: loadedCount,
+        ...(cursor ? { cursor } : {}),
       };
-      set({ searchLoadingMore: true, searchRequest: nextReq });
+      set({ searchLoadingMore: true, searchError: null });
       try {
         const res = await searchLibrary(nextReq);
         if (seq === searchSeq) {
           set((cur) => {
             const existing = cur.searchResponse?.items ?? [];
-            const seen = new Set(existing.map((h) => `${h.asset.id}:${h.timestamp_sec ?? ''}`));
-            const extra = res.items.filter(
-              (h) => !seen.has(`${h.asset.id}:${h.timestamp_sec ?? ''}`),
-            );
+            const seen = new Set(existing.map((h) => h.asset.id));
+            const extra = res.items.filter((h) => !seen.has(h.asset.id) && !!seen.add(h.asset.id));
+            const stalled =
+              extra.length === 0 &&
+              (!res.next_cursor || JSON.stringify(res.next_cursor) === JSON.stringify(cursor));
             return {
               searchResponse: {
                 ...res,
                 items: [...existing, ...extra],
-                total_count: Math.max(res.total_count, existing.length + extra.length),
+                total_count: stalled
+                  ? existing.length
+                  : Math.max(res.total_count, existing.length + extra.length),
+                next_cursor: stalled ? null : res.next_cursor,
               },
               searchLoadingMore: false,
             };
@@ -608,7 +672,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       } catch (err) {
         if (seq === searchSeq) {
-          set({ searchLoadingMore: false });
+          set({ searchLoadingMore: false, searchError: errorMessage(err) });
         }
         throw err;
       }
@@ -676,13 +740,49 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(!s.chatDrawerOpen ? { inspectorOpen: false } : {}),
       })),
 
-    loadChatSessions: async () => {
+    loadChatSessions: async (older = false) => {
       const seq = chatSeq;
-      const chatSessions = await listChatSessions();
-      if (seq === chatSeq) {
-        set({ chatSessions });
-      }
+      const cursor = older ? get().olderSessionsBefore : null;
+      if (older && !cursor) return;
+      const listSeq = ++chatListSeq;
+      const page = await listChatSessions(cursor);
+      if (
+        listSeq !== chatListSeq ||
+        seq !== chatSeq ||
+        (older && cursor !== get().olderSessionsBefore)
+      )
+        return;
+      const sessions = older ? [...get().chatSessions] : [];
+      const known = new Set(sessions.map((s) => s.id));
+      for (const item of page.items) if (!known.has(item.id)) sessions.push(item);
+      // Preserve the title of a selected conversation outside the newest page.
+      const active = get().chatSessions.find((s) => s.id === get().activeChatSessionId);
+      if (!older && active && page.has_older && !sessions.some((s) => s.id === active.id))
+        sessions.unshift(active);
+      set({
+        chatSessions: sessions,
+        olderSessionsBefore: page.has_older ? (page.items.at(-1) ?? null) : null,
+      });
     },
+
+    releaseChatHistory: () =>
+      set((state) => {
+        ++chatListSeq;
+        // Drop extra pages when leaving the view. A fresh array also invalidates
+        // a pending loadOlderMessages without interrupting an answer in progress.
+        const keep = state.chatSending ? 21 : 20;
+        const sessions = state.chatSessions.slice(0, 50);
+        const last = sessions.at(-1);
+        const active = state.chatSessions.find((s) => s.id === state.activeChatSessionId);
+        if (active && !sessions.includes(active)) sessions.unshift(active);
+        return {
+          chatSessions: sessions,
+          olderSessionsBefore:
+            state.chatSessions.length > 50 ? (last ?? null) : state.olderSessionsBefore,
+          chatMessages: state.chatMessages.slice(-keep).map(chatPreview),
+          chatHasOlder: state.chatHasOlder || state.chatMessages.length > keep,
+        };
+      }),
 
     createNewChatSession: async (title) => {
       abortActiveChatRequest();
@@ -692,12 +792,14 @@ export const useAppStore = create<AppState>((set, get) => {
         chatPendingStartedAt: null,
         chatError: null,
         chatFailedPrompt: null,
+        chatChoice: null,
       });
       const session = await createChatSession(title);
       if (seq === chatSeq) {
         set((state) => ({
           chatSessions: [session, ...state.chatSessions.filter((s) => s.id !== session.id)],
           activeChatSessionId: session.id,
+          chatHasOlder: false,
           chatMessages: [],
           chatActiveFilters: null,
           chatLastReranked: false,
@@ -705,6 +807,7 @@ export const useAppStore = create<AppState>((set, get) => {
           chatPendingStartedAt: null,
           chatError: null,
           chatFailedPrompt: null,
+          chatChoice: null,
         }));
       }
       return session;
@@ -718,6 +821,7 @@ export const useAppStore = create<AppState>((set, get) => {
         chatPendingStartedAt: null,
         chatError: null,
         chatFailedPrompt: null,
+        chatChoice: null,
       });
       const detail = await getChatSession(sessionId);
       if (seq !== chatSeq) return;
@@ -725,12 +829,27 @@ export const useAppStore = create<AppState>((set, get) => {
       set({
         activeChatSessionId: detail.session.id,
         chatMessages: detail.messages,
+        chatHasOlder: !!detail.has_older,
         chatActiveFilters: detail.session.active_filters,
         chatLastReranked: Boolean(lastAssistant?.reranked),
         chatSending: false,
         chatPendingStartedAt: null,
         chatError: null,
         chatFailedPrompt: null,
+        chatChoice: null,
+      });
+    },
+
+    loadOlderMessages: async () => {
+      const { activeChatSessionId: id, chatMessages, chatSending, chatHasOlder } = get();
+      if (!id || chatSending || !chatHasOlder) return;
+      const seq = chatSeq;
+      const page = await getChatSession(id, chatMessages.length);
+      if (seq !== chatSeq || get().chatMessages !== chatMessages) return;
+      const seen = new Set(chatMessages.map((m) => m.id));
+      set({
+        chatMessages: [...page.messages.filter((m) => !seen.has(m.id)), ...chatMessages],
+        chatHasOlder: !!page.has_older,
       });
     },
 
@@ -741,6 +860,7 @@ export const useAppStore = create<AppState>((set, get) => {
         chatSeq += 1;
       }
       await deleteChatSession(sessionId);
+      ++chatListSeq;
       set((state) => {
         const remaining = state.chatSessions.filter((s) => s.id !== sessionId);
         const isActive = state.activeChatSessionId === sessionId;
@@ -749,6 +869,7 @@ export const useAppStore = create<AppState>((set, get) => {
           ...(isActive
             ? {
                 activeChatSessionId: null,
+                chatHasOlder: false,
                 chatMessages: [],
                 chatActiveFilters: null,
                 chatLastReranked: false,
@@ -756,6 +877,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 chatPendingStartedAt: null,
                 chatError: null,
                 chatFailedPrompt: null,
+                chatChoice: null,
               }
             : {}),
         };
@@ -771,16 +893,17 @@ export const useAppStore = create<AppState>((set, get) => {
         chatPendingStartedAt: null,
         chatError: null,
         chatFailedPrompt: null,
+        chatChoice: null,
       }));
     },
 
-    clearChatError: () => set({ chatError: null, chatFailedPrompt: null }),
+    clearChatError: () => set({ chatError: null, chatFailedPrompt: null, chatChoice: null }),
 
-    sendChatPrompt: async (content, limit) => {
+    sendChatPrompt: async (content, limit, choices) => {
       abortActiveChatRequest();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       chatAbortController = controller;
-      const seq = chatSeq;
+      const seq = ++chatSeq;
       const nowMs = Date.now();
       const optimisticId = `optimistic-user-${nowMs}`;
       const optimisticUserMsg: ChatMessageView = {
@@ -801,7 +924,11 @@ export const useAppStore = create<AppState>((set, get) => {
         chatPendingStartedAt: nowMs,
         chatError: null,
         chatFailedPrompt: null,
-        chatMessages: [...state.chatMessages, optimisticUserMsg],
+        chatChoice: null,
+        chatMessages: [
+          ...state.chatMessages.filter((m) => !m.id.startsWith('optimistic-user-')),
+          optimisticUserMsg,
+        ],
       }));
 
       try {
@@ -824,8 +951,17 @@ export const useAppStore = create<AppState>((set, get) => {
           }));
         }
 
-        const res = await sendChatMessage(sessionId, content, limit, controller?.signal);
+        chatRequestId = globalThis.crypto?.randomUUID?.() ?? `${nowMs}-${Math.random()}`;
+        const res = await sendChatMessage(
+          sessionId,
+          content,
+          limit,
+          controller?.signal,
+          chatRequestId,
+          choices,
+        );
         if (chatAbortController === controller) {
+          chatRequestId = null;
           chatAbortController = null;
         }
         if (seq === chatSeq) {
@@ -835,31 +971,49 @@ export const useAppStore = create<AppState>((set, get) => {
           }) as ChatMessageView;
           set((state) => ({
             chatMessages: [
-              ...state.chatMessages.filter((m) => m.id !== optimisticId),
+              ...state.chatMessages.filter((m) => m.id !== optimisticId).map(chatPreview),
               confirmedUserMsg,
               res.assistant_message,
-            ],
+            ].slice(-40),
+            chatHasOlder: state.chatHasOlder || state.chatMessages.length + 1 > 40,
             chatActiveFilters: res.active_filters,
             chatLastReranked: res.reranked,
             chatSending: false,
             chatPendingStartedAt: null,
             chatError: null,
             chatFailedPrompt: null,
-            chatSessions: state.chatSessions.map((s) =>
-              s.id === sessionId ? { ...s, updated_at_ms: res.assistant_message.created_at_ms } : s,
-            ),
+            chatChoice: null,
+            chatSessions: state.chatSessions
+              .map((s) =>
+                s.id === sessionId
+                  ? { ...s, updated_at_ms: res.assistant_message.created_at_ms }
+                  : s,
+              )
+              .sort((a, b) => b.updated_at_ms - a.updated_at_ms),
           }));
         }
         return res;
       } catch (err) {
         if (chatAbortController === controller) {
+          chatRequestId = null;
           chatAbortController = null;
         }
         const aborted =
           (err instanceof DOMException && err.name === 'AbortError') ||
           (err instanceof Error && err.name === 'AbortError');
         if (seq === chatSeq) {
+          const details =
+            err instanceof ApiClientError
+              ? (err.details as {
+                  choose_person?: string;
+                  people?: import('../types/api').PersonSummary[];
+                } | null)
+              : null;
           set((state) => ({
+            chatChoice:
+              !aborted && details?.choose_person && details.people?.length
+                ? { key: details.choose_person, people: details.people, selected: choices ?? {} }
+                : null,
             chatMessages: state.chatMessages.filter((m) => m.id !== optimisticId),
             chatSending: false,
             chatPendingStartedAt: null,
@@ -966,6 +1120,8 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     logout: async () => {
+      // Stop must still carry the session which owns this request.
+      abortActiveChatRequest();
       try {
         await apiLogout();
       } catch {
@@ -976,6 +1132,7 @@ export const useAppStore = create<AppState>((set, get) => {
       liveAiQueue.cancel();
       abortActiveChatRequest();
       get().disconnectWs();
+      clearProfileMemory();
       void clearCachedLayouts();
       useSlideshow.getState().stop();
       useFeedback.getState().clearAll();
@@ -1263,6 +1420,7 @@ export const useAppStore = create<AppState>((set, get) => {
       get().disconnectWs();
       // An expired session is a sign-out too: don't leave this user's timeline cached on the
       // device or a slideshow waiting to resume for whoever signs in next.
+      clearProfileMemory();
       void clearCachedLayouts();
       useSlideshow.getState().stop();
       useFeedback.getState().clearAll();
@@ -1280,6 +1438,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     resetForTest: () => {
+      clearProfileMemory();
       clearAiBusy();
       liveLibraryCounts.cancel();
       liveAiQueue.cancel();

@@ -258,6 +258,9 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
             (16, "0016_ai_skipped_assets".to_string()),
             (17, "0017_drop_asset_histograms".to_string()),
             (18, "0018_vision_embeddings_asset_index".to_string()),
+            (19, "0019_runtime_compatibility".to_string()),
+            (20, "0020_people_review".to_string()),
+            (21, "0021_library_facets".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);
@@ -358,6 +361,16 @@ async fn chat_sessions_and_messages_enforce_strict_user_id_isolation() {
         let bob_s1 = repo::chat::create_chat_session(conn, "u-bob", "Bob Private", 1500)?;
 
         // User B cannot see, fetch, update, or delete User A's sessions.
+        let latest_session = repo::chat::session_page(conn, "u-alice", None, 1)?;
+        assert_eq!(latest_session[0].id, alice_s2.id);
+        let older_sessions = repo::chat::session_page(
+            conn,
+            "u-alice",
+            Some((alice_s2.updated_at_ms, &alice_s2.id)),
+            50,
+        )?;
+        assert_eq!(older_sessions.len(), 1);
+        assert_eq!(older_sessions[0].id, alice_s1.id);
         let bob_sessions = repo::chat::list_chat_sessions(conn, "u-bob")?;
         assert_eq!(bob_sessions.len(), 1);
         assert_eq!(bob_sessions[0].id, bob_s1.id);
@@ -447,7 +460,19 @@ async fn chat_sessions_and_messages_enforce_strict_user_id_isolation() {
         assert_eq!(msgs[1].id, assistant_msg.id);
         assert_eq!(msgs[1].plan.as_ref(), Some(&plan));
         assert_eq!(msgs[1].hit_refs, hit_refs);
+        assert_eq!(
+            repo::chat::message_hits(conn, "u-alice", &alice_s1.id, &msgs[1].id)?.unwrap(),
+            hit_refs
+        );
+        assert!(repo::chat::message_hits(conn, "u-bob", &alice_s1.id, &msgs[1].id)?.is_none());
+        assert!(repo::chat::message_hits(conn, "u-alice", &alice_s1.id, &msgs[0].id)?.is_none());
         assert!(msgs[1].reranked);
+        let latest = repo::chat::chat_page(conn, &alice_s1.id, 1, 0)?;
+        let older = repo::chat::chat_page(conn, &alice_s1.id, 1, 1)?;
+        assert_eq!(latest, msgs[1..]);
+        assert_eq!(older, msgs[..1]);
+        let text = repo::chat::recent_text(conn, &alice_s1.id, 1)?;
+        assert_eq!(text, vec![(ChatRole::Assistant, msgs[1].content.clone())]);
 
         // Deleting Alice's session by Alice succeeds and cascades messages.
         assert!(repo::chat::delete_chat_session(

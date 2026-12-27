@@ -1,3 +1,4 @@
+use super::{ChatOptions, RuntimeInfo};
 use crate::chat::schema::{
     merge_router_plan, parse_and_validate_router_plan, shift_plan_dates_to_utc,
     ROUTER_PLAN_JSON_SCHEMA,
@@ -20,11 +21,126 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use truongphoto_core::{AssetKind, ChatRole, ChatTier, RouterPlan};
 
+/// Non-mapped weights can substantially reduce the Windows working set
+/// with Vulkan, at the cost of more committed memory. Keep the full weight
+/// cost, 25% for staging, context and another 4 GiB free before opting in.
+fn direct_load_fits(weights: u64, projector: u64, context: u32, available: Option<u64>) -> bool {
+    let required = weights
+        .saturating_add(weights / 4)
+        .saturating_add(projector)
+        .saturating_add(u64::from(context) * (64 << 10))
+        .saturating_add(4 << 30);
+    available.is_some_and(|free| free >= required)
+}
+
+#[test]
+fn direct_loading_requires_commit_headroom() {
+    assert!(!direct_load_fits(14 << 30, 0, 4096, None));
+    assert!(!direct_load_fits(14 << 30, 0, 4096, Some(20 << 30)));
+    assert!(direct_load_fits(14 << 30, 0, 4096, Some(22 << 30)));
+    assert!(!direct_load_fits(14 << 30, 1 << 30, 16384, Some(22 << 30)));
+}
+
+#[derive(Clone, Copy)]
+struct ServerLaunch<'a> {
+    bin_path: &'a Path,
+    gguf_path: &'a Path,
+    mmproj_path: Option<&'a Path>,
+    tier: ChatTier,
+    options: ChatOptions,
+    cpu_only: bool,
+    use_reasoning_budget: bool,
+    direct_load: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupRetry {
+    NewPort,
+    DisableReasoningBudget,
+    MappedWeights,
+    Cpu,
+}
+
+fn gpu_resource_error(text: &str) -> bool {
+    [
+        "out of device memory",
+        "out of gpu memory",
+        "out of memory",
+        "vk_error",
+        "cuda error",
+        "cuda malloc",
+        "cudamalloc failed",
+        "vulkan error",
+        "no vulkan device",
+        "failed to allocate vulkan",
+        "failed to allocate cuda",
+        "failed to allocate metal",
+        "metal error",
+        "failed to initialize vulkan",
+        "no usable gpu",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// Only retry errors for which a different launch can help. In particular,
+/// a corrupt model, missing binary or health timeout must not trigger a
+/// second full load and permanently send all subsequent requests to CPU.
+fn startup_retry(stderr: &str, launch: ServerLaunch<'_>) -> Option<StartupRetry> {
+    let text = stderr.to_ascii_lowercase();
+    let mentions = |patterns: &[&str]| patterns.iter().any(|p| text.contains(p));
+    if mentions(&[
+        "address already in use",
+        "failed to listen",
+        "failed to bind",
+        "eaddrinuse",
+    ]) {
+        return Some(StartupRetry::NewPort);
+    }
+    if launch.use_reasoning_budget
+        && text.contains("reasoning-budget")
+        && mentions(&[
+            "unknown",
+            "unrecognized",
+            "invalid",
+            "unsupported",
+            "unexpected",
+        ])
+    {
+        return Some(StartupRetry::DisableReasoningBudget);
+    }
+    if !launch.cpu_only && gpu_resource_error(&text) {
+        return Some(StartupRetry::Cpu);
+    }
+    if launch.direct_load
+        && mentions(&[
+            "--load-mode",
+            "--no-warmup",
+            "--poll",
+            "direct i/o",
+            "direct io",
+            "o_direct",
+            "direct_io",
+            "invalid argument",
+            "failed to read",
+            "failed to open",
+            "read error",
+            "paging file is too small",
+        ])
+    {
+        return Some(StartupRetry::MappedWeights);
+    }
+    None
+}
+
 struct SidecarProcess {
     tier: ChatTier,
     port: u16,
     cpu_only: bool,
     has_mmproj: bool,
+    direct_load: bool,
+    model_path: PathBuf,
+    options: ChatOptions,
     child: Child,
     last_used: Instant,
     pid_file: PathBuf,
@@ -150,8 +266,14 @@ pub struct SidecarLlamaRouter {
     cpu_fallback_tiers: Mutex<HashSet<ChatTier>>,
     /// Set if an older `llama-server` binary rejects `--reasoning-budget`.
     no_reasoning_budget: AtomicBool,
+    direct_load_failed: AtomicBool,
     in_flight: AtomicUsize,
     shutting_down: AtomicBool,
+    cancelled: AtomicBool,
+    fallback: AtomicBool,
+    options: Mutex<ChatOptions>,
+    starting: Mutex<Option<u32>>,
+    start_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for SidecarLlamaRouter {
@@ -174,8 +296,14 @@ impl SidecarLlamaRouter {
             loaded: AtomicBool::new(false),
             cpu_fallback_tiers: Mutex::new(HashSet::new()),
             no_reasoning_budget: AtomicBool::new(false),
+            direct_load_failed: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            fallback: AtomicBool::new(false),
+            options: Mutex::new(ChatOptions::default()),
+            starting: Mutex::new(None),
+            start_lock: Mutex::new(()),
         }
     }
 
@@ -217,27 +345,37 @@ impl SidecarLlamaRouter {
 
     fn spawn_and_wait_server(
         &self,
-        bin_path: &Path,
-        gguf_path: &Path,
-        mmproj_path: Option<&Path>,
-        tier: ChatTier,
-        cpu_only: bool,
-        use_reasoning_budget: bool,
+        launch: ServerLaunch<'_>,
     ) -> Result<SidecarProcess, (AiError, String)> {
+        let ServerLaunch {
+            bin_path,
+            gguf_path,
+            mmproj_path,
+            tier,
+            options,
+            cpu_only,
+            use_reasoning_budget,
+            direct_load,
+        } = launch;
         let port = pick_ephemeral_port().map_err(|e| (e, String::new()))?;
-        // 8192 context for text tiers prevents HTTP 400 overflow on large libraries with rich
-        // overviews + multi-turn history, while staying lightweight (~150-250 MB KV cache).
-        let ctx_size = if tier.supports_visual_rerank() && mmproj_path.is_some() {
-            "16384"
-        } else {
-            "8192"
-        };
+        if self.stopped() {
+            return Err((AiError::Cancelled, String::new()));
+        }
+        let ctx_size = options.context;
         let mut cmd = Command::new(bin_path);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            cmd.creation_flags(
+                CREATE_NO_WINDOW
+                    | if options.balanced {
+                        BELOW_NORMAL_PRIORITY_CLASS
+                    } else {
+                        0
+                    },
+            );
         }
         cmd.arg("-m")
             .arg(gguf_path)
@@ -246,7 +384,11 @@ impl SidecarLlamaRouter {
             .arg("--port")
             .arg(port.to_string())
             .arg("-c")
-            .arg(ctx_size)
+            .arg(ctx_size.to_string())
+            .arg("-t")
+            .arg(options.cpu_threads.to_string())
+            .arg("-tb")
+            .arg(options.cpu_threads.to_string())
             .arg("-np")
             .arg("1")
             .arg("--cache-reuse")
@@ -254,11 +396,35 @@ impl SidecarLlamaRouter {
             .arg("-fa")
             .arg(if cpu_only { "off" } else { "on" })
             .arg("-ngl")
-            .arg(if cpu_only { "0" } else { "99" })
+            .arg(if cpu_only { 0 } else { options.gpu_layers }.to_string())
             .arg("--no-webui")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        if options.balanced {
+            // One active chat slot needs only a short prompt cache. Older
+            // binaries ignore unrecognized environment options.
+            if std::env::var_os("LLAMA_ARG_CACHE_RAM").is_none() {
+                cmd.env("LLAMA_ARG_CACHE_RAM", "128");
+            }
+            if std::env::var_os("LLAMA_ARG_THREADS_HTTP").is_none() {
+                cmd.env("LLAMA_ARG_THREADS_HTTP", "2");
+            }
+            if !options.visual {
+                cmd.args(["-b", "512", "-ub", "256"]);
+            }
+        }
+        if direct_load {
+            cmd.args([
+                "--load-mode",
+                "dio",
+                "--no-warmup",
+                "--poll",
+                "0",
+                "--poll-batch",
+                "0",
+            ]);
+        }
         // On a Mac the GPU shares the computer's memory, so the attention cache for the long
         // contexts above comes out of RAM: keep it 8-bit (about half the default, with no visible
         // change in answers; needs flash attention, which GPU runs use). On Windows it lives in
@@ -316,9 +482,10 @@ impl SidecarLlamaRouter {
         } else {
             Duration::from_secs(45)
         };
-        if let Err(e) =
-            wait_for_server_health(port, &mut child, health_timeout, &self.shutting_down)
-        {
+        *self.starting.lock() = Some(child.id());
+        let ready = wait_for_server_health(port, &mut child, health_timeout, self);
+        *self.starting.lock() = None;
+        if let Err(e) = ready {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&pid_file);
@@ -339,14 +506,32 @@ impl SidecarLlamaRouter {
             port,
             cpu_only,
             has_mmproj: mmproj_path.is_some(),
+            direct_load,
+            options,
+            model_path: gguf_path.to_owned(),
             child,
             last_used: Instant::now(),
             pid_file,
         })
     }
 
+    fn stopped(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn install(&self, proc: SidecarProcess) -> Result<Option<u16>, AiError> {
+        let mut guard = self.process.lock();
+        if self.stopped() {
+            return Err(AiError::Cancelled);
+        }
+        let port = proc.port;
+        *guard = Some(proc);
+        self.loaded.store(true, Ordering::Release);
+        Ok(Some(port))
+    }
+
     fn ensure_server_port(&self, tier: ChatTier) -> Result<Option<u16>, AiError> {
-        if tier == ChatTier::Tier0 || self.shutting_down.load(Ordering::Acquire) {
+        if tier == ChatTier::Tier0 || self.stopped() {
             return Ok(None);
         }
         let Some(bin_path) = discover_llama_server_bin_with_models_dir(&self.models_dir) else {
@@ -355,6 +540,9 @@ impl SidecarLlamaRouter {
         let Some((gguf_path, mmproj_path)) = self.resolve_model_paths(tier) else {
             return Ok(None);
         };
+        let _start = self.start_lock.lock();
+        let options = *self.options.lock();
+        let mmproj_path = mmproj_path.filter(|_| options.visual && tier.supports_visual_rerank());
         let want_mmproj = mmproj_path.is_some();
         if tier.supports_visual_rerank() && !want_mmproj {
             tracing::debug!(
@@ -364,14 +552,16 @@ impl SidecarLlamaRouter {
         }
 
         let mut guard = self.process.lock();
-        if self.shutting_down.load(Ordering::Acquire) {
+        if self.stopped() {
             return Ok(None);
         }
-        let want_cpu = self.cpu_fallback_tiers.lock().contains(&tier);
+        let want_cpu = options.gpu_layers == 0 || self.cpu_fallback_tiers.lock().contains(&tier);
         if let Some(existing) = guard.as_mut() {
             let alive = matches!(existing.child.try_wait(), Ok(None));
             if alive
                 && existing.tier == tier
+                && existing.options == options
+                && existing.model_path == gguf_path
                 && existing.cpu_only == want_cpu
                 && existing.has_mmproj == want_mmproj
             {
@@ -383,97 +573,80 @@ impl SidecarLlamaRouter {
             self.loaded.store(false, Ordering::Release);
         }
 
-        let use_rb = !self.no_reasoning_budget.load(Ordering::Acquire);
-        let mut last_err: Option<(AiError, String)> = None;
-        for attempt in 0..3 {
-            match self.spawn_and_wait_server(
-                &bin_path,
-                &gguf_path,
-                mmproj_path.as_deref(),
-                tier,
-                want_cpu,
-                use_rb,
-            ) {
+        drop(guard);
+        let direct_load = cfg!(windows)
+            && options.prefer_direct_load
+            && options.balanced
+            && tier.is_large_model()
+            && !want_cpu
+            && options.gpu_layers >= 8
+            && !self.direct_load_failed.load(Ordering::Acquire)
+            && std::env::var_os("LLAMA_ARG_LOAD_MODE").is_none()
+            && gguf_path.metadata().is_ok_and(|info| {
+                let projector = mmproj_path
+                    .as_ref()
+                    .and_then(|p| p.metadata().ok())
+                    .map_or(0, |m| m.len());
+                direct_load_fits(
+                    info.len(),
+                    projector,
+                    options.context,
+                    truongphoto_core::process::available_commit_bytes(),
+                )
+            });
+        let mut launch = ServerLaunch {
+            bin_path: &bin_path,
+            gguf_path: &gguf_path,
+            mmproj_path: mmproj_path.as_deref(),
+            tier,
+            options,
+            cpu_only: want_cpu,
+            use_reasoning_budget: !self.no_reasoning_budget.load(Ordering::Acquire),
+            direct_load,
+        };
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let (err, stderr_text) = match self.spawn_and_wait_server(launch) {
                 Ok(proc) => {
-                    let port = proc.port;
-                    *guard = Some(proc);
-                    self.loaded.store(true, Ordering::Release);
-                    return Ok(Some(port));
-                }
-                Err((err, stderr_text)) => {
-                    let low_err = stderr_text.to_ascii_lowercase();
-                    let is_port_conflict = low_err.contains("address already in use")
-                        || low_err.contains("failed to listen")
-                        || low_err.contains("failed to bind")
-                        || low_err.contains("eaddrinuse");
-                    if is_port_conflict
-                        && attempt < 2
-                        && !self.shutting_down.load(Ordering::Acquire)
-                    {
-                        tracing::warn!(tier = %tier, attempt, "llama-server ephemeral port collision; retrying with fresh port");
-                        last_err = Some((err, stderr_text));
-                        continue;
+                    let port = self.install(proc)?;
+                    if launch.cpu_only && !want_cpu {
+                        self.cpu_fallback_tiers.lock().insert(tier);
                     }
-                    last_err = Some((err, stderr_text));
-                    break;
+                    return Ok(port);
+                }
+                Err(failure) => failure,
+            };
+            if self.stopped() {
+                return Err(AiError::Cancelled);
+            }
+            if attempts >= 3
+                || err
+                    .to_string()
+                    .contains("timed out waiting for llama-server")
+            {
+                return Err(err);
+            }
+            let Some(retry) = startup_retry(&stderr_text, launch) else {
+                return Err(err);
+            };
+            tracing::warn!(tier = %tier, attempts, ?retry, "Retrying local chat startup");
+            match retry {
+                StartupRetry::NewPort => {}
+                StartupRetry::MappedWeights => {
+                    self.direct_load_failed.store(true, Ordering::Release);
+                    launch.direct_load = false;
+                }
+                StartupRetry::DisableReasoningBudget => {
+                    self.no_reasoning_budget.store(true, Ordering::Release);
+                    launch.use_reasoning_budget = false;
+                }
+                StartupRetry::Cpu => {
+                    launch.direct_load = false;
+                    launch.cpu_only = true;
                 }
             }
         }
-        let (err, stderr_text) = last_err.expect("spawn loop always produces result");
-        let low_err = stderr_text.to_ascii_lowercase();
-        // 1. Retry without `--reasoning-budget` if an older llama-server binary rejects the flag.
-        if use_rb
-            && (low_err.contains("reasoning-budget")
-                || low_err.contains("unknown argument")
-                || low_err.contains("invalid argument"))
-        {
-            tracing::warn!(
-                tier = %tier,
-                "llama-server rejected --reasoning-budget; latching off and retrying"
-            );
-            self.no_reasoning_budget.store(true, Ordering::Release);
-            if let Ok(proc) = self.spawn_and_wait_server(
-                &bin_path,
-                &gguf_path,
-                mmproj_path.as_deref(),
-                tier,
-                want_cpu,
-                false,
-            ) {
-                let port = proc.port;
-                *guard = Some(proc);
-                self.loaded.store(true, Ordering::Release);
-                return Ok(Some(port));
-            }
-        }
-        // 2. If GPU offload failed (Windows Vulkan driver missing/old or discrete VRAM OOM),
-        // latch CPU-only (`-ngl 0 -fa off`) for this tier and retry once so local LLM still works!
-        if !want_cpu && !self.shutting_down.load(Ordering::Acquire) {
-            tracing::warn!(
-                tier = %tier,
-                error = %err,
-                "llama-server GPU launch failed; latching CPU fallback (-ngl 0) and retrying"
-            );
-            self.cpu_fallback_tiers.lock().insert(tier);
-            let use_rb_retry = !self.no_reasoning_budget.load(Ordering::Acquire);
-            match self.spawn_and_wait_server(
-                &bin_path,
-                &gguf_path,
-                mmproj_path.as_deref(),
-                tier,
-                true,
-                use_rb_retry,
-            ) {
-                Ok(proc) => {
-                    let port = proc.port;
-                    *guard = Some(proc);
-                    self.loaded.store(true, Ordering::Release);
-                    return Ok(Some(port));
-                }
-                Err((cpu_err, _)) => return Err(cpu_err),
-            }
-        }
-        Err(err)
     }
 
     fn clear_if_dead(&self) -> bool {
@@ -500,6 +673,19 @@ impl SidecarLlamaRouter {
         true
     }
 
+    fn classic_fallback(
+        &self,
+        tier: ChatTier,
+        input: &ChatTurnInput,
+    ) -> Result<RouterPlan, AiError> {
+        if self.stopped() {
+            return Err(AiError::Cancelled);
+        }
+        self.fallback
+            .store(tier != ChatTier::Tier0, Ordering::Release);
+        self.classic.route_turn(tier, input)
+    }
+
     fn touch_last_used(&self) {
         if let Some(proc) = self.process.lock().as_mut() {
             proc.last_used = Instant::now();
@@ -513,23 +699,34 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         let _in_flight_guard = InFlightGuard(&self.in_flight);
         let port = match self.ensure_server_port(tier) {
             Ok(Some(port)) => port,
-            Ok(None) => return self.classic.route_turn(tier, input),
+            Ok(None) => return self.classic_fallback(tier, input),
             Err(err) => {
                 tracing::warn!(tier = %tier, error = %err, "llama-server startup failed; falling back to ClassicChatRouter");
-                return self.classic.route_turn(tier, input);
+                return self.classic_fallback(tier, input);
             }
         };
 
         let schema_val: Value = serde_json::from_str(ROUTER_PLAN_JSON_SCHEMA)
             .map_err(|e| AiError::InvalidInput(format!("invalid ROUTER_PLAN_JSON_SCHEMA: {e}")))?;
 
-        let system_prompt = build_router_system_prompt(tier, input);
+        let compact = self.options.lock().context <= 4096;
+        let system_prompt = if compact {
+            compact_router_prompt(input)
+        } else {
+            build_router_system_prompt(tier, input)
+        };
         let mut messages = vec![json!({
             "role": "system",
             "content": system_prompt,
         })];
 
-        for (role, content) in input.recent_turns.iter().rev().take(6).rev() {
+        for (role, content) in input
+            .recent_turns
+            .iter()
+            .rev()
+            .take(if compact { 2 } else { 6 })
+            .rev()
+        {
             let role_str = match role {
                 ChatRole::User => "user",
                 ChatRole::Assistant => "assistant",
@@ -566,16 +763,12 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         let content = match post_chat_completion(port, &payload, Duration::from_secs(60)) {
             Ok(c) => c,
             Err(err) => {
+                if self.stopped() {
+                    return Err(AiError::Cancelled);
+                }
                 let died = self.clear_if_dead();
                 let err_low = err.to_string().to_ascii_lowercase();
-                let is_gpu_or_oom = died
-                    || err_low.contains("out of memory")
-                    || err_low.contains("oom")
-                    || err_low.contains("vulkan")
-                    || err_low.contains("metal")
-                    || err_low.contains("cuda")
-                    || err_low.contains("connection reset")
-                    || err_low.contains("broken pipe");
+                let is_gpu_or_oom = died || gpu_resource_error(&err_low);
                 // Only latch CPU fallback on genuine sidecar crash/GPU/VRAM failure — NEVER on HTTP 400 or read timeout.
                 if is_gpu_or_oom && self.latch_cpu_fallback_and_restart(tier) {
                     tracing::warn!(tier = %tier, error = %err, "llama-server inference failed on GPU; retrying on CPU");
@@ -600,7 +793,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
                     }
                 }
                 tracing::warn!(tier = %tier, error = %err, "llama-server completion failed; falling back to ClassicChatRouter");
-                return self.classic.route_turn(tier, input);
+                return self.classic_fallback(tier, input);
             }
         };
         self.touch_last_used();
@@ -620,7 +813,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             }
             Err(err) => {
                 tracing::warn!(tier = %tier, error = %err, "llama-server returned invalid RouterPlan JSON; falling back to ClassicChatRouter");
-                self.classic.route_turn(tier, input)
+                self.classic_fallback(tier, input)
             }
         }
     }
@@ -631,7 +824,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         user_message: &str,
         candidates: &[RerankCandidate],
     ) -> Result<Option<RerankResult>, AiError> {
-        if !tier.supports_visual_rerank() || candidates.is_empty() {
+        if self.stopped() || !tier.supports_visual_rerank() || candidates.is_empty() {
             return Ok(None);
         }
         let Some((_, mmproj)) = self.resolve_model_paths(tier) else {
@@ -642,10 +835,6 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let _in_flight_guard = InFlightGuard(&self.in_flight);
-        let Some(port) = self.ensure_server_port(tier)? else {
-            return Ok(None);
-        };
-
         let valid_candidates: Vec<&RerankCandidate> = candidates
             .iter()
             .filter(|c| !c.thumb_bytes.is_empty())
@@ -653,6 +842,17 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         if valid_candidates.is_empty() {
             return Ok(None);
         }
+
+        // Switch processes only after we have actual images. Do not call
+        // prepare() here: Stop may have cancelled the turn in the meantime.
+        {
+            let mut options = self.options.lock();
+            options.visual = true;
+            options.context = options.context.max(16384);
+        }
+        let Some(port) = self.ensure_server_port(tier)? else {
+            return Ok(None);
+        };
 
         // Interleave short 1-based integer indices + metadata caption_hints directly before each
         // thumbnail so the VLM binds every image cleanly without ever having to copy 36-char UUIDs.
@@ -821,12 +1021,68 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             if proc.cpu_only {
                 self.cpu_fallback_tiers.lock().remove(&proc.tier);
             }
-            *guard = None;
+            let expired = guard.take();
             self.loaded.store(false, Ordering::Release);
+            self.fallback.store(false, Ordering::Release);
+            drop(guard);
+            drop(expired);
             1
         } else {
             0
         }
+    }
+
+    fn prepare(&self, options: ChatOptions) {
+        let previous = std::mem::replace(&mut *self.options.lock(), options);
+        if previous.gpu_layers != options.gpu_layers || options.context < previous.context {
+            self.cpu_fallback_tiers.lock().clear();
+        }
+        self.cancelled.store(false, Ordering::Release);
+        self.fallback.store(false, Ordering::Release);
+    }
+
+    fn interrupt(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // Remove a stopped child immediately. Waiting for process teardown on
+        // the request thread can freeze a status refresh or the next turn.
+        let child = self.process.lock().take();
+        if let Some(mut child) = child {
+            self.loaded.store(false, Ordering::Release);
+            let _ = child.child.kill();
+            let _ = std::thread::Builder::new()
+                .name("tp-reap-chat".into())
+                .spawn(move || drop(child));
+        }
+    }
+
+    fn runtime_info(&self) -> RuntimeInfo {
+        let pid = *self.starting.lock();
+        let mut info = RuntimeInfo {
+            pid,
+            loading: pid.is_some(),
+            fallback: self.fallback.load(Ordering::Acquire),
+            ..Default::default()
+        };
+        if let Some(mut slot) = self.process.try_lock() {
+            if let Some(proc) = slot.as_mut() {
+                if matches!(proc.child.try_wait(), Ok(None)) {
+                    info.pid = Some(proc.child.id());
+                    info.cpu_only = proc.cpu_only;
+                    info.visual = proc.has_mmproj;
+                    info.direct_load = proc.direct_load;
+                    info.context = Some(proc.options.context);
+                    info.model = proc
+                        .model_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned());
+                    info.idle_secs = proc.last_used.elapsed().as_secs();
+                } else {
+                    self.loaded.store(false, Ordering::Release);
+                    *slot = None;
+                }
+            }
+        }
+        info
     }
 
     fn is_loaded(&self) -> bool {
@@ -837,9 +1093,11 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         if tier == ChatTier::Tier0 {
             return false;
         }
-        let want_mmproj = self
-            .resolve_model_paths(tier)
-            .is_some_and(|(_, mmproj)| mmproj.is_some());
+        let want_mmproj = self.options.lock().visual
+            && tier.supports_visual_rerank()
+            && self
+                .resolve_model_paths(tier)
+                .is_some_and(|(_, mmproj)| mmproj.is_some());
         // Busy means the server is starting (or a request is touching it): not ready yet, and
         // this must not block the caller for the whole start-up.
         let Some(mut guard) = self.process.try_lock() else {
@@ -861,6 +1119,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
 
     fn clear_cpu_fallback(&self) {
         self.cpu_fallback_tiers.lock().clear();
+        self.direct_load_failed.store(false, Ordering::Release);
     }
 
     fn shutdown(&self) {
@@ -1134,6 +1393,31 @@ fn compact_prior_filters_json(prior: &RouterPlan, tz_offset_minutes: Option<i32>
         }
     }
     serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into())
+}
+
+/// The complete set of worked examples and library summaries can consume
+/// the entire 4k window before the user's message or response fits.
+fn compact_router_prompt(input: &ChatTurnInput) -> String {
+    let examples = |values: &[String]| {
+        values
+            .iter()
+            .take(8)
+            .map(|v| v.chars().take(50).collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    let prior = compact_prior_filters_json(&input.prior_filters, input.tz_offset_minutes);
+    format!(
+        "You are TruongPhoto's private, offline photo search router. Return one JSON object following the schema. \\
+         Use intent search for requests to show photos or videos. Use answer for questions about the library. \\
+         Put visual descriptions in semantic_query, literal text in ocr_terms, and names in person_names. \\
+         Use the date, location, camera, lens, kind and EXIF fields for explicit constraints only. Use ISO dates. \\
+         Preserve prior filters only for follow-ups. Set clear_prior_filters for a new search. Give a brief assistant_reply. \\
+         Never invent information about individual images or result counts.\\n\\
+         Today {}. Library has {} items and {} favorites. Known people {:?}. Cameras {:?}. Lenses {:?}. Prior filters {}",
+         input.current_date_utc.date_naive(), input.library.total_assets,input.library.favorite_count,
+         examples(&input.known_person_names),examples(&input.known_cameras),examples(&input.known_lenses),
+         prior.chars().take(900).collect::<String>()
+    )
 }
 
 fn build_router_system_prompt(tier: ChatTier, input: &ChatTurnInput) -> String {
@@ -1955,7 +2239,7 @@ pub(crate) fn season_date_range_ms(lower: &str, now_utc: DateTime<Utc>) -> Optio
 
 /// Shared classifier for library-overview / conversational meta-questions (used by both
 /// Tier 0 Classic and Tiers 1–3 sidecar sanitizer).
-pub(crate) fn is_meta_library_question(lower: &str) -> bool {
+pub fn is_meta_library_question(lower: &str) -> bool {
     let trimmed_punct = lower.trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace());
     let is_short_greeting = matches!(
         trimmed_punct,
@@ -3100,12 +3384,12 @@ fn wait_for_server_health(
     port: u16,
     child: &mut Child,
     timeout: Duration,
-    shutting_down: &AtomicBool,
+    runtime: &SidecarLlamaRouter,
 ) -> Result<(), AiError> {
     let deadline = Instant::now() + timeout;
     let url = format!("http://127.0.0.1:{port}/health");
     loop {
-        if shutting_down.load(Ordering::Acquire) {
+        if runtime.stopped() {
             return Err(AiError::Cancelled);
         }
         if let Some(status) = child
@@ -3210,6 +3494,66 @@ fn encode_base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_retry_targets_the_failing_feature() {
+        let launch = ServerLaunch {
+            bin_path: Path::new("llama-server"),
+            gguf_path: Path::new("test.gguf"),
+            mmproj_path: None,
+            tier: ChatTier::Tier3,
+            options: ChatOptions::default(),
+            cpu_only: false,
+            use_reasoning_budget: true,
+            direct_load: true,
+        };
+        for text in [
+            "",
+            "invalid GGUF",
+            "unknown argument: --other",
+            "Vulkan device 0: GPU ; invalid model architecture",
+        ] {
+            assert_eq!(startup_retry(text, launch), None);
+        }
+        assert_eq!(
+            startup_retry("failed to bind", launch),
+            Some(StartupRetry::NewPort)
+        );
+        assert_eq!(
+            startup_retry("unknown argument: --reasoning-budget", launch),
+            Some(StartupRetry::DisableReasoningBudget)
+        );
+        assert_eq!(
+            startup_retry("invalid argument: --load-mode", launch),
+            Some(StartupRetry::MappedWeights)
+        );
+        assert_eq!(
+            startup_retry(
+                "read error",
+                ServerLaunch {
+                    direct_load: false,
+                    ..launch
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            startup_retry("vk_error_out_of_device_memory", launch),
+            Some(StartupRetry::Cpu)
+        );
+        assert_eq!(
+            startup_retry(
+                "out of memory",
+                ServerLaunch {
+                    cpu_only: true,
+                    direct_load: false,
+                    ..launch
+                }
+            ),
+            None
+        );
+        assert!(!gpu_resource_error("400 bad request: room"));
+    }
 
     fn fixed_now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap()

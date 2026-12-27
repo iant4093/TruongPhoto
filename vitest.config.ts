@@ -9,7 +9,7 @@ export default defineConfig({
     // Pure-logic suites run in node; component/store suites opt into
     // jsdom with a `// @vitest-environment jsdom` pragma at the top of the file.
     environment: 'node',
-    include: ['tests/**/*.test.{ts,tsx}'],
+    include: ['tests/**/*.test.{ts,tsx,mjs}'],
     setupFiles: existsSync(setupFile) ? ['./tests/setup.ts'] : [],
   },
 });

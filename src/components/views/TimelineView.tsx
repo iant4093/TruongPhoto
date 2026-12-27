@@ -20,6 +20,7 @@ import {
   listFolderSubfolders,
   timelineLayoutToAssets,
 } from '../../lib/api';
+import { onProfileReset, profileGeneration } from '../../lib/profileCache';
 import {
   cachedLayoutHolds,
   noteCachedLayout,
@@ -35,14 +36,29 @@ import { JustifiedTimeline } from '../JustifiedTimeline';
 import { OnThisDay } from '../OnThisDay';
 import { EmptyState, ViewHeader } from '../ui';
 
-/** The timeline as last shown, so coming back to it draws instantly instead of "Loading…". */
-let lastTimeline: {
+// Allow the browser to reclaim a large timeline when another view (especially
+// Ask AI) needs the memory. The layout on disk is still available on return.
+type TimelineSnapshot = {
   key: string;
   /** Library revision it was current for: anything changed since means it isn't shown. */
   revision: number;
   items: AssetSummary[];
   total: number;
+};
+let lastTimeline: WeakRef<TimelineSnapshot> | null = null;
+
+let lastScope: {
+  user: string;
+  folder: string | null;
+  path: string | null;
+  collapsed: boolean;
+  favorites: boolean;
+  top: number;
 } | null = null;
+onProfileReset(() => {
+  lastScope = null;
+  lastTimeline = null;
+});
 
 const timelineCacheKey = (userId: string | null, params: object) =>
   `${userId ?? 'anon'}|${JSON.stringify(params)}`;
@@ -50,7 +66,12 @@ const timelineCacheKey = (userId: string | null, params: object) =>
 export const TimelineView: React.FC = () => {
   const folders = useAppStore((s) => s.folders);
   const user = useAppStore((s) => s.user);
-  const userId = user?.id ?? null;
+  const allowed = useAppStore((s) => s.allowedFolderIds);
+  const userId = useMemo(
+    () => JSON.stringify([user?.id, user?.role, allowed]),
+    [user?.id, user?.role, allowed],
+  );
+  const prior = lastScope?.user === userId ? lastScope : null;
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const setUploadModalOpen = useAppStore((s) => s.setUploadModalOpen);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
@@ -61,11 +82,11 @@ export const TimelineView: React.FC = () => {
     (user?.role === 'contributor' && folders.some((f) => f.is_managed_uploads));
 
   // Folder / nested subfolder / stack-collapse filter state
-  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
-  const [selectedPathPrefix, setSelectedPathPrefix] = useState<string | null>(null);
-  const [collapseStacks, setCollapseStacks] = useState<boolean>(true);
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(prior?.folder ?? null);
+  const [selectedPathPrefix, setSelectedPathPrefix] = useState<string | null>(prior?.path ?? null);
+  const [collapseStacks, setCollapseStacks] = useState<boolean>(prior?.collapsed ?? true);
   // Heart filter: show only favourites (replaces the separate Favorites page in the sidebar).
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [favoritesOnly, setFavoritesOnly] = useState(prior?.favorites ?? false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [subfoldersByFolder, setSubfoldersByFolder] = useState<
     Record<string, FolderSubfolderView[]>
@@ -74,13 +95,20 @@ export const TimelineView: React.FC = () => {
   const [expandedSubpaths, setExpandedSubpaths] = useState<Record<string, boolean>>({});
   const [loadingSubfoldersFor, setLoadingSubfoldersFor] = useState<string | null>(null);
 
-  // Filters start at their defaults on every visit, so the default view can be shown at once
-  // from the last visit while it refreshes.
-  const [remembered] = useState(() => {
-    const key = timelineCacheKey(userId, { collapse_stacks: true });
-    const revision = useAppStore.getState().libraryRevision;
-    return lastTimeline?.key === key && lastTimeline.revision === revision ? lastTimeline : null;
-  });
+  const params = useMemo(
+    () => ({
+      folder_id: selectedFolderId ?? undefined,
+      path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
+      collapse_stacks: collapseStacks,
+      favorite: favoritesOnly ? true : undefined,
+    }),
+    [selectedFolderId, selectedPathPrefix, collapseStacks, favoritesOnly],
+  );
+  const viewKey = useMemo(() => timelineCacheKey(userId, params), [userId, params]);
+  const snapshot = lastTimeline?.deref();
+  const remembered =
+    snapshot?.key === viewKey && snapshot.revision === libraryRevision ? snapshot : null;
+  const rendered = useRef(remembered ? { key: viewKey, revision: libraryRevision } : null);
   const [items, setItems] = useState<AssetSummary[]>(() => remembered?.items ?? []);
   const [totalCount, setTotalCount] = useState(() => remembered?.total ?? 0);
   const [loading, setLoading] = useState(() => !remembered);
@@ -88,7 +116,6 @@ export const TimelineView: React.FC = () => {
   const [shownKey, setShownKey] = useState<string | null>(() => remembered?.key ?? null);
   const [error, setError] = useState<string | null>(null);
 
-  const seqRef = useRef(0);
   const hasLoadedOnceRef = useRef(Boolean(remembered));
   // The tiles on screen, kept current as soon as they are set (not only after the next render).
   const itemsRef = useRef(items);
@@ -180,23 +207,27 @@ export const TimelineView: React.FC = () => {
 
   // Load the whole timeline's layout index at once so the scrollbar spans the full library and
   // can be dragged from top to bottom; thumbnails still load only for tiles on screen.
+  const layoutRequest = useRef<AbortController | null>(null);
   const loadInitial = useCallback(async () => {
-    const seq = ++seqRef.current;
+    layoutRequest.current?.abort();
+    const controller = new AbortController();
+    layoutRequest.current = controller;
     if (!hasLoadedOnceRef.current) {
       setLoading(true);
     }
     setError(null);
-    const params = {
-      folder_id: selectedFolderId ?? undefined,
-      path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
-      collapse_stacks: collapseStacks,
-      favorite: favoritesOnly ? true : undefined,
-    };
-    const cacheKey = timelineCacheKey(userId, params);
+    const cacheKey = viewKey;
+    const generation = profileGeneration();
+    const isCurrent = () => !controller.signal.aborted && generation === profileGeneration();
+    if (rendered.current && rendered.current.key !== cacheKey) {
+      setLoading(true);
+      hasLoadedOnceRef.current = false;
+      rendered.current = null;
+    }
     // Draw the last known layout straight away on first open, then refresh it from the server.
     if (!hasLoadedOnceRef.current) {
       void readCachedLayout(cacheKey).then((cached) => {
-        if (!cached || seq !== seqRef.current || hasLoadedOnceRef.current) return;
+        if (!cached || !isCurrent() || hasLoadedOnceRef.current) return;
         const assets = timelineLayoutToAssets(cached);
         noteCachedLayout(cacheKey, assets);
         showItems(assets);
@@ -206,8 +237,9 @@ export const TimelineView: React.FC = () => {
       });
     }
     try {
-      const layout = await getTimelineLayout(params);
-      if (seq !== seqRef.current) return;
+      const layout = await getTimelineLayout(params, controller.signal);
+      if (!isCurrent()) return;
+      rendered.current = { key: cacheKey, revision: libraryRevision };
       hasLoadedOnceRef.current = true;
       const onScreen = itemsRef.current;
       // Nothing changed (the usual case at startup, drawn from the cache): leave the timeline be.
@@ -230,9 +262,9 @@ export const TimelineView: React.FC = () => {
         return;
       }
       // Blurred placeholders come separately so the timeline can draw first.
-      void getTimelinePlaceholders(params)
+      void getTimelinePlaceholders(params, controller.signal)
         .then((ph) => {
-          if (seq !== seqRef.current) return;
+          if (!isCurrent()) return;
           if (
             !ph ||
             ph.ids_fingerprint !== layout.ids_fingerprint ||
@@ -249,37 +281,74 @@ export const TimelineView: React.FC = () => {
           saveLayout(current === assets ? shown : null, ph.hashes);
         })
         .catch(() => {
-          if (seq === seqRef.current) saveLayout(assets);
+          if (isCurrent()) saveLayout(assets);
         });
     } catch (err) {
-      if (seq !== seqRef.current) return;
+      if (!isCurrent()) return;
       setError(errorMessage(err));
     } finally {
-      if (seq === seqRef.current) {
+      if (isCurrent()) {
         setLoading(false);
       }
     }
-  }, [collapseStacks, favoritesOnly, selectedFolderId, selectedPathPrefix, showItems, userId]);
+  }, [params, viewKey, libraryRevision, showItems]);
 
   useEffect(() => {
     void loadInitial();
-  }, [loadInitial, libraryRevision]);
-
-  // Remember what is on screen for the next visit.
-  const viewKey = timelineCacheKey(userId, {
-    folder_id: selectedFolderId ?? undefined,
-    path_prefix: selectedFolderId && selectedPathPrefix ? selectedPathPrefix : undefined,
-    collapse_stacks: collapseStacks,
-    favorite: favoritesOnly ? true : undefined,
-  });
-  useEffect(() => {
-    if (loading || error) return;
-    lastTimeline = {
-      key: viewKey,
-      revision: libraryRevision,
-      items,
-      total: totalCount,
+    return () => {
+      layoutRequest.current?.abort();
     };
+  }, [loadInitial]);
+
+  // Save only the visible profile's filters and one scroll offset. The parent
+  // resets its shared viewport when navigation changes, before the next frame.
+  const initialTop = useRef(prior?.top ?? 0);
+  const listAnchor = useRef<HTMLDivElement>(null);
+  const ready = !loading && items.length > 0;
+  useEffect(() => {
+    lastScope = {
+      user: userId,
+      folder: selectedFolderId,
+      path: selectedPathPrefix,
+      collapsed: collapseStacks,
+      favorites: favoritesOnly,
+      top: initialTop.current,
+    };
+  }, [userId, selectedFolderId, selectedPathPrefix, collapseStacks, favoritesOnly]);
+  useEffect(() => {
+    const scroller = listAnchor.current?.closest<HTMLElement>('.content-viewport');
+    if (!ready || !scroller) return;
+    const scope = lastScope;
+    const frame = requestAnimationFrame(() => {
+      scroller.scrollTop = initialTop.current;
+      initialTop.current = 0;
+    });
+    const save = () => {
+      if (scope) scope.top = scroller.scrollTop;
+    };
+    scroller.addEventListener('scroll', save, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      scroller.removeEventListener('scroll', save);
+    };
+  }, [viewKey, ready]);
+  useEffect(() => {
+    if (
+      loading ||
+      error ||
+      rendered.current?.key !== viewKey ||
+      rendered.current.revision !== libraryRevision
+    )
+      return;
+    lastTimeline =
+      typeof WeakRef === 'undefined'
+        ? null
+        : new WeakRef({
+            key: viewKey,
+            revision: libraryRevision,
+            items,
+            total: totalCount,
+          });
   }, [error, items, libraryRevision, loading, totalCount, viewKey]);
 
   // With the heart filter on, unfavourited photos leave the list and favouriting one again
@@ -628,15 +697,18 @@ export const TimelineView: React.FC = () => {
           Loading timeline…
         </div>
       ) : items.length > 0 ? (
-        <JustifiedTimeline
-          assets={items}
-          stacksCollapsed={collapseStacks}
-          showScrollDate
-          scrollResetKey={shownKey}
-          onAssetUpdated={handleAssetUpdated}
-          onAssetsUpdated={handleAssetsUpdated}
-          onAssetsTrashed={handleAssetsTrashed}
-        />
+        <>
+          <div ref={listAnchor} style={{ display: 'contents' }} />
+          <JustifiedTimeline
+            assets={items}
+            stacksCollapsed={collapseStacks}
+            showScrollDate
+            scrollResetKey={shownKey}
+            onAssetsUpdated={handleAssetsUpdated}
+            onAssetUpdated={handleAssetUpdated}
+            onAssetsTrashed={handleAssetsTrashed}
+          />
+        </>
       ) : favoritesOnly ? (
         <EmptyState
           icon={<Heart size={28} strokeWidth={1.3} />}
@@ -676,7 +748,11 @@ export const TimelineView: React.FC = () => {
                   Upload Media
                 </button>
               )}
-              <button type="button" className="button" onClick={() => setActiveNav('settings')}>
+              <button
+                type="button"
+                className="button"
+                onClick={() => setActiveNav('settings', 'folders')}
+              >
                 <FolderPlus size={14} />
                 Add a watched folder in Settings
               </button>

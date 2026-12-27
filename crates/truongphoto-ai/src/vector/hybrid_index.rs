@@ -50,6 +50,27 @@ impl std::fmt::Debug for HybridVectorIndex {
     }
 }
 
+/// Read-only snapshot for an explicit health check. This does not build
+/// a delta, load or repair HNSW, or keep a model/index resident afterwards.
+pub struct VectorCoverage {
+    flat: FlatVectorStore,
+    tombstones: RoaringBitmap,
+}
+impl VectorCoverage {
+    pub fn open(dir: &Path, name: &str, dim: usize) -> Result<Option<Self>, AiError> {
+        let path = dir.join(format!("{name}.f16"));
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let flat = FlatVectorStore::inspect(&path, dim)?;
+        let tombstones = load_tombstones(&dir.join(format!("{name}.tombstones.roar")))?;
+        Ok(Some(Self { flat, tombstones }))
+    }
+    pub fn has_embedding(&self, id: u32) -> bool {
+        !self.tombstones.contains(id) && self.flat.has_embedding(id)
+    }
+}
+
 impl HybridVectorIndex {
     /// Opens (or initializes) a `HybridVectorIndex` in `dir` under stem `name`.
     pub fn open(dir: &Path, name: &str, dim: usize) -> Result<Self, AiError> {
@@ -66,7 +87,7 @@ impl HybridVectorIndex {
             tracing::warn!(error = %err, "vector tombstones unreadable; starting with none");
             RoaringBitmap::new()
         });
-        let base = if base_path.is_file() {
+        let base = if flat.count() > 0 && base_path.is_file() {
             match open_base_view(&base_path) {
                 Ok(view) => Some(view),
                 Err(err) => {
@@ -93,7 +114,7 @@ impl HybridVectorIndex {
                     continue;
                 }
                 if let Some(vec_f32) = flat.get_f32(id) {
-                    if vec_f32.iter().any(|&v| v != 0.0) {
+                    if vec_f32.iter().any(|&v| v != 0.0) && vec_f32.iter().all(|v| v.is_finite()) {
                         if delta.size() >= delta.capacity() {
                             let next_cap = (delta.capacity().saturating_mul(2)).max(1024);
                             delta
@@ -183,7 +204,11 @@ impl HybridVectorIndex {
 
         let mut tombstones = self.tombstones.write();
         if tombstones.remove(vector_id) {
-            persist_tombstones(&self.tombstone_path, &tombstones)?;
+            if let Err(err) = persist_tombstones(&self.tombstone_path, &tombstones) {
+                // Journal replay must retry the bitmap write before acknowledging the add.
+                tombstones.insert(vector_id);
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -226,9 +251,21 @@ impl HybridVectorIndex {
         Ok(())
     }
 
-    /// Returns `true` when the delta index has reached `DELTA_COMPACT_THRESHOLD`.
+    pub fn sync_data(&self) -> Result<(), AiError> {
+        self.flat.sync_data()
+    }
+
+    /// Amortize rebuilds as a library grows. Rebuilding a million-item
+    /// base after each 20k additions makes long imports increasingly slow.
     pub fn needs_compaction(&self) -> bool {
-        self.delta_ids.read().len() as usize >= DELTA_COMPACT_THRESHOLD
+        let threshold = (self.flat.count() / 10).clamp(DELTA_COMPACT_THRESHOLD as u64, 100_000);
+        self.delta_ids.read().len() >= threshold
+            || (!self.has_base()
+                && self.flat.count().saturating_sub(self.tombstone_len()) >= threshold)
+    }
+
+    pub fn has_embedding(&self, id: u32) -> bool {
+        !self.tombstones.read().contains(id) && self.flat.has_embedding(id)
     }
 
     /// Returns the total number of slots allocated in the append-only `.f16` store,
@@ -245,13 +282,22 @@ impl HybridVectorIndex {
 
     /// Reconstructs `.usearch` from `vectors.f16` (excluding tombstones) and opens it read-only via `view()`.
     pub fn rebuild_from_flat(&self) -> Result<(), AiError> {
+        self.rebuild_until(|| false)
+    }
+
+    /// Cancellation discards only the uncommitted graph. A current base
+    /// and incoming vectors stay searchable while reconstruction is running.
+    pub fn rebuild_until(&self, cancelled: impl Fn() -> bool + Sync) -> Result<(), AiError> {
         let count = self.flat.count();
         let tombstones_snapshot = self.tombstones.read().clone();
 
         let mut active_ids = Vec::new();
         for id_u64 in 0..count {
             let id = id_u64 as u32;
-            if !tombstones_snapshot.contains(id) {
+            if id.is_multiple_of(256) && cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            if !tombstones_snapshot.contains(id) && self.flat.has_embedding(id) {
                 active_ids.push(id);
             }
         }
@@ -259,6 +305,9 @@ impl HybridVectorIndex {
         let rebuilt = create_rw_index(self.dim, active_ids.len().max(1))?;
         if active_ids.len() <= 10_000 {
             for &id in &active_ids {
+                if cancelled() {
+                    return Err(AiError::Cancelled);
+                }
                 if let Some(vec_f32) = self.flat.get_f32(id) {
                     rebuilt
                         .add(id as u64, &vec_f32)
@@ -266,10 +315,13 @@ impl HybridVectorIndex {
                 }
             }
         } else {
-            crate::ort_runtime::run_on_background_pool(|| {
+            crate::bounded_compute(|| {
                 active_ids
                     .par_iter()
                     .try_for_each(|&id| -> Result<(), AiError> {
+                        if cancelled() {
+                            return Err(AiError::Cancelled);
+                        }
                         if let Some(vec_f32) = self.flat.get_f32(id) {
                             rebuilt.add(id as u64, &vec_f32).map_err(|e| {
                                 AiError::VectorIndex(format!("rebuild add {id}: {e}"))
@@ -280,6 +332,9 @@ impl HybridVectorIndex {
             })?;
         }
 
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
         let unique_suffix = uuid::Uuid::new_v4().simple().to_string();
         let tmp_path = PathBuf::from(format!(
             "{}.{}.tmp",
@@ -289,17 +344,24 @@ impl HybridVectorIndex {
         let tmp_str = tmp_path
             .to_str()
             .ok_or_else(|| AiError::InvalidInput("non-UTF8 base index tmp path".to_string()))?;
-        rebuilt
-            .save(tmp_str)
-            .map_err(|e| AiError::VectorIndex(format!("save tmp base index: {e}")))?;
-        // On disk before the rename, so a power cut can't leave an empty file in its place.
-        // (Windows needs write access to flush a file.)
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp_path)?
-            .sync_all()?;
-
-        let new_delta = create_rw_index(self.dim, 1024)?;
+        let persist = || -> Result<Index, AiError> {
+            rebuilt
+                .save(tmp_str)
+                .map_err(|e| AiError::VectorIndex(format!("save tmp base index: {e}")))?;
+            // Flush before the swap. Windows needs write access to flush a file.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp_path)?
+                .sync_all()?;
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            create_rw_index(self.dim, 1024)
+        };
+        let new_delta = persist().inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })?;
+        drop(rebuilt);
 
         // Hold base write lock while dropping old mmap view, atomically renaming, and re-viewing.
         {
@@ -322,9 +384,13 @@ impl HybridVectorIndex {
             if u64::from(id) >= count {
                 if let Some(vec_f32) = self.flat.get_f32(id) {
                     if new_delta.size() + 1 >= new_delta.capacity() {
-                        let _ = new_delta.reserve(new_delta.capacity().max(1024) * 2);
+                        new_delta
+                            .reserve(new_delta.capacity().max(1024) * 2)
+                            .map_err(|e| AiError::VectorIndex(format!("delta reserve: {e}")))?;
                     }
-                    let _ = new_delta.add(u64::from(id), &vec_f32);
+                    new_delta
+                        .add(u64::from(id), &vec_f32)
+                        .map_err(|e| AiError::VectorIndex(format!("delta add {id}: {e}")))?;
                     surviving_ids.insert(id);
                 }
             }
@@ -384,7 +450,7 @@ impl HybridVectorIndex {
                             effective.contains(id) && !delta_ids.contains(id)
                         })
                         .map_err(|e| AiError::VectorIndex(format!("base filtered_search: {e}")))?;
-                    for (key, dist) in matches.keys.into_iter().zip(matches.distances.into_iter()) {
+                    for (key, dist) in matches.keys.into_iter().zip(matches.distances) {
                         let sim = 1.0 - dist;
                         merged.insert(key as u32, sim);
                     }
@@ -398,7 +464,7 @@ impl HybridVectorIndex {
                 let matches = delta_guard
                     .filtered_search(&norm_query, k, |key| effective.contains(key as u32))
                     .map_err(|e| AiError::VectorIndex(format!("delta filtered_search: {e}")))?;
-                for (key, dist) in matches.keys.into_iter().zip(matches.distances.into_iter()) {
+                for (key, dist) in matches.keys.into_iter().zip(matches.distances) {
                     let sim = 1.0 - dist;
                     merged.insert(key as u32, sim);
                 }
@@ -464,7 +530,7 @@ impl HybridVectorIndex {
     }
 }
 
-fn create_rw_index(dim: usize, capacity: usize) -> Result<Index, AiError> {
+pub(crate) fn create_rw_index(dim: usize, capacity: usize) -> Result<Index, AiError> {
     let options = IndexOptions {
         dimensions: dim,
         metric: MetricKind::Cos,

@@ -537,6 +537,8 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
       fireEvent.click(askBtns[0]);
     });
     expect(useAppStore.getState().activeNav).toBe('chat');
+    // The chat page loads on demand. Wait for its import before checking the prompt.
+    await act(async () => vi.dynamicImportSettled());
     expect(await screen.findByLabelText('Ask AI prompt')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Inspector/i })).toBeNull();
 

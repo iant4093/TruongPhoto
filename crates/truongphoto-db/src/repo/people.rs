@@ -18,6 +18,12 @@ fn person_summary_select_sql(
     cover_fallback_clause: &str,
     count_clause: &str,
 ) -> String {
+    let count=format!("(SELECT COUNT(*) FROM faces fc JOIN assets fca ON fca.id=fc.asset_id
+        WHERE fc.person_id=p.id AND fca.deleted_at_ms IS NULL AND fca.is_hidden=0 AND {count_clause})");
+    summary_select(cover_pin_clause, cover_fallback_clause, &count)
+}
+
+fn summary_select(cover_pin_clause: &str, cover_fallback_clause: &str, count: &str) -> String {
     format!(
         "SELECT
             p.id,
@@ -48,15 +54,7 @@ fn person_summary_select_sql(
                     LIMIT 1
                 )
             ) AS effective_cover_face_id,
-            (
-                SELECT COUNT(*)
-                FROM faces fc
-                JOIN assets fca ON fca.id = fc.asset_id
-                WHERE fc.person_id = p.id
-                  AND fca.deleted_at_ms IS NULL
-                  AND fca.is_hidden = 0
-                  AND {count_clause}
-            ) AS face_count,
+            {count} AS face_count,
             p.created_at_ms,
             p.updated_at_ms"
     )
@@ -86,6 +84,34 @@ pub fn get_person_admin_unfiltered(
         .query_row(&sql, params![person_id], row_to_person_summary)
         .optional()?;
     Ok(row)
+}
+
+/// Only the columns chat uses, with the same visibility rule as People.
+/// Avoid fetching a cover and counting every face on each message.
+pub struct NamedPerson {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn named_people(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<NamedPerson>> {
+    let mut args = Vec::new();
+    let allowed = rbac_sql::folder_clause("a", scope, &mut args);
+    let sql = format!(
+        "SELECT p.id, trim(p.name) FROM people p
+         WHERE p.is_hidden = 0 AND trim(p.name) != ''
+           AND EXISTS (SELECT 1 FROM faces f JOIN assets a ON a.id = f.asset_id
+                       WHERE f.person_id = p.id AND a.deleted_at_ms IS NULL
+                         AND a.is_hidden = 0 AND {allowed})
+         ORDER BY p.is_pinned DESC, p.name COLLATE NOCASE, p.id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+        Ok(NamedPerson {
+            id: row.get(0)?,
+            name: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Lists non-hidden people visible under `scope` with strict allowed-folder invariant enforcement:
@@ -136,6 +162,184 @@ pub fn list_people_filtered(
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params), row_to_person_summary)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[derive(serde::Serialize, Default)]
+pub struct PeoplePage {
+    pub items: Vec<PersonSummary>,
+    pub next_cursor: Option<String>,
+    pub total_count: usize,
+    pub small_count: usize,
+    pub visible_count: usize,
+}
+
+pub type PeopleAfter = (i64, i64, i64, String);
+
+/// Hydrate only the requested profiles. Used for paged grids and the
+/// review preview where groups can span several pages or sections.
+pub fn summaries_by_id(
+    db: &Connection,
+    scope: &RbacScope,
+    ids: &[String],
+    hidden: bool,
+) -> DbResult<Vec<PersonSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        Value::Text(serde_json::json!(ids).to_string()),
+        Value::Integer(i64::from(hidden)),
+    ];
+    let pin = rbac_sql::folder_clause("ca", scope, &mut args);
+    let fallback = rbac_sql::folder_clause("fa", scope, &mut args);
+    let count = rbac_sql::folder_clause("fca", scope, &mut args);
+    let select = person_summary_select_sql(&pin, &fallback, &count);
+    let sql = format!(
+        "{select} FROM json_each(?1) ids JOIN people p ON p.id=ids.value
+        WHERE (?2 OR p.is_hidden=0) ORDER BY ids.key"
+    );
+    let mut stmt = db.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), row_to_person_summary)?;
+    Ok(rows
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|p| p.face_count > 0)
+        .collect())
+}
+
+/// Count only allowed sightings. Do not sort or decode all cover faces to
+/// discard most of them while paging. The cursor includes every tie-breaker.
+pub fn people_page(
+    db: &Connection,
+    scope: &RbacScope,
+    section: &str,
+    query: &str,
+    limit: usize,
+    after: Option<PeopleAfter>,
+) -> DbResult<PeoplePage> {
+    let limit = limit.clamp(1, 200);
+    let q = query.trim().to_lowercase();
+    // SQLite's default lower() only folds ASCII. Match international
+    // names consistently with the chat resolver before counting faces.
+    let selected = if q.is_empty() {
+        Value::Null
+    } else {
+        let mut stmt = db.prepare_cached("SELECT id,name FROM people WHERE is_hidden=?1")?;
+        let mut rows = stmt.query([section == "hidden"])?;
+        let mut matched = Vec::new();
+        while let Some(r) = rows.next()? {
+            let name = r.get::<_, Option<String>>(1)?;
+            let yes = if section == "exact" {
+                name.is_some_and(|n| n.trim().to_lowercase() == q)
+            } else {
+                name.as_deref()
+                    .unwrap_or("Unnamed")
+                    .to_lowercase()
+                    .contains(&q)
+            };
+            if yes {
+                matched.push(r.get::<_, String>(0)?);
+            }
+        }
+        if matched.is_empty() {
+            return Ok(PeoplePage::default());
+        }
+        Value::Text(serde_json::json!(matched).to_string())
+    };
+    let mut args = vec![
+        selected,
+        Value::Integer((limit + 1) as i64),
+        Value::Integer(i64::from(section == "hidden")),
+    ];
+    let allowed = rbac_sql::folder_clause("a", scope, &mut args);
+    // Discover can omit profiles from a single photo/stack without
+    // hiding them. Count independent sources only for small groups and
+    // reuse the same visibility predicate as the main face count.
+    let recurring = if section == "recurring" {
+        format!(
+            "CASE WHEN sightings BETWEEN 2 AND 5 AND pin=0 AND named=0 THEN
+            (SELECT COUNT(DISTINCT COALESCE(a.stack_group_id,a.id))>1 FROM faces f
+             JOIN assets a ON a.id=f.asset_id
+             WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
+               AND a.deleted_at_ms IS NULL AND {allowed}) ELSE 0 END"
+        )
+    } else {
+        "0".to_owned()
+    };
+    let condition = match section {
+        "people" => "small=0",
+        "discover" => "small=1",
+        "recurring" => "recurring=1",
+        "named" | "exact" => "named=1",
+        "hidden" | "all" => "1",
+        _ => return Err(DbError::InvalidArgument("Unknown People section.".into())),
+    };
+    let cursor = if let Some((pinned, count, created, id)) = after {
+        let i = args.len() + 1;
+        args.extend([
+            Value::Integer(pinned),
+            Value::Integer(count),
+            Value::Integer(created),
+            Value::Text(id),
+        ]);
+        format!(
+            "AND (pin,weight,created,id)>(?{},?{},?{},?{})",
+            i,
+            i + 1,
+            i + 2,
+            i + 3
+        )
+    } else {
+        String::new()
+    };
+    let pin = rbac_sql::folder_clause("ca", scope, &mut args);
+    let fallback = rbac_sql::folder_clause("fa", scope, &mut args);
+    let summary = summary_select(&pin, &fallback, "-page.weight");
+    let sql=format!("WITH visible AS MATERIALIZED (
+      SELECT p.id,-p.is_pinned AS pin,p.created_at_ms AS created,(COALESCE(trim(p.name),'')!='') AS named,
+        (SELECT COUNT(*) FROM faces f JOIN assets a ON a.id=f.asset_id
+           WHERE f.person_id=p.id AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND {allowed}) AS sightings
+      FROM people p WHERE p.is_hidden=?3 AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
+    ), groups AS MATERIALIZED (
+      SELECT id,pin,-sightings AS weight,created,named,(named=0 AND pin=0 AND sightings<6) AS small,
+        {recurring} AS recurring
+      FROM visible WHERE sightings>0
+    ), stats AS (
+      SELECT COUNT(*) FILTER (WHERE {condition}) AS n,COUNT(*) FILTER(WHERE small=1) AS small_count,COUNT(*) AS visible FROM groups
+    ), page AS MATERIALIZED (
+      SELECT * FROM groups WHERE {condition} {cursor} ORDER BY pin,weight,created,id LIMIT ?2
+    )
+    {summary},stats.n,stats.small_count,stats.visible
+      FROM stats LEFT JOIN page ON 1 LEFT JOIN people p ON p.id=page.id
+      ORDER BY page.pin,page.weight,page.created,page.id");
+    let mut stmt = db.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(args))?;
+    let mut page = PeoplePage::default();
+    let mut tail = None;
+    while let Some(row) = rows.next()? {
+        page.total_count = row.get::<_, i64>(8)? as usize;
+        page.small_count = row.get::<_, i64>(9)? as usize;
+        page.visible_count = row.get::<_, i64>(10)? as usize;
+        if matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) {
+            break;
+        }
+        if page.items.len() == limit {
+            page.next_cursor = tail;
+            break;
+        }
+        let person = row_to_person_summary(row)?;
+        if page.items.len() + 1 == limit {
+            let key: PeopleAfter = (
+                -i64::from(person.is_pinned),
+                -(person.face_count as i64),
+                person.created_at_ms,
+                person.id.clone(),
+            );
+            tail = Some(serde_json::json!(key).to_string());
+        }
+        page.items.push(person);
+    }
+    Ok(page)
 }
 
 /// Fetches a single person by ID strictly under `scope`.
@@ -355,7 +559,17 @@ pub fn merge_people(
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         Ok(conn
             .query_row(
-                "SELECT 1 FROM person_merge_dismissals WHERE person_a = ?1 AND person_b = ?2",
+                "SELECT 1 FROM person_merge_dismissals WHERE person_a = ?1 AND person_b = ?2
+                 UNION ALL
+                 SELECT 1 FROM people_auto_exclusions WHERE person_a = ?1 AND person_b = ?2
+                 UNION ALL
+                 SELECT 1 FROM faces a JOIN faces b ON a.asset_id=b.asset_id
+                    WHERE a.person_id=?1 AND b.person_id=?2
+                 UNION ALL
+                 SELECT 1 FROM people a JOIN people b ON a.id=?1 AND b.id=?2
+                    WHERE a.is_hidden OR b.is_hidden OR
+                    (NULLIF(trim(a.name),'') IS NOT NULL AND NULLIF(trim(b.name),'') IS NOT NULL AND a.name!=b.name)
+                 LIMIT 1",
                 params![lo, hi],
                 |_| Ok(()),
             )
@@ -424,10 +638,12 @@ pub fn merge_people(
             }
         }
 
-        conn.execute(
-            "UPDATE people SET updated_at_ms = ?1 WHERE id = ?2",
-            params![now_ms, target_id],
-        )?;
+        if !clean_sources.is_empty() {
+            conn.execute(
+                "UPDATE people SET updated_at_ms = ?1 WHERE id = ?2",
+                params![now_ms, target_id],
+            )?;
+        }
         Ok(total_moved)
     })?;
 
@@ -552,6 +768,21 @@ fn rekey_merge_dismissals(conn: &Connection, source_id: &str, target_id: &str) -
     conn.execute(
         "DELETE FROM person_merge_dismissals WHERE person_a = ?1 OR person_b = ?1",
         params![source_id],
+    )?;
+    // An undone merge is a request to keep the two identities separate even
+    // if one is later folded into a third profile. The old rows cascade.
+    conn.execute(
+        "INSERT OR IGNORE INTO people_auto_exclusions(person_a,person_b)
+         SELECT min(other, ?2), max(other, ?2)
+         FROM (SELECT CASE WHEN person_a=?1 THEN person_b ELSE person_a END AS other
+               FROM people_auto_exclusions WHERE person_a=?1 OR person_b=?1)
+         WHERE other != ?2",
+        params![source_id, target_id],
+    )?;
+    // File replacements can still be waiting for a new detection pass.
+    conn.execute(
+        "UPDATE previous_face_choices SET person_id=?2 WHERE person_id=?1",
+        params![source_id, target_id],
     )?;
     Ok(())
 }
@@ -697,7 +928,7 @@ pub fn list_asset_faces(
          LEFT JOIN people p ON p.id = f.person_id
          WHERE f.asset_id = ?1
            AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
+           AND a.is_hidden = 0 AND f.ignored=0
            {hidden_clause}
            AND {rbac_clause}
          ORDER BY f.det_score DESC, f.created_at_ms ASC, f.id ASC"
@@ -738,7 +969,7 @@ pub fn create_person_for_cluster(
 
     let person_id = Uuid::new_v4().to_string();
     with_savepoint(conn, "create_person_for_cluster", || {
-        // Pick the highest-det_score face in the cluster as the default cover face.
+        // Pick the highest-quality face in the cluster as the default cover face.
         let mut best_face: Option<(String, f64)> = None;
         for chunk in face_ids.chunks(400) {
             let mut q_params: Vec<Value> = Vec::with_capacity(chunk.len());
@@ -748,7 +979,7 @@ pub fn create_person_for_cluster(
                 ph.push(format!("?{}", idx + 1));
             }
             let q_sql = format!(
-                "SELECT id, det_score FROM faces WHERE id IN ({}) ORDER BY det_score DESC, id ASC LIMIT 1",
+                "SELECT id, COALESCE(quality,0.3)*det_score AS rank FROM faces WHERE id IN ({}) ORDER BY rank DESC, id ASC LIMIT 1",
                 ph.join(", ")
             );
             if let Some((fid, score)) = conn
@@ -789,14 +1020,18 @@ pub fn create_person_for_cluster(
             let u_sql = format!(
                 "UPDATE faces
                  SET person_id = ?1, assigned_by = 'auto', updated_at_ms = ?2
-                 WHERE id IN ({}) AND person_id IS NULL",
+                 WHERE id IN ({}) AND person_id IS NULL AND ignored=0 AND assigned_by != 'manual'",
                 ph.join(", ")
             );
             claimed_faces += conn.execute(&u_sql, params_from_iter(u_params))?;
         }
 
-        if claimed_faces == 0 {
-            conn.execute("DELETE FROM people WHERE id = ?1", params![person_id])?;
+        if claimed_faces != face_ids.len() {
+            // A partial claim would include someone else's face in the center
+            // and could point the new person's cover at a rejected face.
+            return Err(DbError::InvalidArgument(
+                "Faces changed while grouping. Please refresh.".into(),
+            ));
         } else {
             ai::upsert_person_centroid(
                 conn,
@@ -812,41 +1047,95 @@ pub fn create_person_for_cluster(
     Ok(person_id)
 }
 
+/// Use only one representative from a stack or short burst when computing
+/// a profile or voting on an identity. Call in preference order (manual
+/// confirmations first, then quality). Callers cap the number of samples.
+#[derive(Default)]
+pub struct SampleSources {
+    stacks: HashSet<String>,
+    times: Vec<(String, i64)>,
+}
+
+impl SampleSources {
+    pub fn accept(&mut self, stack: String, camera: Option<String>, captured: i64) -> bool {
+        if !self.stacks.insert(stack) {
+            return false;
+        }
+        if let Some(camera) = camera.filter(|s| !s.is_empty()) {
+            if self
+                .times
+                .iter()
+                .any(|(other, ts)| *other == camera && ts.abs_diff(captured) < 3000)
+            {
+                return false;
+            }
+            self.times.push((camera, captured));
+        }
+        true
+    }
+}
+
 /// Up to `per_person` face vector ids for every person (visible photos only), best-quality
 /// faces first, keyed by person id.
 pub fn sample_face_vector_ids_by_person(
     conn: &Connection,
     per_person: usize,
 ) -> DbResult<std::collections::HashMap<String, Vec<u32>>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.person_id, COALESCE(fe.vector_id, f.vector_id) AS vid
-         FROM faces f
-         JOIN assets a ON a.id = f.asset_id
-         LEFT JOIN face_embeddings fe ON fe.face_id = f.id
-         WHERE f.person_id IS NOT NULL
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
-         ORDER BY f.person_id, COALESCE(f.quality, 0.3) DESC, f.det_score DESC, vid ASC",
-    )?;
+    sample_face_vector_ids_for(conn, per_person, None)
+}
+
+pub fn sample_face_vector_ids_for(
+    conn: &Connection,
+    per_person: usize,
+    people: Option<&[String]>,
+) -> DbResult<std::collections::HashMap<String, Vec<u32>>> {
+    if people.is_some_and(<[String]>::is_empty) {
+        return Ok(Default::default());
+    }
+    let filter = if people.is_some() {
+        "AND f.person_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let args = people.map(serde_json::to_string).transpose()?;
+    let mut stmt=conn.prepare(&format!(
+        "SELECT f.person_id,COALESCE(fe.vector_id,f.vector_id) AS vid,COALESCE(a.stack_group_id,a.id),
+                a.capture_at_ms,meta.camera_model
+         FROM faces f JOIN assets a ON a.id=f.asset_id
+         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         LEFT JOIN face_embeddings fe ON fe.face_id=f.id
+         WHERE f.person_id IS NOT NULL AND f.ignored=0 {filter}
+           AND (f.assigned_by='manual' OR COALESCE(f.quality,0.3)>=0.3)
+           AND a.deleted_at_ms IS NULL AND a.is_hidden=0
+           AND COALESCE(fe.vector_id,f.vector_id) IS NOT NULL
+         ORDER BY f.person_id,(f.assigned_by='manual') DESC,COALESCE(f.quality,0.3) DESC, f.det_score DESC, vid ASC"))?;
     let mut out: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
-    let mut rows = stmt.query([])?;
+    let mut last_person = String::new();
+    let mut sources = SampleSources::default();
+    let mut rows = stmt.query(params_from_iter(args))?;
     while let Some(row) = rows.next()? {
         let person: String = row.get(0)?;
         let vid: i64 = row.get(1)?;
         let Ok(vid) = u32::try_from(vid) else {
             continue;
         };
-        let list = out.entry(person).or_default();
-        if list.len() < per_person {
-            list.push(vid);
+        if person != last_person {
+            last_person = person.clone();
+            sources.stacks.clear();
+            sources.times.clear();
         }
+        let list = out.entry(person).or_default();
+        if list.len() >= per_person || !sources.accept(row.get(2)?, row.get(4)?, row.get(3)?) {
+            continue;
+        }
+        list.push(vid);
     }
     Ok(out)
 }
 
 /// How many photos each pair of people appear in together, keyed `(lower id, higher id)`.
-/// Two people in the same photo are different people.
+/// Equal ids flag a profile already assigned to several faces in one photo.
+/// Do not propagate these potential mixed identities through automatic merges.
 pub fn count_shared_photos_between_people(
     conn: &Connection,
 ) -> DbResult<std::collections::HashMap<(String, String), u32>> {
@@ -858,7 +1147,7 @@ pub fn count_shared_photos_between_people(
         "SELECT f.asset_id, f.person_id
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
-         WHERE f.person_id IS NOT NULL
+         WHERE f.person_id IS NOT NULL AND f.ignored = 0
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
          ORDER BY f.asset_id",
@@ -871,6 +1160,14 @@ pub fn count_shared_photos_between_people(
     let mut in_photo: Vec<u32> = Vec::new();
     let mut count_photo = |in_photo: &mut Vec<u32>| {
         in_photo.sort_unstable();
+        // Record each mixed identity once per photo, even with three or more assignments.
+        let mut last_duplicate = None;
+        for pair in in_photo.windows(2) {
+            if pair[0] == pair[1] && Some(pair[0]) != last_duplicate {
+                *pairs.entry((pair[0], pair[0])).or_default() += 1;
+                last_duplicate = Some(pair[0]);
+            }
+        }
         in_photo.dedup();
         for (i, &a) in in_photo.iter().enumerate() {
             for &b in &in_photo[i + 1..] {
@@ -923,7 +1220,7 @@ pub fn list_face_vector_ids_with_quality_for_person(
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id = f.id
-         WHERE f.person_id = ?1
+         WHERE f.person_id = ?1 AND f.ignored = 0
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
            AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
@@ -958,4 +1255,22 @@ pub fn list_face_vector_ids_for_person(conn: &Connection, person_id: &str) -> Db
         u32::try_from(vid).map_err(|e| to_sql_err(e, 0))
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Only an unreviewed, visible face may be attached automatically. A close
+/// match to a hidden profile neither creates a duplicate nor edits that profile.
+pub fn attach_automatic_match(
+    db: &Connection,
+    face_id: &str,
+    person_id: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let mut statement = db.prepare_cached(
+        "UPDATE faces SET person_id=?1,assigned_by='auto',updated_at_ms=?3
+         WHERE id=?2 AND person_id IS NULL AND assigned_by!='manual' AND ignored=0
+           AND EXISTS (SELECT 1 FROM people WHERE id=?1 AND is_hidden=0)
+           AND EXISTS (SELECT 1 FROM assets a WHERE a.id=faces.asset_id AND a.deleted_at_ms IS NULL AND a.is_hidden=0)
+           AND NOT EXISTS (SELECT 1 FROM faces same WHERE same.asset_id=faces.asset_id AND same.person_id=?1)"
+    )?;
+    Ok(statement.execute(params![person_id, face_id, now])? == 1)
 }

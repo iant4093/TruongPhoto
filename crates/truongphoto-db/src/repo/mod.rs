@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod layout;
 pub mod map;
 pub mod people;
+pub mod people_history;
 pub mod search;
 pub mod sessions;
 pub mod settings;
@@ -58,3 +59,5 @@ where
         }
     }
 }
+
+pub mod analysis;

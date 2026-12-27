@@ -31,41 +31,49 @@ pub async fn list_duplicates(
 ) -> Result<Json<DuplicatesResponse>, AppError> {
     let scope = rbac.scope;
     let generation = state.db.any_generation();
-    let memo_key = format!("{scope:?}");
+    let memo_key = format!("{:?}:{scope:?}", state.db.db_path());
     if let Some(hit) = memo_get(&DUPLICATES_MEMO, &memo_key, generation) {
         return Ok(Json(hit));
     }
     let scope_for_load = scope.clone();
-    let (candidates, dismissed, tier, vids) = state
+    let (candidates, dismissed, tier) = state
         .db
         .read(move |conn| {
             let candidates = repo::insights::list_duplicate_candidates(conn, &scope)?;
             let dismissed = repo::insights::list_duplicate_dismissals(conn)?;
             let tier = repo::ai::get_ai_index_state(conn)?.active_vision_tier;
-            let vids = repo::insights::list_photo_vision_vector_ids(conn, tier)?;
-            Ok((candidates, dismissed, tier, vids))
+            Ok((candidates, dismissed, tier))
         })
         .await?;
     // AI image embeddings confirm fingerprint matches and catch crops/edits; without an index
     // (AI analysis not run yet) grouping falls back to fingerprints alone.
-    let index = state.ai.vision_index(tier).ok();
-
+    let ai = state.ai.clone();
     let (groups, ids, total_groups) = tokio::task::spawn_blocking(move || {
-        let cache: Vec<std::sync::OnceLock<Option<Vec<f32>>>> = (0..candidates.len())
-            .map(|_| std::sync::OnceLock::new())
-            .collect();
-        let vector = |i: usize| -> Option<&Vec<f32>> {
-            cache[i]
-                .get_or_init(|| {
-                    let index = index.as_ref()?;
-                    let vid = *vids.get(&candidates[i].id)?;
-                    index.flat().get_f32(vid).map(|v| l2_normalize(&v))
-                })
-                .as_ref()
+        let index = if candidates.iter().any(|c| c.vector_id.is_some()) {
+            ai.vision_index(tier).ok()
+        } else {
+            None
+        };
+        // A fixed number of slots bounds memory independently of library size.
+        // A collision replaces only that slot. Arc keeps the other side alive.
+        const SLOTS: usize = 1024;
+        let cache = std::cell::RefCell::new(vec![None::<(u32, Arc<Vec<f32>>)>; SLOTS]);
+        let vector = |i: usize| -> Option<Arc<Vec<f32>>> {
+            let vid = candidates[i].vector_id?;
+            let mut slots = cache.borrow_mut();
+            let slot = &mut slots[vid as usize % SLOTS];
+            if let Some((key, v)) = slot.as_ref() {
+                if *key == vid {
+                    return Some(v.clone());
+                }
+            }
+            let vec = Arc::new(l2_normalize(&index.as_ref()?.flat().get_f32(vid)?));
+            *slot = Some((vid, vec.clone()));
+            Some(vec)
         };
         let similarity = |a: usize, b: usize| -> Option<f32> {
             let (va, vb) = (vector(a)?, vector(b)?);
-            Some(va.iter().zip(vb).map(|(x, y)| x * y).sum())
+            Some(va.iter().zip(vb.iter()).map(|(x, y)| x * y).sum())
         };
         let mut groups = repo::insights::group_duplicates(&candidates, &dismissed, &similarity);
         let total_groups = groups.len() as u64;

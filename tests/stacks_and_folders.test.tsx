@@ -227,22 +227,26 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
       ],
     });
 
-    render(<TimelineView />);
+    const view = render(<TimelineView />);
     await waitFor(() => {
       expect(mockGetTimelineLayout).toHaveBeenCalledWith(
         expect.objectContaining({ collapse_stacks: true, folder_id: undefined }),
+        expect.objectContaining({ aborted: false }),
       );
     });
 
+    const initialRequest = mockGetTimelineLayout.mock.calls.at(-1)![1] as AbortSignal;
     // Open folder picker and select Edited Photos
     fireEvent.click(screen.getByRole('button', { name: /Folder filter: All Folders/i }));
     fireEvent.click(screen.getByRole('button', { name: /^Edited Photos/i }));
     await waitFor(() => {
       expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ folder_id: 'f-edited', path_prefix: undefined }),
+        expect.objectContaining({ aborted: false }),
       );
     });
 
+    expect(initialRequest.aborted).toBe(true);
     // Open picker again, expand Photo Dump subfolders, drill into 2026 -> hikes -> RAW
     fireEvent.click(screen.getByRole('button', { name: /Folder filter: Edited Photos/i }));
     fireEvent.click(screen.getByRole('button', { name: /Browse subfolders of Photo Dump/i }));
@@ -255,6 +259,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     await waitFor(() => {
       expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ folder_id: 'f-dump', path_prefix: '2026/hikes/RAW' }),
+        expect.objectContaining({ aborted: false }),
       );
     });
 
@@ -264,6 +269,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     await waitFor(() => {
       expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ collapse_stacks: false }),
+        expect.objectContaining({ aborted: false }),
       );
     });
 
@@ -272,8 +278,12 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     await waitFor(() => {
       expect(mockGetTimelineLayout).toHaveBeenLastCalledWith(
         expect.objectContaining({ folder_id: undefined, path_prefix: undefined }),
+        expect.objectContaining({ aborted: false }),
       );
     });
+    const latestRequest = mockGetTimelineLayout.mock.calls.at(-1)![1] as AbortSignal;
+    view.unmount();
+    expect(latestRequest.aborted).toBe(true);
   });
 
   it('renders Lightbox stack version switcher and toggles Edited <-> RAW with backslash shortcut', async () => {

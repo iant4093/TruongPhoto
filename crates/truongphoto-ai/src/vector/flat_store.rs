@@ -34,28 +34,21 @@ pub fn l2_normalize(vec: &[f32]) -> Vec<f32> {
     vec.iter().map(|&x| x * inv).collect()
 }
 
+/// Inner product of matching coordinates. Independent partial sums let the
+/// compiler use vector instructions in both face comparisons and flat searches.
 #[inline]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum0 = 0.0f32;
-    let mut sum1 = 0.0f32;
-    let mut sum2 = 0.0f32;
-    let mut sum3 = 0.0f32;
-
-    let mut i = 0;
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    const LANES: usize = 16;
     let len = a.len().min(b.len());
-    while i + 4 <= len {
-        sum0 += a[i] * b[i];
-        sum1 += a[i + 1] * b[i + 1];
-        sum2 += a[i + 2] * b[i + 2];
-        sum3 += a[i + 3] * b[i + 3];
-        i += 4;
+    let (a, tail_a) = a[..len].as_chunks::<LANES>();
+    let (b, tail_b) = b[..len].as_chunks::<LANES>();
+    let mut lanes = [0.0f32; LANES];
+    for (x, y) in a.iter().zip(b) {
+        for i in 0..LANES {
+            lanes[i] += x[i] * y[i];
+        }
     }
-    let mut tail = 0.0f32;
-    while i < len {
-        tail += a[i] * b[i];
-        i += 1;
-    }
-    (sum0 + sum1) + (sum2 + sum3) + tail
+    lanes.iter().sum::<f32>() + tail_a.iter().zip(tail_b).map(|(x, y)| x * y).sum::<f32>()
 }
 
 struct FlatMmapInner {
@@ -93,19 +86,35 @@ impl FlatVectorStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
+        Self::map_file(path, dim, file, true)
+    }
 
+    /// Map an existing file for diagnostics. An empty or truncated file is
+    /// reported to the caller and never initialized by a read-only scan.
+    pub(crate) fn inspect(path: &Path, dim: usize) -> Result<Self, AiError> {
+        if dim == 0 {
+            return Err(AiError::InvalidInput("vector dimension must be > 0".into()));
+        }
+        Self::map_file(path, dim, File::open(path)?, false)
+    }
+
+    fn map_file(
+        path: &Path,
+        dim: usize,
+        mut file: File,
+        initialize: bool,
+    ) -> Result<Self, AiError> {
         let existing_len = file.metadata()?.len();
         let row_bytes = (dim as u64) * 2;
         let chunk_bytes = (CHUNK_VECTORS as u64) * row_bytes;
 
-        let (count, allocated_bytes) = if existing_len == 0 {
+        let (count, allocated_bytes) = if existing_len == 0 && initialize {
             let initial_bytes = (FLAT_HEADER_BYTES as u64) + chunk_bytes;
             file.set_len(initial_bytes)?;
             write_header(&mut file, dim as u32, 0, 0)?;
@@ -125,16 +134,16 @@ impl FlatVectorStore {
                     path.display()
                 )));
             }
-            let min_needed = (FLAT_HEADER_BYTES as u64) + file_count * row_bytes;
-            let allocated = if existing_len < min_needed {
-                let chunks = file_count.max(1).div_ceil(CHUNK_VECTORS as u64);
-                let target = (FLAT_HEADER_BYTES as u64) + chunks * chunk_bytes;
-                file.set_len(target)?;
-                target
-            } else {
-                existing_len
-            };
-            (file_count, allocated)
+            // Never extend a truncated store with silent zero embeddings.
+            // Spare preallocated space is optional in portable backups.
+            if file_count > (existing_len - FLAT_HEADER_BYTES as u64) / row_bytes
+                || file_count > u64::from(u32::MAX) + 1
+            {
+                return Err(AiError::VectorIndex(format!(
+                    "truncated vector data in {}. Restore the matching analysis backup before opening this library.",path.display()
+                )));
+            }
+            (file_count, existing_len)
         };
 
         let mmap = unsafe { Mmap::map(&file)? };
@@ -202,8 +211,9 @@ impl FlatVectorStore {
 
         let new_count = guard.count.max(slot + 1);
         if new_count != guard.count {
-            guard.count = new_count;
+            // Leave the old count in memory until a retry can publish the new header.
             write_header_count(&mut guard.file, new_count)?;
+            guard.count = new_count;
         }
         guard.file.flush()?;
 
@@ -212,6 +222,31 @@ impl FlatVectorStore {
         }
 
         Ok(())
+    }
+
+    /// Batch durability barrier before acknowledging the SQLite vector journal.
+    pub(crate) fn sync_data(&self) -> Result<(), AiError> {
+        self.inner.read().file.sync_data()?;
+        Ok(())
+    }
+
+    /// Missing backup files can leave holes below the highest mapped slot.
+    /// Check the mmap directly so a health scan does not allocate per face.
+    pub fn has_embedding(&self, id: u32) -> bool {
+        let guard = self.inner.read();
+        if u64::from(id) >= guard.count {
+            return false;
+        }
+        let Some(mmap) = guard.mmap.as_ref() else {
+            return false;
+        };
+        let width = self.dim * 2;
+        let start = FLAT_HEADER_BYTES + id as usize * width;
+        let Some(bytes) = mmap.get(start..start + width) else {
+            return false;
+        };
+        let values = bytes_to_f16_slice(bytes);
+        values.iter().any(|x| *x != f16::ZERO) && values.iter().all(|x| x.is_finite())
     }
 
     /// Reads and decodes slot `vector_id` as `Vec<f32>`, returning `None` if `vector_id >= count`.
@@ -266,25 +301,29 @@ impl FlatVectorStore {
         let row_bytes = dim * 2;
         let mmap_bytes: &[u8] = mmap;
 
-        let mut scored: Vec<(u32, f32)> = ids
-            .par_chunks(512)
-            .flat_map_iter(|chunk| {
-                let mut scratch = vec![0.0f32; dim];
-                let mut local = Vec::with_capacity(chunk.len());
-                for &id in chunk {
-                    let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
-                    let end = start + row_bytes;
-                    if end <= mmap_bytes.len() {
-                        let row_bytes_slice = &mmap_bytes[start..end];
-                        let f16_slice = bytes_to_f16_slice(row_bytes_slice);
-                        f16_slice.convert_to_f32_slice(&mut scratch);
-                        let score = dot_f32(&norm_query, &scratch);
-                        local.push((id, score));
+        let mut scored: Vec<(u32, f32)> = crate::bounded_compute(|| {
+            ids.par_chunks(512)
+                .flat_map_iter(|chunk| {
+                    let mut scratch = vec![0.0f32; dim];
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for &id in chunk {
+                        let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
+                        let end = start + row_bytes;
+                        if end <= mmap_bytes.len() {
+                            let row_bytes_slice = &mmap_bytes[start..end];
+                            let f16_slice = bytes_to_f16_slice(row_bytes_slice);
+                            f16_slice.convert_to_f32_slice(&mut scratch);
+                            let score = dot_f32(&norm_query, &scratch);
+                            local.push((id, score));
+                        }
                     }
-                }
-                local
-            })
-            .collect();
+                    if local.len() > k {
+                        top_k_sort(&mut local, k);
+                    }
+                    local
+                })
+                .collect()
+        });
 
         top_k_sort(&mut scored, k);
         scored
@@ -341,4 +380,26 @@ fn read_header(file: &mut File) -> Result<(u32, u64), AiError> {
     let dim = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
     let count = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
     Ok((dim, count))
+}
+
+#[cfg(test)]
+mod dot_tests {
+    use super::dot_f32;
+
+    #[test]
+    fn dot_matches_scalar_for_face_and_unaligned_vectors() {
+        for n in [0, 1, 7, 15, 16, 17, 127, 512, 768, 1152] {
+            let x = (0..n).map(|i| (i as f32).sin()).collect::<Vec<_>>();
+            let y = (0..n + 3)
+                .map(|i| (0.31 * i as f32).cos())
+                .collect::<Vec<_>>();
+            let accurate = x
+                .iter()
+                .zip(&y)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>();
+            assert!((f64::from(dot_f32(&x, &y)) - accurate).abs() < 1e-4);
+            assert_eq!(dot_f32(&y, &x), dot_f32(&x, &y));
+        }
+    }
 }

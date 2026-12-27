@@ -1,3 +1,4 @@
+import { ResourceControls, useRuntime } from '../ResourceControls';
 import React, { useEffect, useState } from 'react';
 import {
   Check,
@@ -84,6 +85,16 @@ function basename(path: string): string {
   return parts[parts.length - 1] || 'Folder';
 }
 
+function LocalAiSettings() {
+  const runtime = useRuntime(false, true);
+  return (
+    <>
+      <ResourceControls status={runtime} />
+      <AiModelsPanel runtime={runtime} />
+    </>
+  );
+}
+
 export const SettingsView: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const allowedFolderIds = useAppStore((s) => s.allowedFolderIds);
@@ -100,6 +111,42 @@ export const SettingsView: React.FC = () => {
   const refreshAiDashboard = useAppStore((s) => s.refreshAiDashboard);
 
   const isAdmin = user?.role === 'admin';
+  const settingsTarget = useAppStore((s) => s.settingsTarget);
+  const sectionRef = React.useRef<HTMLHeadingElement>(null);
+  React.useLayoutEffect(() => {
+    const heading = sectionRef.current;
+    if (!settingsTarget || !isAdmin || !heading) return;
+    const release = () => {
+      if (useAppStore.getState().settingsTarget === settingsTarget) {
+        useAppStore.setState({ settingsTarget: null });
+      }
+    };
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView?.({ block: 'start' });
+    // The model and resource panels load independently above Folders and Updates.
+    // Keep the heading in place until focus moves or the user scrolls away.
+    const viewport = heading.closest('main');
+    const view = heading.parentElement;
+    if (settingsTarget === 'ai' || !view || !viewport || typeof ResizeObserver === 'undefined') {
+      release();
+      return;
+    }
+    let top = viewport.scrollTop;
+    const observer = new ResizeObserver(() => {
+      if (document.activeElement !== heading || viewport.scrollTop !== top) {
+        release();
+        return;
+      }
+      heading.scrollIntoView({ block: 'start' });
+      top = viewport.scrollTop;
+    });
+    observer.observe(view);
+    heading.addEventListener('blur', release);
+    return () => {
+      observer.disconnect();
+      heading.removeEventListener('blur', release);
+    };
+  }, [isAdmin, settingsTarget]);
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [scanningFolderIds, setScanningFolderIds] = useState<Record<string, boolean>>({});
   const [jobFolderMap, setJobFolderMap] = useState<Record<number, string>>({});
@@ -498,7 +545,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleToggleSetting = async (
-    key: 'mdns_enabled' | 'desktop_pin_lock' | 'pause_on_battery',
+    key: 'mdns_enabled' | 'desktop_pin_lock' | 'pause_on_battery' | 'backup_vectors',
     next: boolean,
   ) => {
     try {
@@ -773,10 +820,24 @@ export const SettingsView: React.FC = () => {
       {/* Admin-only sections — strictly omitted for viewer and contributor */}
       {isAdmin && (
         <>
-          <SectionTitle>Local AI &amp; Models</SectionTitle>
-          <AiModelsPanel />
+          <h3
+            className="section-title"
+            ref={settingsTarget === 'ai' ? sectionRef : null}
+            tabIndex={-1}
+            style={{ scrollMarginTop: 16 }}
+          >
+            Local AI &amp; Models
+          </h3>
+          <LocalAiSettings />
 
-          <SectionTitle>Watched Folders</SectionTitle>
+          <h3
+            className="section-title"
+            ref={settingsTarget === 'folders' ? sectionRef : null}
+            tabIndex={-1}
+            style={{ scrollMarginTop: 16 }}
+          >
+            Watched Folders
+          </h3>
           <div className="card">
             {Object.values(activeJobs).length > 0 && (
               <div
@@ -1510,6 +1571,13 @@ export const SettingsView: React.FC = () => {
                   </div>
                 </div>
 
+                <ToggleRow
+                  label="Include face and image-search data"
+                  description="Save analysis files beside each database snapshot. Applies to manual and scheduled backups. Each copy may add several GB. Keep backups private and back up original photos separately."
+                  checked={adminSettings?.backup_vectors ?? false}
+                  disabled={!adminSettings || backingUp}
+                  onChange={(next) => void handleToggleSetting('backup_vectors', next)}
+                />
                 <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
                   <button
                     type="button"
@@ -1528,7 +1596,8 @@ export const SettingsView: React.FC = () => {
                 {lastBackup && (
                   <div className="backup-summary" role="status">
                     Backup saved to <strong>{lastBackup.path}</strong> (
-                    {formatBytes(lastBackup.size_bytes)}) at{' '}
+                    {formatBytes(lastBackup.size_bytes)}
+                    {lastBackup.includes_vectors ? ' including analysis' : ''}) at{' '}
                     {formatDateTime(lastBackup.created_at_ms)}. Pruned {lastBackup.pruned_files}{' '}
                     older {lastBackup.pruned_files === 1 ? 'file' : 'files'}.
                   </div>
@@ -1540,10 +1609,13 @@ export const SettingsView: React.FC = () => {
                   </div>
                 )}
                 <div className="view-subtitle" style={{ marginTop: 0 }}>
-                  To restore a backup: quit TruongPhoto, move <code>library.db</code> (and any{' '}
-                  <code>library.db-wal</code> / <code>library.db-shm</code>) out of the app&apos;s
-                  data folder to keep them safe, then copy the backup file in and rename it to{' '}
-                  <code>library.db</code>.
+                  To restore a backup, quit TruongPhoto and keep a copy of the current data folder.
+                  Move <code>library.db</code> and any <code>library.db-wal</code> or{' '}
+                  <code>library.db-shm</code> files aside, then copy the snapshot into the data
+                  folder as <code>library.db</code>. For a backup with analysis, also set aside the
+                  old <code>vectors</code> folder and copy the matching <code>.vectors</code> folder
+                  into the data folder as <code>vectors</code>. Original photos need their own
+                  backup.
                 </div>
 
                 <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
@@ -1568,7 +1640,10 @@ export const SettingsView: React.FC = () => {
                           {backupHistory.map((snap) => (
                             <tr key={snap.filename}>
                               <td>{snap.filename}</td>
-                              <td>{formatBytes(snap.size_bytes)}</td>
+                              <td>
+                                {formatBytes(snap.size_bytes)}
+                                {snap.includes_vectors ? ' · Includes analysis' : ''}
+                              </td>
                               <td>{formatDateTime(snap.created_at_ms)}</td>
                             </tr>
                           ))}
@@ -1692,7 +1767,14 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
-          <SectionTitle>Updates</SectionTitle>
+          <h3
+            className="section-title"
+            ref={settingsTarget === 'updates' ? sectionRef : null}
+            tabIndex={-1}
+            style={{ scrollMarginTop: 16 }}
+          >
+            Updates
+          </h3>
           {isTauri() ? (
             <UpdateSettingsCard
               appName="TruongPhoto"

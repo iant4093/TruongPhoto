@@ -2,7 +2,7 @@ use crate::faces::MIN_SEED_FACE_QUALITY;
 use crate::vector::{l2_normalize, HybridVectorIndex};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Default Stage 1 cosine similarity threshold for matching a face to existing named people.
 pub const DEFAULT_FACE_MATCH_THRESHOLD: f32 = 0.52;
@@ -150,6 +150,167 @@ pub fn vote_face_neighbours<'a>(
         .then_some(winner)
 }
 
+/// A bounded candidate list for large face collections. Its approximate scores
+/// never decide identity. Callers recheck the original vectors and constraints.
+pub struct FaceNeighbors {
+    index: Option<usearch::Index>,
+    count: usize,
+    dim: usize,
+}
+impl FaceNeighbors {
+    pub fn new<'a>(vectors: impl ExactSizeIterator<Item = &'a [f32]>) -> Self {
+        Self::new_until(vectors, &|| false).expect("unconditional index construction")
+    }
+
+    pub fn new_until<'a>(
+        vectors: impl ExactSizeIterator<Item = &'a [f32]>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Self> {
+        if cancelled() {
+            return None;
+        }
+        let count = vectors.len();
+        let mut vectors = vectors.peekable();
+        let dim = vectors.peek().map_or(0, |v| v.len());
+        let mut index = if count > 1024 && dim > 0 {
+            crate::vector::hybrid_index::create_rw_index(dim, count).ok()
+        } else {
+            None
+        };
+        if let Some(graph) = index.as_ref() {
+            for (i, v) in vectors.enumerate() {
+                if i % 32 == 0 && cancelled() {
+                    return None;
+                }
+                if v.len() != dim
+                    || !v.iter().all(|f| f.is_finite())
+                    || graph.add(i as u64, v).is_err()
+                {
+                    index = None;
+                    break;
+                }
+            }
+        }
+        Some(Self { index, count, dim })
+    }
+
+    pub fn candidates(&self, query: &[f32]) -> Option<Vec<usize>> {
+        if query.len() != self.dim {
+            return None;
+        }
+        let hits = self.index.as_ref()?.search(query, 96).ok()?;
+        Some(
+            hits.keys
+                .into_iter()
+                .filter_map(|k| usize::try_from(k).ok())
+                .filter(|i| *i < self.count)
+                .collect(),
+        )
+    }
+}
+
+/// Ambiguous faces stay available for manual review. They must not
+/// seed another cluster for either of the people they resemble.
+pub enum FaceMatch {
+    Existing(String),
+    Ambiguous,
+    Unknown,
+}
+
+/// Keep a margin between identities. A distant profile is only rescued by
+/// two agreeing representative faces and some support from the centroid.
+pub fn confident_match<'a>(
+    embedding: &[f32],
+    centroids: impl Iterator<Item = (&'a str, &'a [f32])>,
+    samples: impl FnMut(&str) -> Option<std::sync::Arc<[Vec<f32>]>>,
+    quality: f32,
+) -> FaceMatch {
+    match_with_limits(
+        embedding,
+        centroids,
+        samples,
+        quality,
+        DEFAULT_FACE_MATCH_THRESHOLD,
+        0.04,
+    )
+}
+pub fn match_with_limits<'a>(
+    embedding: &[f32],
+    centroids: impl Iterator<Item = (&'a str, &'a [f32])>,
+    mut samples: impl FnMut(&str) -> Option<std::sync::Arc<[Vec<f32>]>>,
+    quality: f32,
+    minimum: f32,
+    margin: f32,
+) -> FaceMatch {
+    // Each representative is from a different stack / camera burst. Never count
+    // several versions of one exposure as several votes for a profile.
+    let mut best = (0.0_f32, "", 0.0_f32);
+    let mut second = 0.0_f32;
+    let mut neighbours = Vec::new();
+    for (id, center) in centroids {
+        let average = cosine_similarity(embedding, center);
+        let mut score = average;
+        if (0.40..0.62).contains(&average) {
+            if let Some(reps) = samples(id) {
+                let (mut first, mut next) = (0.0f32, 0.0f32);
+                for rep in reps.iter() {
+                    let sim = cosine_similarity(embedding, rep);
+                    if sim >= NEIGHBOUR_VOTE_MIN_SIMILARITY {
+                        neighbours.push(FaceNeighbour::new(Some(id), None, sim, false));
+                    }
+                    if sim > first {
+                        next = first;
+                        first = sim;
+                    } else {
+                        next = next.max(sim);
+                    }
+                }
+                if next >= 0.56 && average >= NEIGHBOUR_VOTE_MIN_CENTROID_SIMILARITY {
+                    score = score.max((first + next) * 0.5 - 0.03);
+                }
+            }
+        }
+        if score > best.0 {
+            second = best.0;
+            best = (score, id, average);
+        } else {
+            second = second.max(score);
+        }
+    }
+    if !quality.is_finite() || quality < MIN_SEED_FACE_QUALITY {
+        return if best.0 >= 0.62 && best.0 - second >= margin {
+            FaceMatch::Existing(best.1.to_owned())
+        } else {
+            FaceMatch::Ambiguous
+        };
+    }
+    neighbours.sort_unstable_by(|a, b| {
+        b.similarity
+            .total_cmp(&a.similarity)
+            .then_with(|| a.person_id.cmp(&b.person_id))
+    });
+    neighbours.truncate(NEIGHBOUR_VOTE_K);
+    // A clear vote can resolve a different angle of a known face. It must
+    // agree with the leading profile and cannot override a close runner-up.
+    let vote = vote_face_neighbours(&neighbours, |id| (id == best.1).then_some(best.2));
+    let strong_votes = neighbours
+        .iter()
+        .filter(|n| n.person_id == Some(best.1) && n.similarity >= minimum)
+        .count();
+    let independent_support = vote.is_some()
+        && strong_votes >= 2
+        && best.2 >= (minimum - 0.08).max(NEIGHBOUR_VOTE_MIN_CENTROID_SIMILARITY);
+    if best.0 - second >= margin && (best.0 >= minimum || independent_support) {
+        FaceMatch::Existing(best.1.to_owned())
+    } else if best.0 >= minimum - 0.05 || !neighbours.is_empty() {
+        // A plausible alternative or a single close sample should not seed
+        // another profile for someone who may already be in the library.
+        FaceMatch::Ambiguous
+    } else {
+        FaceMatch::Unknown
+    }
+}
+
 /// Computes the updated L2-normalized running centroid after adding `new_emb`
 /// to a centroid that currently averages `count` embeddings.
 pub fn update_running_centroid(centroid: &[f32], count: u64, new_emb: &[f32]) -> Vec<f32> {
@@ -185,8 +346,11 @@ pub fn decode_centroid_le(bytes: &[u8]) -> Option<Vec<f32>> {
     }
     Some(
         bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect(),
     )
 }
@@ -236,18 +400,58 @@ pub fn chinese_whispers_cluster_in_photos(
     min_cluster_size: usize,
     seed: u64,
 ) -> Vec<Vec<u32>> {
-    let norm_vecs: Vec<Vec<f32>> = nodes.iter().map(|(_, v)| l2_normalize(v)).collect();
-    // Compares every pair: fine for a few thousand faces; larger sets should pass neighbours
-    // from a vector index to [`chinese_whispers_cluster_with`].
-    chinese_whispers_cluster_with(nodes, photos, sim_threshold, min_cluster_size, seed, |i| {
-        let vi = &norm_vecs[i];
-        norm_vecs
-            .iter()
-            .enumerate()
-            .map(|(j, vj)| (j, vi.iter().zip(vj.iter()).map(|(&a, &b)| a * b).sum()))
-            .filter(|&(_, sim): &(usize, f32)| sim >= sim_threshold)
-            .collect()
-    })
+    chinese_whispers_cluster_until(
+        nodes,
+        photos,
+        sim_threshold,
+        min_cluster_size,
+        seed,
+        &|| false,
+    )
+    .unwrap_or_default()
+}
+
+/// Cancels without publishing partial groups when foreground work needs the CPU.
+pub fn chinese_whispers_cluster_until(
+    nodes: &[(u32, Vec<f32>)],
+    photos: Option<&[String]>,
+    sim_threshold: f32,
+    min_cluster_size: usize,
+    seed: u64,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Vec<u32>>> {
+    let mut norm_vecs = Vec::with_capacity(nodes.len());
+    for (i, (_, v)) in nodes.iter().enumerate() {
+        if i % 256 == 0 && cancelled() {
+            return None;
+        }
+        norm_vecs.push(l2_normalize(v));
+    }
+    // Index only larger sets. Re-score candidates with the original normalized vectors.
+    let graph = FaceNeighbors::new_until(norm_vecs.iter().map(Vec::as_slice), cancelled)?;
+    cluster_with_until(
+        nodes,
+        photos,
+        sim_threshold,
+        min_cluster_size,
+        seed,
+        |i| {
+            let vi = &norm_vecs[i];
+            let score = |j: usize| {
+                let vj = &norm_vecs[j];
+                if i == j || vi.len() != vj.len() {
+                    return None;
+                }
+                let sim: f32 = vi.iter().zip(vj).map(|(&a, &b)| a * b).sum();
+                (sim >= sim_threshold).then_some((j, sim))
+            };
+            match graph.candidates(vi) {
+                Some(hits) => hits.into_iter().filter_map(score).collect(),
+                None => (0..nodes.len()).filter_map(score).collect(),
+            }
+        },
+        cancelled,
+    )
 }
 
 /// [`chinese_whispers_cluster`] for large sets: each face's neighbours come from `index` (which
@@ -308,9 +512,30 @@ pub fn chinese_whispers_cluster_with(
     seed: u64,
     neighbours: impl Fn(usize) -> Vec<(usize, f32)> + Sync,
 ) -> Vec<Vec<u32>> {
+    cluster_with_until(
+        nodes,
+        photos,
+        sim_threshold,
+        min_cluster_size,
+        seed,
+        neighbours,
+        &|| false,
+    )
+    .unwrap_or_default()
+}
+
+fn cluster_with_until(
+    nodes: &[(u32, Vec<f32>)],
+    photos: Option<&[String]>,
+    sim_threshold: f32,
+    min_cluster_size: usize,
+    seed: u64,
+    neighbours: impl Fn(usize) -> Vec<(usize, f32)> + Sync,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Vec<u32>>> {
     let n = nodes.len();
     if n == 0 || min_cluster_size == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let photos = photos.filter(|p| p.len() == n);
     let same_photo = |i: usize, j: usize| photos.is_some_and(|p| p[i] == p[j]);
@@ -321,6 +546,9 @@ pub fn chinese_whispers_cluster_with(
             (0..n)
                 .into_par_iter()
                 .map(|i| {
+                    if i % 16 == 0 && cancelled() {
+                        return None;
+                    }
                     let mut candidates: Vec<(usize, f32)> = neighbours(i)
                         .into_iter()
                         .filter(|&(j, sim)| {
@@ -330,49 +558,31 @@ pub fn chinese_whispers_cluster_with(
                     candidates
                         .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     candidates.truncate(CW_KNN_K);
-                    candidates
+                    Some(candidates)
                 })
-                .collect()
-        });
+                .collect::<Option<Vec<_>>>()
+        })?;
 
-    let mut adj_maps: Vec<HashMap<usize, f32>> = vec![HashMap::new(); n];
+    let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
     for (i, candidates) in per_node_neighbors.into_iter().enumerate() {
         for (j, sim) in candidates {
-            adj_maps[i].insert(j, sim);
-            adj_maps[j].insert(i, sim);
+            adj[i].push((j, sim));
+            adj[j].push((i, sim));
         }
     }
+    for row in &mut adj {
+        row.sort_unstable_by_key(|e| e.0);
+        row.dedup_by_key(|e| e.0);
+    }
 
-    let adj: Vec<Vec<(usize, f32)>> = adj_maps
+    // Labels start unique in every photo. Keep one entry per face, so a
+    // crowded photo does not allocate a separate list of all peers per face.
+    let mut occupied: HashSet<(&str, usize)> = photos
         .into_iter()
-        .map(|m| {
-            let mut v: Vec<(usize, f32)> = m.into_iter().collect();
-            v.sort_unstable_by_key(|&(nbr, _)| nbr);
-            v
-        })
+        .flatten()
+        .enumerate()
+        .map(|(i, photo)| (photo.as_str(), i))
         .collect();
-
-    // Faces in the same photo are different people, so they never take each other's label,
-    // also not through faces in other photos. Labels start unique and every change keeps that.
-    let photo_mates: Vec<Vec<usize>> = match photos {
-        Some(p) => {
-            let mut by_photo: HashMap<&str, Vec<usize>> = HashMap::new();
-            for (i, photo) in p.iter().enumerate() {
-                by_photo.entry(photo.as_str()).or_default().push(i);
-            }
-            (0..n)
-                .map(|i| {
-                    by_photo[p[i].as_str()]
-                        .iter()
-                        .copied()
-                        .filter(|&j| j != i)
-                        .collect()
-                })
-                .collect()
-        }
-        None => vec![Vec::new(); n],
-    };
-
     let mut labels: Vec<usize> = (0..n).collect();
     let mut order: Vec<usize> = (0..n).collect();
     let mut rng = SplitMix64(seed);
@@ -385,7 +595,10 @@ pub fn chinese_whispers_cluster_with(
         }
 
         let mut changed = false;
-        for &u in &order {
+        for (step, &u) in order.iter().enumerate() {
+            if step % 256 == 0 && cancelled() {
+                return None;
+            }
             if adj[u].is_empty() {
                 continue;
             }
@@ -393,18 +606,25 @@ pub fn chinese_whispers_cluster_with(
             for &(v, w) in &adj[u] {
                 *weights.entry(labels[v]).or_insert(0.0) += w;
             }
-            for &m in &photo_mates[u] {
-                weights.remove(&labels[m]);
-            }
             let mut best_label = labels[u];
             let mut best_weight = f32::NEG_INFINITY;
             for (lbl, w) in weights {
+                if lbl != labels[u]
+                    && photos.is_some_and(|p| occupied.contains(&(p[u].as_str(), lbl)))
+                {
+                    continue;
+                }
                 if w > best_weight || (w == best_weight && lbl < best_label) {
                     best_weight = w;
                     best_label = lbl;
                 }
             }
             if best_label != labels[u] {
+                if let Some(p) = photos {
+                    let photo = p[u].as_str();
+                    occupied.remove(&(photo, labels[u]));
+                    occupied.insert((photo, best_label));
+                }
                 labels[u] = best_label;
                 changed = true;
             }
@@ -429,7 +649,7 @@ pub fn chinese_whispers_cluster_with(
         .collect();
 
     clusters.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
-    clusters
+    Some(clusters)
 }
 
 #[cfg(test)]
@@ -630,5 +850,87 @@ mod vote_tests {
             vote_face_neighbours(&v, |_| Some(NEIGHBOUR_VOTE_MIN_CENTROID_SIMILARITY)),
             Some("ann")
         );
+    }
+}
+
+#[cfg(test)]
+mod representative_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn unit(sim: f32) -> Vec<f32> {
+        vec![sim, (1.0 - sim * sim).sqrt()]
+    }
+
+    #[test]
+    fn alternate_angle_needs_two_independent_votes_and_a_clear_lead() {
+        let center = unit(0.46);
+        let runner = unit(0.44);
+        let input = [1., 0.];
+        let reps = |_: &str| Some(Arc::from([unit(0.55), unit(0.54)]));
+        let a = ("a", center.as_slice());
+        let b = ("b", runner.as_slice());
+        let result = confident_match(&input, [a].into_iter(), reps, 0.8);
+        assert!(matches!(result, FaceMatch::Existing(id) if id == "a"));
+        assert!(matches!(
+            confident_match(&input, [a, b].into_iter(), reps, 0.8),
+            FaceMatch::Ambiguous
+        ));
+        assert!(matches!(
+            confident_match(
+                &input,
+                [a].into_iter(),
+                |_| Some(Arc::from([unit(0.81)])),
+                0.8
+            ),
+            FaceMatch::Ambiguous
+        ));
+        assert!(matches!(
+            confident_match(&input, [a].into_iter(), reps, 0.2),
+            FaceMatch::Ambiguous
+        ));
+    }
+
+    #[test]
+    fn unrelated_faces_can_still_start_a_profile() {
+        let center = unit(0.21);
+        let result = confident_match(
+            &[1., 0.],
+            [("a", center.as_slice())].into_iter(),
+            |_| None,
+            0.8,
+        );
+        assert!(matches!(result, FaceMatch::Unknown));
+    }
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_grouping_never_returns_partial_assignments() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let checks = AtomicUsize::new(0);
+        let nodes: Vec<_> = (0..128).map(|i| (i, vec![1., 0.])).collect();
+        let groups = chinese_whispers_cluster_until(&nodes, None, 0.6, 2, 42, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 3
+        });
+        assert!(groups.is_none());
+    }
+
+    #[test]
+    fn a_crowded_photo_keeps_one_label_per_person() {
+        let n = 2000;
+        let nodes: Vec<_> = (0..n * 2).map(|i| (i as u32, vec![])).collect();
+        let photos: Vec<_> = (0..n * 2).map(|i| format!("image-{}", i / n)).collect();
+        let clusters = chinese_whispers_cluster_with(&nodes, Some(&photos), 0.6, 2, 42, |i| {
+            vec![((i + n) % (n * 2), 0.9)]
+        });
+        assert_eq!(clusters.len(), n);
+        for group in clusters {
+            assert_eq!(group.len(), 2);
+            assert_eq!(group[1] - group[0], n as u32);
+        }
     }
 }

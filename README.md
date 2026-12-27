@@ -16,6 +16,8 @@ A private photo and video library for your own disks, with offline AI search, pe
 
 TruongPhoto indexes the folders you already have, leaves the files where they are, and serves the library to the desktop app and to phones on your Wi-Fi or Tailscale. Search, faces, text in photos and Ask AI all run on your computer; there are no accounts, cloud services or telemetry. Each family member sees only the folders they are given.
 
+[Managing local AI and People](docs/ai-resources.md) covers the memory controls, game detection, reviewing duplicate groups, undoing merges and backing up analysis data.
+
 ## Screenshots
 
 <table>
@@ -69,6 +71,8 @@ cargo run -p truongphoto-server  # headless server on http://127.0.0.1:38420
 npm test                         # Vitest
 cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
+
+See the [desktop release checklist](docs/desktop-release.md) for a local Windows candidate, upgrade and rollback checks, and AI memory tests.
 
 CI runs the same checks and builds both installers on every push. Releases are published by running **CI** on `main` with **publish** on; installed apps update from that release.
 

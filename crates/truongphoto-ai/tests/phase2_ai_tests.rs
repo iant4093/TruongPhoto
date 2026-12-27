@@ -643,3 +643,139 @@ fn deterministic_ai_pipeline_and_ort_graceful_fallback() {
     assert!((got[0] - 0.6).abs() < 1e-2);
     assert!((got[1] - 0.8).abs() < 1e-2);
 }
+
+#[test]
+fn diagnostic_snapshot_and_cancelled_rebuild_preserve_live_vectors() {
+    use truongphoto_ai::{AiError, HybridVectorIndex, VectorCoverage};
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path();
+    assert!(VectorCoverage::open(disk, "sample", 4).unwrap().is_none());
+    assert_eq!(std::fs::read_dir(disk).unwrap().count(), 0);
+    std::fs::write(disk.join("empty.f16"), []).unwrap();
+    assert!(VectorCoverage::open(disk, "empty", 4).is_err());
+    assert_eq!(std::fs::metadata(disk.join("empty.f16")).unwrap().len(), 0);
+    let index = HybridVectorIndex::open(disk, "sample", 4).unwrap();
+    index.add(1, &[0., 1., 0., 0.]).unwrap();
+    index.add(8, &[1., 0., 0., 0.]).unwrap();
+    index.mark_deleted(1).unwrap();
+    let view = VectorCoverage::open(disk, "sample", 4).unwrap().unwrap();
+    assert!(!view.has_embedding(1));
+    assert!(!view.has_embedding(5));
+    assert!(view.has_embedding(8));
+    assert!(!index.base_path().exists());
+    index.rebuild_from_flat().unwrap();
+    let before = std::fs::read(index.base_path()).unwrap();
+    index.add(10, &[0., 0., 1., 0.]).unwrap();
+    assert!(matches!(
+        index.rebuild_until(|| true),
+        Err(AiError::Cancelled)
+    ));
+    assert_eq!(std::fs::read(index.base_path()).unwrap(), before);
+    assert_eq!(index.delta_len(), 1);
+    assert!(index.has_embedding(10));
+    assert!(!view.has_embedding(10));
+}
+
+/// Simulate a paired restore without a .usearch file. All writes, including
+/// the index build, stay in a scratch directory. Only print aggregate timings.
+#[test]
+#[ignore = "requires TP_SAMPLE_VECTORS pointing at a large Tier 3 .f16 file"]
+fn measure_restored_vector_index() {
+    use std::time::Instant;
+    use truongphoto_ai::HybridVectorIndex;
+    use truongphoto_core::{AiTier, PlannerMode};
+    let original = std::env::var_os("TP_SAMPLE_VECTORS").expect("TP_SAMPLE_VECTORS");
+    let dir = tempdir().unwrap();
+    std::fs::copy(original, dir.path().join("sample.f16")).unwrap();
+    let open = || HybridVectorIndex::open(dir.path(), "sample", AiTier::Tier3.dim()).unwrap();
+    let index = open();
+    assert!(!index.has_base() && index.needs_compaction());
+    let valid = (0..index.flat_count() as u32)
+        .filter(|&id| index.has_embedding(id))
+        .collect::<RoaringBitmap>();
+    assert!(valid.len() > truongphoto_ai::EXACT_SCAN_THRESHOLD);
+    let queries = valid
+        .iter()
+        .step_by((valid.len() as usize / 12).max(1))
+        .take(12)
+        .map(|id| index.flat().get_f32(id).unwrap())
+        .collect::<Vec<_>>();
+    let run = |idx: &HybridVectorIndex, expected| {
+        let mut times = Vec::new();
+        let mut output = Vec::new();
+        for query in &queries {
+            let started = Instant::now();
+            let (found, planner) = idx.search_hybrid(query, &valid, 20).unwrap();
+            times.push(started.elapsed());
+            assert_eq!(planner, expected);
+            assert_eq!(found.len(), 20);
+            output.push(found.into_iter().map(|(id, _)| id).collect::<HashSet<_>>());
+        }
+        times.sort_unstable();
+        println!(
+            "Planner {expected:?}, {} entries, {} queries. Median {:?}, slowest {:?}",
+            valid.len(),
+            times.len(),
+            times[times.len() / 2],
+            times.last().unwrap()
+        );
+        output
+    };
+    let exact = run(&index, PlannerMode::ExactSimd);
+    let start = Instant::now();
+    index.rebuild_from_flat().unwrap();
+    println!(
+        "Rebuilt in {:?}, {} bytes",
+        start.elapsed(),
+        std::fs::metadata(index.base_path()).unwrap().len()
+    );
+    drop(index);
+    let restored = open();
+    assert!(restored.has_base());
+    let fast = run(&restored, PlannerMode::Hnsw);
+    let matches: usize = exact
+        .iter()
+        .zip(fast)
+        .map(|(a, b)| a.intersection(&b).count())
+        .sum();
+    println!(
+        "Overlap with exact top 20 results {matches}/{}",
+        20 * queries.len()
+    );
+    assert!(matches >= queries.len() * 16);
+}
+
+#[tokio::test]
+async fn cancelling_a_stalled_file_check_keeps_the_existing_download() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/file", listener.local_addr().unwrap());
+    let files = [ModelFileSpec {
+        filename: "existing.bin",
+        url: Box::leak(endpoint.into_boxed_str()),
+        expected_sha256: None,
+        approx_bytes: 4,
+    }];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("existing.bin");
+    std::fs::write(&path, b"test").unwrap();
+    let cancel = CancellationToken::new();
+    let downloader = ModelDownloader::new().unwrap();
+    let transfer = downloader.download_files_into(dir.path(), &files, cancel.clone(), |_, _| {});
+    let stalled = async {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"HEAD");
+        cancel.cancel();
+        // Keep this socket open. The transfer should exit without a response.
+        std::future::pending::<()>().await;
+        drop(client);
+    };
+    let result = tokio::select! {
+        result = transfer => result,
+        _ = stalled => unreachable!(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("download ignored cancellation"),
+    };
+    assert!(matches!(result, Err(AiError::Cancelled)));
+    assert_eq!(std::fs::read(path).unwrap(), b"test");
+}

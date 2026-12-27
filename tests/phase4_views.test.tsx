@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../src/App';
 import { FeedbackHost } from '../src/components/Feedback';
 import { PhotoSidebar } from '../src/components/PhotoSidebar';
 import { SettingsView } from '../src/components/views/SettingsView';
@@ -264,13 +265,13 @@ describe('TrayApp Phase 4 polish', () => {
     );
 
     // Pause -> Resume AI button
-    const pauseBtn = screen.getByRole('button', { name: 'Pause AI' });
+    const pauseBtn = screen.getByRole('button', { name: 'Pause indexing' });
     await act(async () => {
       fireEvent.click(pauseBtn);
     });
     expect(calls.some((c) => c.url === '/api/admin/ai/pause' && c.method === 'POST')).toBe(true);
 
-    const resumeBtn = await screen.findByRole('button', { name: 'Resume AI' });
+    const resumeBtn = await screen.findByRole('button', { name: 'Resume indexing' });
     await act(async () => {
       fireEvent.click(resumeBtn);
     });
@@ -315,6 +316,65 @@ describe('Sidebar Phase 4 throttle pill', () => {
       });
     });
     expect(container.querySelector('.throttle-pill')).toBeNull();
+  });
+});
+
+describe('Settings shortcuts', () => {
+  it('keeps the requested section in view when returning to cached Settings', async () => {
+    const { bootstrap } = useAppStore.getState();
+    useAppStore.setState({
+      bootstrap: async () => {},
+      bootstrapping: false,
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      activeNav: 'settings',
+      adminSettings: sampleSettings,
+      systemInfo: sampleSystemInfo,
+      folders: [],
+    });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      switch (String(input)) {
+        case '/api/admin/ai/models':
+          return jsonResponse(sampleAiDashboard);
+        case '/api/admin/settings':
+          return jsonResponse(sampleSettings);
+        case '/api/system/info':
+          return jsonResponse(sampleSystemInfo);
+        default:
+          return jsonResponse({ error: 'Unavailable in this test' }, 503);
+      }
+    });
+    // jsdom has no layout. Simulate scrolling the containing view when a heading is targeted.
+    const prototype = HTMLHeadingElement.prototype;
+    const previous = Object.getOwnPropertyDescriptor(prototype, 'scrollIntoView');
+    Object.defineProperty(prototype, 'scrollIntoView', {
+      configurable: true,
+      value(this: HTMLHeadingElement) {
+        this.closest('main')!.scrollTop = 815;
+      },
+    });
+    try {
+      render(<App />);
+      await act(async () => vi.dynamicImportSettled());
+      expect(screen.getByText('Local AI & Models')).toBeTruthy();
+      await act(async () => {
+        useAppStore.getState().setActiveNav('timeline');
+        await vi.dynamicImportSettled();
+      });
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Add a watched folder in Settings' }),
+      );
+      expect(document.activeElement?.textContent).toBe('Watched Folders');
+      expect(screen.getByRole('main').scrollTop).toBe(815);
+      act(() => useAppStore.getState().setActiveNav('settings', 'ai'));
+      expect(document.activeElement?.textContent).toBe('Local AI & Models');
+      expect(useAppStore.getState().settingsTarget).toBeNull();
+    } finally {
+      if (previous) Object.defineProperty(prototype, 'scrollIntoView', previous);
+      else Reflect.deleteProperty(prototype, 'scrollIntoView');
+      useAppStore.setState({ bootstrap });
+    }
   });
 });
 

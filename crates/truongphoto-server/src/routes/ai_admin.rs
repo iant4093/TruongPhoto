@@ -20,7 +20,7 @@ use truongphoto_core::{
     ReindexAiRequest, ReindexScope, SetAiTierRequest, SetChatTierRequest, UpdateAiSettingsRequest,
     WsServerEvent,
 };
-use truongphoto_db::repo;
+use truongphoto_db::repo::{self, analysis::OptionalEngine};
 
 /// `GET /api/admin/ai/models` (RequireAdmin).
 pub async fn list_ai_models(
@@ -29,19 +29,49 @@ pub async fn list_ai_models(
 ) -> Result<Json<AiModelsDashboardResponse>, AppError> {
     let (ai_state, db_rows) = state
         .db
-        .read(move |conn| {
-            let st = repo::ai::get_ai_index_state(conn)?;
-            let rows = repo::ai::list_ai_model_rows(conn)?;
-            Ok((st, rows))
+        .read(|conn| {
+            Ok((
+                repo::ai::get_ai_index_state(conn)?,
+                repo::ai::list_ai_model_rows(conn)?,
+            ))
         })
         .await?;
-    // Polled every few seconds by the AI settings page: reuse the counts while nothing changed.
-    let queue = crate::ai::worker::ai_queue_stats(
-        &state,
-        ai_state.active_vision_tier,
-        ai_state.staging_vision_tier,
-    )
-    .await?;
+    let tier = ai_state.active_vision_tier;
+    let staging = ai_state.staging_vision_tier;
+    let active = state
+        .ai
+        .pipeline()
+        .vision
+        .is_tier_available(tier)
+        .then_some(tier);
+    let generation = state.db.any_generation();
+    let suspended = ai_state.paused || state.resources.constrained();
+    let queue = {
+        // Settings and the inspector can request the dashboard simultaneously.
+        // One count covers them both. A suspended worker needs no periodic rescan.
+        let mut memo = state.resources.dashboard.lock().await;
+        if let Some((_, _, _, _, stats)) = memo.as_ref().filter(|(at, rev, prev, next, _)| {
+            *prev == active
+                && *next == staging
+                && (*rev == generation
+                    || at.elapsed() < Duration::from_secs(if suspended { 60 } else { 3 }))
+        }) {
+            *stats
+        } else {
+            let stats = state
+                .db
+                .read(move |db| repo::ai::queue_stats_for_engines(db, active, staging))
+                .await?;
+            *memo = Some((
+                std::time::Instant::now(),
+                generation,
+                active,
+                staging,
+                stats,
+            ));
+            stats
+        }
+    };
 
     let row_map: HashMap<String, repo::ai::AiModelRow> = db_rows
         .into_iter()
@@ -59,7 +89,7 @@ pub async fn list_ai_models(
                     .iter()
                     .any(|d| d.join("world-z0-z6.pmtiles").is_file());
             let disk_installed = downloaded || bundled;
-            let active_dl = state.ai.is_downloading(spec.id);
+            let active_dl = state.ai.downloads.contains(spec.id);
 
             let (status, bytes_total, bytes_downloaded, error_message, updated_at_ms) =
                 if let Some(row) = row_map.get(spec.id) {
@@ -69,13 +99,10 @@ pub async fn list_ai_models(
                         // Files on disk (or bundled with the installer) win over a stale
                         // failed/interrupted download record.
                         AiModelStatus::Installed
-                    } else if row.status == AiModelStatus::Downloading {
-                        if disk_installed {
-                            AiModelStatus::Installed
-                        } else {
-                            AiModelStatus::NotInstalled
-                        }
-                    } else if row.status == AiModelStatus::Installed && !disk_installed {
+                    } else if matches!(
+                        row.status,
+                        AiModelStatus::Downloading | AiModelStatus::Installed
+                    ) {
                         AiModelStatus::NotInstalled
                     } else {
                         row.status
@@ -148,15 +175,18 @@ pub async fn download_ai_model(
         .ok_or_else(|| AppError::not_found(format!("Unknown AI model '{model_id}'.")))?;
 
     let cancel_token = state.shutdown_token.child_token();
-    if !state
-        .ai
-        .try_register_download(spec.id, cancel_token.clone())
-    {
+    // Serialize registration with removal. The network transfer runs outside
+    // this lock, and cleanup can always finish while a deletion is waiting.
+    let registration = {
+        let _config = state.resources.config_lock.lock().await;
+        state.ai.downloads.register(spec.id, cancel_token.clone())
+    };
+    let Some(lease) = registration else {
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({ "model_id": spec.id, "status": "downloading" })),
         ));
-    }
+    };
 
     let local_dir_str = model_dir(state.ai.models_dir(), spec.id)
         .to_string_lossy()
@@ -172,17 +202,14 @@ pub async fn download_ai_model(
         error_message: None,
         updated_at_ms: now_ms,
     };
-    if let Err(e) = state
+    state
         .db
         .write(move |conn| repo::ai::upsert_ai_model_row(conn, &row))
-        .await
-    {
-        state.ai.finish_download(spec.id);
-        return Err(e.into());
-    }
+        .await?;
 
     let bg_state = Arc::clone(&state);
     tokio::spawn(async move {
+        let _lease = lease;
         run_model_download(bg_state, spec, local_dir_str, cancel_token).await;
     });
 
@@ -190,6 +217,29 @@ pub async fn download_ai_model(
         StatusCode::ACCEPTED,
         Json(json!({ "model_id": spec.id, "status": "downloading" })),
     ))
+}
+
+fn pair_ready(dir: &std::path::Path, ids: [&str; 2]) -> bool {
+    ids.into_iter()
+        .all(|id| find_model_spec(id).is_some_and(|spec| is_model_installed(dir, spec)))
+}
+
+fn installed_engine(
+    dir: &std::path::Path,
+    model: &truongphoto_ai::ModelSpec,
+    quality: truongphoto_core::OcrQuality,
+) -> Option<OptionalEngine> {
+    match model.role {
+        "face_detector" | "face_embedder" if pair_ready(dir, ["yunet", "auraface-v1"]) => {
+            Some(OptionalEngine::Faces)
+        }
+        "ocr_det" | "ocr_rec" => {
+            let ids = [quality.det_model_id(), quality.rec_model_id()];
+            (ids.contains(&model.id) && pair_ready(dir, ids))
+                .then_some(OptionalEngine::Text(quality))
+        }
+        _ => None,
+    }
 }
 
 async fn run_model_download(
@@ -216,7 +266,6 @@ async fn run_model_download(
                 .db
                 .write(move |conn| repo::ai::upsert_ai_model_row(conn, &err_row))
                 .await;
-            state.ai.finish_download(spec.id);
             return;
         }
     };
@@ -237,6 +286,7 @@ async fn run_model_download(
     let db = state.db.clone();
     let kind_for_cb = kind.clone();
 
+    let mut progress_write: Option<tokio::task::JoinHandle<()>> = None;
     let result = downloader
         .download_model(&models_dir, spec, cancel_token, |downloaded, total| {
             if last_emit.elapsed() >= Duration::from_millis(250) {
@@ -249,10 +299,18 @@ async fn run_model_download(
                     total: Some(total),
                     message: None,
                 });
+                // Bound bookkeeping under slow disk I/O. No stale update can
+                // overtake the final status or a subsequent download.
+                if progress_write
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+                {
+                    return;
+                }
                 let db_clone = db.clone();
                 let id_str = spec.id.to_string();
                 let now_ms = Utc::now().timestamp_millis();
-                tokio::spawn(async move {
+                progress_write = Some(tokio::spawn(async move {
                     let _ = db_clone
                         .write_bookkeeping(move |conn| {
                             repo::ai::update_ai_model_download_progress(
@@ -260,10 +318,13 @@ async fn run_model_download(
                             )
                         })
                         .await;
-                });
+                }));
             }
         })
         .await;
+    if let Some(task) = progress_write {
+        let _ = task.await;
+    }
 
     let now_ms = Utc::now().timestamp_millis();
     match result {
@@ -279,26 +340,61 @@ async fn run_model_download(
                 error_message: None,
                 updated_at_ms: now_ms,
             };
-            let is_face_model = matches!(spec.role, "face_detector" | "face_embedder");
-            let is_ocr_model = matches!(spec.role, "ocr_det" | "ocr_rec");
-            let model_id = spec.id;
-            let _ = state
+            // A worker with an older availability snapshot must finish before
+            // requeueing, or its last stage update can consume the new work.
+            let affects_analysis = matches!(
+                spec.role,
+                "face_detector" | "face_embedder" | "ocr_det" | "ocr_rec"
+            ) || spec.role.starts_with("vision_");
+            let _worker = if affects_analysis {
+                Some(state.ai.worker_lock.lock().await)
+            } else {
+                None
+            };
+            let installed_dir = state.ai.models_dir().to_owned();
+            let saved = state
                 .db
                 .write(move |conn| {
-                    repo::ai::upsert_ai_model_row(conn, &row)?;
-                    // Re-run analysis when the new model is one the library uses. Downloading the
-                    // Text in Photos pair that is not selected must not trigger a full pass.
-                    let should_reset_stage2 = is_face_model
-                        || (is_ocr_model && {
-                            let quality = repo::ai::get_ai_index_state(conn)?.ocr_quality;
-                            model_id == quality.det_model_id() || model_id == quality.rec_model_id()
-                        });
-                    if should_reset_stage2 {
-                        let _ = repo::ai::reset_all_assets_ai_stage_to_1(conn, now_ms)?;
+                    let tx = conn.transaction()?;
+                    repo::ai::upsert_ai_model_row(&tx, &row)?;
+                    let quality = repo::ai::get_ai_index_state(&tx)?.ocr_quality;
+                    let engine = installed_engine(&installed_dir, spec, quality);
+                    if let Some(engine) = engine {
+                        repo::analysis::requeue_missing(&tx, engine, now_ms)?;
                     }
-                    Ok(())
+                    tx.commit()?;
+                    Ok(engine.is_some())
                 })
                 .await;
+            let ready = match saved {
+                Ok(ready) => ready,
+                Err(e) => {
+                    tracing::error!(model = spec.id, error = %e, "could not register installed model");
+                    let _ = state.ws_tx.send(WsServerEvent::JobProgress {
+                        job_id: 0,
+                        kind,
+                        status: JobStatus::Failed,
+                        processed: 0,
+                        total: Some(spec.approx_bytes),
+                        message: Some(format!(
+                            "Downloaded {} but could not update the library. Retry the download.",
+                            spec.name
+                        )),
+                    });
+                    return;
+                }
+            };
+            let vision = spec.role.starts_with("vision_");
+            if ready || vision {
+                state.ai.clear_runtime_caches();
+                if vision {
+                    *state.ai.vision_requeue.lock() = crate::ai::coordinator::VisionRequeue::Due;
+                }
+                state.resources.dashboard.lock().await.take();
+                state.ai.notify_work();
+            } else if spec.role.starts_with("chat_") {
+                state.ai.pipeline().chat.clear_cpu_fallback();
+            }
             let _ = state.ws_tx.send(WsServerEvent::JobProgress {
                 job_id: 0,
                 kind,
@@ -307,31 +403,24 @@ async fn run_model_download(
                 total: Some(spec.approx_bytes),
                 message: Some(format!("Installed {}", spec.name)),
             });
-            state.ai.clear_runtime_caches();
-            // Photos analysed while the vision model was missing get their embedding now.
-            *state.ai.vision_requeue.lock() = crate::ai::coordinator::VisionRequeue::Due;
-            state.ai.notify_work();
         }
         Err(AiError::Cancelled) => {
-            // If `delete_ai_model` already removed the model directory while we were cancelling,
-            // do not resurrect the `ai_models` row.
-            let dir_still_exists = model_dir(state.ai.models_dir(), spec.id).exists();
-            if dir_still_exists {
-                let row = repo::ai::AiModelRow {
-                    model_id: spec.id.to_string(),
-                    status: AiModelStatus::NotInstalled,
-                    local_dir: Some(local_dir_str),
-                    bytes_total: spec.approx_bytes,
-                    bytes_downloaded: 0,
-                    sha256_manifest: None,
-                    error_message: None,
-                    updated_at_ms: now_ms,
-                };
-                let _ = state
-                    .db
-                    .write(move |conn| repo::ai::upsert_ai_model_row(conn, &row))
-                    .await;
-            }
+            // Removal waits for this writer. Always finish the progress record,
+            // even if cancellation arrived before the first file was created.
+            let row = repo::ai::AiModelRow {
+                model_id: spec.id.to_string(),
+                status: AiModelStatus::NotInstalled,
+                local_dir: Some(local_dir_str),
+                bytes_total: spec.approx_bytes,
+                bytes_downloaded: 0,
+                sha256_manifest: None,
+                error_message: None,
+                updated_at_ms: now_ms,
+            };
+            let _ = state
+                .db
+                .write(move |conn| repo::ai::upsert_ai_model_row(conn, &row))
+                .await;
             let _ = state.ws_tx.send(WsServerEvent::JobProgress {
                 job_id: 0,
                 kind,
@@ -367,8 +456,6 @@ async fn run_model_download(
             });
         }
     }
-
-    state.ai.finish_download(spec.id);
 }
 
 /// `POST /api/admin/ai/models/{id}/cancel` (RequireAdmin -> `200 OK`).
@@ -379,7 +466,7 @@ pub async fn cancel_ai_model_download(
 ) -> Result<Json<Value>, AppError> {
     let spec = find_model_spec(&model_id)
         .ok_or_else(|| AppError::not_found(format!("Unknown AI model '{model_id}'.")))?;
-    let cancelled = state.ai.cancel_download(spec.id);
+    let cancelled = state.ai.downloads.cancel_and_wait(spec.id).await;
     Ok(Json(json!({
         "model_id": spec.id,
         "cancelled": cancelled,
@@ -395,15 +482,20 @@ pub async fn delete_ai_model(
     let spec = find_model_spec(&model_id)
         .ok_or_else(|| AppError::not_found(format!("Unknown AI model '{model_id}'.")))?;
 
-    state.ai.cancel_download(spec.id);
-    // Stop any running llama-server sidecar holding GGUF file locks (required on Windows before delete)
-    // and clear all in-memory ORT/Vision/OCR/Chat caches and CPU fallback latches.
-    let _ = state
-        .ai
-        .pipeline()
-        .chat
-        .evict_idle(std::time::Duration::ZERO);
-    state.ai.clear_runtime_caches();
+    // Serialize removal with new chat requests and ongoing analysis. A
+    // starting sidecar can still hold a GGUF open before it reports ready.
+    let _config = state.resources.config_lock.lock().await;
+    state.ai.downloads.cancel_and_wait(spec.id).await;
+    state.resources.interrupt_analysis();
+    let _worker = state.ai.worker_lock.lock().await;
+    state.resources.stop(None);
+    let host = state.clone();
+    tokio::task::spawn_blocking(move || {
+        host.ai.pipeline().chat.evict_idle(Duration::ZERO);
+        host.ai.clear_runtime_caches();
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?;
 
     let dir = model_dir(state.ai.models_dir(), spec.id);
     if dir.exists() {
@@ -452,6 +544,8 @@ pub async fn set_ai_tier(
     let now_ms = Utc::now().timestamp_millis();
     let target_tier = req.tier;
 
+    state.resources.interrupt_analysis();
+    let _guard = state.ai.worker_lock.lock().await;
     let current_state = state.db.read(repo::ai::get_ai_index_state).await?;
     let active_tier = current_state.active_vision_tier;
     let switch_directly = target_tier != active_tier
@@ -494,6 +588,7 @@ pub async fn set_chat_tier(
     let tier = req.tier;
     let vlm_rerank_enabled = req.vlm_rerank_enabled;
 
+    let _guard = state.resources.config_lock.lock().await;
     let prev_state = state.db.read(repo::ai::get_ai_index_state).await?;
     let ai_state = state
         .db
@@ -502,7 +597,10 @@ pub async fn set_chat_tier(
 
     // Evict any previously running llama-server sidecar when switching chat tiers so
     // switching Tier 3 -> Tier 0 (or Tier 2) doesn't strand a 4–15 GB model in memory.
-    if prev_state.active_chat_tier != tier {
+    if prev_state.active_chat_tier != tier
+        || prev_state.vlm_rerank_enabled != ai_state.vlm_rerank_enabled
+    {
+        state.resources.stop(None);
         let pipeline = Arc::clone(state.ai.pipeline());
         let _ = tokio::task::spawn_blocking(move || {
             pipeline.chat.evict_idle(std::time::Duration::ZERO)
@@ -527,10 +625,15 @@ pub async fn reindex_ai(
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     let now_ms = Utc::now().timestamp_millis();
     let reset_count = if req.scope == ReindexScope::All {
-        state
+        state.resources.interrupt_analysis();
+        let _guard = state.ai.worker_lock.lock().await;
+        let count = state
             .db
-            .write(move |conn| repo::ai::reset_all_assets_ai_stage_to_1(conn, now_ms))
-            .await?
+            .write(move |conn| repo::analysis::request_refresh(conn, now_ms))
+            .await?;
+        state.ai.reset_retries();
+        state.resources.dashboard.lock().await.take();
+        count
     } else {
         0
     };
@@ -556,6 +659,8 @@ pub async fn pause_ai(
         .db
         .write(move |conn| repo::ai::set_ai_paused(conn, true, now_ms))
         .await?;
+    state.resources.interrupt_analysis();
+    state.resources.dashboard.lock().await.take();
 
     let _ = state.ws_tx.send(WsServerEvent::AiStateChanged {
         active_vision_tier: ai_state.active_vision_tier,
@@ -603,13 +708,19 @@ pub async fn update_ai_settings(
 
     let now_ms = Utc::now().timestamp_millis();
     let default_paths = state.default_paths.clone();
-    // Re-read text only once the chosen pair is on disk; otherwise the download's completion
-    // triggers the pass instead.
+    // Serialize the quality and the backend change with batches that could
+    // otherwise write documents using an earlier quality label.
+    let _worker = if req.ocr_quality.is_some() {
+        state.resources.interrupt_analysis();
+        Some(state.ai.worker_lock.lock().await)
+    } else {
+        None
+    };
     let ocr_models_ready = req.ocr_quality.is_some_and(|quality| {
-        [quality.det_model_id(), quality.rec_model_id()]
-            .into_iter()
-            .filter_map(find_model_spec)
-            .all(|spec| is_model_installed(state.ai.models_dir(), spec))
+        pair_ready(
+            state.ai.models_dir(),
+            [quality.det_model_id(), quality.rec_model_id()],
+        )
     });
 
     let (ai_state, updated_settings, ocr_quality_changed) = state
@@ -626,7 +737,11 @@ pub async fn update_ai_settings(
                     repo::ai::set_ocr_quality(&tx, quality, now_ms)?;
                     ocr_quality_changed = true;
                     if ocr_models_ready {
-                        repo::ai::reset_all_assets_ai_stage_to_1(&tx, now_ms)?;
+                        repo::analysis::requeue_missing(
+                            &tx,
+                            OptionalEngine::Text(quality),
+                            now_ms,
+                        )?;
                     }
                 }
             }
@@ -651,6 +766,7 @@ pub async fn update_ai_settings(
     }
     if ocr_quality_changed {
         state.ai.pipeline().ocr.set_quality(ai_state.ocr_quality);
+        state.resources.dashboard.lock().await.take();
         state.ai.notify_work();
         let _ = state.ws_tx.send(WsServerEvent::AiStateChanged {
             active_vision_tier: ai_state.active_vision_tier,
@@ -660,4 +776,56 @@ pub async fn update_ai_settings(
     }
 
     Ok(Json(ai_state))
+}
+
+/// A detailed count on demand only, separate from frequent chat/heartbeat updates.
+pub async fn analysis_progress(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, AppError> {
+    let mut counts = state
+        .db
+        .read(|db| {
+            let st = repo::ai::get_ai_index_state(db)?;
+            repo::analysis::progress(db, st.active_vision_tier, st.ocr_quality)
+        })
+        .await?;
+    counts["retrying"] = json!(state.ai.decode_backoff_len());
+    Ok(Json(counts))
+}
+
+#[cfg(test)]
+mod installation_tests {
+    use super::*;
+    use truongphoto_core::OcrQuality::{Better, Standard};
+
+    #[test]
+    fn only_a_complete_selected_pair_enables_analysis() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let install = |id: &str| {
+            let spec = find_model_spec(id).unwrap();
+            for file in spec.files {
+                let path = model_dir(root, id).join(file.filename);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"fixture").unwrap();
+            }
+            spec
+        };
+        let detector = install("yunet");
+        assert!(installed_engine(root, detector, Standard).is_none());
+        let embedder = install("auraface-v1");
+        assert!(matches!(
+            installed_engine(root, embedder, Standard),
+            Some(OptionalEngine::Faces)
+        ));
+        let text = install(Better.det_model_id());
+        assert!(installed_engine(root, text, Better).is_none());
+        let recognition = install(Better.rec_model_id());
+        assert!(installed_engine(root, recognition, Standard).is_none());
+        assert!(matches!(
+            installed_engine(root, recognition, Better),
+            Some(OptionalEngine::Text(Better))
+        ));
+    }
 }

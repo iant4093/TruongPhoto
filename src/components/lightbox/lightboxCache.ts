@@ -2,6 +2,8 @@
  * Photo viewer helpers kept outside the component: version labels, screen-size checks, and the
  * in-memory caches of asset details and decoded previews that make switching photos instant.
  */
+import { observeVisibility, pageHidden } from '../../lib/pageVisibility';
+import { onProfileReset } from '../../lib/profileCache';
 import type React from 'react';
 import { mediaPreviewUrl, mediaThumbUrl } from '../../lib/api';
 import { isTauri } from '../../lib/tauri';
@@ -75,12 +77,22 @@ export function canUseNativeWebShare(): boolean {
 }
 
 const MAX_DETAIL_CACHE = 80;
-const MAX_PRELOAD_IMAGES = 8;
+const MAX_PRELOAD_IMAGES = 5;
 export const SLIDE_TRANSITION_MS = 240;
 
 export const detailCache = new Map<string, AssetDetail>();
 const previewImageCache = new Map<string, HTMLImageElement>();
-export const decodedUrlSet = new Set<string>();
+class DecodedUrls extends Set<string> {
+  add(url: string): this {
+    this.delete(url);
+    if (this.size >= 64) {
+      const oldest = this.values().next().value;
+      if (oldest !== undefined) this.delete(oldest);
+    }
+    return super.add(url);
+  }
+}
+export const decodedUrlSet = new DecodedUrls();
 
 export function getCachedDetail(id: string): AssetDetail | null {
   const hit = detailCache.get(id) ?? null;
@@ -101,7 +113,7 @@ export function setCachedDetail(id: string, detail: AssetDetail): void {
 }
 
 export function preloadPreviewUrl(url: string): void {
-  if (typeof Image === 'undefined') return;
+  if (typeof Image === 'undefined' || pageHidden()) return;
   if (previewImageCache.has(url)) {
     const existing = previewImageCache.get(url)!;
     previewImageCache.delete(url);
@@ -110,40 +122,50 @@ export function preloadPreviewUrl(url: string): void {
   }
   const img = new Image();
   img.decoding = 'async';
-  img.onload = () => {
-    decodedUrlSet.add(url);
+  const decoded = () => {
+    if (previewImageCache.get(url) === img) decodedUrlSet.add(url);
   };
-  img.src = url;
-  if (typeof img.decode === 'function') {
-    img
-      .decode()
-      .then(() => {
-        decodedUrlSet.add(url);
-      })
-      .catch(() => {});
-  }
+  img.onload = decoded;
   previewImageCache.set(url, img);
+  img.src = url;
+  if (typeof img.decode === 'function')
+    void img
+      .decode()
+      .then(decoded)
+      .catch(() => {});
   if (previewImageCache.size > MAX_PRELOAD_IMAGES) {
     const oldest = previewImageCache.keys().next().value;
-    if (oldest !== undefined) previewImageCache.delete(oldest);
+    if (oldest !== undefined) releasePreview(oldest);
   }
 }
 
-/**
- * Lets go of the decoded neighbour previews once the viewer closes: each is a full screen-size
- * picture held in memory, and they would otherwise stay until the viewer is opened again.
- */
-export function releasePreloadedPreviews(): void {
-  previewImageCache.clear();
+function releasePreview(url: string) {
+  const img = previewImageCache.get(url);
+  previewImageCache.delete(url);
+  decodedUrlSet.delete(url);
+  if (img) {
+    img.onload = null;
+    if (!img.complete) img.removeAttribute('src');
+  }
+}
+
+/** Dropping the viewer also drops its large decoded images, even if the
+ * application remains visible and the user continues into another view. */
+export function releasePreviewImages(): void {
+  for (const url of previewImageCache.keys()) releasePreview(url);
   decodedUrlSet.clear();
 }
 
 export function clearLightboxCaches(): void {
   detailCache.clear();
-  previewImageCache.clear();
-  decodedUrlSet.clear();
+  releasePreviewImages();
   viewerThumbHint = null;
 }
+onProfileReset(clearLightboxCaches);
+if (typeof document !== 'undefined')
+  observeVisibility(() => {
+    if (pageHidden()) clearLightboxCaches();
+  });
 
 export function touchDistance(a: React.Touch, b: React.Touch): number {
   const dx = a.clientX - b.clientX;

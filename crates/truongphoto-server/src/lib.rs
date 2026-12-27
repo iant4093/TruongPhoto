@@ -225,7 +225,7 @@ pub async fn start_server(
     let (ws_tx, _) = broadcast::channel(WS_BROADCAST_CAPACITY);
     let shutdown_token = CancellationToken::new();
 
-    let state = Arc::new(AppState::new(
+    let state = Arc::new(AppState::try_new(
         db,
         config,
         gate_key,
@@ -235,7 +235,18 @@ pub async fn start_server(
         hardware,
         bound_port,
         shutdown_token.clone(),
-    ));
+    )?);
+
+    let policy = state
+        .db
+        .read(|conn| {
+            truongphoto_db::repo::settings::get_setting::<ai::resources::Policy>(
+                conn,
+                ai::resources::KEY,
+            )
+        })
+        .await?;
+    *state.resources.policy.write() = policy.filter(|p| p.valid()).unwrap_or_default();
 
     // Recover from any prior ungraceful shutdown: cancel stale inflight job rows and reap
     // orphaned upload staging parts / HLS temp directories.

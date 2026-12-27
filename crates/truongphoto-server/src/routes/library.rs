@@ -112,6 +112,8 @@ pub struct TagsResponse {
 #[derive(Debug, Deserialize)]
 pub struct AssetIdsRequest {
     pub asset_ids: Vec<String>,
+    #[serde(default)]
+    pub undo_deleted_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +128,8 @@ pub struct TrashAssetsRequest {
 #[derive(Debug, Serialize)]
 pub struct TrashedCountResponse {
     pub trashed_count: usize,
+    pub trashed_ids: Vec<String>,
+    pub deleted_at_ms: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -497,7 +501,7 @@ pub async fn trash_assets(
     let scope = rbac.scope;
     let actor_id = rbac.auth.user.id;
     let now_ms = Utc::now().timestamp_millis();
-    let trashed_count = state
+    let trashed_ids = state
         .db
         .write(move |conn| {
             let ids = if req.whole_stacks {
@@ -505,14 +509,18 @@ pub async fn trash_assets(
             } else {
                 req.asset_ids
             };
-            repo::assets::soft_delete_assets(conn, &scope, &actor_id, &ids, now_ms)
+            repo::assets::soft_delete_with_receipt(conn, &scope, &actor_id, &ids, now_ms)
         })
         .await?;
-    if trashed_count > 0 {
+    if !trashed_ids.is_empty() {
         notify_trash_change(&state, "trashed");
     }
 
-    Ok(Json(TrashedCountResponse { trashed_count }))
+    Ok(Json(TrashedCountResponse {
+        trashed_count: trashed_ids.len(),
+        trashed_ids,
+        deleted_at_ms: now_ms,
+    }))
 }
 
 /// `POST /api/trash/restore` (RequireContributor + folder ACL).
@@ -531,7 +539,15 @@ pub async fn restore_trash(
     let now_ms = Utc::now().timestamp_millis();
     let restored_count = state
         .db
-        .write(move |conn| repo::assets::restore_assets(conn, &scope, &req.asset_ids, now_ms))
+        .write(move |conn| {
+            let ids=if let Some(stamp)=req.undo_deleted_at_ms{
+                // Undo cannot restore an older deletion, or a later one by another user.
+                let mut stmt=conn.prepare("SELECT id FROM assets WHERE id IN (SELECT value FROM json_each(?1)) AND deleted_at_ms=?2 AND deleted_by=?3")?;
+                let rows=stmt.query_map(truongphoto_db::rusqlite::params![serde_json::to_string(&req.asset_ids)?,stamp,rbac.auth.user.id],|r|r.get(0))?;
+                rows.collect::<Result<Vec<String>,_>>()?
+            } else { req.asset_ids };
+            repo::assets::restore_assets(conn,&scope,&ids,now_ms)
+        })
         .await?;
     if restored_count > 0 {
         notify_trash_change(&state, "restored");

@@ -423,14 +423,15 @@ export const MapView: React.FC = () => {
         .catch(() => {});
     };
 
+    const markers = markersByIdRef.current;
     map.on('moveend', onMoveEnd);
 
     return () => {
       map.off('moveend', onMoveEnd);
-      for (const entry of markersByIdRef.current.values()) {
+      for (const entry of markers.values()) {
         entry.marker.remove();
       }
-      markersByIdRef.current.clear();
+      markers.clear();
       map.remove();
       mapInstanceRef.current = null;
     };

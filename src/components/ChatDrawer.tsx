@@ -151,6 +151,9 @@ export const ChatDrawer: React.FC = () => {
 
   const setChatDrawerOpen = useAppStore((s) => s.setChatDrawerOpen);
   const loadChatSessions = useAppStore((s) => s.loadChatSessions);
+  const earlierSessions = useAppStore((s) => s.olderSessionsBefore);
+  const hasOlder = useAppStore((s) => s.chatHasOlder);
+  const loadOlder = useAppStore((s) => s.loadOlderMessages);
   const createNewChatSession = useAppStore((s) => s.createNewChatSession);
   const selectChatSession = useAppStore((s) => s.selectChatSession);
   const removeChatSession = useAppStore((s) => s.removeChatSession);
@@ -167,6 +170,7 @@ export const ChatDrawer: React.FC = () => {
   useEffect(() => {
     if (!chatDrawerOpen) return;
     void loadChatSessions().catch(() => {});
+    return () => useAppStore.getState().releaseChatHistory();
   }, [chatDrawerOpen, loadChatSessions]);
 
   useEffect(() => {
@@ -299,9 +303,35 @@ export const ChatDrawer: React.FC = () => {
               <Trash2 size={14} />
             </button>
           </div>
+          {earlierSessions && (
+            <button
+              className="button button-quiet"
+              type="button"
+              disabled={chatSending}
+              onClick={() =>
+                void loadChatSessions(true).catch((err) =>
+                  notifyError(err, 'Could not load conversations'),
+                )
+              }
+            >
+              Earlier conversations
+            </button>
+          )}
         </header>
 
         <div className="chat-messages">
+          {hasOlder && (
+            <button
+              className="button button-quiet"
+              type="button"
+              disabled={chatSending}
+              onClick={() =>
+                void loadOlder().catch((err) => notifyError(err, 'Could not load earlier messages'))
+              }
+            >
+              Earlier messages
+            </button>
+          )}
           {chatMessages.length === 0 ? (
             <div className="empty-state" style={{ marginTop: 12 }}>
               <MessageSquare size={24} strokeWidth={1.3} />
@@ -343,6 +373,15 @@ export const ChatDrawer: React.FC = () => {
                     </div>
                   )}
 
+                  {msg.has_more_hits && (
+                    <button
+                      type="button"
+                      className="button button-quiet"
+                      onClick={() => useAppStore.getState().setActiveNav('chat')}
+                    >
+                      See all results in Ask AI
+                    </button>
+                  )}
                   {msg.hits.length > 0 && (
                     <div className="chat-hit-grid">
                       {msg.hits.map((hit) => {

@@ -1019,6 +1019,14 @@ async fn timeline_layout_index_matches_paged_listing() {
             .read(move |conn| {
                 let (items, _, _) = list_assets(conn, &RbacScope::AdminAll, &query)?;
                 let layout = list_timeline_layout(conn, &RbacScope::AdminAll, &query)?;
+                let (fingerprint, hashes) =
+                    truongphoto_db::repo::assets::list_timeline_placeholders(
+                        conn,
+                        &RbacScope::AdminAll,
+                        &query,
+                    )?;
+                assert_eq!(layout.ids_fingerprint, fingerprint);
+                assert_eq!(layout.ids.len(), hashes.len());
                 Ok((items, layout))
             })
             .await
@@ -1035,6 +1043,28 @@ async fn timeline_layout_index_matches_paged_listing() {
             assert!((f64::from(layout.aspect_ratios[i]) - 1.5).abs() < 0.01);
         }
     }
+    db.write(|conn| {
+        let query = AssetListQuery::default();
+        let before = list_timeline_layout(conn, &RbacScope::AdminAll, &query)?;
+        conn.execute(
+            "UPDATE assets SET thumb_rel_path = 'replaced.webp', thumbhash = X'01' WHERE id = ?1",
+            [&before.ids[0]],
+        )?;
+        let after = list_timeline_layout(conn, &RbacScope::AdminAll, &query)?;
+        assert_eq!(before.ids, after.ids);
+        assert_ne!(before.ids_fingerprint, after.ids_fingerprint);
+        assert_ne!(after.flags[0] & 8, 0);
+        let (fingerprint, hashes) = truongphoto_db::repo::assets::list_timeline_placeholders(
+            conn,
+            &RbacScope::AdminAll,
+            &query,
+        )?;
+        assert_eq!(after.ids_fingerprint, fingerprint);
+        assert!(hashes[0].is_some());
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_stack_covers_consistent(&db).await;
 }
 

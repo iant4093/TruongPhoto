@@ -1,0 +1,710 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  FaceReview,
+  RebuildPeople,
+  UndoPeople,
+  RepeatedAssignments,
+} from '../src/components/FaceReview';
+import { DuplicatesView } from '../src/components/views/DuplicatesView';
+import { MergeSuggestionsPanel } from '../src/components/views/MergeSuggestionsPanel';
+import { ChatView } from '../src/components/views/ChatView';
+import { ResourceControls } from '../src/components/ResourceControls';
+import {
+  decodedUrlSet,
+  detailCache,
+  releasePreviewImages,
+  setCachedDetail,
+} from '../src/components/lightbox/lightboxCache';
+import { clearProfileMemory } from '../src/lib/profileCache';
+import { getRuntime, trashAssets } from '../src/lib/api';
+import { notifyTrashed, trashedTiles } from '../src/lib/trashFeedback';
+import { useFeedback } from '../src/store/feedback';
+import type { ResourcePolicy, RuntimeStatus } from '../src/lib/api';
+import { useAppStore } from '../src/store/useAppStore';
+import type { AssetDetail, ChatMessageView, PersonSummary } from '../src/types/api';
+
+const json = (data: unknown) =>
+  new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } });
+const store = useAppStore.getState;
+const policy: ResourcePolicy = {
+  mode: 'balanced',
+  gpu_layers: 8,
+  cpu_threads: 4,
+  context: 8192,
+  chat_idle_secs: 30,
+  release_on_hide: true,
+  auto_merge: false,
+  min_appearances: 4,
+};
+const status: RuntimeStatus = {
+  policy,
+  mode: 'balanced',
+  phase: 'unloaded',
+  busy: false,
+  active_chat_tier: 'tier2',
+};
+const message = (id: string): ChatMessageView => ({
+  id,
+  session_id: 's',
+  role: 'user',
+  content: id,
+  plan: null,
+  hits: [],
+  reranked: false,
+  planner_mode: null,
+  elapsed_ms: null,
+  created_at_ms: 1000,
+});
+
+describe('AI resources and browser memory', () => {
+  beforeEach(() => {
+    store().resetForTest();
+  });
+  afterEach(() => {
+    cleanup();
+    store().resetForTest();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('offers a smaller chat configuration without changing tiers or reserves', async () => {
+    const patches: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url === '/api/admin/ai/resources') patches.push(JSON.parse(String(init.body)));
+      return json(policy);
+    });
+    const limited = {
+      ...status,
+      memory_limited: true,
+      lighter_layers: 12,
+      policy: { ...policy, gpu_layers: 99 },
+    };
+    render(<ResourceControls status={limited} />);
+    expect(patches).toEqual([]);
+    fireEvent.click(screen.getByText('Use 12 GPU layers and 4,096 tokens'));
+    await waitFor(() => expect(patches).toEqual([{ context: 4096, gpu_layers: 12 }]));
+  });
+
+  it('sends only the selected reserve and identifies an automatic Gaming override', async () => {
+    const changes: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url === '/api/admin/ai/resources') changes.push(JSON.parse(String(init.body)));
+      return json(policy);
+    });
+    const host = {
+      ...status,
+      automatic: true,
+      mode: 'gaming' as const,
+      auto_supported: true,
+      policy: { ...policy, auto_gaming: true, mode: 'maximum' as const },
+    };
+    const controls = render(<ResourceControls status={host} />);
+    expect(screen.getByText(/Automatic Gaming · Basic search/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Keep RAM available'), { target: { value: '4096' } });
+    await waitFor(() => expect(changes).toEqual([{ ram_reserve_mib: 4096 }]));
+    controls.rerender(<ResourceControls status={host} variant="chat" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Exit gaming' }));
+    await waitFor(() => expect(changes[1]).toEqual({ mode: 'maximum' }));
+  });
+
+  it('runs health checks only on request and repairs only after review', async () => {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url === '/api/admin/ai/health') calls.push(init.method!);
+      return json({
+        assets: 7,
+        missing_vision_vectors: 2,
+        missing_face_vectors: 1,
+        missing_thumbnails: 0,
+        pending_thumbnails: 0,
+        empty_people: 0,
+        incomplete: 0,
+        failed: 0,
+        pending_writes: 0,
+        affected_assets: 2,
+        queued: 2,
+        reset_thumbnails: 0,
+      });
+    });
+    render(<ResourceControls status={status} />);
+    fireEvent.click(screen.getByText('Library health'));
+    expect(calls).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Check library' }));
+    const repair = await screen.findByRole('button', { name: 'Queue repairs for 2 items' });
+    expect(calls).toEqual(['GET']);
+    fireEvent.click(repair);
+    await screen.findByText(/Queued 2 items/);
+    expect(calls).toEqual(['GET', 'POST']);
+  });
+
+  it('never skips an undo entry without the explicit stale decision', async () => {
+    let skipped = false;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/people/history') return json(skipped ? null : [9, 'Profile change']);
+      if (url === '/api/people/undo/9')
+        return new Response(
+          JSON.stringify({
+            error: { code: 'VALIDATION', message: 'Later changes', details: { stale_entry: 9 } },
+          }),
+          { status: 400 },
+        );
+      if (url === '/api/people/history/9/skip') {
+        skipped = true;
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(url);
+    });
+    render(<UndoPeople />);
+    fireEvent.click(await screen.findByText(/Undo · Profile change/));
+    const skip = await screen.findByRole('button', { name: 'Skip stale edit' });
+    expect(skipped).toBe(false);
+    fireEvent.click(skip);
+    await waitFor(() => expect(screen.queryByText('Skip stale edit')).toBeNull());
+    expect(skipped).toBe(true);
+  });
+
+  it('keeps cleanup tabs available when duplicate groups must be retried', async () => {
+    let retry = false;
+    vi.stubGlobal('fetch', async () =>
+      json(retry ? { groups: [], total_assets: 0 } : { items: [] }),
+    );
+    render(<DuplicatesView />);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.queryByText('No duplicates found')).toBeNull();
+    expect(screen.getByRole('tab', { name: 'Recently deleted' })).toBeTruthy();
+    retry = true;
+    fireEvent.click(screen.getByText('Retry'));
+    expect(await screen.findByText('No duplicates found')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('offers retry for an invalid sample response and survives the next comparison', async () => {
+    let first = true;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/people/history') return json(null);
+      if (url.endsWith('merge-suggestions'))
+        return json({
+          items: ['b', 'c'].map((id, i) => ({
+            keep: { id: 'a', name: 'Ana', face_count: 8 },
+            merge: { id, name: id, face_count: 3 },
+            similarity: 0.65 - i * 0.01,
+            confidence: 0.5,
+          })),
+        });
+      if (url.endsWith('/b/samples') && first) {
+        first = false;
+        return json({});
+      }
+      if (url.endsWith('/samples')) return json([url.split('/')[3]]);
+      throw new Error(url);
+    });
+    render(<MergeSuggestionsPanel />);
+    fireEvent.click(await screen.findByText('Compare one pair at a time'));
+    fireEvent.click(await screen.findByText('Retry samples'));
+    expect(await screen.findByAltText('Sample of b')).toBeTruthy();
+    fireEvent.click(screen.getByText('Skip for now'));
+    expect(screen.queryByAltText('Sample of b')).toBeNull();
+    expect(await screen.findByAltText('Sample of c')).toBeTruthy();
+  });
+
+  it('keeps skipped comparisons available and records only an explicit different-person vote', async () => {
+    const votes: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/people/history') return json(null);
+      if (url.endsWith('/samples')) return json(['sample']);
+      if (url.endsWith('merge-suggestions'))
+        return json({
+          items: [
+            {
+              keep: { id: 'a', name: 'Ana', face_count: 6 },
+              merge: { id: 'b', face_count: 3 },
+              similarity: 0.62,
+              confidence: 0.5,
+            },
+          ],
+        });
+      if (url.endsWith('merge-suggestions/dismiss')) {
+        votes.push(JSON.parse(String(init?.body)));
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(url);
+    });
+    render(<MergeSuggestionsPanel />);
+    fireEvent.click(await screen.findByText('Compare one pair at a time'));
+    await screen.findByText(/50% of sampled faces agree/);
+    fireEvent.click(screen.getByText('Skip for now'));
+    expect(votes).toHaveLength(0);
+    fireEvent.click(screen.getByText('Review skipped pairs'));
+    fireEvent.click(screen.getByText('Different people'));
+    await screen.findByText('Nothing to check');
+    expect(votes).toEqual([{ person_a: 'a', person_b: 'b' }]);
+  });
+
+  it('shows retry instead of the empty state after suggestions fail', async () => {
+    let count = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/people/history') return json(null);
+      if (!count++) throw new Error('Offline');
+      return json({ items: [] });
+    });
+    render(<MergeSuggestionsPanel />);
+    const retry = await screen.findByText('Retry');
+    expect(screen.queryByText('Nothing to check')).toBeNull();
+    fireEvent.click(retry);
+    await screen.findByText('Nothing to check');
+  });
+
+  it('preserves Undo for confirmed batches and counts only the selected stack tile', async () => {
+    const calls: unknown[] = [];
+    const selected = Array.from({ length: 2001 }, (_, i) => String(i));
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (url === '/api/trash/restore') {
+        calls.push(body);
+        return json({ restored_count: 2 });
+      }
+      if (body.asset_ids.length === 1) throw new TypeError('Offline');
+      return json({ trashed_count: 2, trashed_ids: ['1', 'stack-other'], deleted_at_ms: 42 });
+    });
+    const result = await trashAssets(selected, true);
+    expect(result.incomplete).toBe(true);
+    expect(trashedTiles(result, selected)).toEqual(['1']);
+    expect(trashedTiles({ trashed_count: 0 }, ['1'])).toEqual([]);
+    notifyTrashed(result, 'Moved 2 items to Trash');
+    const toast = useFeedback.getState().toasts.at(-1);
+    expect(toast?.message).toContain('could not be confirmed');
+    await toast?.undo?.();
+    expect(calls).toEqual([{ asset_ids: ['1', 'stack-other'], undo_deleted_at_ms: 42 }]);
+    useFeedback.getState().clearAll();
+  });
+
+  it('offers an explicit lower-memory configuration and usable starter questions in Basic', async () => {
+    const patches: unknown[] = [];
+    useAppStore.setState({
+      user: {
+        id: 'user',
+        display_name: 'Admin',
+        username: 'admin',
+        role: 'admin',
+        avatar_color: '#123456',
+      },
+    });
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/chat/runtime')
+        return json({
+          ...status,
+          memory_limited: true,
+          lighter_layers: 8,
+          phase: 'basic',
+          policy: { ...policy, gpu_layers: 99 },
+        });
+      if (url === '/api/admin/ai/resources') patches.push(JSON.parse(String(init?.body)));
+      return json({ items: [] });
+    });
+    render(<ChatView />);
+    const lower = await screen.findByRole('button', { name: 'Use 8 GPU layers and 4,096 tokens' });
+    expect(screen.getByText('My favorites')).toBeTruthy();
+    expect(screen.queryByText('Explore nature & scenes')).toBeNull();
+    expect(patches).toEqual([]);
+    fireEvent.click(lower);
+    await waitFor(() => expect(patches).toEqual([{ context: 4096, gpu_layers: 8 }]));
+  });
+
+  it('keeps chat load options stable while another window is waiting for a reply', () => {
+    vi.stubGlobal('fetch', async () => json({ items: [] }));
+    render(<ResourceControls status={{ ...status, busy: true }} />);
+    for (const label of ['Chat GPU layers', 'Chat CPU threads', 'Text context']) {
+      expect((screen.getByLabelText(label) as HTMLSelectElement).disabled).toBe(true);
+    }
+    expect((screen.getByLabelText('Unload AI now') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('opens chat with only the status and session list, including for a configured tier', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      requests.push(`${init?.method ?? 'GET'} ${url}`);
+      return json(url === '/api/chat/runtime' ? status : { items: [] });
+    });
+    render(<ChatView />);
+    expect(await screen.findByText('Loads on first message')).toBeTruthy();
+    expect(requests.sort()).toEqual(['GET /api/chat/runtime', 'GET /api/chat/sessions']);
+  });
+
+  it('lets the first prompt pick between identical names without opening a second thread', async () => {
+    const sends: Array<{ content: string; person_choices?: Record<string, string> }> = [];
+    let creates = 0;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/chat/runtime') return json(status);
+      if (url === '/api/chat/sessions') {
+        if (init?.method !== 'POST') return json({ items: [] });
+        creates++;
+        return json({ session: { id: 's', title: 'Alex', created_at_ms: 1, updated_at_ms: 2 } });
+      }
+      if (url === '/api/chat/sessions/s/messages') {
+        sends.push(JSON.parse(String(init?.body)));
+        if (sends.length === 1)
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 'VALIDATION',
+                message: 'Which Alex?',
+                details: {
+                  choose_person: 'alex',
+                  people: [
+                    { id: 'p1', name: 'Alex', face_count: 9 },
+                    { id: 'p2', name: 'Alex', face_count: 3 },
+                  ],
+                },
+              },
+            }),
+            { status: 400 },
+          );
+        return json({
+          user_message: message('u'),
+          assistant_message: { ...message('r'), role: 'assistant', content: 'Found Alex' },
+          active_filters: null,
+          reranked: false,
+        });
+      }
+      throw new Error(url);
+    });
+    render(<ChatView />);
+    await screen.findByText('Loads on first message');
+    const prompt = screen.getByRole('textbox');
+    fireEvent.change(prompt, { target: { value: 'Photos of Alex' } });
+    fireEvent.submit(prompt.closest('form')!);
+    const pick = await screen.findByText('Alex · 2');
+    fireEvent.click(pick);
+    await screen.findByText('Found Alex');
+    expect(sends[1]).toMatchObject({ content: 'Photos of Alex', person_choices: { alex: 'p2' } });
+    expect(store().chatChoice).toBeNull();
+    expect(creates).toBe(1);
+  });
+
+  it('paginates a repeated assignment, unassigns only the chosen face and refreshes', async () => {
+    const pages: number[] = [];
+    const edits: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.startsWith('/api/people/assignment-conflicts')) {
+        const offset = Number(new URL(url, 'http://localhost').searchParams.get('offset'));
+        pages.push(offset);
+        const total = edits.length ? 100 : 101;
+        return json(
+          Array.from({ length: Math.min(total - offset, 100) }, (_, i) => ({
+            name: 'Alex',
+            person_id: 'p',
+            asset_id: `a${i + offset}`,
+            face_ids: ['original', `wrong${i + offset}`],
+            total,
+          })),
+        );
+      }
+      if (url.endsWith('/reassign')) {
+        edits.push(url);
+        return json({});
+      }
+      throw new Error(url);
+    });
+    render(<RepeatedAssignments />);
+    fireEvent.click(screen.getByText('Check repeated assignments in one photo'));
+    await screen.findByText('1 of 101');
+    for (let i = 0; i < 100; i++) fireEvent.click(screen.getByText('Next'));
+    await screen.findByText('101 of 101');
+    fireEvent.click(screen.getByRole('button', { name: 'Unassign face 2' }));
+    await screen.findByText('100 of 100');
+    expect(edits).toEqual(['/api/people/p/faces/wrong100/reassign']);
+    expect(pages).toEqual([0, 100, 100, 0]);
+    useFeedback.getState().clearAll();
+  });
+
+  it('preserves the cursor across a failed page, deduplicates and stops at the final page', async () => {
+    const requests: Array<{ cursor?: unknown }> = [];
+    const cursor = { kind: 'ranked', token: 'search-token', position: 1 };
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      requests.push(JSON.parse(String(init.body)));
+      if (requests.length === 2) throw new Error('Connection lost');
+      return json({
+        items: (requests.length === 1 ? ['a'] : ['a', 'b']).map((id) => ({ asset: { id } })),
+        next_cursor: requests.length === 1 ? cursor : null,
+        total_count: 3,
+        partial: requests.length === 1,
+      });
+    });
+    await store().runSearch({ mode: 'ocr', query: 'receipt' });
+    await expect(store().loadMoreSearch()).rejects.toThrow();
+    expect(store().searchError).toBeTruthy();
+    await store().loadMoreSearch();
+    await store().loadMoreSearch();
+    expect(requests.map((r) => r.cursor)).toEqual([undefined, cursor, cursor]);
+    expect(store().searchResponse?.items.map((h) => h.asset.id)).toEqual(['a', 'b']);
+    expect(store().searchError).toBeNull();
+  });
+
+  it('targets Stop to the active request and discards a response racing with cancellation', async () => {
+    useAppStore.setState({ activeChatSessionId: 's' });
+    let finish!: (res: Response) => void;
+    let requestId: string | null = null;
+    const stopped: string[] = [];
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      if (url === '/api/chat/sessions/s/messages') {
+        requestId = new Headers(init?.headers).get('X-Chat-Request');
+        return pending;
+      }
+      stopped.push(`${init?.method} ${url}`);
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+    const send = store().sendChatPrompt('last weekend');
+    expect(requestId).toBeTruthy();
+    store().abortChatPrompt();
+    expect(stopped).toEqual([`POST /api/chat/stop/${requestId}`]);
+    finish(json({ user_message: message('old'), assistant_message: message('late') }));
+    await send;
+    expect(store().chatSending).toBe(false);
+    expect(store().chatMessages).toEqual([]);
+    expect(store().chatError).toBeNull();
+  });
+
+  it('pages older rows without duplicates, then bounds retained history on the next turn', async () => {
+    const recent = Array.from({ length: 40 }, (_, i) => message(String(i)));
+    useAppStore.setState({ activeChatSessionId: 's', chatMessages: recent, chatHasOlder: true });
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/chat/sessions/s?offset=40')
+        return json({ messages: [message('older'), message('0')], has_older: false });
+      if (url.endsWith('/messages'))
+        return json({
+          user_message: message('new'),
+          assistant_message: { ...message('reply'), role: 'assistant' },
+        });
+      throw new Error(url);
+    });
+    await store().loadOlderMessages();
+    expect(store().chatMessages).toHaveLength(41);
+    expect(store().chatMessages[0].id).toBe('older');
+    expect(store().chatHasOlder).toBe(false);
+    await store().sendChatPrompt('new');
+    expect(store().chatMessages).toHaveLength(40);
+    expect(store().chatMessages.at(-1)?.id).toBe('reply');
+    expect(store().chatHasOlder).toBe(true);
+  });
+
+  it('uses a stable conversation cursor and releases extra pages on exit', async () => {
+    const sessions = Array.from({ length: 50 }, (_, i) => ({
+      id: `s-${i}`,
+      title: `Chat ${i}`,
+      created_at_ms: 1,
+      updated_at_ms: 50 - i,
+    }));
+    const old = { ...sessions[0], id: 'older' };
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/chat/runtime') return json(status);
+      expect(new Headers(init?.headers).get('X-Chat-Preview')).toBe('1');
+      if (url === '/api/chat/sessions') return json({ items: sessions, has_older: true });
+      if (url === '/api/chat/sessions?before_ms=1&before_id=s-49')
+        return json({ items: [sessions[0], old], has_older: false });
+      throw new Error(url);
+    });
+    const view = render(<ChatView />);
+    await waitFor(() => expect(store().chatSessions).toHaveLength(50));
+    await act(async () => {
+      await store().loadChatSessions(true);
+    });
+    expect(store().chatSessions).toHaveLength(51);
+    expect(store().olderSessionsBefore).toBeNull();
+    const recent = Array.from({ length: 47 }, (_, i) => message(String(i)));
+    act(() => useAppStore.setState({ chatMessages: recent }));
+    view.unmount();
+    expect(store().chatMessages).toHaveLength(20);
+    expect(store().chatMessages[0].id).toBe('27');
+    expect(store().chatHasOlder).toBe(true);
+    expect(store().chatSessions).toHaveLength(50);
+    expect(store().olderSessionsBefore?.id).toBe('s-49');
+  });
+
+  it('preserves custom limits and face settings when switching to gaming', async () => {
+    const post = vi.fn(async (_url: string, _init?: RequestInit) => json({}));
+    vi.stubGlobal('fetch', post);
+    render(<ResourceControls status={status} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Gaming' }));
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
+    const [url, init] = post.mock.calls[0];
+    expect(url).toBe('/api/admin/ai/resources');
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ mode: 'gaming' });
+  });
+
+  it('bounds viewer references and invalidates them on profile reset', () => {
+    for (let i = 0; i < 130; i++) {
+      decodedUrlSet.add(String(i));
+      setCachedDetail(String(i), { id: String(i) } as unknown as AssetDetail);
+    }
+    expect(decodedUrlSet.size).toBe(64);
+    expect(decodedUrlSet.has('0')).toBe(false);
+    expect(detailCache.size).toBe(80);
+    releasePreviewImages();
+    expect(decodedUrlSet.size).toBe(0);
+    expect(detailCache.size).toBe(80);
+    clearProfileMemory();
+    expect(detailCache.size).toBe(0);
+    expect(decodedUrlSet.size).toBe(0);
+  });
+
+  it('fetches a preview of past results and retrieves only the expanded reply', async () => {
+    const calls: string[] = [];
+    let preview: string | null = null;
+    const hits = Array.from({ length: 12 }, (_, i) => ({
+      asset: { id: String(i), title: `Photo ${i}` },
+    }));
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      calls.push(url);
+      if (url === '/api/chat/runtime') return json(status);
+      if (url === '/api/chat/sessions') return json({ items: [] });
+      if (url === '/api/chat/sessions/s') {
+        preview = new Headers(init?.headers).get('X-Chat-Preview');
+        return json({
+          session: { id: 's' },
+          messages: [{ ...message('a'), role: 'assistant', hits: hits.slice(0, 8) }],
+          more_hits: ['a'],
+        });
+      }
+      if (url === '/api/chat/sessions/s/messages/a/hits') return json(hits);
+      throw new Error(url);
+    });
+    await store().selectChatSession('s');
+    render(<ChatView />);
+    expect(preview).toBe('1');
+    expect(screen.getAllByRole('button', { name: /Open Photo/ })).toHaveLength(8);
+    expect(calls.filter((url) => url.endsWith('/hits'))).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Show all results' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show fewer' }));
+    expect(calls.filter((url) => url.endsWith('/hits'))).toEqual([
+      '/api/chat/sessions/s/messages/a/hits',
+    ]);
+    expect(screen.getAllByRole('button', { name: /Open Photo/ })).toHaveLength(8);
+  });
+
+  it('drops stale requests from a previous viewer', async () => {
+    let finish!: (res: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    vi.stubGlobal('fetch', () => pending);
+    const runtime = getRuntime();
+    clearProfileMemory();
+    finish(json(status));
+    await expect(runtime).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('ignores a detection and allows undo even when no other face remains', async () => {
+    let ignored = false;
+    const face = { id: 'face', person_name: 'Ann', person_id: 'person' };
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/assets/photo/faces') return json(ignored ? [] : [face]);
+      if (url === '/api/people' || url.startsWith('/api/people?')) return json({ items: [] });
+      if (url === '/api/people/history') return json(ignored ? [21, 'Correct face'] : null);
+      if (url === '/api/people/person/faces/face/reassign?ignore=true' && init?.method === 'POST') {
+        ignored = true;
+        return json({ face_id: 'face', person_id: null });
+      }
+      if (url === '/api/people/undo/21' && init?.method === 'POST') {
+        ignored = false;
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(url);
+    });
+    render(<FaceReview assetId="photo" admin />);
+    fireEvent.click(await screen.findByRole('button', { name: /Ann/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Ignore/ }));
+    const undo = await screen.findByRole('button', { name: /Undo/ });
+    expect(screen.queryByRole('button', { name: /Ann/ })).toBeNull();
+    fireEvent.click(undo);
+    expect(await screen.findByRole('button', { name: /Ann/ })).toBeTruthy();
+    expect(ignored).toBe(false);
+  });
+
+  it('offers an existing person before making a duplicate name', async () => {
+    const changes: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/assets/photo/faces') return json([{ id: 'face', person_id: null }]);
+      if (url === '/api/people' || url.startsWith('/api/people?'))
+        return json({ items: [{ id: 'ann', name: 'Ann', face_count: 7 }] });
+      if (url === '/api/people/history') return json(null);
+      if (url.startsWith('/api/people/unassigned/faces/face/reassign')) {
+        changes.push(JSON.parse(String(init?.body)));
+        return json({ face_id: 'face', person_id: 'ann' });
+      }
+      throw new Error(url);
+    });
+    render(<FaceReview assetId="photo" admin />);
+    fireEvent.click(await screen.findByRole('button', { name: /Unassigned/ }));
+    fireEvent.change(screen.getByLabelText('New person’s name'), { target: { value: ' ann ' } });
+    fireEvent.click(await screen.findByRole('button', { name: /Move to Ann/ }));
+    await waitFor(() => expect(changes).toEqual([{ target_person_id: 'ann' }]));
+  });
+
+  it('saves a reviewed selection as a single undoable batch', async () => {
+    const writes: unknown[] = [];
+    const person = (id: string, face_count: number) => ({ id, name: id, face_count });
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/people/history') return json(null);
+      if (url === '/api/people/merge-suggestions')
+        return json({
+          items: [
+            { keep: person('Ann', 8), merge: person('b', 4), confidence: 1, similarity: 0.91 },
+            { keep: person('Lee', 7), merge: person('d', 3), confidence: 0.9, similarity: 0.83 },
+          ],
+        });
+      if (url === '/api/people/merge-batch') {
+        writes.push(JSON.parse(String(init?.body)));
+        return json(2);
+      }
+      throw new Error(url);
+    });
+    render(<MergeSuggestionsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Merge all ticked/ }));
+    expect(writes).toHaveLength(0);
+    const prompt = useFeedback.getState().confirm!;
+    expect(prompt.message).toContain('Undo restores the whole batch');
+    await act(async () => {
+      useFeedback.getState().answer(true);
+    });
+    await waitFor(() =>
+      expect(writes).toEqual([
+        [
+          ['Ann', ['b']],
+          ['Lee', ['d']],
+        ],
+      ]),
+    );
+    useFeedback.getState().clearAll();
+  });
+
+  it('only applies proposed groups left in the repair preview', async () => {
+    const selected: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url !== '/api/people/rebuild') throw new Error(url);
+      if (init?.method === 'POST') {
+        selected.push(JSON.parse(String(init.body)));
+        return json(1);
+      }
+      return json([
+        ['a', ['b']],
+        ['c', ['d']],
+      ]);
+    });
+    const people = ['a', 'b', 'c', 'd'].map(
+      (id) => ({ id, name: id, face_count: 4 }) as PersonSummary,
+    );
+    render(<RebuildPeople items={people} />);
+    fireEvent.click(screen.getByText('Repair existing groups'));
+    fireEvent.click(screen.getByRole('button', { name: 'Preview changes' }));
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Skip' }))[0]);
+    expect(selected).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: /Apply 1 group/ }));
+    await waitFor(() => expect(selected).toEqual([[['c', ['d']]]]));
+  });
+});

@@ -1,6 +1,7 @@
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
+use std::collections::BTreeMap;
 use tracing::info;
 
 struct Migration {
@@ -100,50 +101,336 @@ const MIGRATIONS: &[Migration] = &[
         name: "0018_vision_embeddings_asset_index",
         sql: include_str!("../migrations/0018_vision_embeddings_asset_index.sql"),
     },
+    Migration {
+        version: 19,
+        name: "0019_runtime_compatibility",
+        sql: include_str!("../migrations/0019_runtime_compatibility.sql"),
+    },
+    Migration {
+        version: 20,
+        name: "0020_people_review",
+        sql: include_str!("../migrations/0020_people_review.sql"),
+    },
+    Migration {
+        version: 21,
+        name: "0021_library_facets",
+        sql: include_str!("../migrations/0021_library_facets.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.
 ///
 /// Safe to invoke on every database open (already-applied versions are skipped).
 pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
-    conn.execute_batch(
+    let tx = conn.transaction()?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version       INTEGER PRIMARY KEY,
             name          TEXT NOT NULL,
             applied_at_ms INTEGER NOT NULL
         );",
     )?;
+    let applied = tx
+        .prepare("SELECT version, name FROM schema_migrations")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
 
+    // Two early preview migrations occupied the release's 16 and 17 slots.
+    // Keep the original map through the transaction so we can both install
+    // the missing desktop changes and record the preview features at 20/21.
+    let previews = [
+        (16, "0016_people_review", 20),
+        (17, "0017_library_facets", 21),
+    ];
+    for (&version, name) in &applied {
+        let known = MIGRATIONS
+            .iter()
+            .any(|m| m.version == version && m.name == name)
+            || previews.iter().any(|(v, n, _)| version == *v && name == n);
+        if !known {
+            return Err(DbError::Migration(format!(
+                "This library has an unrecognized schema at version {version}. Open it with the TruongPhoto version that last updated it or a compatible newer release."
+            )));
+        }
+    }
+
+    let mut changes = Vec::new();
     for migration in MIGRATIONS {
-        let existing: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE version = ?1",
-                params![migration.version],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        if existing.is_some() {
+        if applied.get(&migration.version).map(String::as_str) == Some(migration.name) {
             continue;
         }
-
-        let tx = conn.transaction()?;
-        tx.execute_batch(migration.sql)?;
+        let in_preview = previews.iter().any(|(old, name, new)| {
+            migration.version == *new && applied.get(old).map(String::as_str) == Some(*name)
+        });
+        if !in_preview {
+            tx.execute_batch(migration.sql)?;
+        }
         tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
-            params![
-                migration.version,
-                migration.name,
-                Utc::now().timestamp_millis()
-            ],
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(version) DO UPDATE SET name=excluded.name, applied_at_ms=excluded.applied_at_ms",
+            params![migration.version, migration.name, Utc::now().timestamp_millis()],
         )?;
-        tx.commit()?;
+        changes.push(migration);
+    }
+    tx.commit()?;
+    for migration in changes {
         info!(
             version = migration.version,
             name = migration.name,
             "applied database migration"
         );
     }
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo;
+    use std::time::{Duration, Instant};
+    use truongphoto_core::RbacScope;
+
+    #[test]
+    fn existing_desktop_versions_are_not_mistaken_for_review_migrations() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        for m in MIGRATIONS.iter().filter(|m| m.version <= 15) {
+            db.execute_batch(m.sql)?;
+        }
+        db.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at_ms INTEGER NOT NULL);
+        DROP TABLE asset_histograms;
+        CREATE TABLE ai_skipped_assets(asset_id TEXT PRIMARY KEY NOT NULL REFERENCES assets(id) ON DELETE CASCADE,skipped_at_ms INTEGER NOT NULL) WITHOUT ROWID;
+        INSERT INTO schema_migrations VALUES(16,'0016_ai_skipped_assets',1),(17,'0017_drop_asset_histograms',1),(18,'0018_vision_embeddings_asset_index',1);
+        INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms) VALUES('f','Test','/test',1,1);
+        INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms) VALUES('test','f','photo',1,1,1);
+        INSERT INTO ai_skipped_assets VALUES('test',1);")?;
+        for m in MIGRATIONS.iter().filter(|m| m.version <= 15) {
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?1,?2,1)",
+                params![m.version, m.name],
+            )?;
+        }
+        run_migrations(&mut db)?;
+        run_migrations(&mut db)?;
+        assert_eq!(
+            repo::search::quick_chat_summary(&db, &RbacScope::AdminAll)?.total_assets,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM ai_skipped_assets", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        db.prepare(
+            "SELECT f.ignored,a.media_revision FROM faces f,assets a,vector_log,people_history",
+        )?;
+        Ok(())
+    }
+
+    fn legacy_schema(last: i64) -> DbResult<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        db.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at_ms INTEGER NOT NULL);")?;
+        for m in MIGRATIONS.iter().filter(|m| m.version <= last) {
+            db.execute_batch(m.sql)?;
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?1,?2,1)",
+                params![m.version, m.name],
+            )?;
+        }
+        Ok(db)
+    }
+
+    #[test]
+    fn preview_migrations_keep_choices_and_add_desktop_steps_once() -> DbResult<()> {
+        let mut db = legacy_schema(15)?;
+        for (version, name, released) in [
+            (16, "0016_people_review", 20),
+            (17, "0017_library_facets", 21),
+        ] {
+            db.execute_batch(
+                MIGRATIONS
+                    .iter()
+                    .find(|m| m.version == released)
+                    .unwrap()
+                    .sql,
+            )?;
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?1,?2,1)",
+                params![version, name],
+            )?;
+        }
+        db.execute("INSERT INTO people_history(label,created_at_ms,scope,before_json,after_json) VALUES('saved',1,'[]','{}','{}')",[])?;
+        run_migrations(&mut db)?;
+        run_migrations(&mut db)?;
+        let names = db
+            .prepare("SELECT name FROM schema_migrations ORDER BY version")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(names, MIGRATIONS.iter().map(|m| m.name).collect::<Vec<_>>());
+        assert_eq!(
+            db.query_row("SELECT label FROM people_history", [], |r| r
+                .get::<_, String>(0))?,
+            "saved"
+        );
+        db.prepare("SELECT asset_id FROM ai_skipped_assets")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_upgrade_failure_leaves_the_entire_old_schema_intact() -> DbResult<()> {
+        let mut db = legacy_schema(18)?;
+        // Fail while recording the final step, after all of its SQL has run.
+        db.execute_batch(
+            "CREATE TRIGGER fail_upgrade BEFORE INSERT ON schema_migrations
+            WHEN NEW.version=21 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+        )?;
+        let err = run_migrations(&mut db).unwrap_err();
+        assert!(err.to_string().contains("synthetic failure"), "{err}");
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r
+                .get::<_, i64>(0))?,
+            18
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('faces') WHERE name='ignored'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        db.execute_batch("DROP TRIGGER fail_upgrade;")?;
+        run_migrations(&mut db)?;
+        db.prepare("SELECT ignored FROM faces")?;
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_or_newer_schemas_stop_before_any_pending_change() -> DbResult<()> {
+        for version in [19, 999] {
+            let mut db = legacy_schema(18)?;
+            db.execute(
+                "INSERT INTO schema_migrations VALUES(?1,'another_feature',1)",
+                [version],
+            )?;
+            assert!(matches!(
+                run_migrations(&mut db),
+                Err(DbError::Migration(_))
+            ));
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r
+                    .get::<_, i64>(0))?,
+                19
+            );
+        }
+        Ok(())
+    }
+
+    /// Run only on explicit request. No write-capable handle to the source,
+    /// no printed names, paths, search terms or thumbnails. No disk copy.
+    #[test]
+    #[ignore = "requires TP_READONLY_LIBRARY and space for an in-memory snapshot"]
+    fn measure_readonly_upgrade_and_queries() -> DbResult<()> {
+        let source = Connection::open_with_flags(
+            std::env::var_os("TP_READONLY_LIBRARY").expect("database path"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        source.pragma_update(None, "query_only", "ON")?;
+        let mut db = Connection::open_in_memory()?;
+        db.pragma_update(None, "temp_store", "MEMORY")?;
+        rusqlite::backup::Backup::new(&source, &mut db)?.run_to_completion(
+            1024,
+            Duration::from_millis(1),
+            None,
+        )?;
+        drop(source);
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        let inventory = |db: &Connection| {
+            db.query_row("SELECT (SELECT count(*) FROM assets),(SELECT count(*) FROM people),(SELECT count(*) FROM faces),(SELECT count(*) FROM vision_embeddings)",
+            [],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))
+        };
+        let before = inventory(&db)?;
+        let start = Instant::now();
+        run_migrations(&mut db)?;
+        println!("Upgrade {:?}, item counts {:?}", start.elapsed(), before);
+        run_migrations(&mut db)?;
+        assert_eq!(before, inventory(&db)?);
+        let admin = &RbacScope::AdminAll;
+        let start = Instant::now();
+        let summary = repo::search::quick_chat_summary(&db, admin)?;
+        println!(
+            "Quick context {:?}, {} visible",
+            start.elapsed(),
+            summary.total_assets
+        );
+        let start = Instant::now();
+        let baseline = repo::search::load_library_chat_summary(&db, admin)?;
+        let _ = repo::search::list_distinct_gear(&db, admin)?;
+        println!("Full overview + gear {:?}", start.elapsed());
+        assert_eq!(baseline.total_assets, summary.total_assets);
+        assert_eq!(baseline.favorite_count, summary.favorite_count);
+        let start = Instant::now();
+        let first = repo::people::people_page(&db, admin, "people", "", 100, None)?;
+        println!(
+            "People page {:?}, returned {}, established {}, small {}",
+            start.elapsed(),
+            first.items.len(),
+            first.total_count,
+            first.small_count
+        );
+        let start = Instant::now();
+        let recurring = repo::people::people_page(&db, admin, "recurring", "", 100, None)?;
+        println!(
+            "Discover {:?}, {} recurring, {} single-photo or stack",
+            start.elapsed(),
+            recurring.total_count,
+            recurring.small_count - recurring.total_count
+        );
+        assert_eq!(recurring.small_count, first.small_count);
+        let start = Instant::now();
+        let full = repo::people::list_people(&db, admin)?;
+        println!(
+            "Original list {:?}, returned {}",
+            start.elapsed(),
+            full.len()
+        );
+        assert_eq!(first.visible_count, full.len());
+        assert!(first
+            .items
+            .iter()
+            .zip(full.iter().filter(|p| p.is_pinned
+                || p.name.as_deref().is_some_and(|n| !n.is_empty())
+                || p.face_count >= 6))
+            .all(|(p, q)| p.id == q.id));
+        let start = Instant::now();
+        let sample = repo::people::sample_face_vector_ids_by_person(&db, 8)?;
+        println!(
+            "Profiles with sample slots {}, sampling {:?}",
+            sample.len(),
+            start.elapsed()
+        );
+        let start = Instant::now();
+        let mut pairs = Vec::new();
+        let mut stmt=db.prepare("SELECT f.bbox_x,f.bbox_y,f.bbox_w,f.bbox_h,b.bbox_x,b.bbox_y,b.bbox_w,b.bbox_h FROM faces f JOIN faces b ON b.asset_id=f.asset_id AND f.person_id=b.person_id AND b.id>f.id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let mut v = [0f64; 8];
+            for (i, n) in v.iter_mut().enumerate() {
+                *n = r.get(i)?;
+            }
+            let [x, y, w, h, x2, y2, w2, h2] = v;
+            let intersection = ((x + w).min(x2 + w2) - x.max(x2)).max(0.0)
+                * ((y + h).min(y2 + h2) - y.max(y2)).max(0.0);
+            pairs.push(intersection / (w * h + w2 * h2 - intersection).max(1e-9));
+        }
+        println!(
+            "Co-occurring assignments {} pairs. High overlap {}, low overlap {}. Scan {:?}",
+            pairs.len(),
+            pairs.iter().filter(|i| **i > 0.5).count(),
+            pairs.iter().filter(|i| **i < 0.05).count(),
+            start.elapsed()
+        );
+        Ok(())
+    }
 }

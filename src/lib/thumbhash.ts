@@ -1,3 +1,5 @@
+import { onProfileReset } from './profileCache';
+
 /**
  * ThumbHash decoder (format by Evan Wallace, MIT) for the blurred placeholders shown while
  * timeline thumbnails load. The server encodes opaque photos only (`crates/truongphoto-media/src/thumbhash.rs`).
@@ -6,9 +8,10 @@
 /** Longest edge of the decoded placeholder; it is stretched with smoothing, so tiny is fine. */
 const DECODE_EDGE = 24;
 /** Decoded data URLs kept in memory (a few screens of tiles). */
-const CACHE_LIMIT = 3000;
+const CACHE_LIMIT = 768;
 
 const cache = new Map<string, string>();
+onProfileReset(() => cache.clear());
 
 function base64ToBytes(value: string): Uint8Array | null {
   try {

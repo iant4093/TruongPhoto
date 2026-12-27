@@ -264,6 +264,8 @@ pub struct AppSettings {
     pub backup_keep_count: u32,
     #[serde(default = "default_backup_interval_hours")]
     pub backup_interval_hours: u32,
+    #[serde(default)]
+    pub backup_vectors: bool,
     pub video_max_frames: u32,
     pub ai_tier_vision: AiTier,
     pub ai_tier_chat: ChatTier,
@@ -292,6 +294,7 @@ impl AppSettings {
             backup_dir: paths.backup_dir.to_string_lossy().into_owned(),
             backup_keep_count: 7,
             backup_interval_hours: default_backup_interval_hours(),
+            backup_vectors: false,
             video_max_frames: 30,
             ai_tier_vision: AiTier::Tier2,
             ai_tier_chat: ChatTier::Tier2,
@@ -333,6 +336,9 @@ impl AppSettings {
         }
         if let Some(backup_keep_count) = patch.backup_keep_count {
             self.backup_keep_count = backup_keep_count;
+        }
+        if let Some(enabled) = patch.backup_vectors {
+            self.backup_vectors = enabled;
         }
         if let Some(backup_interval_hours) = patch.backup_interval_hours {
             self.backup_interval_hours = backup_interval_hours;
@@ -382,6 +388,7 @@ pub struct PartialAppSettings {
     pub backup_dir: Option<String>,
     pub backup_keep_count: Option<u32>,
     pub backup_interval_hours: Option<u32>,
+    pub backup_vectors: Option<bool>,
     pub video_max_frames: Option<u32>,
     pub ai_tier_vision: Option<AiTier>,
     pub ai_tier_chat: Option<ChatTier>,

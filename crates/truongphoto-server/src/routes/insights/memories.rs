@@ -78,7 +78,7 @@ pub async fn on_this_day(
             }
         }
     }
-    years.sort_by(|a, b| b.year.cmp(&a.year));
+    years.sort_by_key(|row| std::cmp::Reverse(row.year));
     // Rows are ordered by capture time, so a year could appear twice only if local and UTC
     // years disagree around midnight; merge such neighbours.
     years.dedup_by(|later, earlier| {
@@ -222,7 +222,7 @@ async fn finish_trips(
             })
         })
         .collect();
-    trips.sort_by(|a, b| b.start_ms.cmp(&a.start_ms));
+    trips.sort_by_key(|row| std::cmp::Reverse(row.start_ms));
     Ok(trips)
 }
 
@@ -233,7 +233,7 @@ pub async fn list_trips(
 ) -> Result<Json<TripsResponse>, AppError> {
     let scope = rbac.scope;
     let generation = state.db.write_generation();
-    let memo_key = format!("{scope:?}");
+    let memo_key = format!("{:?}:{scope:?}", state.db.db_path());
     if let Some(hit) = memo_get(&TRIPS_MEMO, &memo_key, generation) {
         return Ok(Json(hit));
     }
@@ -301,7 +301,7 @@ pub async fn year_in_review(
     let scope = rbac.scope;
     // People and tags in the review come from AI results.
     let generation = state.db.any_generation();
-    let memo_key = format!("{scope:?}|{:?}", q.year);
+    let memo_key = format!("{:?}:{scope:?}|{:?}", state.db.db_path(), q.year);
     if let Some(hit) = memo_get(&YEAR_MEMO, &memo_key, generation) {
         return Ok(Json(hit));
     }
@@ -421,7 +421,7 @@ pub async fn year_in_review(
                 .iter()
                 .filter_map(|id| map.remove(id))
                 .collect();
-            highlights.sort_by(|a, b| a.capture_at_ms.cmp(&b.capture_at_ms));
+            highlights.sort_by_key(|row| row.capture_at_ms);
             Ok((top_people, highlights))
         })
         .await?;

@@ -30,6 +30,7 @@ pub const VISUAL_MATCH_WINDOW_MS: i64 = 60 * 1000;
 #[derive(Debug, Clone, PartialEq)]
 pub struct DuplicateCandidate {
     pub id: String,
+    pub vector_id: Option<u32>,
     pub dhash64: i64,
     pub capture_at_ms: i64,
     pub stack_group_id: Option<String>,
@@ -50,7 +51,9 @@ pub fn list_duplicate_candidates(
         return Ok(Vec::new());
     };
     let sql = format!(
-        "SELECT a.id, a.dhash64, a.capture_at_ms, a.stack_group_id, a.sharpness
+        "SELECT a.id, a.dhash64, a.capture_at_ms, a.stack_group_id, a.sharpness,
+             (SELECT vector_id FROM vision_embeddings WHERE asset_id=a.id AND timestamp_ms=0
+                AND model_tier=(SELECT active_vision_tier FROM ai_index_state WHERE id=1))
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
@@ -62,6 +65,7 @@ pub fn list_duplicate_candidates(
     let rows = stmt.query_map(params_from_iter(params), |row| {
         Ok(DuplicateCandidate {
             id: row.get(0)?,
+            vector_id: row.get(5)?,
             dhash64: row.get(1)?,
             capture_at_ms: row.get(2)?,
             stack_group_id: row.get(3)?,
@@ -571,7 +575,10 @@ pub fn delete_smart_album(conn: &Connection, user_id: &str, id: &str) -> DbResul
 
 /// Up to `limit` visible tiles worth having a ready-made preview for: favourites first, then
 /// the newest photos.
-pub fn list_preview_prewarm_candidates(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
+pub fn list_preview_prewarm_candidates(
+    conn: &Connection,
+    limit: usize,
+) -> DbResult<Vec<(String, i64)>> {
     let query = AssetListQuery {
         collapse_stacks: true,
         ..AssetListQuery::default()
@@ -583,7 +590,7 @@ pub fn list_preview_prewarm_candidates(conn: &Connection, limit: usize) -> DbRes
     let limit_idx = params.len() + 1;
     params.push(Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
     let sql = format!(
-        "SELECT a.id
+        "SELECT a.id,a.media_revision
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
@@ -592,53 +599,40 @@ pub fn list_preview_prewarm_candidates(conn: &Connection, limit: usize) -> DbRes
          LIMIT ?{limit_idx}"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
+        Ok((row.get::<_, String>(0)?, row.get(1)?))
+    })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// `(asset_id, stack_group_id)` of every visible timeline tile (stacks collapsed to their cover).
-pub fn list_visible_tiles(
+pub fn visible_photo_vectors(
     conn: &Connection,
     scope: &RbacScope,
-) -> DbResult<Vec<(String, Option<String>)>> {
+    tier: truongphoto_core::AiTier,
+    exclude: &str,
+    own_group: Option<&str>,
+) -> DbResult<roaring::RoaringBitmap> {
     let query = AssetListQuery {
         collapse_stacks: true,
         ..AssetListQuery::default()
     };
-    let Some((params, where_sql)) = build_asset_list_filter(scope, &query)? else {
-        return Ok(Vec::new());
+    let Some((mut params, where_sql)) = build_asset_list_filter(scope, &query)? else {
+        return Ok(roaring::RoaringBitmap::new());
     };
-    let sql = format!(
-        "SELECT a.id, a.stack_group_id
-         FROM assets a
-         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
-         LEFT JOIN asset_files af ON af.id = a.primary_file_id
-         WHERE {where_sql}"
-    );
+    let n = params.len() + 1;
+    params.push(tier.as_str().to_string().into());
+    params.push(exclude.to_string().into());
+    params.push(own_group.map_or(rusqlite::types::Value::Null, |g| g.to_string().into()));
+    let sql=format!(
+        "SELECT ve.vector_id FROM assets a
+         JOIN vision_embeddings ve ON ve.asset_id=a.id AND ve.timestamp_ms=0 AND ve.model_tier=?{n}
+         LEFT JOIN deterministic_photo_meta p ON p.asset_id=a.id
+         LEFT JOIN asset_files af ON af.id=a.primary_file_id
+         WHERE {where_sql} AND a.id!=?{} AND (a.stack_group_id IS NULL OR a.stack_group_id IS NOT ?{})",n+1,n+2);
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-/// `asset_id -> vector_id` of the still-image embedding of every photo in `tier`.
-pub fn list_photo_vision_vector_ids(
-    conn: &Connection,
-    tier: truongphoto_core::models::AiTier,
-) -> DbResult<HashMap<String, u32>> {
-    let mut stmt = conn.prepare(
-        "SELECT asset_id, vector_id FROM vision_embeddings
-         WHERE model_tier = ?1 AND timestamp_ms = 0",
-    )?;
-    let rows = stmt.query_map(params![tier.as_str()], |row| {
-        let vid: i64 = row.get(1)?;
-        Ok((
-            row.get::<_, String>(0)?,
-            u32::try_from(vid).unwrap_or(u32::MAX),
-        ))
-    })?;
-    Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+    let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, u32>(0))?;
+    Ok(rows.collect::<Result<roaring::RoaringBitmap, _>>()?)
 }
 
 /// A pause in shooting longer than this ends a trip or event (overnight breaks stay inside).
@@ -736,9 +730,12 @@ pub fn library_has_locations(conn: &Connection) -> DbResult<bool> {
     )? != 0)
 }
 
-/// Pairs of people the user marked as "not the same person".
+/// Decisions to respect in both merge suggestions and automatic grouping.
 pub fn list_person_merge_dismissals(conn: &Connection) -> DbResult<HashSet<(String, String)>> {
-    let mut stmt = conn.prepare("SELECT person_a, person_b FROM person_merge_dismissals")?;
+    let mut stmt = conn.prepare(
+        "SELECT person_a, person_b FROM person_merge_dismissals
+        UNION ALL SELECT person_a, person_b FROM people_auto_exclusions",
+    )?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<Result<HashSet<_>, _>>()?)
 }
@@ -771,6 +768,7 @@ mod tests {
     fn cand(id: &str, hash: i64, minute: i64, group: Option<&str>) -> DuplicateCandidate {
         DuplicateCandidate {
             id: id.to_string(),
+            vector_id: None,
             dhash64: hash,
             capture_at_ms: minute * 60_000,
             stack_group_id: group.map(str::to_string),

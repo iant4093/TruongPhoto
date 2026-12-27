@@ -813,6 +813,9 @@ async fn unmatched_person_sentinel_prevents_leaks_even_if_router_emits_admin_per
 #[tokio::test]
 async fn chat_tier_hot_swap_rbac_and_tier3_vlm_rerank() {
     let app = TestHarness::new_deterministic();
+    // This in-memory fake uses no GPU. Do not let other foreground apps
+    // determine whether the test exercises the reranking path.
+    app.state.resources.policy.write().gpu_layers = 0;
     let (_admin_id, admin_cookie) = app.initialize_admin().await;
 
     let folder_dir = app._tmp.path().join("rerank_folder");
@@ -1553,4 +1556,385 @@ async fn live_vague_ai_eval() {
         "Live vague AI eval failures:\n{}",
         failures.join("\n")
     );
+}
+
+/// Opt-in local test. Only paths to installed model files are shared.
+/// The database, settings, working files and images all live in a temporary directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TP_TEST_MODELS and installed Tier 3, OCR, face and image models"]
+async fn local_installed_models_release() {
+    use truongphoto_core::AiTier;
+    let models = PathBuf::from(std::env::var_os("TP_TEST_MODELS").expect("TP_TEST_MODELS"));
+    let scratch = TempDir::new().unwrap();
+    let app = TestHarness::with_pipeline(AiPipeline::production(&models, scratch.path()));
+    let (_, cookie) = app.initialize_admin().await;
+    let request = |method, path: &str, body| TestHarness::req_json(method, path, &[&cookie], body);
+    let check = || app.send(request(Method::GET, "/api/chat/runtime", None));
+    let (status, _, initial) = check().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["chat_bytes"], 0);
+    assert_eq!(initial["analysis_sessions"], 0);
+    app.db
+        .write(|c| truongphoto_db::repo::ai::set_chat_tier(c, ChatTier::Tier3, Some(true), 10))
+        .await
+        .unwrap();
+    let set = |patch| {
+        app.send(request(
+            Method::POST,
+            "/api/admin/ai/resources",
+            Some(patch),
+        ))
+    };
+    assert_eq!(
+        set(json!({"context":4096,"gpu_layers":16,"cpu_threads":4}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, _, sess) = app
+        .send(request(Method::POST, "/api/chat/sessions", Some(json!({}))))
+        .await;
+    let sid = sess["session"]["id"].as_str().unwrap();
+    let path = format!("/api/chat/sessions/{sid}/messages");
+    let ask = || {
+        app.send(request(
+            Method::POST,
+            &path,
+            Some(json!({"content":"Show my favorites from 2023"})),
+        ))
+    };
+    let started = std::time::Instant::now();
+    let (code, _, json) = ask().await;
+    assert_eq!(code, StatusCode::OK, "{json}");
+    let (_, _, ready) = check().await;
+    println!("Text turn in {:?}. Initial RAM {}, chat RAM {}, context {}, phase {}, CPU only {}, visual {}",
+        started.elapsed(),initial["ram_bytes"],ready["chat_bytes"],ready["context"],ready["phase"],ready["cpu_only"],ready["visual"]);
+    assert_eq!(ready["phase"], "ready", "{ready}");
+    println!("Direct load requested by sidecar {}", ready["direct_load"]);
+    assert_eq!(ready["visual"], false);
+    assert_eq!(ready["context"], 4096);
+    assert!(ready["chat_bytes"].as_u64().unwrap() > 0);
+    let warm = std::time::Instant::now();
+    assert_eq!(ask().await.0, StatusCode::OK);
+    println!("Repeat turn in {:?}", warm.elapsed());
+    assert_eq!(check().await.2["phase"], "ready");
+    let before = std::time::Instant::now();
+    assert_eq!(
+        app.send(request(Method::POST, "/api/admin/ai/unload", None))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, _, unloaded) = check().await;
+    println!(
+        "Unload in {:?}, chat RAM {}",
+        before.elapsed(),
+        unloaded["chat_bytes"]
+    );
+    assert_eq!(unloaded["chat_bytes"], 0);
+    let mut second = request(
+        Method::POST,
+        &path,
+        Some(json!({"content":"Find blue skies in 2024"})),
+    );
+    second
+        .headers_mut()
+        .insert("x-chat-request", "cancel-starting".parse().unwrap());
+    let cancel = async {
+        for _ in 0..400 {
+            if app.state.ai.pipeline().chat.runtime_info().loading {
+                let at = std::time::Instant::now();
+                assert_eq!(
+                    app.send(request(
+                        Method::POST,
+                        "/api/chat/stop/cancel-starting",
+                        None
+                    ))
+                    .await
+                    .0,
+                    StatusCode::NO_CONTENT
+                );
+                return at;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("The test sidecar never entered the loading phase");
+    };
+    let ((code, _, response), at) = tokio::join!(app.send(second), cancel);
+    println!(
+        "Stopped a cold launch in {:?}. Status {code}.",
+        at.elapsed()
+    );
+    assert_eq!(code, StatusCode::CONFLICT, "{response}");
+    let (_, _, after_stop) = check().await;
+    assert_eq!(after_stop["chat_bytes"], 0);
+    assert_eq!(after_stop["busy"], false);
+    assert_eq!(after_stop["analysis_sessions"], 0);
+    if std::env::var_os("TP_TEST_VISUAL").is_some() {
+        use truongphoto_ai::{chat::ChatOptions, RerankCandidate};
+        let pipe = app.state.ai.pipeline().clone();
+        let started = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || {
+            pipe.chat.prepare(ChatOptions {
+                context: 4096,
+                cpu_threads: 4,
+                gpu_layers: 16,
+                visual: false,
+                ..Default::default()
+            });
+            let mut candidates = vec![
+                RerankCandidate {
+                    asset_id: "a".into(),
+                    score: 0.8,
+                    thumb_bytes: vec![],
+                    caption_hint: None,
+                },
+                RerankCandidate {
+                    asset_id: "b".into(),
+                    score: 0.7,
+                    thumb_bytes: vec![],
+                    caption_hint: None,
+                },
+            ];
+            assert!(pipe
+                .chat
+                .rerank_thumbnails(ChatTier::Tier3, "blue", &candidates)
+                .unwrap()
+                .is_none());
+            assert!(!pipe.chat.is_loaded());
+            for (candidate, color) in candidates.iter_mut().zip([[10u8, 20, 230], [240, 20, 10]]) {
+                let img = image::RgbImage::from_pixel(256, 256, image::Rgb(color));
+                image::codecs::jpeg::JpegEncoder::new(&mut candidate.thumb_bytes)
+                    .encode_image(&img)
+                    .unwrap();
+            }
+            let output = pipe
+                .chat
+                .rerank_thumbnails(ChatTier::Tier3, "an image that is mostly blue", &candidates)
+                .unwrap()
+                .expect("visual response");
+            println!(
+                "Synthetic visual reranking returned {} results",
+                output.ordered_asset_ids.len()
+            );
+            assert!(!output.ordered_asset_ids.is_empty());
+        })
+        .await
+        .unwrap();
+        let (_, _, visual) = check().await;
+        println!(
+            "Visual pass in {:?}, RAM {}, context {}",
+            started.elapsed(),
+            visual["chat_bytes"],
+            visual["context"]
+        );
+        assert_eq!(visual["visual"], true);
+        assert_eq!(visual["context"], 16384);
+        let owner = app.state.clone();
+        tokio::task::spawn_blocking(move || {
+            owner.resources.policy.write().chat_idle_secs = 0;
+            owner.resources.idle_evict(owner.ai.pipeline(), false);
+        })
+        .await
+        .unwrap();
+        assert_eq!(check().await.2["chat_bytes"], 0);
+    }
+    let pipe = app.state.ai.pipeline().clone();
+    tokio::task::spawn_blocking(move || {
+        let img = image::RgbImage::from_pixel(640, 480, image::Rgb([76, 90, 130]));
+        assert!(pipe.faces.detect_and_embed(&img).unwrap().is_empty());
+        let _ = pipe.ocr.recognize(&img).unwrap();
+        let v = pipe.vision.embed_text(AiTier::Tier3, "a blue sky").unwrap();
+        assert_eq!(v.len(), AiTier::Tier3.dim());
+        assert!(v.iter().all(|x| x.is_finite()));
+        println!(
+            "Execution provider {}, cached sessions {}",
+            pipe.ort.ep_name(),
+            pipe.ort.cached_session_count()
+        );
+    })
+    .await
+    .unwrap();
+    assert!(app.state.ai.pipeline().ort.cached_session_count() >= 3);
+    assert_eq!(set(json!({"mode":"gaming"})).await.0, StatusCode::OK);
+    assert_eq!(ask().await.0, StatusCode::OK);
+    let (_, _, end) = check().await;
+    println!(
+        "Gaming after Basic prompt. Chat RAM {}, analysis sessions {}",
+        end["chat_bytes"], end["analysis_sessions"]
+    );
+    assert_eq!(end["phase"], "basic");
+    assert_eq!(end["chat_bytes"], 0);
+    assert_eq!(end["analysis_sessions"], 0);
+    app.state.ai.shutdown();
+}
+
+#[tokio::test]
+async fn chat_disambiguates_same_names_and_reuses_the_choice_in_search() {
+    let app = TestHarness::new_deterministic();
+    let (_, cookie) = app.initialize_admin().await;
+    let root = app._tmp.path().join("names");
+    let folder = app.create_folder(&cookie, "Names", &root).await;
+    write_solid_png(&root.join("a.png"), 96, 96, [230, 80, 40]);
+    write_solid_png(&root.join("b.png"), 96, 96, [31, 80, 230]);
+    app.scan_folder_and_wait(&cookie, &folder).await;
+    app.drain_stage2().await;
+    app.db
+        .write(|db| {
+            db.execute_batch(
+                "INSERT INTO people(id,name,created_at_ms,updated_at_ms)
+            VALUES ('a','Alex',1,1),('b','Alex',1,1),('z','Alex',1,1);
+            UPDATE faces SET person_id='a', assigned_by='manual';
+            UPDATE faces SET person_id='b' WHERE id=(SELECT id FROM faces ORDER BY id LIMIT 1);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, _, create) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/chat/sessions",
+            &[&cookie],
+            Some(json!({"title":"Names"})),
+        ))
+        .await;
+    let sid = create["session"]["id"].as_str().unwrap();
+    let path = format!("/api/chat/sessions/{sid}/messages");
+    let ask = |choices: Value| {
+        TestHarness::req_json(
+            Method::POST,
+            &path,
+            &[&cookie],
+            Some(json!({"content":"Show me photos of Alex","person_choices":choices})),
+        )
+    };
+    for choices in [json!({}), json!({"alex":"z"})] {
+        let (code, _, reply) = app.send(ask(choices)).await;
+        assert!(code.is_client_error(), "{reply}");
+        let detail = &reply["error"]["details"];
+        assert_eq!(detail["choose_person"], "alex", "{reply}");
+        assert_eq!(detail["people"].as_array().unwrap().len(), 2);
+    }
+    let (status, _, reply) = app.send(ask(json!({"alex":"b"}))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["total_count"], 1, "{reply}");
+    let plan = &reply["active_filters"];
+    assert_eq!(plan["person_choices"]["alex"], "b");
+    let (status, _, open) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/chat/resolve",
+            &[&cookie],
+            Some(plan.clone()),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{open}");
+    assert_eq!(open["person_ids"], json!(["b"]));
+    let (_, _, exclude) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/chat/resolve",
+            &[&cookie],
+            Some(json!({"exclude_person_names":["Alex"],"person_choices":{"alex":"a"}})),
+        ))
+        .await;
+    assert_eq!(exclude["exclude_person_ids"], json!(["a"]));
+}
+
+#[tokio::test]
+async fn stop_during_routing_releases_slot_and_never_saves_a_partial_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct SlowRouter {
+        started: AtomicBool,
+        stopped: AtomicBool,
+    }
+    impl ChatRouterBackend for SlowRouter {
+        fn route_turn(
+            &self,
+            _: ChatTier,
+            _: &ChatTurnInput,
+        ) -> Result<RouterPlan, truongphoto_ai::AiError> {
+            self.started.store(true, Ordering::Release);
+            for _ in 0..1000 {
+                if self.stopped.load(Ordering::Acquire) {
+                    return Err(truongphoto_ai::AiError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            panic!("Stop did not reach the active router")
+        }
+        fn rerank_thumbnails(
+            &self,
+            _: ChatTier,
+            _: &str,
+            _: &[RerankCandidate],
+        ) -> Result<Option<RerankResult>, truongphoto_ai::AiError> {
+            Ok(None)
+        }
+        fn evict_idle(&self, _: Duration) -> usize {
+            0
+        }
+        fn is_loaded(&self) -> bool {
+            false
+        }
+        fn interrupt(&self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+    let router = Arc::new(SlowRouter::default());
+    let app =
+        TestHarness::with_pipeline(AiPipeline::deterministic_test().with_chat(router.clone()));
+    let (_, cookie) = app.initialize_admin().await;
+    let post = |path: &str, body| TestHarness::req_json(Method::POST, path, &[&cookie], body);
+    let (_, _, s) = app.send(post("/api/chat/sessions", Some(json!({})))).await;
+    let sid = s["session"]["id"].as_str().unwrap();
+    let mut question = post(
+        &format!("/api/chat/sessions/{sid}/messages"),
+        Some(json!({"content":"some photo"})),
+    );
+    question
+        .headers_mut()
+        .insert("x-chat-request", "active-turn".parse().unwrap());
+    let stop = async {
+        while !router.started.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            app.send(post(
+                "/api/admin/ai/resources",
+                Some(json!({"context": 4096}))
+            ))
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert!(!router.stopped.load(Ordering::Acquire));
+        assert_eq!(
+            app.send(post("/api/chat/stop/older-turn", None)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(!router.stopped.load(Ordering::Acquire));
+        assert_eq!(
+            app.send(post("/api/chat/stop/active-turn", None)).await.0,
+            StatusCode::NO_CONTENT
+        );
+    };
+    let ((status, _, error), _) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(app.send(question), stop)
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(!app.state.resources.busy());
+    let (_, _, history) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/chat/sessions/{sid}"),
+            &[&cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(history["messages"], json!([]));
 }

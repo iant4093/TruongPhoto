@@ -1,12 +1,72 @@
+import { UndoPeople } from '../FaceReview';
 import React, { useEffect, useMemo, useState } from 'react';
 import { GitMerge, Users } from 'lucide-react';
-import { getMergeSuggestions, mergePeople } from '../../lib/api';
+import {
+  getMergeSuggestions,
+  mergeReviewedPeople,
+  dismissMergeSuggestion,
+  faceThumbUrl,
+  getSampleFaces,
+} from '../../lib/api';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { plural } from '../../lib/format';
 import { useAppStore } from '../../store/useAppStore';
 import type { PersonMergeSuggestion, PersonSummary } from '../../types/api';
 import { EmptyState } from '../ui';
 import { defaultTicked, type MatchResult, PersonMatchCard } from './PeopleView';
+
+const pairKey = (s: PersonMergeSuggestion) => `${s.keep.id}:${s.merge.id}`;
+
+function ProfileSamples({ person, label }: { person: PersonSummary; label: string }) {
+  const [samples, setSamples] = useState<string[]>();
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setFailed(false);
+    void getSampleFaces(person.id)
+      .then((items) => {
+        if (current) setSamples(items);
+      })
+      .catch(() => {
+        if (current) setFailed(true);
+      });
+    return () => {
+      current = false;
+    };
+  }, [person.id, retry]);
+  const ids = [
+    ...new Set([...(person.cover_face_id ? [person.cover_face_id] : []), ...(samples ?? [])]),
+  ].slice(0, 6);
+  return (
+    <article>
+      <span className="view-subtitle">{label}</span>
+      <h3>
+        {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
+      </h3>
+      <div>
+        {ids.map((id) => (
+          <img
+            key={id}
+            src={faceThumbUrl(id)}
+            loading="lazy"
+            decoding="async"
+            alt={`Sample of ${person.name || 'unnamed person'}`}
+          />
+        ))}
+      </div>
+      {failed ? (
+        <button type="button" className="button" onClick={() => setRetry((n) => n + 1)}>
+          Retry samples
+        </button>
+      ) : !samples ? (
+        <small>Loading samples…</small>
+      ) : ids.length === 0 ? (
+        <small>No sample photos available</small>
+      ) : null}
+    </article>
+  );
+}
 
 /** Cards shown at first; more are added with "Show more". */
 const PAGE_SIZE = 12;
@@ -45,20 +105,31 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
   const [items, setItems] = useState<PersonMergeSuggestion[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [guided, setGuided] = useState(false);
+  const [skipped, setSkipped] = useState(new Set<string>());
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [round, setRound] = useState(0);
+  const reloadAfterUndo = () => {
+    setTickEdits(new Map());
+    setHidden(new Set());
+    setSkipped(new Set());
+    setRound((n) => n + 1);
+  };
   const [wasFull, setWasFull] = useState(false);
   // Something was merged or answered since the last fetch (only then can a new fetch differ).
   const [answeredSinceFetch, setAnsweredSinceFetch] = useState(false);
   // Ticks changed by hand, per card (cards not in here use the likely matches).
   const [tickEdits, setTickEdits] = useState<Map<string, Set<string>>>(new Map());
-  const [bulk, setBulk] = useState<{ done: number; total: number } | null>(null);
+  const [bulk, setBulk] = useState(false);
 
   // Loaded once per visit: answering a card removes it in place instead of reloading, so the
   // rest of the list doesn't jump around while you work through it.
   useEffect(() => {
     let cancelled = false;
+    setFailed(false);
+    setLoading(true);
     getMergeSuggestions()
       .then((res) => {
         if (cancelled) return;
@@ -68,7 +139,11 @@ export const MergeSuggestionsPanel: React.FC = () => {
         setAnsweredSinceFetch(false);
       })
       .catch(() => {
-        if (!cancelled) setItems([]);
+        if (!cancelled) {
+          setFailed(true);
+          setWasFull(false);
+          setItems([]);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -94,6 +169,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
   }, [groups.length, loading, wasFull, answeredSinceFetch]);
 
   const handleDone = (keepId: string, result: MatchResult) => {
+    if (result.merged.length || result.dismissed.length) setAnsweredSinceFetch(true);
     const gone = new Set(result.merged);
     const answered = new Set([...result.merged, ...result.dismissed]);
     setItems((prev) =>
@@ -105,9 +181,6 @@ export const MergeSuggestionsPanel: React.FC = () => {
           !(s.merge.id === keepId && answered.has(s.keep.id)),
       ),
     );
-    setHidden((prev) => new Set(prev).add(keepId));
-    setAnsweredSinceFetch(true);
-    if (result.merged.length > 0) bumpLibraryRevision();
   };
 
   const tickedFor = (g: (typeof groups)[number]) =>
@@ -126,63 +199,31 @@ export const MergeSuggestionsPanel: React.FC = () => {
     const shownKeeps = new Set(groups.slice(0, visibleCount).map((g) => g.keep.id));
     const unseen = plannedMerges.filter((m) => !shownKeeps.has(m.keep.id)).length;
     const ok = await confirmAction(
-      `Merge ${plural(plannedCount, 'group')} into ${plural(plannedMerges.length, 'person', 'people')}?`,
+      `Merge ${plural(plannedCount, 'selected group')}?`,
       'Merge all',
       `Every ticked group joins its person${
         unseen > 0
           ? `, including ${plural(unseen, 'card')} further down you haven't scrolled to yet`
           : ''
-      }. Unticked groups stay here to check. Nothing is deleted.`,
+      }. Unticked groups stay for review. Undo restores the whole batch.`,
     );
     if (!ok) return;
-    setBulk({ done: 0, total: plannedMerges.length });
-    // Who each merged-away person now belongs to, so groups ticked under a person that was
-    // itself merged earlier in this run follow it to its new home.
-    const joinedInto = new Map<string, string>();
-    const home = (id: string): string => {
-      let at = id;
-      while (joinedInto.has(at)) at = joinedInto.get(at)!;
-      return at;
-    };
-    let faces = 0;
-    let failed = 0;
-    for (const [i, m] of plannedMerges.entries()) {
-      const target = home(m.keep.id);
-      const ids = m.ids.filter((id) => !joinedInto.has(id) && id !== target);
-      if (ids.length > 0) {
-        try {
-          const res = await mergePeople({
-            source_person_ids: ids,
-            target_person_id: target,
-            respect_not_same: true,
-          });
-          faces += res.merged_faces;
-          ids.forEach((id) => joinedInto.set(id, target));
-        } catch {
-          failed += 1;
-        }
-      }
-      setBulk({ done: i + 1, total: plannedMerges.length });
-    }
-    setItems((prev) =>
-      prev.filter((s) => !joinedInto.has(s.keep.id) && !joinedInto.has(s.merge.id)),
-    );
-    // Cards that stay keep their hand-made ticks (unticked groups stay unticked).
-    setTickEdits((prev) => {
-      const next = new Map<string, Set<string>>();
-      for (const [keepId, ticked] of prev) {
-        if (joinedInto.has(keepId)) continue;
-        next.set(keepId, new Set([...ticked].filter((id) => !joinedInto.has(id))));
-      }
-      return next;
-    });
-    setBulk(null);
-    if (joinedInto.size > 0) {
-      setAnsweredSinceFetch(true);
-      notifySuccess(`Merged ${plural(joinedInto.size, 'group')} (${plural(faces, 'face')})`);
+    setBulk(true);
+    try {
+      const merged = await mergeReviewedPeople(
+        plannedMerges.map(({ keep, ids }) => [keep.id, ids]),
+      );
+      setAnsweredSinceFetch(merged > 0);
+      const gone = new Set(plannedMerges.flatMap((m) => m.ids));
+      setItems((prev) => prev.filter((s) => !gone.has(s.keep.id) && !gone.has(s.merge.id)));
+      setTickEdits(new Map());
+      notifySuccess(`Merged ${plural(merged, 'group')} · Undo is available in People`);
       bumpLibraryRevision();
+    } catch (err) {
+      notifyError(err, 'Could not save the selected merges');
+    } finally {
+      setBulk(false);
     }
-    if (failed > 0) notifyError(new Error(`${failed} could not be merged`), 'Some merges failed');
   };
 
   if (loading) {
@@ -192,8 +233,131 @@ export const MergeSuggestionsPanel: React.FC = () => {
       </div>
     );
   }
+  if (failed)
+    return (
+      <div role="alert" className="error-banner">
+        Could not load matching faces.{' '}
+        <button type="button" className="button" onClick={reloadAfterUndo}>
+          Retry
+        </button>
+      </div>
+    );
+  if (guided && groups.length > 0) {
+    const pairs = groups.flatMap((g) => g.candidates).filter((pair) => !skipped.has(pairKey(pair)));
+    const pair = pairs[0];
+    const decide = async (merge: boolean) => {
+      setBulk(true);
+      try {
+        const target = pair.keep.id,
+          id = pair.merge.id;
+        if (merge) await mergeReviewedPeople([[target, [id]]]);
+        else await dismissMergeSuggestion(target, id);
+        handleDone(target, {
+          merged: merge ? [id] : [],
+          dismissed: merge ? [] : [id],
+          person: pair.keep,
+        });
+        setTickEdits((old) => {
+          const copy = new Map(old);
+          copy.delete(target);
+          return copy;
+        });
+        bumpLibraryRevision();
+        notifySuccess(
+          merge ? 'Profiles merged. Undo is available.' : 'These profiles will be kept apart.',
+        );
+      } catch (err) {
+        notifyError(err, 'Could not save your decision');
+      } finally {
+        setBulk(false);
+      }
+    };
+    return (
+      <section className="guided-people" aria-label="Compare people">
+        <div className="row">
+          <strong>
+            {pair
+              ? `${plural(pairs.length, 'comparison')} left`
+              : 'All remaining pairs were skipped'}
+          </strong>
+          <button type="button" className="button" disabled={bulk} onClick={() => setGuided(false)}>
+            Back to groups
+          </button>
+          <UndoPeople onUndo={reloadAfterUndo} disabled={bulk} />
+        </div>
+        {pair ? (
+          <div key={pairKey(pair)}>
+            <div className="guided-pair">
+              <ProfileSamples person={pair.keep} label="Keep this profile" />
+              <ProfileSamples person={pair.merge} label="Possible match" />
+            </div>
+            <p>
+              <strong>Face similarity {pair.similarity.toFixed(2)}</strong> ·{' '}
+              {pair.confidence
+                ? `${Math.round(pair.confidence * 100)}% of sampled faces agree`
+                : 'Limited supporting evidence'}
+            </p>
+            <p className="view-subtitle">
+              Agreement measures how often samples in the smaller group match the other profile most
+              closely. It is not a probability.
+            </p>
+            <div className="row">
+              <button
+                type="button"
+                className="button button-primary"
+                disabled={bulk}
+                onClick={() => void decide(true)}
+              >
+                Same person · Merge
+              </button>
+              <button
+                type="button"
+                className="button"
+                disabled={bulk}
+                onClick={() => void decide(false)}
+              >
+                Different people
+              </button>
+              <button
+                type="button"
+                className="button"
+                disabled={bulk}
+                onClick={() => setSkipped((old) => new Set(old).add(pairKey(pair)))}
+              >
+                Skip for now
+              </button>
+            </div>
+            <small>
+              Different people keeps the pair apart in future suggestions and automatic merges. Skip
+              leaves it for later.
+            </small>
+          </div>
+        ) : (
+          <button type="button" className="button" onClick={() => setSkipped(new Set())}>
+            Review skipped pairs
+          </button>
+        )}
+      </section>
+    );
+  }
   if (groups.length === 0) {
-    return <EmptyState icon={<Users size={28} strokeWidth={1.3} />} title="Nothing to check" />;
+    return (
+      <>
+        <UndoPeople onUndo={reloadAfterUndo} disabled={bulk} />
+        <EmptyState
+          icon={<Users size={28} strokeWidth={1.3} />}
+          title={hidden.size ? 'All remaining groups were set aside' : 'Nothing to check'}
+          actions={
+            hidden.size ? (
+              <button className="button" type="button" onClick={() => setHidden(new Set())}>
+                Show skipped groups
+              </button>
+            ) : undefined
+          }
+          description="Possible duplicates will appear here when they are ready for review."
+        />
+      </>
+    );
   }
 
   return (
@@ -202,21 +366,31 @@ export const MergeSuggestionsPanel: React.FC = () => {
         <div>
           <strong>Same person?</strong>
           <span className="merge-suggestions-sub">
-            {plural(groups.length, 'person', 'people')} may also appear under other groups. Likely
-            matches are ticked; unticked groups won&apos;t be suggested again. Nothing is deleted.
+            {plural(groups.length, 'person', 'people')} may also appear under other groups. Saving a
+            card keeps unticked people apart. Merge all ticked leaves the others for review.
           </span>
         </div>
+        <UndoPeople onUndo={reloadAfterUndo} disabled={bulk} />
+        <button
+          type="button"
+          className="button"
+          disabled={bulk}
+          onClick={() => {
+            setSkipped(new Set());
+            setGuided(true);
+          }}
+        >
+          Compare one pair at a time
+        </button>
         {plannedCount > 0 && (
           <button
             type="button"
             className="button button-primary"
-            disabled={bulk !== null}
+            disabled={bulk}
             onClick={() => void mergeAllTicked()}
           >
             <GitMerge size={13} />
-            <span>
-              {bulk ? `Merging… ${bulk.done}/${bulk.total}` : `Merge all ticked (${plannedCount})`}
-            </span>
+            <span>{bulk ? 'Merging…' : `Merge all ticked (${plannedCount})`}</span>
           </button>
         )}
       </div>
@@ -230,7 +404,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
             onLater={() => setHidden((prev) => new Set(prev).add(g.keep.id))}
             ticked={tickedFor(g)}
             onTickedChange={(next) => setTickEdits((prev) => new Map(prev).set(g.keep.id, next))}
-            disabled={bulk !== null}
+            disabled={bulk}
           />
         ))}
       </div>

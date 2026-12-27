@@ -107,7 +107,7 @@ fn normalize_channel(counts: &[u64; HISTOGRAM_BINS]) -> Vec<u16> {
 /// while a thumbnail loads. Returns mid-grey for empty images.
 pub fn average_rgb(rgb: &RgbImage) -> u32 {
     let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
-    for px in rgb.as_raw().chunks_exact(3) {
+    for px in rgb.as_raw().as_chunks::<3>().0 {
         r += u64::from(px[0]);
         g += u64::from(px[1]);
         b += u64::from(px[2]);
@@ -126,7 +126,7 @@ pub fn compute_histogram(rgb: &RgbImage) -> Histogram256 {
     let mut b_counts = [0u64; HISTOGRAM_BINS];
     let mut luma_counts = [0u64; HISTOGRAM_BINS];
 
-    for px in rgb.as_raw().chunks_exact(3) {
+    for px in rgb.as_raw().as_chunks::<3>().0 {
         let r = px[0];
         let g = px[1];
         let b = px[2];

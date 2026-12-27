@@ -214,6 +214,9 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (16, "0016_ai_skipped_assets".to_string()),
             (17, "0017_drop_asset_histograms".to_string()),
             (18, "0018_vision_embeddings_asset_index".to_string()),
+            (19, "0019_runtime_compatibility".to_string()),
+            (20, "0020_people_review".to_string()),
+            (21, "0021_library_facets".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");

@@ -1,3 +1,4 @@
+import { profileGeneration } from './profileCache';
 import type {
   AdminUserView,
   AiIndexStateView,
@@ -142,6 +143,11 @@ interface RequestOptions extends RequestInit {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const generation = profileGeneration();
+  const current = () => {
+    if (generation !== profileGeneration())
+      throw new DOMException('The active profile changed.', 'AbortError');
+  };
   const { skipUnauthorizedHandler = false, headers: customHeaders, ...init } = options;
   const headers = new Headers(customHeaders);
   if (
@@ -158,6 +164,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     headers,
   });
 
+  current();
   if (!response.ok) {
     let code = response.status === 401 ? 'UNAUTHORIZED' : 'INTERNAL_ERROR';
     let message = response.statusText || `Request failed with status ${response.status}`;
@@ -185,6 +192,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     }
 
     const retryAfterSecs = parseRetryAfter(response.headers.get('Retry-After'), details);
+    current();
     if (response.status === 401 && !skipUnauthorizedHandler) {
       unauthorizedHandler?.();
     }
@@ -198,10 +206,13 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const contentType = response.headers.get('Content-Type') ?? '';
   if (!contentType.includes('application/json')) {
     const text = await response.text();
+    current();
     if (!text) return undefined as T;
     return JSON.parse(text) as T;
   }
-  return (await response.json()) as T;
+  const data = (await response.json()) as T;
+  current();
+  return data;
 }
 
 // Health & System
@@ -353,6 +364,7 @@ export const listAssets = (params: ListAssetsParams = {}): Promise<AssetListResp
 /** Fetches the compact layout index for the whole timeline (same filters as `listAssets`). */
 export const getTimelineLayout = (
   params: Omit<ListAssetsParams, 'cursor' | 'limit'> = {},
+  signal?: AbortSignal,
 ): Promise<TimelineLayoutResponse> => {
   const query = new URLSearchParams();
   if (params.folder_id) query.set('folder_id', params.folder_id);
@@ -366,12 +378,14 @@ export const getTimelineLayout = (
   const qs = query.toString();
   return request<TimelineLayoutResponse>(qs ? `/api/assets/layout?${qs}` : '/api/assets/layout', {
     method: 'GET',
+    signal,
   });
 };
 
 /** Blurred placeholders for the layout with the same filters (loaded after the layout). */
 export const getTimelinePlaceholders = (
   params: Omit<ListAssetsParams, 'cursor' | 'limit'> = {},
+  signal?: AbortSignal,
 ): Promise<TimelinePlaceholdersResponse> => {
   const query = new URLSearchParams();
   if (params.folder_id) query.set('folder_id', params.folder_id);
@@ -385,7 +399,7 @@ export const getTimelinePlaceholders = (
   const qs = query.toString();
   return request<TimelinePlaceholdersResponse>(
     qs ? `/api/assets/layout/placeholders?${qs}` : '/api/assets/layout/placeholders',
-    { method: 'GET' },
+    { method: 'GET', signal },
   );
 };
 
@@ -600,13 +614,29 @@ export const rebuildStacks = (): Promise<RebuildStacksResponse> =>
 export const listAlbums = (): Promise<AlbumListResponse> =>
   request<AlbumListResponse>('/api/albums', { method: 'GET' });
 
-export const listPeople = (opts?: { include_hidden?: boolean }): Promise<PersonListResponse> => {
+export const listPeople = (opts?: {
+  include_hidden?: boolean;
+  section?: 'people' | 'discover' | 'recurring' | 'hidden' | 'all' | 'named' | 'exact';
+  q?: string;
+  cursor?: string | null;
+  limit?: number;
+  ids?: string[];
+  signal?: AbortSignal;
+}): Promise<PersonListResponse> => {
   const query = new URLSearchParams();
   if (opts?.include_hidden !== undefined) {
     query.set('include_hidden', String(opts.include_hidden));
   }
+  if (opts?.section) query.set('section', opts.section);
+  if (opts?.limit) query.set('limit', String(opts.limit));
+  if (opts?.q) query.set('q', opts.q);
+  if (opts?.cursor) query.set('cursor', opts.cursor);
+  if (opts?.ids) query.set('ids', opts.ids.join(','));
   const qs = query.toString();
-  return request<PersonListResponse>(qs ? `/api/people?${qs}` : '/api/people', { method: 'GET' });
+  return request<PersonListResponse>(qs ? `/api/people?${qs}` : '/api/people', {
+    method: 'GET',
+    signal: opts?.signal,
+  });
 };
 
 export const listTrash = (
@@ -663,8 +693,8 @@ export const mediaHlsUrl = (id: string): string =>
   `/api/media/${encodeURIComponent(id)}/hls/index.m3u8`;
 
 // Phase 1 Asset Inspection, Overrides, Tags & Trash
-export const getAssetDetail = (id: string): Promise<AssetDetail> =>
-  request<AssetDetail>(`/api/assets/${encodeURIComponent(id)}`, { method: 'GET' });
+export const getAssetDetail = (id: string, signal?: AbortSignal): Promise<AssetDetail> =>
+  request<AssetDetail>(`/api/assets/${encodeURIComponent(id)}`, { method: 'GET', signal });
 
 export const setAssetFavorite = (
   id: string,
@@ -722,23 +752,57 @@ async function inChunks<T>(ids: string[], send: (chunk: string[]) => Promise<T>)
 export const trashAssets = async (
   assetIds: string[],
   wholeStacks = false,
-): Promise<{ trashed_count: number }> => {
-  const parts = await inChunks(assetIds, (chunk) =>
-    request<{ trashed_count: number }>('/api/assets/trash', {
-      method: 'POST',
-      body: JSON.stringify({ asset_ids: chunk, whole_stacks: wholeStacks }),
-    }),
-  );
-  return { trashed_count: parts.reduce((n, p) => n + p.trashed_count, 0) };
+): Promise<TrashResult> => {
+  const generation = profileGeneration();
+  const parts: TrashReceipt[] = [];
+  let incomplete = false;
+  for (let i = 0; i < assetIds.length; i += MAX_IDS_PER_REQUEST) {
+    try {
+      parts.push(
+        await request<TrashReceipt>('/api/assets/trash', {
+          method: 'POST',
+          body: JSON.stringify({
+            asset_ids: assetIds.slice(i, i + MAX_IDS_PER_REQUEST),
+            whole_stacks: wholeStacks,
+          }),
+        }),
+      );
+    } catch (error) {
+      // Keep Undo for confirmed batches when a later request fails.
+      if (generation !== profileGeneration() || !parts.some((p) => p.trashed_count > 0))
+        throw error;
+      incomplete = true;
+      break;
+    }
+  }
+  const receipts = parts.filter((p) => p.trashed_ids?.length && p.deleted_at_ms != null);
+  const trashed_count = parts.reduce((n, p) => n + p.trashed_count, 0);
+  return {
+    trashed_count,
+    ...(receipts.length ? { receipts } : {}),
+    ...(incomplete ? { incomplete } : {}),
+  };
 };
+
+export interface TrashReceipt {
+  trashed_count: number;
+  trashed_ids: string[];
+  deleted_at_ms: number;
+}
+export interface TrashResult {
+  trashed_count: number;
+  receipts?: TrashReceipt[];
+  incomplete?: boolean;
+}
 
 export const restoreTrashAssets = async (
   assetIds: string[],
+  undo_deleted_at_ms?: number,
 ): Promise<{ restored_count: number }> => {
   const parts = await inChunks(assetIds, (chunk) =>
     request<{ restored_count: number }>('/api/trash/restore', {
       method: 'POST',
-      body: JSON.stringify({ asset_ids: chunk }),
+      body: JSON.stringify({ asset_ids: chunk, undo_deleted_at_ms }),
     }),
   );
   return { restored_count: parts.reduce((n, p) => n + p.restored_count, 0) };
@@ -811,6 +875,7 @@ export const uploadMediaFiles = async (
     return res;
   }
 
+  const generation = profileGeneration();
   return new Promise<UploadResponse>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/uploads', true);
@@ -830,6 +895,10 @@ export const uploadMediaFiles = async (
     };
 
     xhr.onload = () => {
+      if (generation !== profileGeneration()) {
+        reject(new DOMException('The active profile changed.', 'AbortError'));
+        return;
+      }
       if (xhr.status >= 200 && xhr.status < 300) {
         opts?.onProgress?.(100);
         try {
@@ -989,8 +1058,14 @@ export const updatePerson = (id: string, req: UpdatePersonRequest): Promise<Pers
     body: JSON.stringify(req),
   });
 
-export const getMergeSuggestions = (): Promise<PersonMergeSuggestionsResponse> =>
-  request<PersonMergeSuggestionsResponse>('/api/people/merge-suggestions', { method: 'GET' });
+export const getMergeSuggestions = (
+  cachedOnly = false,
+  signal?: AbortSignal,
+): Promise<PersonMergeSuggestionsResponse> =>
+  request<PersonMergeSuggestionsResponse>(
+    cachedOnly ? '/api/people/merge-suggestions?cached_only=true' : '/api/people/merge-suggestions',
+    { method: 'GET', signal },
+  );
 
 /** Remembers that two people are different, so they are not suggested again. */
 export const dismissMergeSuggestion = (personA: string, personB: string): Promise<void> =>
@@ -1100,8 +1175,21 @@ export const publicPreviewUrl = (token: string, assetId: string): string =>
   `/api/public/albums/${encodeURIComponent(token)}/preview/${encodeURIComponent(assetId)}`;
 
 /** Groups of photos that look the same (burst shots, re-saved or copied files). */
-export const getDuplicates = (): Promise<DuplicatesResponse> =>
-  request<DuplicatesResponse>('/api/duplicates', { method: 'GET' });
+export async function getDuplicates(): Promise<DuplicatesResponse> {
+  const data = await request<DuplicatesResponse>('/api/duplicates', { method: 'GET' });
+  if (
+    !Array.isArray(data?.groups) ||
+    !data.groups.every(
+      (group) =>
+        Array.isArray(group?.items) &&
+        group.items.every((asset) => typeof asset?.id === 'string') &&
+        (group.sharpness == null || Array.isArray(group.sharpness)),
+    )
+  ) {
+    throw new Error('Could not read duplicate groups. Try refreshing this list.');
+  }
+  return data;
+}
 
 /** Remembers that these photos are not duplicates of each other. */
 export const dismissDuplicates = (assetIds: string[]): Promise<void> =>
@@ -1132,9 +1220,10 @@ export const reassignFace = (
   personId: string,
   faceId: string,
   req: ReassignFaceRequest,
+  ignore = false,
 ): Promise<ReassignFaceResponse> =>
   request<ReassignFaceResponse>(
-    `/api/people/${encodeURIComponent(personId)}/faces/${encodeURIComponent(faceId)}/reassign`,
+    `/api/people/${encodeURIComponent(personId)}/faces/${encodeURIComponent(faceId)}/reassign${ignore ? '?ignore=true' : ''}`,
     {
       method: 'POST',
       body: JSON.stringify(req),
@@ -1187,12 +1276,14 @@ export const updateAiSettings = (req: UpdateAiSettingsRequest): Promise<AiIndexS
   });
 
 // Phase 3 Conversational Search & Offline-First Map
-export const listChatSessions = async (): Promise<ChatSessionSummary[]> => {
-  const data = await request<{ items: ChatSessionSummary[] }>('/api/chat/sessions', {
-    method: 'GET',
-  });
-  return data.items;
-};
+export const listChatSessions = (before?: ChatSessionSummary | null) =>
+  request<{ items: ChatSessionSummary[]; has_older?: boolean }>(
+    '/api/chat/sessions' +
+      (before
+        ? `?before_ms=${before.updated_at_ms}&before_id=${encodeURIComponent(before.id)}`
+        : ''),
+    { method: 'GET', headers: { 'X-Chat-Preview': '1' } },
+  );
 
 export const createChatSession = async (
   title?: string,
@@ -1206,10 +1297,27 @@ export const createChatSession = async (
   return data.session;
 };
 
-export const getChatSession = (id: string): Promise<ChatSessionWithMessagesResponse> =>
-  request<ChatSessionWithMessagesResponse>(`/api/chat/sessions/${encodeURIComponent(id)}`, {
-    method: 'GET',
-  });
+export const getChatSession = async (
+  id: string,
+  offset = 0,
+): Promise<ChatSessionWithMessagesResponse> => {
+  const page = await request<ChatSessionWithMessagesResponse>(
+    `/api/chat/sessions/${encodeURIComponent(id)}${offset ? `?offset=${offset}` : ''}`,
+    {
+      method: 'GET',
+      headers: { 'X-Chat-Preview': '1' },
+    },
+  );
+  const more = new Set(page.more_hits);
+  for (const message of page.messages) if (more.has(message.id)) message.has_more_hits = true;
+  return page;
+};
+
+export const getMessageHits = (session: string, id: string, signal: AbortSignal) =>
+  request<import('../types/api').SearchHit[]>(
+    `/api/chat/sessions/${encodeURIComponent(session)}/messages/${encodeURIComponent(id)}/hits`,
+    { signal },
+  );
 
 export const deleteChatSession = (id: string): Promise<void> =>
   request<void>(`/api/chat/sessions/${encodeURIComponent(id)}`, {
@@ -1221,6 +1329,8 @@ export const sendChatMessage = (
   content: string,
   limit?: number,
   signal?: AbortSignal,
+  requestId?: string,
+  personChoices?: Record<string, string>,
 ): Promise<SendChatMessageResponse> => {
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
   const body: SendChatMessageRequest =
@@ -1231,7 +1341,8 @@ export const sendChatMessage = (
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, person_choices: personChoices }),
+      headers: requestId ? { 'X-Chat-Request': requestId } : undefined,
       signal,
     },
   );
@@ -1523,3 +1634,144 @@ export class WsClient {
     }, delay);
   }
 }
+
+export interface ResourcePolicy {
+  mode: 'gaming' | 'balanced' | 'maximum';
+  gpu_layers: number;
+  cpu_threads: number;
+  context: number;
+  chat_idle_secs: number;
+  release_on_hide: boolean;
+  prefer_direct_load?: boolean;
+  min_appearances: number;
+  auto_merge: boolean;
+  sensitivity?: 'conservative' | 'balanced' | 'aggressive';
+  ram_reserve_mib?: number;
+  vram_reserve_mib?: number;
+  auto_gaming?: boolean;
+  auto_resume?: boolean;
+  game_apps?: string[];
+}
+export interface RuntimeStatus {
+  automatic?: boolean;
+  auto_supported?: boolean;
+  cpu_percent?: number;
+  chat_cpu_percent?: number;
+  system_cpu_percent?: number;
+  context?: number;
+  visual?: boolean;
+  analysis_available?: boolean;
+  activity?: Record<
+    'recognition' | 'text' | 'indexing' | 'thumbs' | 'search',
+    { active: number; completed: number; last_ms: number; total_ms: number }
+  >;
+  active_chat_tier: AiIndexStateView['active_chat_tier'];
+  mode: ResourcePolicy['mode'];
+  phase: 'basic' | 'loading' | 'working' | 'ready' | 'unloaded' | 'fallback';
+  policy?: ResourcePolicy;
+  idle_secs?: number;
+  chat_bytes?: number;
+  ram_bytes?: number;
+  model?: string;
+  cpu_only?: boolean;
+  busy: boolean;
+  pressure?: boolean;
+  memory_limited?: boolean;
+  direct_load?: boolean;
+  commit_free?: number;
+  lighter_layers?: number;
+  gpu_bytes?: number;
+  gpu_free?: number;
+  available_bytes?: number;
+  recommended?: AiIndexStateView['active_chat_tier'];
+  last_reply_ms?: number;
+  analysis_sessions?: number;
+  paused?: boolean;
+  throttle?: string;
+}
+export const getRuntime = (details = false, signal?: AbortSignal) =>
+  request<RuntimeStatus>('/api/chat/runtime' + (details ? '?details=true' : ''), { signal });
+export const stopChat = (id: string) =>
+  request<void>(`/api/chat/stop/${encodeURIComponent(id)}`, { method: 'POST' });
+export const unloadAi = (hidden = false) =>
+  request<void>('/api/admin/ai/unload' + (hidden ? '?hidden=true' : ''), {
+    method: 'POST',
+    keepalive: hidden,
+  });
+export const setResources = (policy: Partial<ResourcePolicy>) =>
+  request<ResourcePolicy>('/api/admin/ai/resources', {
+    method: 'POST',
+    body: JSON.stringify(policy),
+  });
+export const resolveChatPlan = (plan: import('../types/api').RouterPlan) =>
+  request<SearchRequest>('/api/chat/resolve', { method: 'POST', body: JSON.stringify(plan) });
+
+export interface DetectedFace {
+  id: string;
+  person_id: string | null;
+  person_name: string | null;
+  assigned_by: string;
+}
+export const getFaces = (asset: string) =>
+  request<DetectedFace[]>(`/api/assets/${encodeURIComponent(asset)}/faces`);
+export async function getSampleFaces(id: string): Promise<string[]> {
+  const samples = await request<unknown>(`/api/people/${encodeURIComponent(id)}/samples`);
+  if (
+    !Array.isArray(samples) ||
+    !samples.every((item) => typeof item === 'string' && item.length > 0)
+  ) {
+    throw new Error('Could not load face samples.');
+  }
+  return samples;
+}
+export const getPeopleHistory = () => request<[number, string] | null>('/api/people/history');
+export const skipPeopleUndo = (id: number) =>
+  request<void>(`/api/people/history/${id}/skip`, { method: 'POST' });
+export const undoPeople = (id: number) =>
+  request<void>(`/api/people/undo/${id}`, { method: 'POST' });
+export const mergeReviewedPeople = (groups: [string, string[]][]) =>
+  request<number>('/api/people/merge-batch', { method: 'POST', body: JSON.stringify(groups) });
+
+export const previewPeople = () => request<[string, string[]][]>('/api/people/rebuild');
+export const rebuildPeople = (groups: [string, string[]][]) =>
+  request<number>('/api/people/rebuild', { method: 'POST', body: JSON.stringify(groups) });
+
+export interface EngineProgress {
+  total: number;
+  vision: number;
+  faces: number;
+  ocr: number;
+  vision_errors: number;
+  face_errors: number;
+  ocr_errors: number;
+  pending_vectors: number;
+  retrying: number;
+}
+export const getEngineProgress = () => request<EngineProgress>('/api/admin/ai/progress');
+
+export interface LibraryHealth {
+  assets: number;
+  missing_vision_vectors: number;
+  missing_face_vectors: number;
+  missing_thumbnails: number;
+  pending_thumbnails: number;
+  empty_people: number;
+  incomplete: number;
+  failed: number;
+  pending_writes: number;
+  affected_assets: number;
+  queued: number;
+  reset_thumbnails: number;
+}
+export const checkLibraryHealth = (repair = false) =>
+  request<LibraryHealth>('/api/admin/ai/health', { method: repair ? 'POST' : 'GET' });
+
+export interface AssignmentConflict {
+  asset_id: string;
+  person_id: string;
+  name: string | null;
+  face_ids: string[];
+  total: number;
+}
+export const getAssignmentConflicts = (offset = 0) =>
+  request<AssignmentConflict[]>(`/api/people/assignment-conflicts?offset=${offset}`);

@@ -689,7 +689,10 @@ pub fn list_timeline_layout(
     query: &AssetListQuery,
 ) -> DbResult<TimelineLayoutResponse> {
     let Some((params, where_sql)) = build_asset_list_filter(scope, query)? else {
-        return Ok(TimelineLayoutResponse::default());
+        return Ok(TimelineLayoutResponse {
+            ids_fingerprint: format!("{LAYOUT_HASH_SEED:016x}"),
+            ..Default::default()
+        });
     };
 
     // Stack badges for every visible group in one pass (an IN list could exceed SQLite's
@@ -742,7 +745,8 @@ pub fn list_timeline_layout(
             o.title,
             a.stack_group_id,
             a.thumb_rel_path,
-            a.avg_rgb
+            a.avg_rgb,
+            COALESCE(length(a.thumbhash), 0) > 0
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
@@ -753,6 +757,7 @@ pub fn list_timeline_layout(
     );
 
     let mut out = TimelineLayoutResponse::default();
+    let mut fingerprint = LAYOUT_HASH_SEED;
     let mut kind_index: HashMap<AssetKind, u8> = HashMap::new();
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params_from_iter(params))?;
@@ -781,22 +786,29 @@ pub fn list_timeline_layout(
         let group_id: Option<String> = row.get(9)?;
         let thumb_rel_path: Option<String> = row.get(10)?;
         let avg_rgb: Option<i64> = row.get(11)?;
+        let has_hash: bool = row.get(12)?;
         let (stack_count, has_edited, has_raw) = group_id
             .as_deref()
             .and_then(|gid| stack_stats.get(gid).copied())
             .unwrap_or((1, false, false));
 
-        out.ids.push(row.get(0)?);
+        let id: String = row.get(0)?;
+        let version = thumb_version(thumb_rel_path.as_deref().unwrap_or(""));
+        fingerprint = layout_item_hash(fingerprint, &id, version);
+        out.ids.push(id);
         out.capture_at_ms.push(row.get(1)?);
         out.aspect_ratios.push(aspect);
         out.kinds.push(code);
-        out.flags
-            .push(u8::from(favorite) | (u8::from(has_edited) << 1) | (u8::from(has_raw) << 2));
+        out.flags.push(
+            u8::from(favorite)
+                | (u8::from(has_edited) << 1)
+                | (u8::from(has_raw) << 2)
+                | (u8::from(has_hash) << 3),
+        );
         out.stack_counts.push(stack_count);
         // Changes only when the thumbnail file itself is replaced (a new file name), not on
         // every favourite, tag or AI pass, so phones keep their cached thumbnails.
-        out.thumb_versions
-            .push(thumb_version(thumb_rel_path.as_deref().unwrap_or("")));
+        out.thumb_versions.push(version);
         out.placeholder_colors
             .push(avg_rgb.and_then(|c| u32::try_from(c).ok()));
         if let Some(ms) = duration.filter(|_| kind == AssetKind::Video) {
@@ -807,7 +819,7 @@ pub fn list_timeline_layout(
         }
     }
     out.total_count = out.ids.len() as u64;
-    out.ids_fingerprint = ids_fingerprint(&out.ids);
+    out.ids_fingerprint = format!("{fingerprint:016x}");
     Ok(out)
 }
 
@@ -820,6 +832,21 @@ fn thumb_version(rel_path: &str) -> i64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     (hash & ((1u64 << 53) - 1)) as i64
+}
+
+const LAYOUT_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// A replaced photo can keep its id while changing its thumbnail.
+fn layout_item_hash(mut value: u64, id: &str, version: i64) -> u64 {
+    for b in id
+        .bytes()
+        .chain(std::iter::once(b'\n'))
+        .chain(version.to_le_bytes())
+    {
+        value ^= u64::from(b);
+        value = value.wrapping_mul(0x0100_0000_01b3);
+    }
+    value
 }
 
 /// FNV-1a fingerprint of an ordered id list, so separately loaded per-tile data can be checked
@@ -843,10 +870,10 @@ pub fn list_timeline_placeholders(
     query: &AssetListQuery,
 ) -> DbResult<(String, Vec<Option<String>>)> {
     let Some((params, where_sql)) = build_asset_list_filter(scope, query)? else {
-        return Ok((ids_fingerprint(&[]), Vec::new()));
+        return Ok((format!("{LAYOUT_HASH_SEED:016x}"), Vec::new()));
     };
     let sql = format!(
-        "SELECT a.id, a.thumbhash
+        "SELECT a.id, a.thumbhash, a.thumb_rel_path
          FROM assets a
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
@@ -854,18 +881,19 @@ pub fn list_timeline_placeholders(
          ORDER BY a.capture_at_ms DESC, a.id DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut ids = Vec::new();
+    let mut fingerprint = LAYOUT_HASH_SEED;
     let mut hashes = Vec::new();
     let mut rows = stmt.query(params_from_iter(params))?;
     while let Some(row) = rows.next()? {
-        ids.push(row.get::<_, String>(0)?);
+        let version = thumb_version(row.get::<_, Option<String>>(2)?.as_deref().unwrap_or(""));
+        fingerprint = layout_item_hash(fingerprint, &row.get::<_, String>(0)?, version);
         let hash: Option<Vec<u8>> = row.get(1)?;
         hashes.push(
             hash.filter(|h| !h.is_empty())
                 .map(|h| base64::engine::general_purpose::STANDARD_NO_PAD.encode(h)),
         );
     }
-    Ok((ids_fingerprint(&ids), hashes))
+    Ok((format!("{fingerprint:016x}"), hashes))
 }
 
 /// Per-thumbnail statistics stored on `assets` (placeholder colour/ThumbHash and sharpness).
@@ -1438,12 +1466,23 @@ pub fn soft_delete_assets(
     asset_ids: &[String],
     now_ms: i64,
 ) -> DbResult<usize> {
+    Ok(soft_delete_with_receipt(conn, scope, actor_user_id, asset_ids, now_ms)?.len())
+}
+
+/// Return only the IDs this operation changed, including expanded stack members.
+pub fn soft_delete_with_receipt(
+    conn: &Connection,
+    scope: &RbacScope,
+    actor_user_id: &str,
+    asset_ids: &[String],
+    now_ms: i64,
+) -> DbResult<Vec<String>> {
     if asset_ids.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     with_savepoint(conn, "soft_delete_assets", || {
-        let mut total_affected = 0usize;
+        let mut updated = Vec::new();
         for chunk in asset_ids.chunks(BATCH_IN_CHUNK) {
             let mut params: Vec<Value> = vec![
                 Value::Integer(now_ms),
@@ -1459,15 +1498,18 @@ pub fn soft_delete_assets(
                  WHERE id IN ({id_list})
                    AND deleted_at_ms IS NULL
                    AND is_hidden = 0
-                   AND {rbac_clause}"
+                   AND {rbac_clause} RETURNING id"
             );
-            let affected = conn.execute(&sql, params_from_iter(params))?;
-            if affected > 0 {
+            let affected = conn
+                .prepare(&sql)?
+                .query_map(params_from_iter(params), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !affected.is_empty() {
                 crate::repo::map::sync_assets_geo(conn, chunk)?;
-                total_affected += affected;
+                updated.extend(affected);
             }
         }
-        Ok(total_affected)
+        Ok(updated)
     })
 }
 

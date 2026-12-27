@@ -1,15 +1,15 @@
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
 use truongphoto_ai::{AiError, AiPipeline, HybridVectorIndex};
-use truongphoto_core::{AiQueueStats, AiTier, StoragePaths};
+use truongphoto_core::{AiTier, StoragePaths};
+use truongphoto_db::repo::ai::{AnalysisPosition, AnalysisQueue};
 
 const FACE_VECTOR_DIM: usize = 512;
+
 /// Decode failures after which the worker gives up on a photo (see `record_decode_failure`).
 pub const DECODE_GIVE_UP_FAILURES: u32 = 3;
 /// How long a decode failure is remembered after its backoff ends, so the next failure
@@ -30,7 +30,14 @@ fn record_failure(map: &mut DecodeBackoff, asset_id: &str, now: Instant, counts:
             map.retain(|_, (_, _, until)| *until > now);
         }
         if map.len() >= DECODE_BACKOFF_CAPACITY {
-            map.clear();
+            // Keep the rest of the active retry schedule if a whole drive is offline.
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, _, until))| *until)
+                .map(|(id, _)| id.clone())
+            {
+                map.remove(&oldest);
+            }
         }
     }
     let (failures, tries) = map
@@ -53,34 +60,6 @@ fn record_failure(map: &mut DecodeBackoff, asset_id: &str, now: Instant, counts:
         (failures, tries, now + Duration::from_secs(secs)),
     );
     failures
-}
-
-/// Last queue counters: database generation, tiers, when they were computed, the counters.
-type QueueStatsMemo = Option<(u64, AiTier, Option<AiTier>, Instant, AiQueueStats)>;
-
-/// While analysis runs, queue counters this recent are reused even though every batch changes
-/// the database (counting scans the whole library).
-const QUEUE_STATS_REUSE_WHILE_ANALYSING: Duration = Duration::from_secs(30);
-
-/// Where face grouping left off in this process (the first run after start looks at everything).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FaceGroupingMark {
-    /// Unassigned faces up to this vector id were already matched against known people.
-    pub matched_through: u32,
-    /// The unassigned faces left after the last run (see `face_set_fingerprint`): if nothing
-    /// changed since, a new run would find nothing either.
-    pub leftover: (u64, u64, u32),
-}
-
-/// Identifies a set of face vector ids: `(count, mixed sum, highest id)`.
-pub fn face_set_fingerprint(vids: impl IntoIterator<Item = u32>) -> (u64, u64, u32) {
-    vids.into_iter().fold((0, 0, 0), |(count, sum, max), vid| {
-        (
-            count + 1,
-            sum.wrapping_add(u64::from(vid).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-            max.max(vid),
-        )
-    })
 }
 
 /// Where sending analysed photos without a Smart Search embedding back for one stands. They go
@@ -141,53 +120,60 @@ pub struct AiCoordinator {
     models_dir: PathBuf,
     vision_indices: RwLock<HashMap<AiTier, Arc<HybridVectorIndex>>>,
     faces_index: Arc<HybridVectorIndex>,
-    downloads: Mutex<HashMap<String, CancellationToken>>,
+    pub(crate) downloads: Arc<super::downloads::Downloads>,
     decode_backoff: Mutex<DecodeBackoff>,
-    /// Last queue counters and the database generation they were computed at.
-    queue_stats_memo: Mutex<QueueStatsMemo>,
-    /// Where face grouping left off (`None` until the first run in this process).
-    pub face_grouping_mark: Mutex<Option<FaceGroupingMark>>,
-    /// Bumped whenever people change (see `people_changed`), so a grouping run that started
-    /// before the change doesn't store a mark that ignores it.
-    people_generation: AtomicU64,
-    /// Sending photos without a Smart Search embedding back for one (see `VisionRequeue`).
     pub vision_requeue: Mutex<VisionRequeue>,
+    pub(crate) people_cache: tokio::sync::Mutex<Option<crate::routes::insights::CachedGraph>>,
+    pub(crate) cursor: Mutex<Option<(AnalysisQueue, AnalysisPosition)>>,
     pub wake: Arc<Notify>,
+    pub compact_retry: Mutex<Option<Instant>>,
+    pub auto_merge: Mutex<(Option<Instant>, bool)>,
+    pub pending_faces: std::sync::atomic::AtomicBool,
     pub worker_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AiCoordinator {
     /// Constructs an `AiCoordinator` backed by the production ONNX Runtime pipeline.
-    pub fn production(paths: &StoragePaths) -> Self {
-        let models_dir = paths.models_dir.clone();
+    pub fn production(paths: &StoragePaths) -> Result<Self, AiError> {
+        let models_dir = paths.data_dir.join("models");
         let coreml_cache_dir = paths.cache_dir.join("coreml");
-        let vectors_dir = paths.vectors_dir.clone();
+        let vectors_dir = paths.data_dir.join("vectors");
         let pipeline = Arc::new(AiPipeline::production(&models_dir, &coreml_cache_dir));
-        Self::new(vectors_dir, models_dir, pipeline)
+        Self::try_new(vectors_dir, models_dir, pipeline)
     }
 
     /// Constructs an `AiCoordinator` with a caller-supplied `AiPipeline`.
     pub fn new(vectors_dir: PathBuf, models_dir: PathBuf, pipeline: Arc<AiPipeline>) -> Self {
-        let faces_index = Arc::new(
-            HybridVectorIndex::open(&vectors_dir, "faces", FACE_VECTOR_DIM)
-                .expect("failed to open faces HybridVectorIndex"),
-        );
+        Self::try_new(vectors_dir, models_dir, pipeline).expect("test face index")
+    }
 
-        Self {
+    fn try_new(
+        vectors_dir: PathBuf,
+        models_dir: PathBuf,
+        pipeline: Arc<AiPipeline>,
+    ) -> Result<Self, AiError> {
+        let faces_index = Arc::new(HybridVectorIndex::open(
+            &vectors_dir,
+            "faces",
+            FACE_VECTOR_DIM,
+        )?);
+        Ok(Self {
             pipeline,
             vectors_dir,
             models_dir,
             vision_indices: RwLock::new(HashMap::new()),
             faces_index,
-            downloads: Mutex::new(HashMap::new()),
+            downloads: Arc::default(),
             decode_backoff: Mutex::new(HashMap::new()),
-            queue_stats_memo: Mutex::new(None),
-            face_grouping_mark: Mutex::new(None),
-            people_generation: AtomicU64::new(0),
             vision_requeue: Mutex::new(VisionRequeue::Due),
+            people_cache: tokio::sync::Mutex::new(None),
+            cursor: Mutex::new(None),
             wake: Arc::new(Notify::new()),
+            compact_retry: Mutex::new(None),
+            auto_merge: Mutex::new((None, false)),
+            pending_faces: std::sync::atomic::AtomicBool::new(false),
             worker_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
+        })
     }
 
     /// Returns the active `AiPipeline`.
@@ -210,6 +196,25 @@ impl AiCoordinator {
         &self.faces_index
     }
 
+    /// An idle tick has no reason to map an existing graph and replay its
+    /// vectors. Check an already-open index or a restored store missing its
+    /// derived graph. Damaged graphs are validated on first real use.
+    pub(super) fn vision_needs_maintenance(&self, tier: AiTier) -> bool {
+        let Some(cache) = self.vision_indices.try_read() else {
+            return false;
+        };
+        if let Some(index) = cache.get(&tier) {
+            return index.needs_compaction();
+        }
+        drop(cache);
+        let name = tier_index_name(tier);
+        let file = self.vectors_dir.join(format!("{name}.f16"));
+        let min_size = truongphoto_ai::vector::FLAT_HEADER_BYTES
+            + tier.dim() * 2 * truongphoto_ai::vector::DELTA_COMPACT_THRESHOLD;
+        file.metadata().is_ok_and(|m| m.len() >= min_size as u64)
+            && !self.vectors_dir.join(format!("{name}.usearch")).is_file()
+    }
+
     /// Lazily opens and caches the `HybridVectorIndex` for `tier`.
     pub fn vision_index(&self, tier: AiTier) -> Result<Arc<HybridVectorIndex>, AiError> {
         if let Some(idx) = self.vision_indices.read().get(&tier) {
@@ -230,47 +235,39 @@ impl AiCoordinator {
         Ok(opened)
     }
 
-    /// Whether `tier`'s vector index is open in this process.
-    pub fn is_vision_index_open(&self, tier: AiTier) -> bool {
-        self.vision_indices.read().contains_key(&tier)
-    }
-
-    /// Closes `tier`'s vector index and deletes its files (after a Smart Search quality switch
-    /// has moved every photo to another tier). A file still in use is left for a later switch
-    /// to overwrite.
-    pub fn discard_vision_index(&self, tier: AiTier) {
-        self.vision_indices.write().remove(&tier);
+    /// Called under the worker lock after all mappings for the superseded
+    /// tier have been removed. An in-progress search may still own its index.
+    pub(super) fn retire_vision_index(&self, tier: AiTier) {
+        let mut indices = self.vision_indices.write();
+        if indices
+            .get(&tier)
+            .is_some_and(|idx| Arc::strong_count(idx) > 1)
+        {
+            return;
+        }
+        indices.remove(&tier);
         let name = tier_index_name(tier);
         for ext in ["usearch", "tombstones.roar", "f16"] {
             let path = self.vectors_dir.join(format!("{name}.{ext}"));
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    tracing::warn!(path = %path.display(), error = %err, "could not delete old vector index file");
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %path.display(), error = %e, "could not retire old search index");
+                    break;
                 }
             }
         }
     }
 
-    /// People were created, merged, renamed, hidden or had faces moved: the next face grouping
-    /// run compares every unassigned face with the people again.
+    pub fn reset_retries(&self) {
+        self.decode_backoff.lock().clear();
+        self.cursor.lock().take();
+        *self.vision_requeue.lock() = VisionRequeue::Due;
+    }
+
     pub fn people_changed(&self) {
-        self.people_generation.fetch_add(1, Ordering::AcqRel);
-        *self.face_grouping_mark.lock() = None;
-    }
-
-    /// The people generation a face grouping run starts at (see `set_face_grouping_mark`).
-    pub fn people_generation(&self) -> u64 {
-        self.people_generation.load(Ordering::Acquire)
-    }
-
-    /// Stores where a face grouping run that started at `generation` left off, unless people
-    /// changed while it ran.
-    pub fn set_face_grouping_mark(&self, generation: u64, mark: Option<FaceGroupingMark>) {
-        let mut guard = self.face_grouping_mark.lock();
-        if self.people_generation.load(Ordering::Acquire) == generation {
-            *guard = mark;
+        // Concurrent readers also check the database generation before reuse.
+        if let Ok(mut cached) = self.people_cache.try_lock() {
+            cached.take();
         }
     }
 
@@ -279,50 +276,17 @@ impl AiCoordinator {
         self.wake.notify_one();
     }
 
-    /// Registers an active download cancellation token for `model_id`.
-    /// Returns `false` if a download for `model_id` is already in progress.
-    pub fn try_register_download(&self, model_id: &str, token: CancellationToken) -> bool {
-        let mut guard = self.downloads.lock();
-        if guard.contains_key(model_id) {
-            return false;
-        }
-        guard.insert(model_id.to_string(), token);
-        true
-    }
-
-    /// Returns `true` if a download for `model_id` is currently tracked as active.
-    pub fn is_downloading(&self, model_id: &str) -> bool {
-        self.downloads.lock().contains_key(model_id)
-    }
-
-    /// Cancels an active download for `model_id`, returning `true` if one was active.
-    pub fn cancel_download(&self, model_id: &str) -> bool {
-        let token = self.downloads.lock().remove(model_id);
-        if let Some(tok) = token {
-            tok.cancel();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Clears tracking for a finished/failed/cancelled download.
-    pub fn finish_download(&self, model_id: &str) {
-        self.downloads.lock().remove(model_id);
-    }
-
     /// Returns `true` if `asset_id` recently failed Stage 2 decoding and is still in backoff.
     pub fn is_decode_backed_off(&self, asset_id: &str) -> bool {
-        let now = Instant::now();
+        // Expiry makes a retry eligible. Only success resets its failure count.
         self.decode_backoff
             .lock()
             .get(asset_id)
-            .is_some_and(|&(_, _, until)| now < until)
+            .is_some_and(|(_, _, until)| Instant::now() < *until)
     }
 
     /// Records a Stage 2 decode failure with exponential backoff (60s -> 300s -> 900s -> 3600s)
-    /// so corrupt files do not starve valid pending assets behind them in the queue. The count
-    /// is kept after the backoff ends so repeated failures escalate; returns the new count.
+    /// so corrupt files do not starve valid pending assets behind them in the queue.
     pub fn record_decode_failure(&self, asset_id: &str) -> u32 {
         record_failure(
             &mut self.decode_backoff.lock(),
@@ -343,7 +307,7 @@ impl AiCoordinator {
         );
     }
 
-    /// Returns the number of assets currently in active decode-failure backoff.
+    /// Number of assets currently waiting for a retry.
     pub fn decode_backoff_len(&self) -> usize {
         let now = Instant::now();
         self.decode_backoff
@@ -353,7 +317,17 @@ impl AiCoordinator {
             .count()
     }
 
-    /// Returns how many consecutive decode failures have been recorded for `asset_id`.
+    pub fn next_retry(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.decode_backoff
+            .lock()
+            .values()
+            .map(|(_, _, until)| *until)
+            .filter(|until| *until > now)
+            .min()
+    }
+
+    /// Number of consecutive failures, including a retry which is now due.
     pub fn decode_failure_count(&self, asset_id: &str) -> u32 {
         self.decode_backoff
             .lock()
@@ -361,41 +335,9 @@ impl AiCoordinator {
             .map_or(0, |&(count, _, _)| count)
     }
 
-    /// Queue counters remembered for this tier pair at database `generation`, or (with
-    /// `analysing`, when every batch changes the database) computed in the last 30 seconds.
-    pub fn cached_queue_stats(
-        &self,
-        generation: u64,
-        active: AiTier,
-        staging: Option<AiTier>,
-        analysing: bool,
-    ) -> Option<AiQueueStats> {
-        match *self.queue_stats_memo.lock() {
-            Some((g, a, s, at, stats))
-                if a == active
-                    && s == staging
-                    && (g == generation
-                        || (analysing && at.elapsed() < QUEUE_STATS_REUSE_WHILE_ANALYSING)) =>
-            {
-                Some(stats)
-            }
-            _ => None,
-        }
-    }
-
-    /// Remembers queue counters computed at database `generation`.
-    pub fn store_queue_stats(
-        &self,
-        generation: u64,
-        active: AiTier,
-        staging: Option<AiTier>,
-        stats: AiQueueStats,
-    ) {
-        *self.queue_stats_memo.lock() = Some((generation, active, staging, Instant::now(), stats));
-    }
-
     /// Clears all in-memory AI runtime caches and CPU-fallback latches (e.g. after model delete/install).
     pub fn clear_runtime_caches(&self) {
+        self.people_changed();
         let _ = self.pipeline.ort.evict_all_sessions();
         self.pipeline.ort.clear_cpu_fallbacks();
         self.pipeline.vision.clear_caches();
@@ -412,9 +354,7 @@ impl AiCoordinator {
     /// and ensures vector index state is clean for shutdown.
     /// (`HybridVectorIndex` persists `.tombstones.roar` atomically on every mutation.)
     pub fn shutdown(&self) {
-        for (_, token) in self.downloads.lock().drain() {
-            token.cancel();
-        }
+        self.downloads.shutdown();
         self.pipeline.ort.evict_all_sessions();
         self.pipeline.chat.shutdown();
     }
@@ -483,25 +423,26 @@ mod tests {
     }
 
     #[test]
-    fn people_changes_reset_face_grouping() {
-        let tmp = std::env::temp_dir().join(format!("tp-coord-{}", std::process::id()));
+    fn idle_maintenance_does_not_warm_existing_large_vision_graphs() {
+        let root = tempfile::tempdir().unwrap();
         let ai = AiCoordinator::new(
-            tmp.join("vectors"),
-            tmp.join("models"),
+            root.path().to_path_buf(),
+            root.path().join("models"),
             Arc::new(AiPipeline::deterministic_test()),
         );
-        let mark = FaceGroupingMark {
-            matched_through: 7,
-            leftover: (1, 2, 7),
-        };
-        let generation = ai.people_generation();
-        ai.set_face_grouping_mark(generation, Some(mark));
-        assert_eq!(*ai.face_grouping_mark.lock(), Some(mark));
-        ai.people_changed();
-        assert_eq!(*ai.face_grouping_mark.lock(), None);
-        // A run that started before the change doesn't store its stale mark.
-        ai.set_face_grouping_mark(generation, Some(mark));
-        assert_eq!(*ai.face_grouping_mark.lock(), None);
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tier = AiTier::Tier1;
+        assert!(!ai.vision_needs_maintenance(tier));
+        let flat = std::fs::File::create(root.path().join("vision_tier1.f16")).unwrap();
+        assert!(!ai.vision_needs_maintenance(tier));
+        flat.set_len(
+            (truongphoto_ai::vector::FLAT_HEADER_BYTES
+                + tier.dim() * 2 * truongphoto_ai::vector::DELTA_COMPACT_THRESHOLD)
+                as u64,
+        )
+        .unwrap();
+        assert!(ai.vision_needs_maintenance(tier));
+        std::fs::File::create(root.path().join("vision_tier1.usearch")).unwrap();
+        assert!(!ai.vision_needs_maintenance(tier));
+        assert!(ai.vision_indices.read().is_empty());
     }
 }

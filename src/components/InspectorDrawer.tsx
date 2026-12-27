@@ -1,3 +1,5 @@
+import { observeVisibility, pageHidden } from '../lib/pageVisibility';
+import { ResourcePanel } from '../components/ResourceControls';
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
@@ -76,12 +78,12 @@ export const InspectorDrawer: React.FC<{
     const stopWatching = watchAiDashboard();
     // Events that arrived while the window was hidden were skipped: catch up on return.
     const onVisibilityChange = () => {
-      if (!document.hidden) void refreshAiDashboard().catch(() => {});
+      if (!pageHidden()) void refreshAiDashboard().catch(() => {});
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    const stopObserving = observeVisibility(onVisibilityChange);
     return () => {
       stopWatching();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopObserving();
     };
   }, [isAdmin, open, refreshAiDashboard]);
 
@@ -300,7 +302,7 @@ export const InspectorDrawer: React.FC<{
             </div>
           </div>
 
-          {/* 2. Live AI & Background Activity */}
+          {isAdmin && open && <ResourcePanel variant="status" />}
           <section className="status-section">
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
               <h4 style={{ margin: 0 }} className="row">
@@ -421,7 +423,7 @@ export const InspectorDrawer: React.FC<{
                     onClick={() => void handleToggleAiPause()}
                   >
                     {aiState.paused ? <Play size={13} /> : <Pause size={13} />}
-                    <span>{aiState.paused ? 'Resume AI' : 'Pause AI'}</span>
+                    <span>{aiState.paused ? 'Resume AI' : 'Pause indexing'}</span>
                   </button>
                 )}
                 <button

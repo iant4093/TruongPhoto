@@ -1,3 +1,4 @@
+import { observeVisibility, pageHidden as isPageHidden } from '../lib/pageVisibility';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, X } from 'lucide-react';
 import { create } from 'zustand';
@@ -92,13 +93,12 @@ export const SlideshowHost: React.FC = () => {
 
   // Held while the window is hidden (closed to the tray, a phone tab in the background), so
   // photos aren't loaded for nobody and the show carries on where it was left.
-  const [pageHidden, setPageHidden] = useState(() => document.hidden);
+  const [pageHidden, setPageHidden] = useState(() => isPageHidden());
   useEffect(() => {
     if (count === 0) return;
-    const onVisibilityChange = () => setPageHidden(document.hidden);
+    const onVisibilityChange = () => setPageHidden(isPageHidden());
     onVisibilityChange();
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    return observeVisibility(onVisibilityChange);
   }, [count]);
 
   useEffect(() => {

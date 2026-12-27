@@ -97,10 +97,12 @@ pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
 
+        let companion = truongphoto_db::backup::companion_size(&path);
         snapshots.push(BackupSnapshotView {
+            includes_vectors: companion.is_some(),
             filename,
             path: path.to_string_lossy().into_owned(),
-            size_bytes: meta.len(),
+            size_bytes: meta.len().saturating_add(companion.unwrap_or_default()),
             created_at_ms,
         });
     }
@@ -146,20 +148,19 @@ pub async fn run_scheduled_backup_check(
             return Ok(None);
         }
         let check_path = db_path.clone();
-        let latest = latest.clone();
+        let check_latest = latest.clone();
         let unchanged = tokio::task::spawn_blocking(move || {
-            library_unchanged_since(&check_path, generation, &latest)
+            library_unchanged_since(&check_path, generation, &check_latest)
         })
         .await
         .unwrap_or(false);
-        if unchanged {
+        if unchanged && (!settings.backup_vectors || latest.includes_vectors) {
             return Ok(None);
         }
     }
 
     let keep_count = usize::try_from(settings.backup_keep_count.max(1)).unwrap_or(7);
-    let result = state.db.backup_to_dir(&backup_dir, keep_count).await?;
-    *LAST_BACKUP_GENERATION.lock() = Some((db_path, generation));
+    let result = create_snapshot(state, backup_dir, keep_count, settings.backup_vectors).await?;
 
     let filename = result
         .path
@@ -169,6 +170,7 @@ pub async fn run_scheduled_backup_check(
         .to_string();
 
     Ok(Some(BackupSnapshotView {
+        includes_vectors: result.includes_vectors,
         filename,
         path: result.path.to_string_lossy().into_owned(),
         size_bytes: result.size_bytes,
@@ -220,6 +222,30 @@ pub fn spawn_backup_scheduler(
     })
 }
 
+pub async fn create_snapshot(
+    state: &Arc<AppState>,
+    dir: PathBuf,
+    keep: usize,
+    include_vectors: bool,
+) -> Result<truongphoto_db::BackupResult, AppError> {
+    let serial = state.resources.backup_lock.clone().lock_owned().await;
+    let guard = if include_vectors {
+        Some(state.ai.worker_lock.clone().lock_owned().await)
+    } else {
+        None
+    };
+    let path = state.db.db_path().to_path_buf();
+    let vectors = include_vectors.then(|| state.ai.vectors_dir().to_path_buf());
+    // Keep both locks alive if a browser disconnects during the file copy.
+    let result = tokio::task::spawn_blocking(move || {
+        let _locks = (serial, guard);
+        truongphoto_db::backup::backup_blocking(&path, &dir, keep, vectors.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Backup failed: {e}")))??;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +256,7 @@ mod tests {
             filename: format!("library-{}.db", at.format("%Y%m%d-%H%M%S-%3f")),
             path: String::new(),
             size_bytes: 1,
+            includes_vectors: false,
             created_at_ms: ms,
         }
     }

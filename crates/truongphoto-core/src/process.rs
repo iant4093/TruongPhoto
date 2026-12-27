@@ -5,6 +5,27 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+/// Commit headroom can be much smaller than available RAM plus the
+/// configured page file. Check the current process and system limit before
+/// starting a chat model with private allocations instead of file mappings.
+pub fn available_commit_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The OS fills this initialized, correctly sized structure synchronously.
+        unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+        Some(status.ullAvailPageFile)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Assigns `child` to an app-lifetime Windows Job Object configured with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so spawned helper processes (`llama-server`,
 /// `ffmpeg`, `ffprobe`) are terminated by the kernel if TruongPhoto crashes, panics, or is killed.
@@ -243,6 +264,26 @@ pub fn run_command_with_timeout_capped(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> std::io::Result<Output> {
+    run_command_bounded(cmd, timeout, max_stdout_bytes, &|| false)
+}
+
+pub fn run_command_cancellable(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Output> {
+    run_command_bounded(cmd, timeout, DEFAULT_MAX_STDOUT_BYTES, cancelled)
+}
+
+fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Output> {
+    if cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -289,11 +330,15 @@ pub fn run_command_with_timeout_capped(
         match child.try_wait()? {
             Some(status) => break status,
             None => {
-                if Instant::now() >= deadline {
+                let stop = cancelled();
+                if stop || Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
+                    if stop {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!("subprocess timed out after {}s", timeout.as_secs()),

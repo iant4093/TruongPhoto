@@ -25,6 +25,7 @@ use truongphoto_core::{
     ClusterFacesResponse, MergePeopleRequest, MergePeopleResponse, PersonSummary,
     ReassignFaceRequest, ReassignFaceResponse, UpdatePersonRequest,
 };
+use truongphoto_db::repo::people_history::{self, Scope};
 use truongphoto_db::{repo, rusqlite::Connection, DbError};
 use truongphoto_media::decode::decode_image_to_srgb;
 
@@ -32,6 +33,11 @@ use truongphoto_media::decode::decode_image_to_srgb;
 #[serde(default)]
 pub struct ListPeopleQuery {
     pub include_hidden: Option<bool>,
+    pub section: Option<String>,
+    pub q: Option<String>,
+    pub ids: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,29 +62,74 @@ pub(crate) fn recompute_person_centroid(
     person_id: &str,
     now_ms: i64,
 ) -> Result<(), DbError> {
-    let faces = repo::people::list_face_vector_ids_with_quality_for_person(conn, person_id)?;
-    let face_count = faces.len();
-    // Like new photos, side profiles and blurry faces don't shape the average face (it would
-    // drift and miss later photos), unless the person has no better faces. Faces from before
-    // quality scoring count as good.
-    let (mut good, mut good_count) = (Vec::<f32>::new(), 0u64);
-    let (mut all, mut all_count) = (Vec::<f32>::new(), 0u64);
-    for (vid, quality) in faces {
+    // Limit reads on the single writer even for a person in thousands of
+    // photos. User-confirmed faces take precedence over automatic assignments.
+    let mut query = conn.prepare_cached(
+        "SELECT COALESCE(fe.vector_id,f.vector_id), COALESCE(f.quality,0.5), f.assigned_by='manual',
+                COALESCE(a.stack_group_id,a.id), a.capture_at_ms, meta.camera_model
+         FROM faces f JOIN assets a ON a.id=f.asset_id
+         LEFT JOIN face_embeddings fe ON fe.face_id=f.id
+         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         WHERE f.person_id=?1 AND f.ignored=0 AND a.deleted_at_ms IS NULL AND a.is_hidden=0
+         ORDER BY (f.assigned_by='manual') DESC, f.quality DESC, f.id",
+    )?;
+    let vids = query.query_map([person_id], |r| {
+        Ok((
+            r.get::<_, Option<u32>>(0)?,
+            r.get::<_, f32>(1)?,
+            r.get::<_, bool>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    })?;
+    let mut face_count = 0;
+    let mut samples = Vec::new();
+    let mut sources = repo::people::SampleSources::default();
+    for row in vids {
+        let (vid, quality, manual, stack, captured, camera) = row?;
+        face_count += 1;
+        let Some(vid) = vid else {
+            continue;
+        };
+        if !manual && quality < MIN_SEED_FACE_QUALITY {
+            continue;
+        }
         if let Some(vec) = faces_index.flat().get_f32(vid) {
-            add_to_sum(&mut all, &vec);
-            all_count += 1;
-            if quality.is_none_or(|q| q >= MIN_SEED_FACE_QUALITY) {
-                add_to_sum(&mut good, &vec);
-                good_count += 1;
+            if !vec.iter().all(|x| x.is_finite()) || !vec.iter().any(|x| x.abs() > 1e-6) {
+                continue;
+            }
+            if !sources.accept(stack, camera, captured) {
+                continue;
+            }
+            let weight = if manual { 1.0 } else { quality.clamp(0.3, 1.0) };
+            samples.push((l2_normalize(&vec), weight, manual));
+            if samples.len() >= 128 {
+                break;
             }
         }
     }
-    let (sum, count) = if good_count > 0 {
-        (good, good_count)
-    } else {
-        (all, all_count)
-    };
-
+    drop(query);
+    // Use a preliminary center to trim distant automatic outliers. Manual
+    // assignments always participate. This never deletes a face or changes a label.
+    let mut sum = vec![0.0; faces_index.flat().dim()];
+    for (vec, weight, _) in &samples {
+        for (acc, &v) in sum.iter_mut().zip(vec) {
+            *acc += v * weight;
+        }
+    }
+    let mut count = samples.len() as u64;
+    if count >= 4 {
+        let center = l2_normalize(&sum);
+        for (vec, weight, manual) in &samples {
+            if !manual && vec.iter().zip(&center).map(|(a, b)| a * b).sum::<f32>() < 0.35 {
+                for (acc, &v) in sum.iter_mut().zip(vec) {
+                    *acc -= v * weight;
+                }
+                count -= 1;
+            }
+        }
+    }
     match centroid_update(face_count, count) {
         CentroidUpdate::Remove => {
             repo::ai::delete_person_centroid(conn, person_id)?;
@@ -100,15 +151,6 @@ pub(crate) fn recompute_person_centroid(
         }
     }
     Ok(())
-}
-
-fn add_to_sum(sum: &mut Vec<f32>, vec: &[f32]) {
-    if sum.is_empty() {
-        *sum = vec![0.0; vec.len()];
-    }
-    for (acc, &v) in sum.iter_mut().zip(vec) {
-        *acc += v;
-    }
 }
 
 /// What to do with a person's stored average face after recomputing it.
@@ -152,6 +194,61 @@ pub async fn list_people(
     }
     let scope = rbac.scope;
     let include_hidden = query.include_hidden.unwrap_or(false) && rbac.auth.user.role.is_admin();
+    if let Some(raw) = query.ids {
+        let ids = raw
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if ids.len() > 200 {
+            return Err(AppError::validation("Select at most 200 profiles at once."));
+        }
+        let items = state
+            .db
+            .read(move |db| repo::people::summaries_by_id(db, &scope, &ids, include_hidden))
+            .await?;
+        return Ok(super::etag::tagged_json(
+            PersonListResponse { items },
+            &etag,
+        ));
+    }
+    if query.section.is_some()
+        || query.limit.is_some()
+        || query.q.is_some()
+        || query.cursor.is_some()
+    {
+        let section = query.section.unwrap_or_else(|| "all".into());
+        if section == "hidden" && !rbac.auth.user.role.is_admin() {
+            return Err(AppError::forbidden(
+                "Hidden profiles are available to administrators.",
+            ));
+        }
+        let q = query.q.unwrap_or_default();
+        if q.chars().count() > 256 {
+            return Err(AppError::validation(
+                "Search names using 256 characters or fewer.",
+            ));
+        }
+        let after = query
+            .cursor
+            .map(|cursor| serde_json::from_str::<repo::people::PeopleAfter>(&cursor))
+            .transpose()
+            .map_err(|_| AppError::validation("Invalid People cursor."))?;
+        let page = state
+            .db
+            .read(move |db| {
+                repo::people::people_page(
+                    db,
+                    &scope,
+                    &section,
+                    &q,
+                    query.limit.unwrap_or(100),
+                    after,
+                )
+            })
+            .await?;
+        return Ok(super::etag::tagged_json(page, &etag));
+    }
     let items = state
         .db
         .read(move |conn| repo::people::list_people_filtered(conn, &scope, include_hidden))
@@ -324,7 +421,17 @@ pub async fn update_person(
     let now_ms = Utc::now().timestamp_millis();
     let updated = state
         .db
-        .write(move |conn| repo::people::update_person(conn, &person_id, &req, now_ms))
+        .write(move |conn| {
+            people_history::record(
+                conn,
+                "Edit person",
+                Scope {
+                    people: vec![person_id.clone()],
+                    faces: vec![],
+                },
+                |db, _| repo::people::update_person(db, &person_id, &req, now_ms),
+            )
+        })
         .await?
         .ok_or_else(|| AppError::not_found("Person not found."))?;
     // A rename can merge people and hiding takes a person out of matching.
@@ -347,27 +454,79 @@ pub async fn merge_people(
     let target_id = req.target_person_id.clone();
     let source_ids = req.source_person_ids;
     let respect_not_same = req.respect_not_same;
+    let dismissed = req.dismiss_ids;
+    if dismissed
+        .iter()
+        .any(|id| id == &target_id || source_ids.contains(id))
+    {
+        return Err(AppError::validation("Conflicting answers for this person."));
+    }
 
-    let (person, merged_faces) = state
+    let (person, merged_faces, merged_ids) = state
         .db
         .write(move |conn| {
-            let Some((person, merged_faces)) = repo::people::merge_people(
+            let mut people = source_ids.clone();
+            people.push(target_id.clone());
+            people_history::record(
                 conn,
-                &source_ids,
-                &target_id,
-                now_ms,
-                respect_not_same,
-            )?
-            else {
-                return Err(DbError::NotFound("Target person not found.".to_string()));
-            };
-            recompute_person_centroid(conn, &faces_idx, &target_id, now_ms)?;
-            Ok((person, merged_faces))
+                "Merge people",
+                Scope {
+                    people,
+                    faces: vec![],
+                },
+                |conn, _| {
+                    let exists = |id: &str| -> Result<bool, DbError> {
+                        Ok(conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM people WHERE id=?1)",
+                            [id],
+                            |r| r.get(0),
+                        )?)
+                    };
+                    if !exists(&target_id)? {
+                        return Err(DbError::NotFound("Target person not found.".into()));
+                    }
+                    for id in &dismissed {
+                        if !exists(id)? {
+                            return Err(DbError::InvalidArgument(
+                                "People changed. Refresh your suggestions.".into(),
+                            ));
+                        }
+                        repo::insights::dismiss_person_merge(conn, &target_id, id, now_ms)?;
+                    }
+                    let mut candidates = std::collections::BTreeSet::new();
+                    for id in &source_ids {
+                        if id != &target_id && exists(id)? {
+                            candidates.insert(id.clone());
+                        }
+                    }
+                    let Some((person, merged_faces)) = repo::people::merge_people(
+                        conn,
+                        &source_ids,
+                        &target_id,
+                        now_ms,
+                        respect_not_same,
+                    )?
+                    else {
+                        return Err(DbError::NotFound("Target person not found.".to_string()));
+                    };
+                    let mut merged_ids = Vec::new();
+                    for id in candidates {
+                        if !exists(&id)? {
+                            merged_ids.push(id);
+                        }
+                    }
+                    if !merged_ids.is_empty() {
+                        recompute_person_centroid(conn, &faces_idx, &target_id, now_ms)?;
+                    }
+                    Ok((person, merged_faces, merged_ids))
+                },
+            )
         })
         .await?;
     state.ai.people_changed();
 
     Ok(Json(MergePeopleResponse {
+        merged_ids,
         person,
         merged_faces,
     }))
@@ -378,6 +537,7 @@ pub async fn reassign_face(
     RequireAdmin(_auth): RequireAdmin,
     State(state): State<Arc<AppState>>,
     AxumPath((person_id, face_id)): AxumPath<(String, String)>,
+    Query(opts): Query<FaceAction>,
     ApiJson(req): ApiJson<ReassignFaceRequest>,
 ) -> Result<Json<ReassignFaceResponse>, AppError> {
     let now_ms = Utc::now().timestamp_millis();
@@ -386,6 +546,16 @@ pub async fn reassign_face(
     let res = state
         .db
         .write(move |conn| {
+            let old:Option<String>=conn.query_row("SELECT person_id FROM faces WHERE id=?1",[&face_id],|r|r.get(0)).map_err(|_|DbError::NotFound("Face not found.".to_string()))?;
+            if old.as_deref().unwrap_or("unassigned")!=person_id {return Err(DbError::InvalidArgument("Face has changed. Refresh and try again.".into()));}
+            if let Some(pid)=req.target_person_id.as_deref() {
+                if conn.query_row("SELECT EXISTS(SELECT 1 FROM faces f JOIN faces other ON other.asset_id=f.asset_id
+                        WHERE f.id=?1 AND other.id!=f.id AND other.person_id=?2)",[face_id.as_str(),pid],|r|r.get::<_,bool>(0))? {
+                    return Err(DbError::InvalidArgument("That person is already assigned in this photo.".into()));
+                }
+            }
+            let people=old.into_iter().chain(req.target_person_id.clone()).collect();
+            people_history::record(conn,"Correct face",Scope{people,faces:vec![face_id.clone()]},|conn,scope|{
             let (res, old_person_id) = repo::people::reassign_face_returning_old(
                 conn,
                 &face_id,
@@ -395,14 +565,16 @@ pub async fn reassign_face(
             )?
             .ok_or_else(|| DbError::NotFound("Face not found.".to_string()))?;
 
+            conn.execute("UPDATE faces SET ignored=?1 WHERE id=?2",truongphoto_db::rusqlite::params![opts.ignore && res.person_id.is_none(),face_id])?;
             if let Some(ref old_pid) = old_person_id {
-                let _ = recompute_person_centroid(conn, &faces_idx, old_pid, now_ms);
+                recompute_person_centroid(conn, &faces_idx, old_pid, now_ms)?;
             } else if !person_id.is_empty() && person_id != "unassigned" {
                 let _ = recompute_person_centroid(conn, &faces_idx, &person_id, now_ms);
             }
             if let Some(ref new_pid) = res.person_id {
                 if old_person_id.as_deref() != Some(new_pid.as_str()) {
-                    let _ = recompute_person_centroid(conn, &faces_idx, new_pid, now_ms);
+                    if !scope.people.contains(new_pid){scope.people.push(new_pid.clone());}
+                    recompute_person_centroid(conn, &faces_idx, new_pid, now_ms)?;
                     // Moving a face between people says they are different: automatic merging
                     // must never fold them back together.
                     if let Some(ref old_pid) = old_person_id {
@@ -411,6 +583,7 @@ pub async fn reassign_face(
                 }
             }
             Ok(res)
+            })
         })
         .await?;
     state.ai.people_changed();
@@ -442,4 +615,112 @@ mod centroid_tests {
         assert_eq!(centroid_update(12, 0), CentroidUpdate::Keep);
         assert_eq!(centroid_update(12, 3), CentroidUpdate::Replace);
     }
+}
+
+#[derive(Default, Deserialize)]
+pub struct FaceAction {
+    #[serde(default)]
+    pub ignore: bool,
+}
+
+pub async fn asset_faces(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<truongphoto_core::FaceView>>, AppError> {
+    Ok(Json(
+        state
+            .db
+            .read(move |db| repo::people::list_asset_faces(db, &rbac.scope, &id))
+            .await?,
+    ))
+}
+pub async fn sample_faces(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<String>>, AppError> {
+    Ok(Json(state.db.read(move|db|{
+        let mut q=db.prepare("SELECT f.id FROM faces f JOIN assets a ON a.id=f.asset_id WHERE f.person_id=?1 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL
+            GROUP BY COALESCE(a.stack_group_id,a.id) ORDER BY MAX(COALESCE(f.quality,0.3)*f.det_score) DESC LIMIT 5")?;
+        let rows=q.query_map([id],|r|r.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>,_>>()?)
+    }).await?))
+}
+pub async fn history(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Option<(i64, String)>>, AppError> {
+    Ok(Json(state.db.read(people_history::latest).await?))
+}
+pub async fn undo(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<StatusCode, AppError> {
+    state
+        .db
+        .write(move |db| people_history::undo(db, id))
+        .await
+        .map_err(|err| match err {
+            DbError::InvalidArgument(message) if message == people_history::STALE_EDIT => {
+                AppError::validation_with_details(message, serde_json::json!({"stale_entry":id}))
+            }
+            err => AppError::from(err),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn skip_stale(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<StatusCode, AppError> {
+    state
+        .db
+        .write_bookkeeping(move |db| people_history::skip_stale(db, id))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Earlier releases could assign several distinct faces in one photo to a
+/// single profile. These can also be reflections, posters or composites, so
+/// let an administrator compare the faces before changing any assignment.
+#[derive(Serialize)]
+pub struct AssignmentConflict {
+    asset_id: String,
+    person_id: String,
+    name: Option<String>,
+    face_ids: Vec<String>,
+    total: i64,
+}
+#[derive(Deserialize)]
+pub struct ConflictPage {
+    #[serde(default)]
+    offset: u32,
+}
+pub async fn assignment_conflicts(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    Query(page): Query<ConflictPage>,
+) -> Result<Json<Vec<AssignmentConflict>>, AppError> {
+    let rows=state.db.read(move |db|{
+        let mut stmt=db.prepare("WITH repeated AS (
+          SELECT f.asset_id,f.person_id,json_group_array(f.id ORDER BY (f.assigned_by='manual') DESC,
+            coalesce(f.quality,0.3) DESC,f.det_score DESC,f.id) AS ids
+          FROM faces f JOIN assets a ON a.id=f.asset_id
+          WHERE f.ignored=0 AND f.person_id IS NOT NULL AND a.deleted_at_ms IS NULL AND a.is_hidden=0
+          GROUP BY f.person_id,f.asset_id HAVING count(*)>1)
+          SELECT r.asset_id,r.person_id,p.name,r.ids,COUNT(*) OVER() FROM repeated r
+          JOIN people p ON p.id=r.person_id WHERE p.is_hidden=0
+          ORDER BY (p.name IS NULL),r.person_id,r.asset_id LIMIT 100 OFFSET ?1")?;
+        let mut rows=stmt.query([page.offset])?;
+        let mut conflicts=Vec::new();
+        while let Some(r)=rows.next()?{
+            conflicts.push(AssignmentConflict{asset_id:r.get(0)?,person_id:r.get(1)?,name:r.get(2)?,
+                face_ids:serde_json::from_str(&r.get::<_,String>(3)?)?,total:r.get(4)?});
+        }
+        Ok(conflicts)
+    }).await?;
+    Ok(Json(rows))
 }

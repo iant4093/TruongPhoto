@@ -35,7 +35,8 @@ pub use faces::{
 };
 pub use hardware::{detect_hardware_info, recommend_tiers_for_ram};
 pub use keyframes::{
-    is_keyframe_timeout, sample_video_keyframes, SampledKeyframe, KEYFRAME_SCALE_FILTER,
+    is_keyframe_timeout, sample_video_keyframes, stream_video_keyframes, FrameStream,
+    SampledKeyframe, KEYFRAME_SCALE_FILTER,
 };
 pub use models::{
     find_model_spec, is_model_installed, model_dir, ModelDownloader, ModelFileSpec, ModelSpec,
@@ -49,7 +50,8 @@ pub use ort_runtime::{discover_ort_dylib, run_on_background_pool, OrtRuntimeMana
 pub use tags_bank::{tier_tag_threshold, MAX_AUTO_TAGS, PHOTOGRAPHY_TAGS};
 pub use vector::{
     collapse_video_keyframes, l2_normalize, overfetch_k, CollapsedAssetHit, FlatVectorStore,
-    HybridVectorIndex, KeyframeHit, DELTA_COMPACT_THRESHOLD, EXACT_SCAN_THRESHOLD, HNSW_EF_SEARCH,
+    HybridVectorIndex, KeyframeHit, VectorCoverage, DELTA_COMPACT_THRESHOLD, EXACT_SCAN_THRESHOLD,
+    HNSW_EF_SEARCH,
 };
 pub use vision::{DeterministicTestVisionBackend, OrtSiglip2Backend, VisionBackend};
 
@@ -187,6 +189,8 @@ impl VectorIndex for StubVectorIndex {
         Ok(Vec::new())
     }
 }
+
+pub use ort_runtime::run_on_background_pool as bounded_compute;
 
 #[cfg(test)]
 mod tests {

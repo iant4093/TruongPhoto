@@ -5,10 +5,9 @@ use axum::{extract::State, Json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use truongphoto_ai::{collapse_video_keyframes, overfetch_k, AiError, KeyframeHit};
+use truongphoto_ai::{collapse_video_keyframes, AiError, KeyframeHit};
 use truongphoto_core::{
-    AiTier, AssetSummary, PlannerMode, RbacScope, SearchHit, SearchMode, SearchRequest,
-    SearchResponse,
+    AiTier, AssetSummary, PlannerMode, SearchHit, SearchMode, SearchRequest, SearchResponse,
 };
 use truongphoto_db::repo;
 
@@ -22,6 +21,7 @@ fn tier_min_semantic_score(tier: AiTier) -> f32 {
     }
 }
 
+#[derive(Clone)]
 struct PendingHit {
     asset_id: String,
     score: f32,
@@ -167,65 +167,6 @@ fn compare_sort_keys(
         .then_with(|| a_id.cmp(b_id))
 }
 
-async fn materialize_ocr_hits(
-    state: &AppState,
-    scope: RbacScope,
-    mut ocr_hits: Vec<(String, f32, String)>,
-    sort_by: Option<&str>,
-    offset: usize,
-    limit: usize,
-) -> Result<(Vec<SearchHit>, i64), AppError> {
-    if let Some(sort_key) = sort_by.map(str::trim).filter(|s| !s.is_empty()) {
-        let sort_norm = sort_key.to_ascii_lowercase();
-        let all_ids: Vec<String> = ocr_hits.iter().map(|(id, _, _)| id.clone()).collect();
-        let scope_s = scope.clone();
-        let sort_keys = state
-            .db
-            .read(move |conn| repo::search::load_asset_sort_keys(conn, &scope_s, &all_ids))
-            .await?;
-        let has_score_variance = slice_has_score_variance(ocr_hits.iter().map(|(_, s, _)| *s));
-        ocr_hits.sort_unstable_by(|a, b| {
-            compare_sort_keys(
-                &sort_norm,
-                &a.0,
-                &b.0,
-                a.1,
-                b.1,
-                has_score_variance,
-                &sort_keys,
-            )
-        });
-    }
-
-    let total_count = ocr_hits.len() as i64;
-    if offset >= ocr_hits.len() {
-        return Ok((Vec::new(), total_count));
-    }
-
-    let end = offset.saturating_add(limit).min(ocr_hits.len());
-    let page = &ocr_hits[offset..end];
-    let page_ids: Vec<String> = page.iter().map(|(id, _, _)| id.clone()).collect();
-
-    let summaries = state
-        .db
-        .read(move |conn| repo::search::load_asset_summaries_by_ids(conn, &scope, &page_ids))
-        .await?;
-
-    let mut items = Vec::with_capacity(page.len());
-    for (asset_id, score, snippet) in page {
-        if let Some(asset) = summaries.get(asset_id).cloned() {
-            items.push(SearchHit {
-                asset,
-                score: *score,
-                timestamp_sec: None,
-                match_reasons: vec!["OCR".to_string()],
-                ocr_snippet: Some(snippet.clone()),
-            });
-        }
-    }
-    Ok((items, total_count))
-}
-
 fn sql_assets_to_hits(assets: Vec<AssetSummary>, has_query: bool) -> Vec<SearchHit> {
     let reasons = if has_query {
         vec!["Filter".to_string()]
@@ -248,13 +189,66 @@ fn sql_assets_to_hits(assets: Vec<AssetSummary>, has_query: bool) -> Vec<SearchH
 pub async fn search_library(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
-    ApiJson(req): ApiJson<SearchRequest>,
-) -> Result<Json<SearchResponse>, AppError> {
-    let resp = execute_hybrid_search(&state, &rbac, req).await?;
-    Ok(Json(resp))
+    ApiJson(page): ApiJson<SearchPageRequest>,
+) -> Result<Json<SearchPage>, AppError> {
+    Ok(Json(
+        search_page(&state, &rbac, page, true, None, true).await?,
+    ))
 }
 
-const MAX_OFFSET: usize = 5_000;
+const MAX_RANKED: usize = 12_000;
+#[derive(serde::Deserialize)]
+pub struct SearchPageRequest {
+    #[serde(flatten)]
+    request: SearchRequest,
+    #[serde(default)]
+    cursor: Option<Cursor>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Cursor {
+    Sql { after: repo::search::SearchAfter },
+    Ranked { token: String, position: usize },
+}
+
+#[derive(serde::Serialize)]
+pub struct SearchPage {
+    #[serde(flatten)]
+    response: SearchResponse,
+    next_cursor: Option<Cursor>,
+    /// More matches may exist beyond the current ranked candidate window.
+    partial: bool,
+}
+
+struct Ranking {
+    items: Vec<PendingHit>,
+    planner: PlannerMode,
+    partial: bool,
+}
+impl Ranking {
+    fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            planner: PlannerMode::SqlOnly,
+            partial: false,
+        }
+    }
+}
+
+pub(crate) struct Snapshot {
+    at: Instant,
+    key: String,
+    token: String,
+    window: usize,
+    ranking: Arc<Ranking>,
+}
+
+impl Snapshot {
+    pub(crate) fn fresh(&self) -> bool {
+        self.at.elapsed().as_secs() < 600
+    }
+}
 
 fn validate_search_request(req: &SearchRequest) -> Result<(), AppError> {
     if req.person_ids.as_ref().is_some_and(|v| v.len() > 50)
@@ -336,48 +330,196 @@ fn validate_search_request(req: &SearchRequest) -> Result<(), AppError> {
 pub(crate) async fn execute_hybrid_search(
     state: &Arc<AppState>,
     rbac: &RbacContext,
-    mut req: SearchRequest,
+    req: SearchRequest,
+    allow_inference: bool,
+    lease: Option<Arc<crate::ai::resources::Lease>>,
 ) -> Result<SearchResponse, AppError> {
+    Ok(search_page(
+        state,
+        rbac,
+        SearchPageRequest {
+            request: req,
+            cursor: None,
+        },
+        allow_inference,
+        lease,
+        false,
+    )
+    .await?
+    .response)
+}
+
+async fn search_page(
+    state: &Arc<AppState>,
+    rbac: &RbacContext,
+    page: SearchPageRequest,
+    allow_inference: bool,
+    lease: Option<Arc<crate::ai::resources::Lease>>,
+    cache: bool,
+) -> Result<SearchPage, AppError> {
+    let mut req = page.request;
     validate_search_request(&req)?;
     let started = Instant::now();
     let limit = (req.limit.unwrap_or(DEFAULT_LIMIT as u32) as usize).clamp(1, MAX_LIMIT);
-    let offset = (req.offset.unwrap_or(0) as usize).min(MAX_OFFSET);
-    req.offset = Some(offset as u32);
-    let trimmed_query = req
+    let mut offset = req.offset.unwrap_or(0) as usize;
+    let trimmed = req
         .query
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .filter(|q| !q.is_empty());
+    if req.mode == SearchMode::Filters || trimmed.is_none() {
+        let after = match page.cursor {
+            Some(Cursor::Sql { after }) => Some(after),
+            None => None,
+            _ => {
+                return Err(AppError::validation(
+                    "Start a new search after changing filters.",
+                ))
+            }
+        };
+        let has_query = trimmed.is_some();
+        let scope = rbac.scope.clone();
+        let sql = state
+            .db
+            .read(move |db| repo::search::sql_search_page(db, &scope, &req, after.as_ref()))
+            .await?;
+        return Ok(SearchPage {
+            response: SearchResponse {
+                items: sql_assets_to_hits(sql.items, has_query),
+                total_count: sql.total,
+                planner_mode: PlannerMode::SqlOnly,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            },
+            next_cursor: sql.after.map(|after| Cursor::Sql { after }),
+            partial: false,
+        });
+    }
+    req.offset = None;
+    req.limit = None;
+    let key =
+        blake3::hash(format!("{:?}:{:?}:{:?}", rbac.auth.user.id, rbac.scope, req).as_bytes())
+            .to_hex()
+            .to_string();
+    let existing = match page.cursor {
+        Some(Cursor::Ranked { token, position }) => {
+            let memo = state.resources.search_pages.lock();
+            let saved = memo
+                .iter()
+                .find(|s| {
+                    s.token == token
+                        && s.key == key
+                        && position <= s.ranking.items.len()
+                        && s.fresh()
+                })
+                .ok_or_else(|| {
+                    AppError::conflict("Results expired. Run the search again to refresh them.")
+                })?;
+            offset = position;
+            Some((saved.window, saved.ranking.clone(), token))
+        }
+        None => None,
+        _ => {
+            return Err(AppError::validation(
+                "Start a new search after changing filters.",
+            ))
+        }
+    };
+    // A ranking contains only match information. Each page must load its
+    // current asset summaries under the caller's folder permissions again.
+    let (mut window, mut ranked, token) = if let Some(previous) = existing {
+        previous
+    } else {
+        let window = offset.saturating_add(limit).clamp(MAX_LIMIT, MAX_RANKED);
+        let results = rank(state, rbac, &req, window, allow_inference, lease.clone()).await?;
+        (window, Arc::new(results), uuid::Uuid::new_v4().to_string())
+    };
+    // Widen the candidate pool only when the user reaches its end. Keep
+    // the delivered prefix in its original order even if scores changed.
+    while cache
+        && ranked.partial
+        && window < MAX_RANKED
+        && offset.saturating_add(limit) > ranked.items.len()
+    {
+        window = (window * 2).min(MAX_RANKED);
+        let mut more = rank(state, rbac, &req, window, allow_inference, lease.clone()).await?;
+        let mut merged = ranked.items.clone();
+        let ids = merged
+            .iter()
+            .map(|h| h.asset_id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        more.items.retain(|h| !ids.contains(h.asset_id.as_str()));
+        drop(ids);
+        merged.append(&mut more.items);
+        if merged.len() > MAX_RANKED {
+            more.partial = true;
+            merged.truncate(MAX_RANKED);
+        }
+        more.items = merged;
+        ranked = Arc::new(more);
+        if ranked.items.len() >= MAX_RANKED {
+            break;
+        }
+    }
+    let n = ranked.items.len();
+    let end = offset.saturating_add(limit).min(n);
+    let next =
+        cache && (end < n || (end == n && ranked.partial && window < MAX_RANKED && n < MAX_RANKED));
+    if cache {
+        let mut memo = state.resources.search_pages.lock();
+        memo.retain(|s| s.token != token && s.fresh());
+        if next {
+            // Cap retained search state independently of library size.
+            while memo.len() >= 6
+                || n + memo.iter().map(|s| s.ranking.items.len()).sum::<usize>() > MAX_RANKED * 2
+            {
+                if memo.pop_front().is_none() {
+                    break;
+                }
+            }
+            memo.push_back(Snapshot {
+                at: Instant::now(),
+                key,
+                token: token.clone(),
+                window,
+                ranking: ranked.clone(),
+            });
+        }
+    }
+    let items = if offset < end {
+        hydrate_page(state, rbac, &ranked.items[offset..end]).await?
+    } else {
+        Vec::new()
+    };
+    Ok(SearchPage {
+        response: SearchResponse {
+            items,
+            total_count: n as i64,
+            planner_mode: ranked.planner,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+        next_cursor: next.then_some(Cursor::Ranked {
+            token,
+            position: end,
+        }),
+        partial: ranked.partial,
+    })
+}
+
+async fn rank(
+    state: &Arc<AppState>,
+    rbac: &RbacContext,
+    req: &SearchRequest,
+    fetch_window: usize,
+    allow_inference: bool,
+    lease: Option<Arc<crate::ai::resources::Lease>>,
+) -> Result<Ranking, AppError> {
+    let query_str = req.query.as_deref().unwrap_or_default().trim().to_owned();
     let trimmed_ocr_query = req
         .ocr_query
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-
-    if req.mode == SearchMode::Filters || trimmed_query.is_none() {
-        let scope = rbac.scope.clone();
-        let has_query = trimmed_query.is_some();
-        let req_clone = req.clone();
-        let (assets, total_count) = state
-            .db
-            .read(move |conn| repo::search::list_sql_filtered_assets(conn, &scope, &req_clone))
-            .await?;
-
-        return Ok(SearchResponse {
-            items: sql_assets_to_hits(assets, has_query),
-            total_count,
-            planner_mode: PlannerMode::SqlOnly,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
-    }
-
-    let query_str = trimmed_query.expect("checked Some above");
-    let fetch_window = offset
-        .saturating_add(limit)
-        .clamp(MAX_LIMIT, MAX_OFFSET + MAX_LIMIT);
-
     if req.mode == SearchMode::Ocr {
         let scope = rbac.scope.clone();
         let req_clone = req.clone();
@@ -385,38 +527,22 @@ pub(crate) async fn execute_hybrid_search(
         let ocr_hits = state
             .db
             .read(move |conn| {
-                let ai_state = repo::ai::get_ai_index_state(conn)?;
-                let candidates = repo::search::build_filtered_candidates(
-                    conn,
-                    &scope,
-                    &req_clone,
-                    ai_state.active_vision_tier,
-                )?;
-                repo::search::search_ocr_fts(
-                    conn,
-                    &scope,
-                    &q_clone,
-                    candidates.asset_filter(),
-                    fetch_window,
-                )
+                repo::search::filtered_ocr(conn, &scope, &q_clone, &req_clone, fetch_window)
             })
             .await?;
 
-        let (items, total_count) = materialize_ocr_hits(
-            state,
-            rbac.scope.clone(),
-            ocr_hits,
-            req.sort_by.as_deref(),
-            offset,
-            limit,
-        )
-        .await?;
-        return Ok(SearchResponse {
-            items,
-            total_count,
-            planner_mode: PlannerMode::SqlOnly,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
+        let partial = ocr_hits.len() >= fetch_window;
+        let items = ocr_hits
+            .into_iter()
+            .map(|(asset_id, score, snippet)| PendingHit {
+                asset_id,
+                score,
+                timestamp_sec: None,
+                match_reasons: vec!["OCR".to_string()],
+                ocr_snippet: Some(snippet),
+            })
+            .collect();
+        return order_hits(state, rbac, req, items, PlannerMode::SqlOnly, partial).await;
     }
 
     // Semantic or Hybrid mode
@@ -427,30 +553,24 @@ pub(crate) async fn execute_hybrid_search(
     let ocr_q_clone = trimmed_ocr_query.unwrap_or_else(|| query_str.clone());
     let want_ocr = req.mode == SearchMode::Hybrid;
 
-    let (active_tier, candidates, ocr_hits, metadata_hits) = state
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let allow_vectors = allow_inference && !state.resources.constrained();
+    let (active_tier, vector_ids, ocr_hits, metadata_hits) = state
         .db
         .read(move |conn| {
             let ai_state = repo::ai::get_ai_index_state(conn)?;
             let tier = ai_state.active_vision_tier;
-            let mut cands =
-                repo::search::build_filtered_candidates(conn, &scope, &req_clone, tier)?;
             let ocr = if want_ocr {
-                repo::search::search_ocr_fts(
-                    conn,
-                    &scope,
-                    &ocr_q_clone,
-                    cands.asset_filter(),
-                    fetch_window,
-                )?
+                repo::search::filtered_ocr(conn, &scope, &ocr_q_clone, &req_clone, fetch_window)?
             } else {
                 Vec::new()
             };
-            if explicit_ocr_constraint {
-                // Scope semantic vector search strictly to OCR-matched assets so valid visual+OCR
-                // matches aren't pushed out of global top-K or evicted by non-OCR `relative_floor`.
-                if ocr.is_empty() {
-                    cands.vector_ids.clear();
-                } else {
+            let vector_ids = if !allow_vectors {
+                Default::default()
+            } else if explicit_ocr_constraint {
                     let mut scoped_vids = Vec::new();
                     let tier_str = tier.as_str();
                     let mut stmt = conn.prepare(
@@ -460,15 +580,16 @@ pub(crate) async fn execute_hybrid_search(
                         let rows = stmt.query_map(truongphoto_db::rusqlite::params![tier_str, aid], |r| {
                             r.get::<_, i64>(0)
                         })?;
-                        for vid in rows.flatten() {
-                            if let Ok(v) = u32::try_from(vid) {
+                        for vid in rows {
+                            if let Ok(v) = u32::try_from(vid?) {
                                 scoped_vids.push(v);
                             }
                         }
                     }
-                    cands.vector_ids = scoped_vids.into_iter().collect();
-                }
-            }
+                scoped_vids.into_iter().collect()
+            } else {
+                repo::search::filtered_vector_ids(conn,&scope,&req_clone,tier)?
+            };
             let meta = if want_ocr && !explicit_ocr_constraint {
                 repo::search::search_metadata_matches(
                     conn,
@@ -480,63 +601,78 @@ pub(crate) async fn execute_hybrid_search(
             } else {
                 Vec::new()
             };
-            Ok((tier, cands, ocr, meta))
+            Ok((tier, vector_ids, ocr, meta))
         })
         .await?;
 
     if explicit_ocr_constraint && ocr_hits.is_empty() {
-        return Ok(SearchResponse {
-            items: Vec::new(),
-            total_count: 0,
-            planner_mode: PlannerMode::SqlOnly,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
+        return Ok(Ranking::empty());
     }
 
-    let (collapsed, planner_mode) = if candidates.vector_ids.is_empty() {
+    let mut vector_tail = None;
+    let mut partial = ocr_hits.len() >= fetch_window || metadata_hits.len() >= fetch_window;
+    let (collapsed, planner_mode) = if vector_ids.is_empty() || state.resources.constrained() {
         if !want_ocr {
-            return Ok(SearchResponse {
-                items: Vec::new(),
-                total_count: 0,
-                planner_mode: PlannerMode::SqlOnly,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
+            return Ok(Ranking::empty());
         }
         // Fall through into unified OCR + Metadata fusion with empty semantic hits.
         (Vec::new(), PlannerMode::SqlOnly)
     } else {
         let pipeline = Arc::clone(state.ai.pipeline());
         let q_embed = query_str.clone();
-        let embed_res =
-            tokio::task::spawn_blocking(move || pipeline.vision.embed_text(active_tier, &q_embed))
-                .await
-                .map_err(|e| {
-                    AppError::internal(format!("Search text embed worker panicked: {e}"))
-                })?;
+        let host = state.clone();
+        let chat = lease.clone();
+        let embed_res = tokio::task::spawn_blocking(move || {
+            let _gate = host.resources.inference.read();
+            if host.resources.constrained()
+                || epoch
+                    != host
+                        .resources
+                        .release_epoch
+                        .load(std::sync::atomic::Ordering::Acquire)
+                || chat.as_ref().is_some_and(|l| l.cancel.is_cancelled())
+            {
+                return Err(AiError::Cancelled);
+            }
+            let _span = host.resources.activity.search.start();
+            pipeline.vision.embed_text(active_tier, &q_embed)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Search text embed worker panicked: {e}")))?;
 
+        if lease.as_ref().is_some_and(|l| l.cancel.is_cancelled()) {
+            return Err(AppError::conflict("Request stopped."));
+        }
         match embed_res {
             Ok(q_vec) => {
-                let active_index = state.ai.vision_index(active_tier).map_err(|e| {
-                    AppError::internal(format!("Failed to open vision vector index: {e}"))
-                })?;
+                let ai = state.ai.clone();
                 let has_explicit_sort =
                     req.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
                 let fetch_k = if has_explicit_sort {
-                    overfetch_k(limit.saturating_add(offset))
-                        .saturating_mul(4)
-                        .max(1000)
+                    fetch_window.saturating_mul(2)
                 } else {
-                    overfetch_k(limit.saturating_add(offset))
-                };
-                let allowed_vids = candidates.vector_ids;
+                    fetch_window
+                }
+                .min(MAX_RANKED);
+                let available = vector_ids.len() as usize;
+                let allowed_vids = vector_ids;
 
                 let (raw_vec_hits, mode) = tokio::task::spawn_blocking(move || {
-                    active_index.search_hybrid(&q_vec, &allowed_vids, fetch_k)
+                    ai.vision_index(active_tier)?
+                        .search_hybrid(&q_vec, &allowed_vids, fetch_k)
                 })
                 .await
                 .map_err(|e| AppError::internal(format!("Vector search worker panicked: {e}")))?
                 .map_err(|e| AppError::internal(format!("Vector search failed: {e}")))?;
 
+                if available > fetch_k
+                    && raw_vec_hits.len() == fetch_k
+                    && raw_vec_hits
+                        .last()
+                        .is_some_and(|(_, s)| *s > tier_min_semantic_score(active_tier))
+                {
+                    vector_tail = raw_vec_hits.last().map(|(_, s)| *s);
+                }
                 let vids: Vec<u32> = raw_vec_hits.iter().map(|(vid, _)| *vid).collect();
                 let vid_map = state
                     .db
@@ -563,14 +699,9 @@ pub(crate) async fn execute_hybrid_search(
                     mode,
                 )
             }
-            Err(AiError::ModelNotInstalled(_)) | Err(AiError::Ort(_)) => {
+            Err(AiError::ModelNotInstalled(_)) | Err(AiError::Ort(_)) | Err(AiError::Cancelled) => {
                 if !want_ocr {
-                    return Ok(SearchResponse {
-                        items: Vec::new(),
-                        total_count: 0,
-                        planner_mode: PlannerMode::SqlOnly,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                    });
+                    return Ok(Ranking::empty());
                 }
                 // Gracefully degrade to fused OCR + deterministic metadata hits.
                 (Vec::new(), PlannerMode::SqlOnly)
@@ -611,6 +742,7 @@ pub(crate) async fn execute_hybrid_search(
         tier_min
     };
 
+    partial |= vector_tail.is_some_and(|s| explicit_ocr_constraint || s >= relative_floor);
     let mut by_asset: HashMap<String, PendingHit> = HashMap::new();
     let mut kept_semantic = 0usize;
     for hit in collapsed {
@@ -740,7 +872,25 @@ pub(crate) async fn execute_hybrid_search(
         }
     }
 
-    let mut combined: Vec<PendingHit> = by_asset.into_values().collect();
+    order_hits(
+        state,
+        rbac,
+        req,
+        by_asset.into_values().collect(),
+        planner_mode,
+        partial,
+    )
+    .await
+}
+
+async fn order_hits(
+    state: &Arc<AppState>,
+    rbac: &RbacContext,
+    req: &SearchRequest,
+    mut combined: Vec<PendingHit>,
+    planner_mode: PlannerMode,
+    mut partial: bool,
+) -> Result<Ranking, AppError> {
     if let Some(sort_key) = req
         .sort_by
         .as_deref()
@@ -788,18 +938,22 @@ pub(crate) async fn execute_hybrid_search(
         });
     }
 
-    let total_count = combined.len() as i64;
-    if offset >= combined.len() {
-        return Ok(SearchResponse {
-            items: Vec::new(),
-            total_count,
-            planner_mode,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        });
+    if combined.len() > MAX_RANKED {
+        partial = true;
+        combined.truncate(MAX_RANKED);
     }
+    Ok(Ranking {
+        items: combined,
+        planner: planner_mode,
+        partial,
+    })
+}
 
-    let end = offset.saturating_add(limit).min(combined.len());
-    let page = &combined[offset..end];
+async fn hydrate_page(
+    state: &Arc<AppState>,
+    rbac: &RbacContext,
+    page: &[PendingHit],
+) -> Result<Vec<SearchHit>, AppError> {
     let page_ids: Vec<String> = page.iter().map(|h| h.asset_id.clone()).collect();
     let scope = rbac.scope.clone();
 
@@ -835,10 +989,5 @@ pub(crate) async fn execute_hybrid_search(
         }
     }
 
-    Ok(SearchResponse {
-        items,
-        total_count,
-        planner_mode,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+    Ok(items)
 }

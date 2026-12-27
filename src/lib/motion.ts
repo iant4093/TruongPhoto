@@ -8,6 +8,7 @@
 // - slides the highlight of every .segmented-control to the chosen option.
 // Everything here moves only opacity and transform, and motion.css turns it off when
 // the system asks for reduced motion.
+import { observeVisibility, pageHidden } from './pageVisibility';
 import { useEffect, useRef, useState } from 'react';
 
 export const MOTION_FAST_MS = 120;
@@ -79,7 +80,7 @@ export function installMotion(options: { imageFade?: boolean } = {}): void {
   const root = document.documentElement;
 
   const onVisibility = () => {
-    const hidden = document.visibilityState === 'hidden';
+    const hidden = pageHidden();
     root.classList.toggle('app-hidden', hidden);
     if (!hidden) {
       document.querySelectorAll<HTMLElement>('.mini-view').forEach((view) => {
@@ -90,7 +91,7 @@ export function installMotion(options: { imageFade?: boolean } = {}): void {
       placeAllIndicators();
     }
   };
-  document.addEventListener('visibilitychange', onVisibility);
+  observeVisibility(onVisibility);
   onVisibility();
 
   const observer = new MutationObserver((records) => {
@@ -162,8 +163,7 @@ export function useLeaving<T>(
       });
     }, ms);
     timers.current.push(timer);
-    // `key` is expected to stay the same for the life of the list.
-  }, [items, ms]);
+  }, [items, ms, key]);
 
   const result: Presence<T>[] = items.map((item) => ({ item, leaving: false }));
   const present = new Set(items.map(key));

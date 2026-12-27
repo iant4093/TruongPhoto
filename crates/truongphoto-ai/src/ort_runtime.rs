@@ -217,7 +217,8 @@ impl OrtRuntimeManager {
     /// Creates an `OrtRuntimeManager` that lazily initializes ONNX Runtime if available.
     /// Never panics if the dynamic library is absent.
     pub fn new(coreml_cache_dir: impl Into<PathBuf>) -> Self {
-        let _ = GLOBAL_ORT.get_or_init(init_global_ort);
+        // with_session initializes the environment on first inference.
+        // Opening a library or its status panel should only read state.
         Self {
             coreml_cache_dir: coreml_cache_dir.into(),
             sessions: Mutex::new(HashMap::new()),
@@ -259,7 +260,10 @@ impl OrtRuntimeManager {
     /// Returns the number of currently cached live ORT sessions.
     pub fn cached_session_count(&self) -> usize {
         let map = self.sessions.lock();
-        map.values().filter(|slot| slot.lock().is_some()).count()
+        // An occupied slot is running or loading. Never wait on inference for telemetry.
+        map.values()
+            .filter(|slot| slot.try_lock().is_none_or(|s| s.is_some()))
+            .count()
     }
 
     /// Clears latched CPU-only fallback flags so hardware EPs are retried after model reinstall.
@@ -281,7 +285,14 @@ impl OrtRuntimeManager {
         let now = Instant::now();
         let mut evicted = 0usize;
         for (key, slot) in slots {
-            let mut guard = slot.lock();
+            let mut guard = if max_idle.is_zero() {
+                slot.lock()
+            } else {
+                let Some(guard) = slot.try_lock() else {
+                    continue;
+                };
+                guard
+            };
             if let Some(cached) = guard.as_ref() {
                 if now.saturating_duration_since(cached.last_used) >= max_idle {
                     if cached.is_cpu {
