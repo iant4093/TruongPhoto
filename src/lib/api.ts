@@ -1079,10 +1079,14 @@ export const getMergeSuggestions = (
   );
 
 /** Remembers that two people are different, so they are not suggested again. */
-export const dismissMergeSuggestion = (personA: string, personB: string): Promise<void> =>
+export const dismissMergeSuggestion = (
+  personA: string,
+  personB: string,
+  expected_versions?: Record<string, number>,
+): Promise<void> =>
   request<void>('/api/people/merge-suggestions/dismiss', {
     method: 'POST',
-    body: JSON.stringify({ person_a: personA, person_b: personB }),
+    body: JSON.stringify({ person_a: personA, person_b: personB, expected_versions }),
   });
 
 /** Merges people whose faces are near-identical; returns how many were merged away. */
@@ -1744,8 +1748,14 @@ export const skipPeopleUndo = (id: number) =>
   request<void>(`/api/people/history/${id}/skip`, { method: 'POST' });
 export const undoPeople = (id: number) =>
   request<void>(`/api/people/undo/${id}`, { method: 'POST' });
-export const mergeReviewedPeople = (groups: [string, string[]][]) =>
-  request<number>('/api/people/merge-batch', { method: 'POST', body: JSON.stringify(groups) });
+export const mergeReviewedPeople = (groups: [string, string[]][], profiles: PersonSummary[]) =>
+  request<{ merged: number; people: PersonSummary[] }>('/api/people/merge-batch', {
+    method: 'POST',
+    body: JSON.stringify({
+      groups,
+      expected_versions: Object.fromEntries(profiles.map((p) => [p.id, p.updated_at_ms])),
+    }),
+  });
 
 export const previewPeople = () => request<[string, string[]][]>('/api/people/rebuild');
 export const rebuildPeople = (groups: [string, string[]][]) =>

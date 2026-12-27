@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  ApiClientError,
   getCachedMatchCount,
   getPersonLookalikes,
   applyTimelinePlaceholders,
@@ -86,11 +87,12 @@ export const PersonMatchCard: React.FC<{
   candidates: PersonMergeSuggestion[];
   onDone: (result: MatchResult) => void;
   onLater?: () => void;
+  onStale?: () => void;
   /** Ticked groups, when the parent keeps them (for "merge all"); otherwise kept here. */
   ticked?: Set<string>;
   onTickedChange?: (next: Set<string>) => void;
   disabled?: boolean;
-}> = ({ keep, candidates, onDone, onLater, ticked, onTickedChange, disabled = false }) => {
+}> = ({ keep, candidates, onDone, onLater, onStale, ticked, onTickedChange, disabled = false }) => {
   const [ownTicked, setOwnTicked] = useState<Set<string>>(() => defaultTicked(candidates));
   const selected = ticked ?? ownTicked;
   const [ownBusy, setBusy] = useState(false);
@@ -135,7 +137,8 @@ export const PersonMatchCard: React.FC<{
       setBusy(false);
       onDone({ merged, dismissed, person: res.person });
     } catch (err) {
-      notifyError(err, 'Could not save your answer');
+      if (onStale && err instanceof ApiClientError && err.status === 409) onStale();
+      else notifyError(err, 'Could not save your answer');
       setBusy(false);
     }
   };

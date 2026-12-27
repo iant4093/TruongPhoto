@@ -2,6 +2,7 @@ import { UndoPeople } from '../FaceReview';
 import React, { useEffect, useMemo, useState } from 'react';
 import { GitMerge, Users } from 'lucide-react';
 import {
+  ApiClientError,
   getMergeSuggestions,
   mergeReviewedPeople,
   dismissMergeSuggestion,
@@ -100,6 +101,18 @@ export function groupSuggestions(items: PersonMergeSuggestion[]): MatchGroup[] {
   );
 }
 
+// A survivor may appear in other cards too. Carry the server's new name,
+// cover, count and revision into all subsequent decisions on this page.
+function updateProfiles(items: PersonMergeSuggestion[], people: PersonSummary[]) {
+  if (people.length === 0) return items;
+  const updated = new Map(people.map((p) => [p.id, p]));
+  return items.map((pair) => {
+    const keep = updated.get(pair.keep.id) ?? pair.keep;
+    const merge = updated.get(pair.merge.id) ?? pair.merge;
+    return keep === pair.keep && merge === pair.merge ? pair : { ...pair, keep, merge };
+  });
+}
+
 /** "Same person?": one card per person with every group that may be them. */
 export const MergeSuggestionsPanel: React.FC = () => {
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
@@ -111,7 +124,9 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [round, setRound] = useState(0);
+  const [stale, setStale] = useState(false);
   const reloadAfterUndo = () => {
+    setStale(false);
     setTickEdits(new Map());
     setHidden(new Set());
     setSkipped(new Set());
@@ -173,12 +188,15 @@ export const MergeSuggestionsPanel: React.FC = () => {
     const gone = new Set(result.merged);
     const answered = new Set([...result.merged, ...result.dismissed]);
     setItems((prev) =>
-      prev.filter(
-        (s) =>
-          !gone.has(s.keep.id) &&
-          !gone.has(s.merge.id) &&
-          !(s.keep.id === keepId && answered.has(s.merge.id)) &&
-          !(s.merge.id === keepId && answered.has(s.keep.id)),
+      updateProfiles(
+        prev.filter(
+          (s) =>
+            !gone.has(s.keep.id) &&
+            !gone.has(s.merge.id) &&
+            !(s.keep.id === keepId && answered.has(s.merge.id)) &&
+            !(s.merge.id === keepId && answered.has(s.keep.id)),
+        ),
+        result.person ? [result.person] : [],
       ),
     );
   };
@@ -188,8 +206,8 @@ export const MergeSuggestionsPanel: React.FC = () => {
   const plannedMerges = groups
     .map((g) => {
       const ticked = tickedFor(g);
-      const ids = g.candidates.map((c) => c.merge.id).filter((id) => ticked.has(id));
-      return { keep: g.keep, ids };
+      const selected = g.candidates.map((c) => c.merge).filter((p) => ticked.has(p.id));
+      return { keep: g.keep, ids: selected.map((p) => p.id), selected };
     })
     .filter((m) => m.ids.length > 0);
   const plannedCount = plannedMerges.reduce((n, m) => n + m.ids.length, 0);
@@ -211,18 +229,25 @@ export const MergeSuggestionsPanel: React.FC = () => {
     if (!ok) return;
     setBulk(true);
     try {
-      const merged = await mergeReviewedPeople(
+      const { merged, people } = await mergeReviewedPeople(
         plannedMerges.map(({ keep, ids }) => [keep.id, ids]),
+        plannedMerges.flatMap(({ keep, selected }) => [keep, ...selected]),
       );
       setAnsweredSinceFetch(merged > 0);
       const gone = new Set(plannedMerges.flatMap((m) => m.ids));
-      setItems((prev) => prev.filter((s) => !gone.has(s.keep.id) && !gone.has(s.merge.id)));
+      setItems((prev) =>
+        updateProfiles(
+          prev.filter((s) => !gone.has(s.keep.id) && !gone.has(s.merge.id)),
+          people,
+        ),
+      );
       // Preserve deliberate unticks on the remaining cards, even when
       // a high-confidence suggestion would otherwise default to selected.
       notifySuccess(`Merged ${plural(merged, 'group')} · Undo is available in People`);
       bumpLibraryRevision();
     } catch (err) {
-      notifyError(err, 'Could not save the selected merges');
+      if (err instanceof ApiClientError && err.status === 409) setStale(true);
+      else notifyError(err, 'Could not save the selected merges');
     } finally {
       setBulk(false);
     }
@@ -235,12 +260,14 @@ export const MergeSuggestionsPanel: React.FC = () => {
       </div>
     );
   }
-  if (failed)
+  if (failed || stale)
     return (
       <div role="alert" className="error-banner">
-        Could not load matching faces.{' '}
+        {stale
+          ? 'A profile changed. Your last selection was not saved.'
+          : 'Could not load matching faces.'}{' '}
         <button type="button" className="button" onClick={reloadAfterUndo}>
-          Retry
+          {stale ? 'Refresh matches' : 'Retry'}
         </button>
       </div>
     );
@@ -252,19 +279,28 @@ export const MergeSuggestionsPanel: React.FC = () => {
       try {
         const target = pair.keep.id,
           id = pair.merge.id;
-        if (merge) await mergeReviewedPeople([[target, [id]]]);
-        else await dismissMergeSuggestion(target, id);
+        let person = pair.keep;
+        if (merge) {
+          const result = await mergeReviewedPeople([[target, [id]]], [pair.keep, pair.merge]);
+          person = result.people[0] ?? person;
+        } else {
+          await dismissMergeSuggestion(target, id, {
+            [target]: pair.keep.updated_at_ms,
+            [id]: pair.merge.updated_at_ms,
+          });
+        }
         handleDone(target, {
           merged: merge ? [id] : [],
           dismissed: merge ? [] : [id],
-          person: pair.keep,
+          person,
         });
         bumpLibraryRevision();
         notifySuccess(
           merge ? 'Profiles merged. Undo is available.' : 'These profiles will be kept apart.',
         );
       } catch (err) {
-        notifyError(err, 'Could not save your decision');
+        if (err instanceof ApiClientError && err.status === 409) setStale(true);
+        else notifyError(err, 'Could not save your decision');
       } finally {
         setBulk(false);
       }
@@ -398,6 +434,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
             keep={g.keep}
             candidates={g.candidates}
             onDone={(result) => handleDone(g.keep.id, result)}
+            onStale={() => setStale(true)}
             onLater={() => setHidden((prev) => new Set(prev).add(g.keep.id))}
             ticked={tickedFor(g)}
             onTickedChange={(next) => setTickEdits((prev) => new Map(prev).set(g.keep.id, next))}

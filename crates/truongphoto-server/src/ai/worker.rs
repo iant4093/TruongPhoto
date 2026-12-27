@@ -1763,6 +1763,7 @@ async fn group_faces(
         }
         for pid in touched {
             if grouping_interrupted(&monitor,epoch,incremental) { return Ok(None); }
+            repo::people::touch_profile(&tx, &pid, now_ms)?;
             crate::routes::people::recompute_person_centroid(&tx,&faces_idx_recompute,&pid,now_ms)?;
         }
         for (ids,blob) in prepared_clusters {

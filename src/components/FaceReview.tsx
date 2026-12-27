@@ -452,7 +452,12 @@ export function RebuildPeople({ items }: { items: PersonSummary[] }) {
                     onClick={async () => {
                       setBusy(true);
                       try {
-                        await dismissMergeSuggestion(target, id);
+                        const keep = names.get(target);
+                        if (!keep) throw new Error('Refresh the review to see both profiles.');
+                        await dismissMergeSuggestion(target, id, {
+                          [target]: keep.updated_at_ms,
+                          [id]: p.updated_at_ms,
+                        });
                         setPlan(plan.filter(([keep]) => keep !== target));
                         notifySuccess('Kept these people apart. Undo is available in People.');
                         changed();

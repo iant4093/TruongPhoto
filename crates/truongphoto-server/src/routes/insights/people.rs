@@ -496,20 +496,50 @@ pub async fn apply_rebuild(
     Ok(Json(apply_plan(&state, plan, true, Some(revision)).await?))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum ReviewedBatch {
+    Checked {
+        groups: MergePlan,
+        expected_versions: std::collections::BTreeMap<String, i64>,
+    },
+    // A previously opened web client still sends the list alone.
+    Legacy(MergePlan),
+}
+
+#[derive(Default, serde::Serialize)]
+struct MergeOutcome {
+    merged: u64,
+    people: Vec<PersonSummary>,
+}
+
 /// Save all reviewed cards in one undo entry. Unlike an automatic pass,
 /// an explicit selection is all-or-nothing if another edit intervenes.
 pub async fn merge_reviewed(
     RequireAdmin(_): RequireAdmin,
     State(state): State<Arc<AppState>>,
-    ApiJson(groups): ApiJson<MergePlan>,
-) -> Result<Json<u64>, AppError> {
+    ApiJson(request): ApiJson<ReviewedBatch>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (groups, versions) = match request {
+        ReviewedBatch::Checked {
+            groups,
+            expected_versions,
+        } => (groups, Some(expected_versions)),
+        ReviewedBatch::Legacy(groups) => (groups, None),
+    };
     if groups.len() > MAX_MERGE_SUGGESTIONS
         || groups.iter().map(|(_, ids)| ids.len()).sum::<usize>() > MAX_MERGE_SUGGESTIONS
     {
         return Err(AppError::validation("Too many suggestions in one batch."));
     }
     let plan = repo::people_history::reviewed_plan(&groups)?;
-    Ok(Json(apply_plan(&state, plan, true, None).await?))
+    let checked = versions.is_some();
+    let outcome = apply_checked_plan(&state, plan, true, None, versions).await?;
+    Ok(Json(if checked {
+        serde_json::json!(outcome)
+    } else {
+        serde_json::json!(outcome.merged)
+    }))
 }
 
 async fn apply_plan(
@@ -518,13 +548,25 @@ async fn apply_plan(
     reviewed: bool,
     revision: Option<EditRevision>,
 ) -> Result<u64, AppError> {
+    Ok(apply_checked_plan(state, plan, reviewed, revision, None)
+        .await?
+        .merged)
+}
+
+async fn apply_checked_plan(
+    state: &Arc<AppState>,
+    plan: MergePlan,
+    reviewed: bool,
+    revision: Option<EditRevision>,
+    versions: Option<std::collections::BTreeMap<String, i64>>,
+) -> Result<MergeOutcome, AppError> {
     if plan.is_empty() {
-        return Ok(0);
+        return Ok(MergeOutcome::default());
     }
     let faces_idx = Arc::clone(state.ai.faces_index());
     let now_ms = Utc::now().timestamp_millis();
     let host = state.clone();
-    let merged = state
+    let outcome = state
         .db
         .write(move |conn| {
             let enabled = host.resources.policy.read().auto_merge;
@@ -535,13 +577,13 @@ async fn apply_plan(
                     || repo::ai::get_ai_index_state(conn)?.paused)
             {
                 host.ai.auto_merge.lock().1 = enabled;
-                return Ok(0);
+                return Ok(MergeOutcome::default());
             }
             if let Some(expected) = revision {
                 if repo::people_history::revision(conn)? != expected {
                     if !reviewed {
                         host.ai.auto_merge.lock().1 = true;
-                        return Ok(0);
+                        return Ok(MergeOutcome::default());
                     }
                     return Err(truongphoto_db::DbError::InvalidArgument(
                         "People changed while comparing faces. Refresh and try again.".into(),
@@ -553,7 +595,10 @@ async fn apply_plan(
                 .flat_map(|(target, sources)| {
                     std::iter::once(target.clone()).chain(sources.iter().cloned())
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            if let Some(expected) = &versions {
+                repo::people::check_versions(conn, &people, expected)?;
+            }
             repo::people_history::record(
                 conn,
                 if reviewed { "Merge people" } else { "Automatic merges" },
@@ -562,7 +607,7 @@ async fn apply_plan(
                     faces: vec![],
                 },
                 |conn, _| {
-                    let mut merged = 0u64;
+                    let mut result = MergeOutcome::default();
                     // The plan was made from a snapshot a few seconds old: skip any group the user has
                     // changed since (renamed so two names now differ, said "not the same", or merged).
                     let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
@@ -588,17 +633,20 @@ async fn apply_plan(
                         crate::routes::people::recompute_person_centroid(
                             conn, &faces_idx, target, now_ms,
                         )?;
-                        merged += sources.len() as u64;
+                        result.merged += sources.len() as u64;
+                        if let (Some(_), Some((person, _))) = (&versions, saved) {
+                            result.people.push(person);
+                        }
                     }
-                    Ok(merged)
+                    Ok(result)
                 },
             )
         })
         .await?;
-    if merged > 0 {
+    if outcome.merged > 0 {
         state.ai.people_changed();
     }
-    Ok(merged)
+    Ok(outcome)
 }
 
 /// Whether every member of a planned merge still exists, holds at most one name between them,
@@ -751,6 +799,9 @@ pub async fn dismiss_merge_suggestion(
                 ));
             }
             let ids = vec![req.person_a.clone(), req.person_b.clone()];
+            if let Some(expected) = &req.expected_versions {
+                repo::people::check_versions(conn, &ids, expected)?;
+            }
             for id in &ids {
                 if repo::people::get_person_admin_unfiltered(conn, id)?.is_none() {
                     return Err(truongphoto_db::DbError::InvalidArgument(

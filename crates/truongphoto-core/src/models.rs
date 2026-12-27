@@ -1536,6 +1536,8 @@ pub struct PersonMergeSuggestionsResponse {
 pub struct DismissPersonMergeRequest {
     pub person_a: String,
     pub person_b: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_versions: Option<std::collections::BTreeMap<String, i64>>,
 }
 
 /// Request payload accepted by `POST /api/people/merge`.

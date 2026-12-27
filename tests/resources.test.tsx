@@ -220,8 +220,8 @@ describe('AI resources and browser memory', () => {
         return json({
           items: [
             {
-              keep: { id: 'a', name: 'Ana', face_count: 6 },
-              merge: { id: 'b', face_count: 3 },
+              keep: { id: 'a', name: 'Ana', face_count: 6, updated_at_ms: 21 },
+              merge: { id: 'b', face_count: 3, updated_at_ms: 22 },
               similarity: 0.62,
               confidence: 0.5,
             },
@@ -241,7 +241,46 @@ describe('AI resources and browser memory', () => {
     fireEvent.click(screen.getByText('Review skipped pairs'));
     fireEvent.click(screen.getByText('Different people'));
     await screen.findByText('Nothing to check');
-    expect(votes).toEqual([{ person_a: 'a', person_b: 'b' }]);
+    expect(votes).toEqual([{ person_a: 'a', person_b: 'b', expected_versions: { a: 21, b: 22 } }]);
+  });
+
+  it('reuses the new surviving profile and rejects a decision on a stale card', async () => {
+    const writes: unknown[] = [];
+    const person = (id: string, updated_at_ms: number) => ({
+      id,
+      name: id === 'a' ? 'Ana' : null,
+      updated_at_ms,
+      face_count: 3,
+    });
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/people/history') return json(null);
+      if (url.endsWith('/samples')) return json([]);
+      if (url.endsWith('merge-suggestions'))
+        return json({
+          items: ['b', 'c'].map((id) => ({
+            keep: person('a', 11),
+            merge: person(id, 7),
+            similarity: 0.81,
+            confidence: 0.92,
+          })),
+        });
+      if (url === '/api/people/merge-batch') {
+        writes.push(JSON.parse(String(init?.body)));
+        if (writes.length === 1) return json({ merged: 1, people: [person('a', 12)] });
+        return new Response('{}', { status: 409 });
+      }
+      throw new Error(url);
+    });
+    render(<MergeSuggestionsPanel />);
+    fireEvent.click(await screen.findByText('Compare one pair at a time'));
+    fireEvent.click(await screen.findByText('Same person · Merge'));
+    await screen.findByText('1 comparison left');
+    fireEvent.click(screen.getByText('Same person · Merge'));
+    expect(await screen.findByText('Refresh matches')).toBeTruthy();
+    expect(writes).toEqual([
+      { groups: [['a', ['b']]], expected_versions: { a: 11, b: 7 } },
+      { groups: [['a', ['c']]], expected_versions: { a: 12, c: 7 } },
+    ]);
   });
 
   it('shows retry instead of the empty state after suggestions fail', async () => {
@@ -766,6 +805,7 @@ describe('AI resources and browser memory', () => {
       id,
       name: id.length > 1 ? id : null,
       face_count,
+      updated_at_ms: face_count,
     });
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (url === '/api/people/history') return json(null);
@@ -778,7 +818,7 @@ describe('AI resources and browser memory', () => {
         });
       if (url === '/api/people/merge-batch') {
         writes.push(JSON.parse(String(init?.body)));
-        return json(2);
+        return json({ merged: 2, people: [person('Ann', 12), person('Lee', 10)] });
       }
       throw new Error(url);
     });
@@ -792,10 +832,13 @@ describe('AI resources and browser memory', () => {
     });
     await waitFor(() =>
       expect(writes).toEqual([
-        [
-          ['Ann', ['b']],
-          ['Lee', ['d']],
-        ],
+        {
+          groups: [
+            ['Ann', ['b']],
+            ['Lee', ['d']],
+          ],
+          expected_versions: { Ann: 8, b: 4, Lee: 7, d: 3 },
+        },
       ]),
     );
     useFeedback.getState().clearAll();

@@ -74,6 +74,36 @@ fn row_to_person_summary(row: &Row<'_>) -> rusqlite::Result<PersonSummary> {
     })
 }
 
+/// Recheck the exact profiles shown on a review card inside the writer.
+pub fn check_versions<'a>(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = &'a String>,
+    versions: &std::collections::BTreeMap<String, i64>,
+) -> DbResult<()> {
+    let mut check = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM people WHERE id=?1 AND updated_at_ms=?2)")?;
+    for id in ids {
+        let version = versions.get(id).ok_or_else(|| {
+            DbError::InvalidArgument(
+                "Missing profile revision. Refresh People and try again.".into(),
+            )
+        })?;
+        if !check.query_row(params![id, version], |r| r.get::<_, bool>(0))? {
+            return Err(DbError::Conflict(
+                "A selected profile changed. Review the matches again.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The review token must advance even for two edits in one clock tick.
+pub fn touch_profile(db: &Connection, id: &str, now: i64) -> DbResult<()> {
+    db.prepare_cached("UPDATE people SET updated_at_ms=MAX(updated_at_ms+1,?1) WHERE id=?2")?
+        .execute(params![now, id])?;
+    Ok(())
+}
+
 pub fn get_person_admin_unfiltered(
     conn: &Connection,
     person_id: &str,
@@ -526,7 +556,7 @@ pub fn update_person(
 
     conn.execute(
         "UPDATE people
-         SET name = ?1, is_hidden = ?2, is_pinned = ?3, cover_face_id = ?4, updated_at_ms = ?5
+         SET name = ?1, is_hidden = ?2, is_pinned = ?3, cover_face_id = ?4, updated_at_ms = MAX(updated_at_ms+1, ?5)
          WHERE id = ?6",
         params![
             next_name,
@@ -677,10 +707,7 @@ pub fn merge_people(
         }
 
         if !clean_sources.is_empty() {
-            conn.execute(
-                "UPDATE people SET updated_at_ms = ?1 WHERE id = ?2",
-                params![now_ms, target_id],
-            )?;
+            touch_profile(conn, target_id, now_ms)?;
         }
         Ok(total_moved)
     })?;
@@ -867,8 +894,9 @@ pub fn reassign_face_returning_old(
         if let Some(old_pid) = old_person_id.as_deref() {
             conn.execute(
                 "UPDATE people
-                 SET cover_face_id = NULL, updated_at_ms = ?1
-                 WHERE id = ?2 AND cover_face_id = ?3",
+                 SET cover_face_id = CASE WHEN cover_face_id = ?3 THEN NULL ELSE cover_face_id END,
+                     updated_at_ms = MAX(updated_at_ms+1, ?1)
+                 WHERE id = ?2",
                 params![now_ms, old_pid, face_id],
             )?;
         }
@@ -892,6 +920,9 @@ pub fn reassign_face_returning_old(
                  WHERE id = ?3",
                 params![target_pid, now_ms, face_id],
             )?;
+            if old_person_id.as_deref() != Some(target_pid) {
+                touch_profile(conn, target_pid, now_ms)?;
+            }
             return Ok(Some(target_pid.to_string()));
         }
 

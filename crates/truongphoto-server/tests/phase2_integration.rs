@@ -1564,6 +1564,63 @@ async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
         ))
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    // Neither a stale profile on a later card nor an outdated keep-apart
+    // vote may apply any part of a reviewed selection.
+    for (path, body) in [
+        (
+            "/api/people/merge-batch",
+            json!({
+                "groups": [["a0004", ["a0005"]], ["a0006", ["a0007"]]],
+                "expected_versions": {"a0004":1, "a0005":1, "a0006":1, "a0007":0}
+            }),
+        ),
+        (
+            "/api/people/merge-suggestions/dismiss",
+            json!({
+                "person_a": "a0004", "person_b":"a0005",
+                "expected_versions": {"a0004":1, "a0005":0}
+            }),
+        ),
+    ] {
+        let (status, _, response) = app
+            .send(TestHarness::req_json(
+                Method::POST,
+                path,
+                &[&admin],
+                Some(body),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    }
+    let (status, _, saved) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/people/merge-batch",
+            &[&admin],
+            Some(json!({
+                "groups": [["a0004", ["a0005"]]],
+                "expected_versions": {"a0004":1, "a0005":1}
+            })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["merged"], 1);
+    assert_eq!(saved["people"][0]["id"], "a0004");
+    assert!(saved["people"][0]["updated_at_ms"].as_i64().unwrap() > 1);
+    let (_, _, entry) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/people/history",
+            &[&admin],
+            None,
+        ))
+        .await;
+    let path = format!("/api/people/undo/{}", entry[0]);
+    let status = app
+        .send(TestHarness::req_json(Method::POST, &path, &[&admin], None))
+        .await
+        .0;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, _, unchanged) = app.send(people("/api/people?ids=a0004,a0005")).await;
     assert_eq!(unchanged["items"].as_array().unwrap().len(), 2);
     let (_, _, discover) = app.send(people("/api/people?section=discover")).await;
