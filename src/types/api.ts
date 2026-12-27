@@ -570,8 +570,14 @@ export interface PersonListResponse {
   items: PersonSummary[];
 }
 
+export type TrashPreview = Pick<AssetSummary, 'id' | 'folder_id' | 'title' | 'capture_at_ms'> & {
+  deleted_at_ms: number;
+  allow_disk_delete?: boolean;
+  purge_pending?: boolean;
+};
+
 export interface TrashListResponse {
-  items: AssetSummary[];
+  items: TrashPreview[];
   total_count: number;
 }
 

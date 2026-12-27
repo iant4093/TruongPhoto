@@ -74,6 +74,7 @@ import type {
   SystemInfoResponse,
   TailscaleStatus,
   TrashListResponse,
+  TrashPreview,
   UpdateAdminUserRequest,
   UpdateAiSettingsRequest,
   UpdateAlbumRequest,
@@ -639,14 +640,8 @@ export const listPeople = (opts?: {
   });
 };
 
-export const listTrash = (
-  params: { cursor?: string; limit?: number } = {},
-): Promise<TrashListResponse> => {
-  const query = new URLSearchParams();
-  if (params.cursor) query.set('cursor', params.cursor);
-  if (params.limit !== undefined) query.set('limit', String(params.limit));
-  const qs = query.toString();
-  return request<TrashListResponse>(qs ? `/api/trash?${qs}` : '/api/trash', { method: 'GET' });
+export const listTrash = (signal?: AbortSignal): Promise<TrashListResponse> => {
+  return request<TrashListResponse>('/api/trash?preview=true', { method: 'GET', signal });
 };
 
 // Phase 1 Media URL Helpers
@@ -736,13 +731,23 @@ export const removeAssetTag = async (id: string, tag: string): Promise<MediaTagV
 /** The server takes at most this many ids per request. */
 const MAX_IDS_PER_REQUEST = 2000;
 
-/** Runs `send` for `ids` in server-sized chunks, one after another. */
-async function inChunks<T>(ids: string[], send: (chunk: string[]) => Promise<T>): Promise<T[]> {
-  const results: T[] = [];
-  for (let i = 0; i < ids.length; i += MAX_IDS_PER_REQUEST) {
-    results.push(await send(ids.slice(i, i + MAX_IDS_PER_REQUEST)));
+/** Keep earlier receipts if a later batch failed. Never replay a destructive request. */
+async function inChunks<T, R>(items: readonly T[], send: (chunk: T[]) => Promise<R>) {
+  const generation = profileGeneration();
+  const parts: R[] = [];
+  for (let i = 0; i < items.length; i += MAX_IDS_PER_REQUEST) {
+    try {
+      parts.push(await send(items.slice(i, i + MAX_IDS_PER_REQUEST)));
+    } catch (error) {
+      if (generation !== profileGeneration() || !parts.length) throw error;
+      const reason = error instanceof Error ? error.message : 'Request failed.';
+      return {
+        parts,
+        failure: `A later batch could not be confirmed. ${reason} Check Trash before retrying.`,
+      };
+    }
   }
-  return results;
+  return { parts, failure: undefined };
 }
 
 /**
@@ -798,29 +803,55 @@ export interface TrashResult {
 export const restoreTrashAssets = async (
   assetIds: string[],
   undo_deleted_at_ms?: number,
-): Promise<{ restored_count: number }> => {
-  const parts = await inChunks(assetIds, (chunk) =>
+  expected?: ReadonlyMap<string, number>,
+): Promise<{ restored_count: number; failure?: string }> => {
+  const { parts, failure } = await inChunks(assetIds, (chunk) =>
     request<{ restored_count: number }>('/api/trash/restore', {
       method: 'POST',
-      body: JSON.stringify({ asset_ids: chunk, undo_deleted_at_ms }),
+      body: JSON.stringify({
+        asset_ids: chunk,
+        undo_deleted_at_ms,
+        expected_deleted_at_ms: expected
+          ? Object.fromEntries(chunk.map((id) => [id, expected.get(id)]))
+          : undefined,
+      }),
     }),
   );
-  return { restored_count: parts.reduce((n, p) => n + p.restored_count, 0) };
+  return {
+    restored_count: parts.reduce((n, p) => n + p.restored_count, 0),
+    ...(failure ? { failure } : {}),
+  };
 };
 
-/** Purges exactly the given photos from Trash (never "everything in Trash right now"). */
-export const purgeTrashAssets = async (assetIds: string[]): Promise<PurgeReport> => {
-  const parts = await inChunks(assetIds, (chunk) =>
+type ReviewedTrashItem = Pick<TrashPreview, 'id' | 'folder_id' | 'deleted_at_ms'> & {
+  allow_disk_delete: boolean;
+};
+
+/** Purge only the trash events and folder policies shown in the confirmation. */
+export const purgeTrashAssets = async (
+  items: readonly ReviewedTrashItem[],
+): Promise<PurgeReport> => {
+  const { parts, failure } = await inChunks(items, (chunk) =>
     request<PurgeReport>('/api/trash/purge', {
       method: 'POST',
-      body: JSON.stringify({ asset_ids: chunk }),
+      body: JSON.stringify({
+        asset_ids: chunk.map((item) => item.id),
+        expected: Object.fromEntries(
+          chunk.map(({ id, folder_id, deleted_at_ms, allow_disk_delete }) => [
+            id,
+            { folder_id, deleted_at_ms, allow_disk_delete },
+          ]),
+        ),
+      }),
     }),
   );
+  const errors = parts.flatMap((p) => p.partial_errors);
+  if (failure) errors.unshift(failure);
   return {
     purged_count: parts.reduce((n, p) => n + p.purged_count, 0),
     disk_deleted_files: parts.reduce((n, p) => n + p.disk_deleted_files, 0),
     db_only_assets: parts.reduce((n, p) => n + p.db_only_assets, 0),
-    partial_errors: parts.flatMap((p) => p.partial_errors),
+    partial_errors: errors,
   };
 };
 

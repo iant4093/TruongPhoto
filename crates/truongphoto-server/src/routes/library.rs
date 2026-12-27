@@ -1,10 +1,11 @@
 use crate::error::{ApiJson, AppError};
 use crate::extractors::{RbacContext, RequireAdmin, RequireContributor};
-use crate::ingest::trash_gc::purge_assets_inner;
+use crate::ingest::trash_gc::{purge_assets_inner, TrashReview};
 use crate::state::AppState;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -83,8 +84,8 @@ pub struct AssetBucketsResponse {
 }
 
 #[derive(Debug, Serialize)]
-pub struct TrashListResponse {
-    pub items: Vec<AssetSummary>,
+pub struct TrashListResponse<T> {
+    pub items: Vec<T>,
     pub total_count: i64,
 }
 
@@ -114,6 +115,8 @@ pub struct AssetIdsRequest {
     pub asset_ids: Vec<String>,
     #[serde(default)]
     pub undo_deleted_at_ms: Option<i64>,
+    #[serde(default)]
+    pub expected_deleted_at_ms: Option<std::collections::HashMap<String, i64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +146,7 @@ pub struct RestoredCountResponse {
 pub struct PurgeTrashRequest {
     pub asset_ids: Option<Vec<String>>,
     pub all: Option<bool>,
+    pub expected: Option<std::collections::HashMap<String, TrashReview>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -540,13 +544,31 @@ pub async fn restore_trash(
     let restored_count = state
         .db
         .write(move |conn| {
-            let ids=if let Some(stamp)=req.undo_deleted_at_ms{
+            let ids = if let Some(stamp) = req.undo_deleted_at_ms {
                 // Undo cannot restore an older deletion, or a later one by another user.
-                let mut stmt=conn.prepare("SELECT id FROM assets WHERE id IN (SELECT value FROM json_each(?1)) AND deleted_at_ms=?2 AND deleted_by=?3")?;
-                let rows=stmt.query_map(truongphoto_db::rusqlite::params![serde_json::to_string(&req.asset_ids)?,stamp,rbac.auth.user.id],|r|r.get(0))?;
-                rows.collect::<Result<Vec<String>,_>>()?
-            } else { req.asset_ids };
-            repo::assets::restore_assets(conn,&scope,&ids,now_ms)
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM assets WHERE id IN (SELECT value FROM json_each(?1))
+                     AND deleted_at_ms=?2 AND deleted_by=?3",
+                )?;
+                let rows = stmt.query_map(
+                    truongphoto_db::rusqlite::params![serde_json::to_string(&req.asset_ids)?, stamp, rbac.auth.user.id],
+                    |r| r.get(0),
+                )?;
+                rows.collect::<Result<Vec<String>, _>>()?
+            } else if let Some(expected) = req.expected_deleted_at_ms {
+                let mut stmt = conn.prepare(
+                    "SELECT a.id FROM assets a JOIN json_each(?1) wanted ON a.id=wanted.key
+                     WHERE a.id IN (SELECT value FROM json_each(?2)) AND a.deleted_at_ms=wanted.value",
+                )?;
+                let rows = stmt.query_map(
+                    truongphoto_db::rusqlite::params![serde_json::to_string(&expected)?, serde_json::to_string(&req.asset_ids)?],
+                    |r| r.get(0),
+                )?;
+                rows.collect::<Result<Vec<String>, _>>()?
+            } else {
+                req.asset_ids
+            };
+            repo::assets::restore_assets(conn, &scope, &ids, now_ms)
         })
         .await?;
     if restored_count > 0 {
@@ -571,6 +593,11 @@ pub async fn purge_trash(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<PurgeTrashRequest>,
 ) -> Result<Json<PurgeReport>, AppError> {
+    if req.all == Some(true) && req.expected.is_some() {
+        return Err(AppError::validation(
+            "A reviewed purge requires explicit asset IDs.",
+        ));
+    }
     let target_ids: Option<Vec<String>> = if req.all == Some(true) {
         None
     } else if let Some(ids) = req.asset_ids {
@@ -608,7 +635,8 @@ pub async fn purge_trash(
             Path::new(&settings.cache_dir),
             &purge_state.cache_mgr,
             Some(&purge_state.ai),
-            target_ids.as_deref(),
+            target_ids,
+            req.expected,
         )
         .await?;
         let detail_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
@@ -629,29 +657,50 @@ pub async fn purge_trash(
                 Ok(())
             })
             .await;
+        if report.purged_count > 0
+            || report.disk_deleted_files > 0
+            || !report.partial_errors.is_empty()
+        {
+            notify_trash_change(&purge_state, "purged");
+        }
         Ok::<_, AppError>(report)
     })
     .await
     .map_err(|e| AppError::internal(format!("Trash purge stopped: {e}")))??;
-    if report.purged_count > 0 {
-        notify_trash_change(&state, "purged");
-    }
 
     Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrashQuery {
+    #[serde(default)]
+    pub preview: bool,
 }
 
 /// `GET /api/trash` (Contributor or Admin + RbacContext).
 pub async fn list_trash(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<TrashListResponse>, AppError> {
+    Query(query): Query<TrashQuery>,
+) -> Result<Response, AppError> {
     ensure_contributor(&rbac)?;
     let scope = rbac.scope;
+    if query.preview {
+        let items = state
+            .db
+            .read(move |conn| repo::assets::trash_previews(conn, &scope))
+            .await?;
+        return Ok(Json(TrashListResponse {
+            total_count: items.len() as i64,
+            items,
+        })
+        .into_response());
+    }
     let (items, total_count) = state
         .db
         .read(move |conn| repo::assets::list_trash(conn, &scope))
         .await?;
-    Ok(Json(TrashListResponse { items, total_count }))
+    Ok(Json(TrashListResponse { items, total_count }).into_response())
 }
 
 /// `GET /api/users/shareable` (RequireContributor).

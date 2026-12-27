@@ -1475,13 +1475,58 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
         .await;
     assert_eq!(s, StatusCode::OK);
 
+    let (s, _, preview) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/trash?preview=true",
+            &[&admin_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let entry = &preview["items"][0];
+    assert_eq!(entry["id"], deletable_id);
+    assert_eq!(entry["allow_disk_delete"], true);
+    assert_eq!(entry["purge_pending"], false);
+    assert!(entry.get("width").is_none());
+    let stamp = entry["deleted_at_ms"].as_i64().unwrap();
+    let (s, _, unchanged) = app.send(TestHarness::req_json(
+        Method::POST, "/api/trash/restore", &[&contrib_cookie], &[],
+        Some(json!({"asset_ids": [&deletable_id], "expected_deleted_at_ms": { (deletable_id.clone()): stamp-1 }}))
+    )).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(unchanged["restored_count"], 0);
+    let reviewed = |allow_disk_delete: bool, deleted_at_ms: i64| {
+        json!({
+            "asset_ids": [&deletable_id],
+            "expected": { (deletable_id.clone()): {
+                "folder_id": entry["folder_id"], "allow_disk_delete": allow_disk_delete, "deleted_at_ms": deleted_at_ms
+            }}
+        })
+    };
+    // Something changed between opening the confirmation and sending it.
+    for stale in [reviewed(false, stamp), reviewed(true, stamp - 1)] {
+        let (s, _, _) = app
+            .send(TestHarness::req_json(
+                Method::POST,
+                "/api/trash/purge",
+                &[&admin_cookie],
+                &[],
+                Some(stale),
+            ))
+            .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(deletable_path.is_file());
+    }
+
     let (s, _, purge_rw) = app
         .send(TestHarness::req_json(
             Method::POST,
             "/api/trash/purge",
             &[&admin_cookie],
             &[],
-            Some(json!({ "asset_ids": [&deletable_id] })),
+            Some(reviewed(true, stamp)),
         ))
         .await;
     assert_eq!(s, StatusCode::OK);

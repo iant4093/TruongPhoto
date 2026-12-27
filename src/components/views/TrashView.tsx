@@ -2,9 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, RotateCcw, Trash2 } from 'lucide-react';
 import { listTrash, mediaThumbUrl, purgeTrashAssets, restoreTrashAssets } from '../../lib/api';
 import { formatDateTime, plural, systemTrashName } from '../../lib/format';
-import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
+import { profileGeneration } from '../../lib/profileCache';
+import { confirmAction, notifySuccess } from '../../store/feedback';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
-import type { AssetSummary } from '../../types/api';
+import type { TrashPreview } from '../../types/api';
 import { openContextMenu } from '../PhotoMenu';
 import { EmptyState, Thumb, ViewHeader } from '../ui';
 
@@ -28,31 +29,43 @@ export const TrashView: React.FC = () => {
   const canRestore = user?.role === 'admin' || user?.role === 'contributor';
   const isAdmin = user?.role === 'admin';
 
-  const [items, setItems] = useState<AssetSummary[]>([]);
+  const [items, setItems] = useState<TrashPreview[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [notice, setNotice] = useState<string[] | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Map<string, number>>(() => new Map());
+  const requestRef = useRef<AbortController | null>(null);
+  const actionRef = useRef(false);
   const [shownCount, setShownCount] = useState(TRASH_PAGE);
   const seqRef = useRef(0);
   const loadedOnceRef = useRef(false);
 
   const load = useCallback(async () => {
     const seq = ++seqRef.current;
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
     if (!loadedOnceRef.current) {
       setLoading(true);
     }
     setError(null);
     try {
-      const res = await listTrash();
+      const res = await listTrash(controller.signal);
       if (seq !== seqRef.current) return;
       loadedOnceRef.current = true;
       setItems(res.items);
       setTotalCount(res.total_count);
       // Keep what's still ticked: a refresh (a scan, another device) mustn't wipe a selection.
-      const still = new Set(res.items.map((a) => a.id));
-      setSelectedIds((prev) => new Set([...prev].filter((id) => still.has(id))));
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Map<string, number>();
+        for (const item of res.items) {
+          if (prev.get(item.id) === item.deleted_at_ms) next.set(item.id, item.deleted_at_ms);
+        }
+        return next;
+      });
     } catch (err) {
       if (seq !== seqRef.current) return;
       setError(errorMessage(err));
@@ -64,8 +77,13 @@ export const TrashView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (busy) return;
     void load();
-  }, [load, libraryRevision]);
+    return () => {
+      seqRef.current++;
+      requestRef.current?.abort();
+    };
+  }, [load, libraryRevision, busy]);
 
   const folderById = useMemo(() => {
     const map = new Map<string, (typeof folders)[number]>();
@@ -73,115 +91,122 @@ export const TrashView: React.FC = () => {
     return map;
   }, [folders]);
 
-  const toggleSelect = (id: string) => {
+  const toggleSelect = (item: TrashPreview) => {
+    if (actionRef.current) return;
     setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      const next = new Map(prev);
+      if (next.has(item.id)) next.delete(item.id);
+      else next.set(item.id, item.deleted_at_ms);
       return next;
     });
   };
 
   const toggleSelectAll = () => {
     if (selectedIds.size === items.length) {
-      setSelectedIds(new Set());
+      setSelectedIds(new Map());
     } else {
-      setSelectedIds(new Set(items.map((a) => a.id)));
+      setSelectedIds(new Map(items.map((a) => [a.id, a.deleted_at_ms])));
     }
   };
 
-  const describePurgeScope = (targetAssets: AssetSummary[]): string => {
-    const targetFolderIds = new Set(targetAssets.map((a) => a.folder_id));
-    const diskDeleteFolders: string[] = [];
-    const dbOnlyFolders: string[] = [];
+  const pending = useMemo(() => items.filter((item) => item.purge_pending), [items]);
+  const restorableCount =
+    selectedIds.size - pending.filter((item) => selectedIds.has(item.id)).length;
+  const selection = () => items.filter((a) => selectedIds.get(a.id) === a.deleted_at_ms);
 
-    for (const fid of targetFolderIds) {
-      const f = folderById.get(fid);
-      if (!f) continue;
-      if (f.allow_disk_delete) diskDeleteFolders.push(f.name);
-      else dbOnlyFolders.push(f.name);
-    }
-
-    const parts: string[] = [];
-    if (diskDeleteFolders.length > 0) {
-      parts.push(
-        `Allow Disk Deletion is ON for ${diskDeleteFolders.join(', ')}: original files will be moved to ${systemTrashName(serverPlatform)}.`,
-      );
-    }
-    if (dbOnlyFolders.length > 0) {
-      parts.push(
-        `Allow Disk Deletion is OFF (DB-only archive) for ${dbOnlyFolders.join(', ')}: database records will be purged while original files on disk remain untouched.`,
-      );
-    }
-    if (parts.length === 0) {
-      parts.push(
-        'Folders with Allow Disk Deletion enabled delete original files; folders with it disabled only remove database records (DB-only archive).',
-      );
-    }
-    return parts.join(' ');
-  };
-
-  const handleRestoreSelected = async () => {
-    if (!canRestore || selectedIds.size === 0) return;
+  const runAction = async (action: () => Promise<{ summary: string; warnings: string[] }>) => {
+    if (actionRef.current) return;
+    actionRef.current = true;
+    const generation = profileGeneration();
     setBusy(true);
-    const ids = Array.from(selectedIds);
+    setNotice(null);
     try {
-      const res = await restoreTrashAssets(ids);
-      notifySuccess(`Restored ${res.restored_count} item${res.restored_count === 1 ? '' : 's'}`);
-      bumpLibraryRevision();
+      const { summary, warnings } = await action();
+      if (generation !== profileGeneration()) return;
+      if (warnings.length) setNotice([summary, ...warnings]);
+      else notifySuccess(summary);
     } catch (err) {
-      notifyError(err, 'Could not restore items');
+      if (generation === profileGeneration())
+        setNotice([errorMessage(err), 'Check the refreshed list before trying again.']);
     } finally {
+      actionRef.current = false;
       setBusy(false);
+      if (generation === profileGeneration()) bumpLibraryRevision();
     }
   };
 
-  const handlePurgeSelected = async () => {
-    if (!isAdmin || selectedIds.size === 0) return;
-    const ids = Array.from(selectedIds);
-    const targetAssets = items.filter((a) => selectedIds.has(a.id));
+  const handleRestore = (target: TrashPreview[]) => {
+    const selected = target.filter((item) => !item.purge_pending);
+    if (!canRestore || !selected.length) return;
+    return runAction(async () => {
+      const { restored_count, failure } = await restoreTrashAssets(
+        selected.map((item) => item.id),
+        undefined,
+        new Map(selected.map((item) => [item.id, item.deleted_at_ms])),
+      );
+      return restored_count === selected.length && !failure
+        ? { summary: `Restored ${plural(restored_count, 'item')}`, warnings: [] }
+        : {
+            summary: `Restored ${restored_count} of ${plural(selected.length, 'item')}.`,
+            warnings: [failure ?? 'Some items changed or are already being removed.'],
+          };
+    });
+  };
+
+  const handlePurge = async (target: TrashPreview[], empty = false) => {
+    if (!isAdmin || !target.length || actionRef.current) return;
+    const generation = profileGeneration();
+    const reviewed = target.map(({ id, deleted_at_ms, folder_id, allow_disk_delete }) => ({
+      id,
+      deleted_at_ms,
+      folder_id,
+      allow_disk_delete: allow_disk_delete ?? folderById.get(folder_id)?.allow_disk_delete ?? false,
+    }));
+    const disk = new Set<string>();
+    const libraryOnly = new Set<string>();
+    for (const item of reviewed) {
+      (item.allow_disk_delete ? disk : libraryOnly).add(
+        folderById.get(item.folder_id)?.name ?? item.folder_id,
+      );
+    }
+    const names = (folders: Set<string>) => {
+      const first = [...folders].slice(0, 4).join(', ');
+      return folders.size > 4 ? `${first} and ${folders.size - 4} more folders` : first;
+    };
+    const destination = systemTrashName(serverPlatform);
+    const scope = [];
+    if (disk.size) scope.push(`Original files from ${names(disk)} will move to ${destination}.`);
+    if (libraryOnly.size)
+      scope.push(
+        `Original files from ${names(libraryOnly)} will stay on disk. These items will be hidden from your library.`,
+      );
     const ok = await confirmAction(
-      `Permanently purge ${plural(ids.length, 'item')}?`,
-      'Permanently Purge',
-      describePurgeScope(targetAssets),
+      empty
+        ? `Empty Trash (${plural(reviewed.length, 'item')})?`
+        : `Permanently purge ${plural(reviewed.length, 'item')}?`,
+      empty ? 'Empty Trash' : 'Permanently Purge',
+      scope.join(' '),
     );
-    if (!ok) return;
-
-    setBusy(true);
-    try {
-      const report = await purgeTrashAssets(ids);
-      notifySuccess(
-        `Purged ${report.purged_count} item(s) (${report.disk_deleted_files} disk file(s), ${report.db_only_assets} DB-only)`,
-      );
-      bumpLibraryRevision();
-    } catch (err) {
-      notifyError(err, 'Could not purge selected items');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleEmptyTrash = async () => {
-    if (!isAdmin || items.length === 0) return;
-    const ok = await confirmAction(
-      `Empty Trash (${plural(items.length, 'item')})?`,
-      'Empty Trash',
-      describePurgeScope(items),
-    );
-    if (!ok) return;
-
-    setBusy(true);
-    try {
-      const report = await purgeTrashAssets(items.map((a) => a.id));
-      notifySuccess(
-        `Emptied Trash: ${report.purged_count} purged (${report.disk_deleted_files} disk file(s), ${report.db_only_assets} DB-only)`,
-      );
-      bumpLibraryRevision();
-    } catch (err) {
-      notifyError(err, 'Could not empty Trash');
-    } finally {
-      setBusy(false);
-    }
+    if (!ok || generation !== profileGeneration()) return;
+    await runAction(async () => {
+      const { purged_count, disk_deleted_files, db_only_assets, partial_errors } =
+        await purgeTrashAssets(reviewed);
+      const summary = [
+        purged_count === reviewed.length
+          ? `Removed ${plural(purged_count, 'item')} from Trash.`
+          : `Removed ${purged_count} of ${plural(reviewed.length, 'item')} from Trash.`,
+        disk_deleted_files ? `Moved ${plural(disk_deleted_files, 'file')} to ${destination}.` : '',
+        db_only_assets ? `Kept originals for ${plural(db_only_assets, 'item')} on disk.` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const warnings = partial_errors.slice(0, 5);
+      if (partial_errors.length > 5)
+        warnings.push(`${plural(partial_errors.length - 5, 'more issue')} occurred.`);
+      if (!warnings.length && purged_count !== reviewed.length)
+        warnings.push('Some items changed or are still in Trash.');
+      return { summary, warnings };
+    });
   };
 
   return (
@@ -209,11 +234,11 @@ export const TrashView: React.FC = () => {
                   <button
                     type="button"
                     className="button button-primary"
-                    disabled={busy || selectedIds.size === 0}
-                    onClick={() => void handleRestoreSelected()}
+                    disabled={busy || restorableCount === 0}
+                    onClick={() => void handleRestore(selection())}
                   >
                     <RotateCcw size={14} />
-                    <span>Restore ({selectedIds.size})</span>
+                    <span>Restore ({restorableCount})</span>
                   </button>
                 </>
               )}
@@ -223,7 +248,7 @@ export const TrashView: React.FC = () => {
                     type="button"
                     className="button button-danger"
                     disabled={busy || selectedIds.size === 0}
-                    onClick={() => void handlePurgeSelected()}
+                    onClick={() => void handlePurge(selection())}
                   >
                     <Trash2 size={14} />
                     <span>Permanently Purge</span>
@@ -232,7 +257,7 @@ export const TrashView: React.FC = () => {
                     type="button"
                     className="button button-danger-quiet"
                     disabled={busy}
-                    onClick={() => void handleEmptyTrash()}
+                    onClick={() => void handlePurge(items, true)}
                   >
                     <span>Empty Trash</span>
                   </button>
@@ -242,6 +267,31 @@ export const TrashView: React.FC = () => {
           ) : undefined
         }
       />
+
+      {busy && (
+        <div className="view-subtitle" role="status">
+          Updating Trash…
+        </div>
+      )}
+      {notice && (
+        <div className="error-banner error-banner-dismissible" role="alert">
+          <div>
+            <strong>{notice[0]}</strong>
+            {notice.slice(1).map((line, i) => (
+              <div key={i}>{line}</div>
+            ))}
+          </div>
+          <button type="button" className="button" onClick={() => setNotice(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+      {pending.length > 0 && (
+        <p className="view-subtitle">
+          Cleanup is pending for {plural(pending.length, 'item')}. Some files may have moved to{' '}
+          {systemTrashName(serverPlatform)}. These items can’t be restored from here.
+        </p>
+      )}
 
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
@@ -274,24 +324,14 @@ export const TrashView: React.FC = () => {
                     outlineOffset: isSelected ? -2 : undefined,
                   }}
                   onContextMenu={(e) => {
+                    if (busy) return;
                     const entries = [];
-                    if (canRestore) {
+                    if (canRestore && !asset.purge_pending) {
                       entries.push({
                         id: 'trash-restore',
                         label: 'Restore to Library',
                         icon: <RotateCcw size={14} />,
-                        onSelect: async () => {
-                          setBusy(true);
-                          try {
-                            await restoreTrashAssets([asset.id]);
-                            notifySuccess('Restored item to library');
-                            bumpLibraryRevision();
-                          } catch (err) {
-                            notifyError(err, 'Could not restore item');
-                          } finally {
-                            setBusy(false);
-                          }
-                        },
+                        onSelect: () => handleRestore([asset]),
                       });
                     }
                     if (isAdmin) {
@@ -303,24 +343,7 @@ export const TrashView: React.FC = () => {
                         label: 'Delete Permanently',
                         icon: <Trash2 size={14} />,
                         danger: true,
-                        onSelect: async () => {
-                          const ok = await confirmAction(
-                            'Permanently delete this item?',
-                            'Delete Permanently',
-                            describePurgeScope([asset]),
-                          );
-                          if (!ok) return;
-                          setBusy(true);
-                          try {
-                            await purgeTrashAssets([asset.id]);
-                            notifySuccess('Permanently deleted item');
-                            bumpLibraryRevision();
-                          } catch (err) {
-                            notifyError(err, 'Could not purge item');
-                          } finally {
-                            setBusy(false);
-                          }
-                        },
+                        onSelect: () => handlePurge([asset]),
                       });
                     }
                     if (entries.length > 0) openContextMenu(e, entries);
@@ -328,7 +351,7 @@ export const TrashView: React.FC = () => {
                 >
                   <div
                     style={{ position: 'relative', cursor: canRestore ? 'pointer' : undefined }}
-                    onClick={canRestore ? () => toggleSelect(asset.id) : undefined}
+                    onClick={canRestore && !busy ? () => toggleSelect(asset) : undefined}
                   >
                     <Thumb
                       src={mediaThumbUrl(asset.id)}
@@ -344,9 +367,10 @@ export const TrashView: React.FC = () => {
                         style={{ opacity: 1 }}
                         aria-label={isSelected ? 'Deselect trashed item' : 'Select trashed item'}
                         aria-pressed={isSelected}
+                        disabled={busy}
                         onClick={(e) => {
                           e.stopPropagation();
-                          toggleSelect(asset.id);
+                          toggleSelect(asset);
                         }}
                       >
                         {isSelected && <Check size={12} strokeWidth={2.5} />}
@@ -357,7 +381,7 @@ export const TrashView: React.FC = () => {
                       className="trash-countdown-badge"
                       style={{ position: 'absolute', left: 8, bottom: 8 }}
                     >
-                      {plural(daysLeft, 'day')} left
+                      {asset.purge_pending ? 'Cleanup pending' : `${plural(daysLeft, 'day')} left`}
                     </span>
                   </div>
 
@@ -395,7 +419,7 @@ export const TrashView: React.FC = () => {
             </button>
           )}
         </>
-      ) : (
+      ) : error ? null : (
         <EmptyState
           icon={<Trash2 size={28} strokeWidth={1.3} />}
           title="Trash is empty"

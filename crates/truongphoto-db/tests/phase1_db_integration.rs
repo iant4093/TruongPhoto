@@ -790,6 +790,29 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
 
         let candidates = repo::assets::get_assets_for_purge(conn, None)?;
         assert_eq!(candidates.len(), 2);
+        let disk = candidates.iter().find(|c| c.allow_disk_delete).unwrap();
+        assert_eq!(repo::assets::purge_headers(conn,None,1_000_200)?.len(),1);
+        assert!(repo::assets::still_purgeable(conn, disk)?);
+        let mut earlier = disk.clone();
+        earlier.deleted_at_ms -= 1;
+        assert!(!repo::assets::claim_for_file_move(conn, &earlier)?);
+        let mut moved = disk.clone();
+        moved.folder_root_path.push_str("/moved");
+        assert!(!repo::assets::claim_for_file_move(conn,&moved)?);
+        conn.execute("UPDATE folders SET allow_disk_delete=0 WHERE id=?1", [&disk.folder_id])?;
+        assert!(!repo::assets::claim_for_file_move(conn, disk)?);
+        conn.execute("UPDATE folders SET allow_disk_delete=1 WHERE id=?1", [&disk.folder_id])?;
+        assert!(repo::assets::claim_for_file_move(conn, disk)?);
+        assert!(!repo::assets::claim_for_file_move(conn, disk)?);
+        repo::assets::release_purge_claim(conn, &disk.asset_id)?;
+        assert!(repo::assets::claim_for_file_move(conn, disk)?);
+        assert_eq!(repo::assets::clear_stale_purge_claims(conn)?, 1);
+        let partial = repo::assets::get_assets_for_purge(conn,Some(std::slice::from_ref(&disk.asset_id)))?.remove(0);
+        let previews = repo::assets::trash_previews(conn, &RbacScope::AdminAll)?;
+        assert!(previews.iter().any(|item| item.id == disk.asset_id && item.allow_disk_delete && item.purge_pending));
+        assert!(previews.iter().any(|item| item.id == a1 && !item.allow_disk_delete && !item.purge_pending));
+        assert_eq!(partial.purge_claim, 2);
+        assert!(repo::assets::claim_for_file_move(conn, &partial)?);
         for c in candidates {
             repo::assets::delete_purged_asset_records(conn, &c.asset_id, !c.allow_disk_delete)?;
         }

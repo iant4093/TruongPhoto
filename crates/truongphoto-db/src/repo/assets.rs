@@ -46,9 +46,11 @@ impl Default for AssetListQuery {
 }
 
 /// Logical trashed asset and its physical files prepared for permanent purge.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeCandidate {
     pub asset_id: String,
+    pub deleted_at_ms: i64,
+    pub purge_claim: i64,
     pub folder_id: String,
     pub folder_root_path: String,
     pub folder_volume_uuid: Option<String>,
@@ -1083,6 +1085,44 @@ pub fn list_timeline_buckets_filtered(
     Ok(buckets)
 }
 
+/// Only the fields needed to draw Trash and confirm how a purge will treat each original.
+#[derive(Debug, serde::Serialize)]
+pub struct TrashPreview {
+    pub id: String,
+    pub folder_id: String,
+    pub title: Option<String>,
+    pub capture_at_ms: i64,
+    pub deleted_at_ms: i64,
+    pub allow_disk_delete: bool,
+    pub purge_pending: bool,
+}
+
+pub fn trash_previews(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<TrashPreview>> {
+    let mut params = Vec::new();
+    let rbac_clause = rbac_sql::folder_clause("v", scope, &mut params);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT v.id, v.folder_id, v.effective_title, v.effective_capture_at_ms,
+                v.deleted_at_ms, f.allow_disk_delete, a.purge_claim
+         FROM v_assets_effective v
+         JOIN assets a ON a.id=v.id
+         JOIN folders f ON f.id=v.folder_id
+         WHERE v.deleted_at_ms IS NOT NULL AND {rbac_clause}
+         ORDER BY v.deleted_at_ms DESC, v.id DESC"
+    ))?;
+    let rows = stmt.query_map(params_from_iter(params), |row| {
+        Ok(TrashPreview {
+            id: row.get(0)?,
+            folder_id: row.get(1)?,
+            title: row.get(2)?,
+            capture_at_ms: row.get(3)?,
+            deleted_at_ms: row.get(4)?,
+            allow_disk_delete: row.get(5)?,
+            purge_pending: row.get::<_, i64>(6)? != 0,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Lists soft-deleted assets visible under `scope`, ordered by deletion time descending.
 pub fn list_trash(conn: &Connection, scope: &RbacScope) -> DbResult<(Vec<AssetSummary>, i64)> {
     let mut params: Vec<Value> = Vec::new();
@@ -1513,23 +1553,34 @@ pub fn soft_delete_with_receipt(
     })
 }
 
-/// Restores soft-deleted assets in `asset_ids` back to the library, scoped by `scope`.
-/// Marks a trashed asset as being purged right now (so Restore skips it). Returns `false` when it
-/// is no longer in Trash (or is already being purged).
-///
-/// `purge_claim`: 0 = in Trash, 1 = being purged, 2 = partly purged (never restorable),
-/// 3 = a partly purged photo being purged again (goes back to 2, never to 0).
-pub fn claim_trashed_for_purge(conn: &Connection, asset_id: &str) -> DbResult<bool> {
-    Ok(conn.execute(
-        "UPDATE assets SET purge_claim = CASE purge_claim WHEN 2 THEN 3 ELSE 1 END
-         WHERE id = ?1 AND deleted_at_ms IS NOT NULL AND purge_claim IN (0, 2)",
-        params![asset_id],
-    )? == 1)
+/// Recheck the exact trash event, folder policy and recorded files in the
+/// writer. A restore followed by a new delete is a different trash event.
+pub fn still_purgeable(conn: &Connection, selected: &PurgeCandidate) -> DbResult<bool> {
+    if selected.is_offline
+        || !(selected.purge_claim == 0 || (selected.purge_claim == 2 && selected.allow_disk_delete))
+    {
+        return Ok(false);
+    }
+    let current = get_assets_for_purge(conn, Some(std::slice::from_ref(&selected.asset_id)))?;
+    Ok(current.first() == Some(selected))
 }
 
-/// Undoes [`claim_trashed_for_purge`] when the purge didn't happen.
-/// Marks a claimed photo as partly moved to the Recycle Bin: it can never be restored, but a
-/// later Empty Trash may claim it again to finish the job. Survives restarts.
+/// 0 is restorable, 1 is a legacy claim, 2 is possibly partly moved, and
+/// 3 means disk operations may be in progress. If the app exits mid-move,
+/// restart changes 3 to 2 so Restore cannot silently return a partial photo.
+pub fn claim_for_file_move(conn: &Connection, selected: &PurgeCandidate) -> DbResult<bool> {
+    with_savepoint(conn, "claim_disk_purge", || {
+        if !selected.allow_disk_delete || !still_purgeable(conn, selected)? {
+            return Ok(false);
+        }
+        Ok(conn.execute(
+            "UPDATE assets SET purge_claim=3 WHERE id=?1 AND purge_claim IN (0,2)",
+            [&selected.asset_id],
+        )? == 1)
+    })
+}
+
+/// A later Empty Trash may finish a partly moved asset.
 pub fn mark_purge_partial(conn: &Connection, asset_id: &str) -> DbResult<()> {
     conn.execute(
         "UPDATE assets SET purge_claim = 2 WHERE id = ?1",
@@ -1538,9 +1589,10 @@ pub fn mark_purge_partial(conn: &Connection, asset_id: &str) -> DbResult<()> {
     Ok(())
 }
 
+/// Return a previously complete photo to Trash only when no files moved.
 pub fn release_purge_claim(conn: &Connection, asset_id: &str) -> DbResult<()> {
     conn.execute(
-        "UPDATE assets SET purge_claim = CASE purge_claim WHEN 3 THEN 2 ELSE 0 END WHERE id = ?1",
+        "UPDATE assets SET purge_claim = 0 WHERE id = ?1 AND purge_claim IN (1,3)",
         params![asset_id],
     )?;
     Ok(())
@@ -1555,6 +1607,7 @@ pub fn clear_stale_purge_claims(conn: &Connection) -> DbResult<usize> {
     )?)
 }
 
+/// Restores soft-deleted assets in `asset_ids` back to the library, scoped by `scope`.
 pub fn restore_assets(
     conn: &Connection,
     scope: &RbacScope,
@@ -1611,108 +1664,53 @@ pub fn get_assets_for_purge(
     conn: &Connection,
     asset_ids: Option<&[String]>,
 ) -> DbResult<Vec<PurgeCandidate>> {
-    let mut sortable: Vec<(i64, PurgeCandidate)> = Vec::new();
+    let mut candidates = purge_headers(conn, asset_ids, i64::MAX)?;
+    load_purge_files(conn, &mut candidates)?;
+    Ok(candidates)
+}
 
-    match asset_ids {
-        Some(ids) => {
-            if ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut seen = HashSet::with_capacity(ids.len());
-            let unique_ids: Vec<&String> =
-                ids.iter().filter(|id| seen.insert(id.as_str())).collect();
-            for chunk in unique_ids.chunks(BATCH_IN_CHUNK) {
-                let mut params: Vec<Value> = Vec::with_capacity(chunk.len());
-                let mut placeholders = Vec::with_capacity(chunk.len());
-                for (i, id) in chunk.iter().enumerate() {
-                    params.push(Value::Text((*id).clone()));
-                    placeholders.push(format!("?{}", i + 1));
-                }
-                let sql = format!(
-                    "SELECT
-                        a.id,
-                        a.folder_id,
-                        f.root_path,
-                        f.volume_uuid,
-                        f.allow_disk_delete,
-                        f.is_offline,
-                        a.thumb_rel_path,
-                        COALESCE(a.deleted_at_ms, 0)
-                     FROM assets a
-                     JOIN folders f ON f.id = a.folder_id
-                     WHERE a.deleted_at_ms IS NOT NULL
-                       AND a.id IN ({})
-                     ORDER BY a.deleted_at_ms ASC, a.id ASC",
-                    placeholders.join(", ")
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(params), |row| {
-                    let deleted_at_ms: i64 = row.get(7)?;
-                    Ok((
-                        deleted_at_ms,
-                        PurgeCandidate {
-                            asset_id: row.get(0)?,
-                            folder_id: row.get(1)?,
-                            folder_root_path: row.get(2)?,
-                            folder_volume_uuid: row.get(3)?,
-                            allow_disk_delete: row.get::<_, i64>(4)? != 0,
-                            is_offline: row.get::<_, i64>(5)? != 0,
-                            thumb_rel_path: row.get(6)?,
-                            files: Vec::new(),
-                        },
-                    ))
-                })?;
-                for r in rows {
-                    sortable.push(r?);
-                }
-            }
-            sortable.sort_unstable_by(|a, b| {
-                a.0.cmp(&b.0).then_with(|| a.1.asset_id.cmp(&b.1.asset_id))
-            });
-        }
-        None => {
-            let sql = "SELECT
-                    a.id,
-                    a.folder_id,
-                    f.root_path,
-                    f.volume_uuid,
-                    f.allow_disk_delete,
-                    f.is_offline,
-                    a.thumb_rel_path,
-                    COALESCE(a.deleted_at_ms, 0)
-                 FROM assets a
-                 JOIN folders f ON f.id = a.folder_id
-                 WHERE a.deleted_at_ms IS NOT NULL
-                 ORDER BY a.deleted_at_ms ASC, a.id ASC";
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map([], |row| {
-                let deleted_at_ms: i64 = row.get(7)?;
-                Ok((
-                    deleted_at_ms,
-                    PurgeCandidate {
-                        asset_id: row.get(0)?,
-                        folder_id: row.get(1)?,
-                        folder_root_path: row.get(2)?,
-                        folder_volume_uuid: row.get(3)?,
-                        allow_disk_delete: row.get::<_, i64>(4)? != 0,
-                        is_offline: row.get::<_, i64>(5)? != 0,
-                        thumb_rel_path: row.get(6)?,
-                        files: Vec::new(),
-                    },
-                ))
-            })?;
-            for r in rows {
-                sortable.push(r?);
-            }
-        }
+/// Snapshot which trash events the caller chose. Defer loading the larger
+/// multi-file records until each batch is actually ready to be processed.
+pub fn purge_headers(
+    conn: &Connection,
+    asset_ids: Option<&[String]>,
+    cutoff_ms: i64,
+) -> DbResult<Vec<PurgeCandidate>> {
+    let selection = if asset_ids.is_some() {
+        "AND a.id IN (SELECT value FROM json_each(?2))"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT a.id,a.folder_id,f.root_path,f.volume_uuid,f.allow_disk_delete,
+                f.is_offline,a.thumb_rel_path,a.deleted_at_ms,a.purge_claim
+         FROM assets a JOIN folders f ON f.id=a.folder_id
+         WHERE a.deleted_at_ms IS NOT NULL AND a.deleted_at_ms <= ?1 {selection}
+         ORDER BY a.deleted_at_ms,a.id"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut args = vec![Value::Integer(cutoff_ms)];
+    if let Some(ids) = asset_ids {
+        args.push(Value::Text(serde_json::to_string(ids)?));
     }
+    let rows = stmt.query_map(params_from_iter(args), |row| {
+        Ok(PurgeCandidate {
+            asset_id: row.get(0)?,
+            folder_id: row.get(1)?,
+            folder_root_path: row.get(2)?,
+            folder_volume_uuid: row.get(3)?,
+            allow_disk_delete: row.get::<_, i64>(4)? != 0,
+            is_offline: row.get::<_, i64>(5)? != 0,
+            thumb_rel_path: row.get(6)?,
+            deleted_at_ms: row.get(7)?,
+            purge_claim: row.get(8)?,
+            files: Vec::new(),
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
 
-    let mut candidates: Vec<PurgeCandidate> = sortable.into_iter().map(|(_, c)| c).collect();
-
-    if candidates.is_empty() {
-        return Ok(candidates);
-    }
-
+pub fn load_purge_files(conn: &Connection, candidates: &mut [PurgeCandidate]) -> DbResult<()> {
     let mut by_asset: HashMap<String, Vec<AssetFileView>> = HashMap::new();
     for chunk in candidates.chunks(BATCH_IN_CHUNK) {
         let mut file_params: Vec<Value> = Vec::with_capacity(chunk.len());
@@ -1729,11 +1727,11 @@ pub fn get_assets_for_purge(
                 embedded_video_offset, embedded_video_length, is_missing
              FROM asset_files
              WHERE asset_id IN ({})
-             ORDER BY rel_path ASC",
+             ORDER BY rel_path ASC, id ASC",
             placeholders.join(", ")
         );
 
-        let mut file_stmt = conn.prepare(&files_sql)?;
+        let mut file_stmt = conn.prepare_cached(&files_sql)?;
         let file_rows = file_stmt.query_map(params_from_iter(file_params), row_to_asset_file)?;
         for file in file_rows {
             let f = file?;
@@ -1741,13 +1739,11 @@ pub fn get_assets_for_purge(
         }
     }
 
-    for candidate in &mut candidates {
-        if let Some(files) = by_asset.remove(&candidate.asset_id) {
-            candidate.files = files;
-        }
+    for candidate in candidates {
+        candidate.files = by_asset.remove(&candidate.asset_id).unwrap_or_default();
     }
 
-    Ok(candidates)
+    Ok(())
 }
 
 /// Returns `true` if `asset_id` currently remains soft-deleted in Trash.
