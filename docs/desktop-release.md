@@ -38,7 +38,7 @@ For a release build, keep updater artifacts enabled. The local release wrapper e
 
 Desktop CI checks the installed runtime manifests and files, FFmpeg, FFprobe, llama-server version output and the pinned map. The Windows check also verifies the hashes of installed helper files. Signing can change the bytes of bundled macOS binaries. Both jobs start the packaged desktop app, check its setup response and fetch the embedded page and JavaScript from the local server.
 
-For pushes and manual runs in this repository, disposable GitHub-hosted desktops first verify the digest and updater signature of the 1.0.234 package. They use that app to create a temporary schema 18 library with a test account, a favorite photo, a saved Basic conversation and a pinned person with one synthetic face embedding. Library health must find this embedding in the original vector store on each launch. Both the first and second launch of the new app must preserve those records, accept the same login, leave the original photo unchanged, and pass SQLite integrity and foreign key checks. Pull requests use a fresh library. These checks use no personal media or AI model weights.
+For pushes and manual runs in this repository, disposable GitHub-hosted desktops first verify the digest and updater signature of the 1.0.234 package. They use that app to create a temporary schema 18 library with a test account, a favorite photo, a saved Basic conversation and a pinned person with one synthetic face embedding. Library health must find this embedding in the original vector store on each launch. Both the first and second launch of the new app must preserve those records, accept the same login, leave the original photo unchanged, and pass SQLite integrity and foreign key checks. The final launch reopens a separate copy of the original schema 18 data with the verified 1.0.234 executable. It checks the login, favorite, original photo, saved chat, profile, face vector and database integrity, then rechecks the upgraded database. Pull requests use a fresh library. These checks use no personal media or AI model weights.
 
 ## Check upgrade and recovery
 
@@ -64,7 +64,7 @@ Use a dedicated runner with several GB of free disk and memory. After building t
 cargo test -p truongphoto-server --release --locked --test soak_500k -- --ignored --nocapture
 ```
 
-The test creates a temporary database and synthetic vectors. It does not need models or a photo library. Keep the reported times for ingest, index rebuild, timeline, map and filtered searches. Check the first query after releasing the index, then compare 67 searches against exact results. The concurrent test uses 16 readers and eight writers. It checks saved favorites and the totals used by Ask AI. The smaller 20,000-photo test runs in the regular suite.
+The test creates a temporary database and synthetic vectors. It does not need models or a photo library. Keep the reported times for ingest, index rebuild, timeline, map and filtered searches. Compare the initial map for an admin and a viewer restricted to one percent of the library. Check that two location pages return 200 distinct photos with the correct total. Check the first query after releasing the index, then compare 67 searches against exact results. The concurrent test uses 16 readers and eight writers. It checks saved favorites and the totals used by Ask AI. The smaller 20,000-photo test runs in the regular suite.
 
 To check duplicate handling separately, run this test in the same environment.
 

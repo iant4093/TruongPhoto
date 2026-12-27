@@ -7,16 +7,18 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   closeSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
-  writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyArtifactSignature } from './verify-minisign.mjs';
 import { fileDigest } from '../../scripts/runtime-cache.mjs';
@@ -156,7 +158,7 @@ function upgradeLibrary(root) {
   let user, asset, conversation;
   const question = 'Show my favorites';
 
-  return async (address) => {
+  return async (address, restoring = false) => {
     const first = !user;
     let cookie;
     const request = async (path, data, method = data ? 'POST' : 'GET') => {
@@ -225,18 +227,22 @@ function upgradeLibrary(root) {
         server_pin: serverPin,
       });
       assert.equal(login.user.id, user);
-      const runtime = await request('/api/chat/runtime?compact=true');
-      assert.equal(runtime.active_chat_tier, 'tier0');
-      assert.equal(runtime.chat_bytes, 0);
-      const health = await request('/api/admin/ai/health');
-      assert.equal(health.missing_face_vectors, 0, 'The saved face vector is missing');
-      assert.equal(health.empty_people, 0, 'The saved face assignment is missing');
-      assert.equal(
-        existsSync(join(root, 'profile', 'vectors')),
-        false,
-        'A second vector store was created outside the library',
-      );
-      console.log('Verified the saved face assignment and embedding in the original vector store');
+      if (!restoring) {
+        const runtime = await request('/api/chat/runtime?compact=true');
+        assert.equal(runtime.active_chat_tier, 'tier0');
+        assert.equal(runtime.chat_bytes, 0);
+        const health = await request('/api/admin/ai/health');
+        assert.equal(health.missing_face_vectors, 0, 'The saved face vector is missing');
+        assert.equal(health.empty_people, 0, 'The saved face assignment is missing');
+        assert.equal(
+          existsSync(join(root, 'profile', 'vectors')),
+          false,
+          'A second vector store was created outside the library',
+        );
+        console.log(
+          'Verified the saved face assignment and embedding in the original vector store',
+        );
+      }
     }
     const favorites = await request('/api/assets?favorite=true');
     assert.equal(favorites.total_count, 1);
@@ -250,7 +256,30 @@ function upgradeLibrary(root) {
   };
 }
 
-async function checkProfile(root, seed) {
+// Check just the header and first component, regardless of preallocation.
+function checkFixtureVector(root, seed) {
+  const path = join(root, 'profile', 'data', 'vectors', 'faces.f16');
+  const file = openSync(path, seed ? 'r+' : 'r');
+  try {
+    const prefix = Buffer.alloc(34);
+    assert.equal(readSync(file, prefix, 0, prefix.length, 0), prefix.length);
+    assert.equal(prefix.toString('ascii', 0, 8), 'TPVEC16\0');
+    assert.equal(prefix.readUInt32LE(8), 512);
+    if (seed) {
+      assert.equal(prefix.readBigUInt64LE(16), 0n);
+      prefix.writeBigUInt64LE(1n, 16);
+      prefix.writeUInt16LE(0x3c00, 32); // 1.0 in half precision
+      assert.equal(writeSync(file, prefix, 0, prefix.length, 0), prefix.length);
+    } else {
+      assert.equal(prefix.readBigUInt64LE(16), 1n);
+      assert.equal(prefix.readUInt16LE(32), 0x3c00);
+    }
+  } finally {
+    closeSync(file);
+  }
+}
+
+async function checkProfile(root, stage) {
   const { DatabaseSync } = await import('node:sqlite');
   const path = join(root, 'profile', 'data', 'library.db');
   assert.ok(existsSync(path), 'The desktop app did not create its isolated library');
@@ -260,18 +289,11 @@ async function checkProfile(root, seed) {
     const version = db
       .prepare('SELECT MAX(version) AS current FROM schema_migrations')
       .get().current;
-    if (seed) {
+    if (stage === 'seed') {
       assert.equal(version, 18);
       // The previous app created an empty preallocated face store. Give
       // the placeholder face a synthetic 512-dimensional unit vector.
-      const faceStore = join(root, 'profile', 'data', 'vectors', 'faces.f16');
-      const buffer = readFileSync(faceStore);
-      assert.equal(buffer.toString('ascii', 0, 8), 'TPVEC16\0');
-      assert.equal(buffer.readUInt32LE(8), 512);
-      assert.equal(buffer.readBigUInt64LE(16), 0n);
-      buffer.writeBigUInt64LE(1n, 16);
-      buffer.writeUInt16LE(0x3c00, 32); // 1.0 in half precision
-      writeFileSync(faceStore, buffer);
+      checkFixtureVector(root, true);
       db.exec(`
         INSERT INTO people(id,name,is_pinned,created_at_ms,updated_at_ms)
           VALUES ('upgrade-fixture','Test profile',1,1,1);
@@ -282,7 +304,13 @@ async function checkProfile(root, seed) {
         INSERT INTO face_embeddings(vector_id,face_id,created_at_ms) VALUES (0,'upgrade-face',1);
       `);
     } else {
-      assert.ok(version >= 21, `The new desktop app left the library at schema ${version}`);
+      if (stage === 'restore') {
+        assert.equal(version, 18, 'The original executable did not open the pre-upgrade database');
+      } else {
+        assert.equal(stage, 'upgrade');
+        assert.ok(version >= 21, `The new desktop app left the library at schema ${version}`);
+      }
+      checkFixtureVector(root, false);
       const person = db
         .prepare("SELECT name,is_pinned FROM people WHERE id='upgrade-fixture'")
         .get();
@@ -311,18 +339,42 @@ export async function prepareLaunchCheck(conf) {
     ['push', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME);
   const settle = Number(process.env.SMOKE_SECONDS || 20);
   const exercise = upgrade ? upgradeLibrary(root) : undefined;
+  const restore = join(root, 'restore');
+  let previousExe;
   if (upgrade) {
     const previous = await baselineApp(root, conf);
+    mkdirSync(restore);
+    // Windows setup will replace the original installation. Preserve the
+    // verified app before first launch, alongside its matching data copy.
+    if (windows) {
+      const oldApp = join(restore, 'app');
+      cpSync(dirname(previous), oldApp, { recursive: true, errorOnExist: true, force: false });
+      previousExe = join(oldApp, basename(previous));
+      assert.equal(await fileDigest(previousExe), await fileDigest(previous));
+    } else {
+      previousExe = previous;
+    }
     await launch(previous, root, 38421, settle, exercise);
-    await checkProfile(root, true);
+    await checkProfile(root, 'seed');
+    cpSync(join(root, 'profile'), join(restore, 'profile'), {
+      recursive: true,
+      errorOnExist: true,
+      force: false,
+    });
   }
   return async (exe) => {
     await launch(exe, root, 38420, settle, exercise);
     if (upgrade) {
-      await checkProfile(root, false);
+      await checkProfile(root, 'upgrade');
       await launch(exe, root, 38422, settle, exercise);
-      await checkProfile(root, false);
+      await checkProfile(root, 'upgrade');
       console.log('1.0.234 upgrade and second launch passed');
+      // Never open an upgraded database with the old binary. Exercise
+      // the separately saved copy and verify that both libraries survive.
+      await launch(previousExe, restore, 38423, settle, (address) => exercise(address, true));
+      await checkProfile(restore, 'restore');
+      await checkProfile(root, 'upgrade');
+      console.log('1.0.234 rollback with matching pre-upgrade data passed');
     }
   };
 }
