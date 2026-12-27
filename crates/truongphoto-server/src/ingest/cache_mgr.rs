@@ -184,6 +184,16 @@ impl CacheManager {
         }
     }
 
+    /// Forget touches for entries already removed in the asset transaction.
+    pub(crate) fn forget_purged_entries(&self, entries: &[(String, String)]) {
+        if !entries.is_empty() {
+            let mut touched = self.last_touched.lock();
+            for (key, _) in entries {
+                touched.remove(key);
+            }
+        }
+    }
+
     /// Deletes all LRU cache entries and on-disk files/directories associated with `asset_id`.
     pub async fn purge_asset_cache(&self, asset_id: &str, cache_dir: &Path) -> anyhow::Result<u64> {
         let aid = asset_id.to_string();

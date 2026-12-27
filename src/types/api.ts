@@ -782,6 +782,7 @@ export interface AssetDetail {
 }
 
 export interface PurgeReport {
+  interrupted?: boolean;
   purged_count: number;
   disk_deleted_files: number;
   db_only_assets: number;

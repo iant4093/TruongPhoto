@@ -515,6 +515,26 @@ describe('Trash cleanup', () => {
     expect(screen.getByRole('button', { name: 'Restore (0)' }).hasAttribute('disabled')).toBe(true);
   });
 
+  it('stops before the next batch when the server reports interrupted cleanup', async () => {
+    const items = Array.from({ length: 2001 }, (_, i) => ({
+      id: String(i),
+      deleted_at_ms: i,
+      folder_id: 'f',
+      allow_disk_delete: true,
+    }));
+    const partial = {
+      purged_count: 7,
+      disk_deleted_files: 9,
+      db_only_assets: 0,
+      interrupted: true,
+      partial_errors: ['Cleanup stopped before it could finish.'],
+    };
+    const fetch = vi.fn(async () => jsonResponse(partial));
+    vi.stubGlobal('fetch', fetch);
+    expect(await purgeTrashAssets(items)).toEqual(partial);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('retains confirmed counts when a later request fails and does not retry', async () => {
     const items = Array.from({ length: 2001 }, (_, i) => ({
       id: String(i),

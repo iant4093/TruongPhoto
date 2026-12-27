@@ -732,12 +732,18 @@ export const removeAssetTag = async (id: string, tag: string): Promise<MediaTagV
 const MAX_IDS_PER_REQUEST = 2000;
 
 /** Keep earlier receipts if a later batch failed. Never replay a destructive request. */
-async function inChunks<T, R>(items: readonly T[], send: (chunk: T[]) => Promise<R>) {
+async function inChunks<T, R>(
+  items: readonly T[],
+  send: (chunk: T[]) => Promise<R>,
+  stopAfter?: (part: R) => boolean,
+) {
   const generation = profileGeneration();
   const parts: R[] = [];
   for (let i = 0; i < items.length; i += MAX_IDS_PER_REQUEST) {
     try {
-      parts.push(await send(items.slice(i, i + MAX_IDS_PER_REQUEST)));
+      const part = await send(items.slice(i, i + MAX_IDS_PER_REQUEST));
+      parts.push(part);
+      if (stopAfter?.(part)) break;
     } catch (error) {
       if (generation !== profileGeneration() || !parts.length) throw error;
       const reason = error instanceof Error ? error.message : 'Request failed.';
@@ -831,23 +837,27 @@ type ReviewedTrashItem = Pick<TrashPreview, 'id' | 'folder_id' | 'deleted_at_ms'
 export const purgeTrashAssets = async (
   items: readonly ReviewedTrashItem[],
 ): Promise<PurgeReport> => {
-  const { parts, failure } = await inChunks(items, (chunk) =>
-    request<PurgeReport>('/api/trash/purge', {
-      method: 'POST',
-      body: JSON.stringify({
-        asset_ids: chunk.map((item) => item.id),
-        expected: Object.fromEntries(
-          chunk.map(({ id, folder_id, deleted_at_ms, allow_disk_delete }) => [
-            id,
-            { folder_id, deleted_at_ms, allow_disk_delete },
-          ]),
-        ),
+  const { parts, failure } = await inChunks(
+    items,
+    (chunk) =>
+      request<PurgeReport>('/api/trash/purge', {
+        method: 'POST',
+        body: JSON.stringify({
+          asset_ids: chunk.map((item) => item.id),
+          expected: Object.fromEntries(
+            chunk.map(({ id, folder_id, deleted_at_ms, allow_disk_delete }) => [
+              id,
+              { folder_id, deleted_at_ms, allow_disk_delete },
+            ]),
+          ),
+        }),
       }),
-    }),
+    (part) => !!part.interrupted,
   );
   const errors = parts.flatMap((p) => p.partial_errors);
   if (failure) errors.unshift(failure);
   return {
+    interrupted: !!failure || parts.some((part) => !!part.interrupted),
     purged_count: parts.reduce((n, p) => n + p.purged_count, 0),
     disk_deleted_files: parts.reduce((n, p) => n + p.disk_deleted_files, 0),
     db_only_assets: parts.reduce((n, p) => n + p.db_only_assets, 0),

@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use truongphoto_core::{AiTier, AssetFileView, PurgeReport};
-use truongphoto_db::{repo, repo::assets::PurgeCandidate, rusqlite::Connection, DbHandle};
+use truongphoto_db::{
+    repo,
+    repo::assets::PurgeCandidate,
+    rusqlite::{Connection, OptionalExtension},
+    DbHandle,
+};
 use truongphoto_media::volume::resolve_volume_identity;
 
 const TRASH_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
@@ -20,7 +25,7 @@ const STALE_HLS_TMP_AGE: Duration = Duration::from_secs(3600);
 #[derive(Debug, Default)]
 pub(crate) struct AssetCleanupArtifacts {
     pub thumb_rel_paths: Vec<String>,
-    pub cache_rel_paths: Vec<String>,
+    pub cache_entries: Vec<(String, String)>,
     pub face_ids: Vec<String>,
     pub vision_vids: Vec<(AiTier, u32)>,
     pub face_vids: Vec<u32>,
@@ -28,9 +33,19 @@ pub(crate) struct AssetCleanupArtifacts {
 }
 
 impl AssetCleanupArtifacts {
+    // Only call after the transaction has committed. Profile centroids are
+    // dealt with inside that transaction and need not stay in the batch.
+    fn collect_committed(&mut self, item: Self) {
+        self.thumb_rel_paths.extend(item.thumb_rel_paths);
+        self.cache_entries.extend(item.cache_entries);
+        self.face_ids.extend(item.face_ids);
+        self.vision_vids.extend(item.vision_vids);
+        self.face_vids.extend(item.face_vids);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.thumb_rel_paths.is_empty()
-            && self.cache_rel_paths.is_empty()
+            && self.cache_entries.is_empty()
             && self.face_ids.is_empty()
             && self.vision_vids.is_empty()
             && self.face_vids.is_empty()
@@ -52,31 +67,37 @@ pub(crate) fn collect_artifacts_for_assets(
     let mut face_vid_set: HashSet<u32> = HashSet::new();
 
     for aid in asset_ids {
-        if let Ok(Some(rel)) = conn.query_row(
-            "SELECT thumb_rel_path FROM assets WHERE id = ?1",
-            [aid],
-            |row| row.get::<_, Option<String>>(0),
-        ) {
+        if let Some(rel) = conn
+            .query_row(
+                "SELECT thumb_rel_path FROM assets WHERE id = ?1",
+                [aid],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        {
             out.thumb_rel_paths.push(rel);
         }
 
         {
-            let mut stmt =
-                conn.prepare("SELECT rel_path FROM lru_cache_entries WHERE asset_id = ?1")?;
-            let rows = stmt.query_map([aid], |row| row.get::<_, String>(0))?;
-            for rel in rows.flatten() {
-                out.cache_rel_paths.push(rel);
+            let mut stmt = conn.prepare_cached(
+                "SELECT cache_key, rel_path FROM lru_cache_entries WHERE asset_id = ?1",
+            )?;
+            let rows = stmt.query_map([aid], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for entry in rows {
+                out.cache_entries.push(entry?);
             }
         }
 
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT model_tier, vector_id FROM vision_embeddings WHERE asset_id = ?1",
             )?;
             let rows = stmt.query_map([aid], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
-            for r in rows.flatten() {
+            for row in rows {
+                let r = row?;
                 if let (Ok(tier), Ok(vid)) = (r.0.parse::<AiTier>(), u32::try_from(r.1)) {
                     out.vision_vids.push((tier, vid));
                 }
@@ -84,7 +105,7 @@ pub(crate) fn collect_artifacts_for_assets(
         }
 
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT f.id, COALESCE(fe.vector_id, f.vector_id) AS vid, f.person_id
                  FROM faces f
                  LEFT JOIN face_embeddings fe ON fe.face_id = f.id
@@ -97,7 +118,8 @@ pub(crate) fn collect_artifacts_for_assets(
                     row.get::<_, Option<String>>(2)?,
                 ))
             })?;
-            for (face_id, vid_opt, person_opt) in rows.flatten() {
+            for row in rows {
+                let (face_id, vid_opt, person_opt) = row?;
                 out.face_ids.push(face_id);
                 if let Some(vid) = vid_opt.and_then(|v| u32::try_from(v).ok()) {
                     if face_vid_set.insert(vid) {
@@ -123,52 +145,86 @@ pub(crate) async fn reap_cleanup_artifacts(
     cache_dir: PathBuf,
     artifacts: AssetCleanupArtifacts,
 ) {
-    if artifacts.is_empty() {
-        return;
+    let warnings = cleanup_committed(Some(ai), thumbnails_dir, cache_dir, artifacts).await;
+    for warning in warnings {
+        tracing::warn!(%warning, "Incomplete cleanup of derived library data");
     }
-    let vector_guard = if artifacts.face_vids.is_empty() && artifacts.vision_vids.is_empty() {
-        None
-    } else {
-        Some(ai.vector_cleanup.clone().read_owned().await)
+}
+
+async fn cleanup_committed(
+    ai: Option<Arc<AiCoordinator>>,
+    thumbnails_dir: PathBuf,
+    cache_dir: PathBuf,
+    artifacts: AssetCleanupArtifacts,
+) -> Vec<String> {
+    if artifacts.is_empty() {
+        return Vec::new();
+    }
+    let vector_guard = match ai.as_ref() {
+        Some(ai) if !artifacts.face_vids.is_empty() || !artifacts.vision_vids.is_empty() => {
+            Some(ai.vector_cleanup.clone().read_owned().await)
+        }
+        _ => None,
     };
-    let _ = tokio::task::spawn_blocking(move || {
-        // One tombstone file write per index, not one per vector.
-        let mut vision_by_tier: std::collections::HashMap<_, Vec<u32>> =
-            std::collections::HashMap::new();
-        for (tier, vid) in artifacts.vision_vids {
-            vision_by_tier.entry(tier).or_default().push(vid);
-        }
-        for (tier, vids) in vision_by_tier {
-            if let Ok(idx) = ai.vision_index(tier) {
-                let _ = idx.mark_deleted_many(vids);
+    tokio::task::spawn_blocking(move || {
+        let mut warnings = Vec::new();
+        if let Some(ai) = ai {
+            let mut vision_by_tier: HashMap<_, Vec<u32>> = HashMap::new();
+            for (tier, vid) in artifacts.vision_vids {
+                vision_by_tier.entry(tier).or_default().push(vid);
             }
-        }
-        let _ = ai.faces_index().mark_deleted_many(artifacts.face_vids);
-        drop(vector_guard);
-        for rel in artifacts.thumb_rel_paths {
-            if let Some(p) = safe_join_relative(&thumbnails_dir, &rel) {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-        for rel in artifacts.cache_rel_paths {
-            if let Some(p) = safe_join_relative(&cache_dir, &rel) {
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
+            for (tier, vids) in vision_by_tier {
+                if let Err(error) = ai
+                    .vision_index(tier)
+                    .and_then(|idx| idx.mark_deleted_many(vids))
+                {
+                    tracing::warn!(%error, "Could not clean up image vectors");
+                    warnings.push("Some image search data could not be cleaned up.".into());
                 }
             }
+            if let Err(error) = ai.faces_index().mark_deleted_many(artifacts.face_vids) {
+                tracing::warn!(%error, "Could not clean up face vectors");
+                warnings.push("Some face search data could not be cleaned up.".into());
+            }
+        }
+        drop(vector_guard);
+        let mut failures = 0;
+        let mut remove = |root: &Path, rel: &str, allow_dir: bool| {
+            let Some(path) = safe_join_relative(root, rel) else {
+                failures += 1;
+                return;
+            };
+            let result = if allow_dir && path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            if let Err(error) = result {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    failures += 1;
+                }
+            }
+        };
+        for rel in artifacts.thumb_rel_paths {
+            remove(&thumbnails_dir, &rel, false);
+        }
+        for (_, rel) in artifacts.cache_entries {
+            remove(&cache_dir, &rel, true);
         }
         for face_id in artifacts.face_ids {
             if let Some(p0) = face_id.get(..2) {
-                let rel = format!("faces/{p0}/{face_id}.webp");
-                if let Some(p) = safe_join_relative(&cache_dir, &rel) {
-                    let _ = std::fs::remove_file(p);
-                }
+                remove(&cache_dir, &format!("faces/{p0}/{face_id}.webp"), false);
             }
         }
+        if failures > 0 {
+            warnings.push(format!(
+                "Could not remove {failures} cached preview or thumbnail files."
+            ));
+        }
+        warnings
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| vec!["Cleanup of cached files was interrupted.".into()])
 }
 
 /// Reaps orphaned upload `.staging/*.part` files (>6h) and orphaned HLS temp dirs (>1h).
@@ -310,30 +366,53 @@ async fn purge_selected(
     while candidates.peek().is_some() {
         // Keep only one batch of original-file and sidecar metadata in memory.
         let mut batch = candidates.by_ref().take(128).collect::<Vec<_>>();
-        let files = db
+        let files = match db
             .read(move |conn| {
                 repo::assets::load_purge_files(conn, &mut batch)?;
                 Ok(batch)
             })
-            .await?;
-        let part = purge_batch(db, thumbs_dir, cache_dir, cache_mgr, ai, files).await?;
-        report.purged_count += part.purged_count;
-        report.disk_deleted_files += part.disk_deleted_files;
-        report.db_only_assets += part.db_only_assets;
-        report.partial_errors.extend(part.partial_errors);
+            .await
+        {
+            Ok(files) => files,
+            Err(error) => return interrupted_purge(report, error.into()),
+        };
+        // A later item can fail after earlier transactions have committed.
+        // Always flush those derived files and vector ids before returning.
+        let mut committed = AssetCleanupArtifacts::default();
+        let result = purge_batch(db, ai, files, &mut committed, &mut report).await;
+        cache_mgr.forget_purged_entries(&committed.cache_entries);
+        let warnings = cleanup_committed(
+            ai.cloned(),
+            thumbs_dir.to_path_buf(),
+            cache_dir.to_path_buf(),
+            committed,
+        )
+        .await;
+        report.partial_errors.extend(warnings);
+        if let Err(error) = result {
+            return interrupted_purge(report, error);
+        }
     }
+    Ok(report)
+}
+
+fn interrupted_purge(mut report: PurgeReport, error: AppError) -> Result<PurgeReport, AppError> {
+    if report.purged_count == 0 && report.disk_deleted_files == 0 {
+        return Err(error);
+    }
+    tracing::warn!(?error, "Trash cleanup stopped after partial progress");
+    report.interrupted = true;
+    report.partial_errors.insert(0, "Cleanup stopped before it could finish. Check Trash and the original folders before retrying.".into());
     Ok(report)
 }
 
 async fn purge_batch(
     db: &DbHandle,
-    thumbs_dir: &Path,
-    cache_dir: &Path,
-    cache_mgr: &CacheManager,
     ai: Option<&Arc<AiCoordinator>>,
     candidates: Vec<PurgeCandidate>,
-) -> Result<PurgeReport, AppError> {
-    let mut report = PurgeReport::default();
+    committed: &mut AssetCleanupArtifacts,
+    report: &mut PurgeReport,
+) -> Result<(), AppError> {
     let overlapping = if candidates.iter().any(|c| c.allow_disk_delete) {
         overlapping_folder_ids(db).await
     } else {
@@ -356,11 +435,6 @@ async fn purge_batch(
             continue;
         }
 
-        let thumb_to_delete = candidate
-            .thumb_rel_path
-            .as_deref()
-            .and_then(|rel| safe_join_relative(thumbs_dir, rel));
-
         if !candidate.allow_disk_delete {
             let selected = candidate.clone();
             let aid = candidate.asset_id.clone();
@@ -375,6 +449,9 @@ async fn purge_batch(
                     let artifacts = collect_artifacts_for_assets(&tx, std::slice::from_ref(&aid))?;
                     let purged = repo::assets::delete_purged_asset_records(&tx, &aid, true)?;
                     if purged {
+                        // Only deleted assets cascade to the cache table. A hidden
+                        // asset keeps its row, so retire its entries here.
+                        tx.execute("DELETE FROM lru_cache_entries WHERE asset_id=?1", [&aid])?;
                         if let Some(ref faces) = faces_idx {
                             for pid in &artifacts.affected_people {
                                 let _ = crate::routes::people::recompute_person_centroid(
@@ -388,24 +465,7 @@ async fn purge_batch(
                 })
                 .await?;
             if purged {
-                if let Some(thumb) = thumb_to_delete {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = std::fs::remove_file(&thumb);
-                    })
-                    .await;
-                }
-                let _ = cache_mgr
-                    .purge_asset_cache(&candidate.asset_id, cache_dir)
-                    .await;
-                if let Some(ai_ref) = ai {
-                    reap_cleanup_artifacts(
-                        Arc::clone(ai_ref),
-                        thumbs_dir.to_path_buf(),
-                        cache_dir.to_path_buf(),
-                        artifacts,
-                    )
-                    .await;
-                }
+                committed.collect_committed(artifacts);
                 report.purged_count += 1;
                 report.db_only_assets += 1;
             } else {
@@ -556,40 +616,12 @@ async fn purge_batch(
         };
 
         if purged {
-            if let Some(thumb) = thumb_to_delete {
-                if let Err(e) = tokio::fs::remove_file(&thumb).await {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        report.partial_errors.push(format!(
-                            "Failed to remove thumbnail {}: {e}",
-                            thumb.display()
-                        ));
-                    }
-                }
-            }
-            if let Err(e) = cache_mgr
-                .purge_asset_cache(&candidate.asset_id, cache_dir)
-                .await
-            {
-                report.partial_errors.push(format!(
-                    "Failed to purge cache for {}: {e}",
-                    candidate.asset_id
-                ));
-            }
-
-            if let Some(ai_ref) = ai {
-                reap_cleanup_artifacts(
-                    Arc::clone(ai_ref),
-                    thumbs_dir.to_path_buf(),
-                    cache_dir.to_path_buf(),
-                    artifacts,
-                )
-                .await;
-            }
+            committed.collect_committed(artifacts);
             report.purged_count += 1;
         }
     }
 
-    Ok(report)
+    Ok(())
 }
 
 /// Purges only the trash events that were already expired at the start of this sweep.
@@ -865,6 +897,69 @@ fn delete_physical_file(root: &Path, file: &AssetFileView) -> std::io::Result<bo
 #[cfg(test)]
 mod purge_tests {
     use super::*;
+
+    #[test]
+    fn a_failure_after_a_file_move_preserves_the_receipt_and_stops_the_next_batch() {
+        let err = || AppError::internal("simulated write error");
+        assert!(interrupted_purge(PurgeReport::default(), err()).is_err());
+        let partial = PurgeReport {
+            disk_deleted_files: 1,
+            partial_errors: vec!["Another folder was offline.".into()],
+            ..Default::default()
+        };
+        let receipt = interrupted_purge(partial, err()).unwrap();
+        assert!(receipt.interrupted);
+        assert_eq!(receipt.disk_deleted_files, 1);
+        assert_eq!(receipt.purged_count, 0);
+        assert_eq!(receipt.partial_errors.len(), 2);
+        assert!(receipt.partial_errors[0].contains("Cleanup stopped"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_combines_only_committed_derivatives_and_handles_missing_previews() {
+        let root = tempfile::tempdir().unwrap();
+        let ai = Arc::new(AiCoordinator::new(
+            root.path().join("vectors"),
+            root.path().join("models"),
+            Arc::new(truongphoto_ai::AiPipeline::deterministic_test()),
+        ));
+        let thumbs = root.path().join("thumbs");
+        let cache = root.path().join("cache");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::create_dir_all(cache.join("faces/ab")).unwrap();
+        std::fs::create_dir_all(cache.join("stream")).unwrap();
+        std::fs::write(thumbs.join("one.webp"), b"one").unwrap();
+        std::fs::write(thumbs.join("keep.webp"), b"keep").unwrap();
+        std::fs::write(cache.join("faces/ab/ab1.webp"), b"crop").unwrap();
+        std::fs::write(cache.join("stream/segment"), b"video").unwrap();
+        let mut batch = AssetCleanupArtifacts::default();
+        batch.collect_committed(AssetCleanupArtifacts {
+            thumb_rel_paths: vec!["one.webp".into()],
+            cache_entries: vec![("one".into(), "stream".into())],
+            face_ids: vec!["ab1".into()],
+            face_vids: vec![1, 2],
+            vision_vids: vec![(AiTier::Tier1, 4)],
+            ..Default::default()
+        });
+        batch.collect_committed(AssetCleanupArtifacts {
+            thumb_rel_paths: vec!["missing.webp".into()],
+            face_vids: vec![2, 3],
+            vision_vids: vec![(AiTier::Tier1, 7), (AiTier::Tier2, 1)],
+            ..Default::default()
+        });
+        assert!(
+            cleanup_committed(Some(ai.clone()), thumbs.clone(), cache.clone(), batch)
+                .await
+                .is_empty()
+        );
+        assert!(!thumbs.join("one.webp").exists());
+        assert!(thumbs.join("keep.webp").exists());
+        assert!(!cache.join("stream").exists());
+        assert!(!cache.join("faces/ab/ab1.webp").exists());
+        assert_eq!(ai.faces_index().tombstone_len(), 3);
+        assert_eq!(ai.vision_index(AiTier::Tier1).unwrap().tombstone_len(), 2);
+        assert_eq!(ai.vision_index(AiTier::Tier2).unwrap().tombstone_len(), 1);
+    }
 
     #[tokio::test]
     async fn paired_snapshot_holds_back_later_deletions_until_the_copy_is_complete() {

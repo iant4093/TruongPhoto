@@ -1100,6 +1100,9 @@ pub struct AssetDetail {
 /// Result summary returned by `POST /api/trash/purge` and background trash retention sweeps.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeReport {
+    /// The server stopped processing. Keep the counts but do not submit another batch.
+    #[serde(default)]
+    pub interrupted: bool,
     pub purged_count: u64,
     pub disk_deleted_files: u64,
     pub db_only_assets: u64,
