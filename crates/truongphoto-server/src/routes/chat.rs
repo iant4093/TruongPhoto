@@ -1131,7 +1131,13 @@ pub async fn send_message(
 
     turn.check()?;
     let policy = state.resources.policy.read().clone();
-    if policy.mode == crate::ai::resources::Mode::Balanced
+    // Dates, favorites and sort controls need neither a GPU sample nor a
+    // model launch. Keep Maximum available for testing every model request.
+    let filter_only = policy.mode == crate::ai::resources::Mode::Balanced
+        && ai_state.active_chat_tier != ChatTier::Tier0
+        && truongphoto_ai::chat::classic::is_filter_only_request(&turn_input);
+    if !filter_only
+        && policy.mode == crate::ai::resources::Mode::Balanced
         && policy.gpu_layers > 0
         && ai_state.active_chat_tier != ChatTier::Tier0
         && !state.ai.pipeline().chat.is_loaded()
@@ -1153,7 +1159,7 @@ pub async fn send_message(
             false,
             state.ai.pipeline().chat.is_loaded(),
         );
-    let active_chat_tier = if limited {
+    let active_chat_tier = if limited || filter_only {
         ChatTier::Tier0
     } else {
         ai_state.active_chat_tier

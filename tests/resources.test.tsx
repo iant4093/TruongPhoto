@@ -76,7 +76,7 @@ describe('AI resources and browser memory', () => {
     );
     expect(screen.getByText('Basic · model paused for 42s')).toBeTruthy();
     controls.rerender(<ResourceControls status={status} />);
-    expect(screen.getByText('Loads on first message')).toBeTruthy();
+    expect(screen.getByText('Model loads when needed')).toBeTruthy();
     expect(screen.queryByText(/model paused/)).toBeNull();
   });
 
@@ -404,7 +404,7 @@ describe('AI resources and browser memory', () => {
       return json(url === '/api/chat/runtime?compact=true' ? status : { items: [] });
     });
     render(<ChatView />);
-    expect(await screen.findByText('Loads on first message')).toBeTruthy();
+    expect(await screen.findByText('Model loads when needed')).toBeTruthy();
     expect(requests.sort()).toEqual([
       'GET /api/chat/runtime?compact=true',
       'GET /api/chat/sessions',
@@ -450,7 +450,7 @@ describe('AI resources and browser memory', () => {
       throw new Error(url);
     });
     render(<ChatView />);
-    await screen.findByText('Loads on first message');
+    await screen.findByText('Model loads when needed');
     const prompt = screen.getByRole('textbox');
     fireEvent.change(prompt, { target: { value: 'Photos of Alex' } });
     fireEvent.submit(prompt.closest('form')!);
@@ -636,7 +636,7 @@ describe('AI resources and browser memory', () => {
       measure.mockReturnValue(20);
       fireEvent.change(input, { target: { value: '' } });
       expect(input.style.height).toBe(native ? '' : '44px');
-      await screen.findByText('Loads on first message');
+      await screen.findByText('Model loads when needed');
     },
   );
 

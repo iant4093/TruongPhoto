@@ -2517,6 +2517,32 @@ fn sanitize_sidecar_plan_with_tz(
         return;
     }
 
+    // A terse refinement must not reset a previous date, person or location,
+    // even if a small model interpreted it as a fresh search.
+    if matches!(
+        lower.trim_end_matches(['.', '!', '?']),
+        "favorites only"
+            | "favourites only"
+            | "only favorites"
+            | "only favourites"
+            | "only show favorites"
+            | "only show favourites"
+            | "show only favorites"
+            | "show only favourites"
+            | "just favorites"
+            | "just favourites"
+            | "starred only"
+    ) {
+        *plan = RouterPlan {
+            intent: Some("search".into()),
+            favorite: Some(true),
+            clear_prior_filters: false,
+            assistant_reply: "Showing favorites only.".into(),
+            ..Default::default()
+        };
+        return;
+    }
+
     // Keep explicit rolling periods grounded in the user's local calendar.
     // Small models may guess the wrong year or turn the date into a place.
     // Leave quoted, negated and compound ranges to the model.
@@ -3029,6 +3055,25 @@ fn sanitize_sidecar_plan_with_tz(
         }
     }
 
+    // Small models sometimes emit an ISO sort on unrelated searches.
+    // Preserve a real request for one, including inherited ISO ordering.
+    if matches!(plan.sort_by.as_deref(), Some("iso_asc" | "iso_desc"))
+        && !["iso", "noisiest", "cleanest", "sensitivity", "grainiest"]
+            .iter()
+            .any(|word| has_word(&lower, word))
+        && (!inherit_prior || prior.sort_by != plan.sort_by)
+    {
+        plan.sort_by = None;
+    }
+    if plan.ocr_terms.is_none() {
+        if has_word(&lower, "newest") || has_word(&lower, "latest") || lower.contains("most recent")
+        {
+            plan.sort_by = Some("capture_desc".into());
+        } else if has_word(&lower, "oldest") || has_word(&lower, "earliest") {
+            plan.sort_by = Some("capture_asc".into());
+        }
+    }
+
     // Superlative safety net: ensure superlatives always populate `sort_by` so they never execute
     // as empty queries.
     if plan.sort_by.is_none() {
@@ -3353,6 +3398,32 @@ fn sanitize_sidecar_plan_with_tz(
                     .contains("didn't find")
             {
                 plan.assistant_reply = format!("Here are your {label} photos.");
+            }
+        }
+    }
+
+    // A date already represented in SQL is not an image subject or place.
+    if plan.ocr_terms.is_none() && (plan.date_from_ms.is_some() || plan.date_to_ms.is_some()) {
+        for field in [&mut plan.location_query, &mut plan.semantic_query] {
+            if field.as_deref().is_some_and(|value| {
+                let value = value.trim().to_ascii_lowercase();
+                let label = value.strip_prefix("the ").unwrap_or(&value);
+                matches!(
+                    label,
+                    "today"
+                        | "yesterday"
+                        | "this week"
+                        | "last week"
+                        | "last weekend"
+                        | "this month"
+                        | "last month"
+                        | "this year"
+                        | "last year"
+                        | "two months ago"
+                        | "2 months ago"
+                ) && lower.contains(label)
+            }) {
+                *field = None;
             }
         }
     }
@@ -3976,6 +4047,58 @@ mod tests {
             assert!(facts.contains(expected), "{expected}");
         }
         assert!(cpu.len() * 2 < full.len());
+    }
+
+    #[test]
+    fn simple_model_requests_keep_explicit_filters_and_discard_unrequested_iso() {
+        let guess = || RouterPlan {
+            sort_by: Some("iso_desc".into()),
+            clear_prior_filters: true,
+            ..Default::default()
+        };
+        let mut period = guess();
+        period.semantic_query = Some("last year".into());
+        sanitize_sidecar_plan(
+            "Show me last year’s pictures",
+            &RouterPlan::default(),
+            &[],
+            &[],
+            fixed_now(),
+            &mut period,
+        );
+        assert_eq!(period.sort_by, None);
+        assert_eq!(period.semantic_query, None);
+        assert!(period.date_from_ms.is_some());
+        let mut refinement = guess();
+        sanitize_sidecar_plan(
+            "Only show favorites",
+            &period,
+            &[],
+            &[],
+            fixed_now(),
+            &mut refinement,
+        );
+        let merged = merge_router_plan(&period, &refinement);
+        assert_eq!(merged.favorite, Some(true));
+        assert_eq!(merged.date_from_ms, period.date_from_ms);
+        assert_eq!(merged.date_to_ms, period.date_to_ms);
+        assert_eq!(merged.sort_by, None);
+        for (text, expected) in [
+            ("Find my newest photos", "capture_desc"),
+            ("My oldest pictures of mountains", "capture_asc"),
+            ("List highest ISO shots", "iso_desc"),
+        ] {
+            let mut ordered = guess();
+            sanitize_sidecar_plan(
+                text,
+                &RouterPlan::default(),
+                &[],
+                &[],
+                fixed_now(),
+                &mut ordered,
+            );
+            assert_eq!(ordered.sort_by.as_deref(), Some(expected));
+        }
     }
 
     #[test]

@@ -85,6 +85,8 @@ impl ClassicChatRouter {
         if !cleared && plan_has_any_criteria(&input.prior_filters) {
             let starts_fresh = [
                 "show me ",
+                "show my ",
+                "show all ",
                 "find ",
                 "search ",
                 "get me ",
@@ -373,6 +375,66 @@ impl ChatRouterBackend for ClassicChatRouter {
     fn is_loaded(&self) -> bool {
         false
     }
+}
+
+/// Recognize only short, self-contained filter commands. Words left over
+/// after extracting the filters must be request boilerplate. In particular,
+/// never skip the selected model for a subject, a name or an open question.
+pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
+    let text = input.user_message.trim().trim_end_matches(['.', '!', '?']);
+    if text.is_empty() || text.len() > 120 {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let (dates, rest) = if ["last ", "past ", "this ", "today", "yesterday"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        extract_date_range(
+            &lower,
+            input.current_date_utc,
+            &input.known_person_names,
+            &input.library.known_folders,
+        )
+    } else {
+        (None, lower)
+    };
+    let (sort, rest) = extract_sort_by(&rest);
+    if !matches!(sort.as_deref(), None | Some("capture_desc" | "capture_asc")) {
+        return false;
+    }
+    let (kind, rest) = extract_kind(&rest);
+    let (favorite, rest) = extract_favorite(&rest);
+    if dates.is_none() && sort.is_none() && kind.is_none() && favorite.is_none() {
+        return false;
+    }
+    rest.split_whitespace().all(|word| {
+        matches!(
+            word,
+            "please"
+                | "show"
+                | "find"
+                | "search"
+                | "for"
+                | "get"
+                | "give"
+                | "me"
+                | "my"
+                | "the"
+                | "all"
+                | "only"
+                | "just"
+                | "from"
+                | "in"
+                | "on"
+                | "during"
+                | "over"
+                | "these"
+                | "those"
+                | "ones"
+                | "taken"
+        )
+    })
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -1057,6 +1119,18 @@ fn extract_date_range(
         if let Some((start, end)) = find_word_phrase_ci(text, phrase) {
             let span_start = strip_optional_leading_prep(text, start);
             let (d_start, d_end) = calc(today, year, month);
+            // Consume the possessive in "last year's photos" so a stray
+            // letter does not become a text or image embedding query.
+            let end = ["'s", "’s"]
+                .into_iter()
+                .find_map(|suffix| {
+                    let tail = text[end..].strip_prefix(suffix)?;
+                    tail.chars()
+                        .next()
+                        .is_none_or(|ch| !is_word_char(ch))
+                        .then_some(end + suffix.len())
+                })
+                .unwrap_or(end);
             return (
                 Some(closed_date_range_ms(d_start, d_end)),
                 remove_span(text, span_start, end),
@@ -2224,6 +2298,7 @@ fn extract_kind(text: &str) -> (Option<AssetKind>, String) {
         ("video", AssetKind::Video),
         ("movies", AssetKind::Video),
         ("clips", AssetKind::Video),
+        ("only show photos", AssetKind::Photo),
         ("only photos", AssetKind::Photo),
         ("photos only", AssetKind::Photo),
         ("still photos", AssetKind::Photo),
@@ -2744,6 +2819,58 @@ mod tests {
             current_date_utc: Utc.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap(),
             tz_offset_minutes: None,
         }
+    }
+
+    #[test]
+    fn direct_filters_are_narrow_and_keep_date_refinements() {
+        let router = ClassicChatRouter::new();
+        for prompt in [
+            "Show my photos from the last two weeks",
+            "Show me last year’s pictures",
+            "Last year's photos",
+            "Only show favorites",
+            "Favorites only",
+            "Find my most recent photos",
+            "Only show photos",
+            "Show videos from yesterday",
+        ] {
+            let input = test_input(prompt, RouterPlan::default());
+            assert!(is_filter_only_request(&input), "{prompt}");
+            let plan = router.parse_turn(&input);
+            assert!(plan_has_any_criteria(&plan), "{prompt}");
+            assert_eq!(plan.semantic_query, None, "{prompt}");
+            assert_eq!(plan.location_query, None, "{prompt}");
+        }
+        for prompt in [
+            "Show my newest photos of the lake",
+            "Who is in my favorites?",
+            "Only show favorites with Sebastian",
+            "How many photos?",
+            "Last 5 pictures",
+            "Photos from two weeks in Japan",
+            "My favorite camera",
+            "Find photos with text saying favorites",
+            "Without videos",
+            "What is my latest trip?",
+        ] {
+            assert!(
+                !is_filter_only_request(&test_input(prompt, RouterPlan::default())),
+                "{prompt}"
+            );
+        }
+        let period = router.parse_turn(&test_input(
+            "Show my photos from the last two weeks",
+            RouterPlan::default(),
+        ));
+        let favorites = router.parse_turn(&test_input("Only show favorites", period.clone()));
+        assert_eq!(favorites.favorite, Some(true));
+        assert_eq!(favorites.date_from_ms, period.date_from_ms);
+        assert_eq!(favorites.date_to_ms, period.date_to_ms);
+        let new_topic = router.parse_turn(&test_input("Show my newest photos", favorites));
+        assert_eq!(new_topic.favorite, None);
+        assert_eq!(new_topic.date_from_ms, None);
+        assert_eq!(new_topic.date_to_ms, None);
+        assert_eq!(new_topic.sort_by.as_deref(), Some("capture_desc"));
     }
 
     #[test]

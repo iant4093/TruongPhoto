@@ -66,7 +66,7 @@ export function runtimeLabel(status: RuntimeStatus) {
     return `Basic · model paused for ${status.retry_after_secs}s`;
   if (status.phase === 'fallback') return 'Using Basic · model fallback';
   if (status.phase === 'basic') return 'Basic · no chat model';
-  if (status.phase === 'unloaded') return 'Loads on first message';
+  if (status.phase === 'unloaded') return 'Model loads when needed';
   return status.phase === 'loading' ? 'Loading model…' : 'Working…';
 }
 
@@ -260,7 +260,7 @@ export function ResourceControls({
             {gaming
               ? 'Chat uses Basic. Semantic inference, photo analysis and automatic merging are suspended. Browsing and metadata search stay available.'
               : p.mode === 'balanced'
-                ? 'Chat loads when you send a message. Balanced limits chat threads to leave room for other apps. Background analysis yields to chat and memory pressure.'
+                ? 'Simple filters work without starting the chat model. Balanced limits chat threads and pauses background analysis during chat or low memory.'
                 : 'Allows background analysis under memory pressure. Chat still loads on demand.'}
           </p>
           <div className="resource-fields">
