@@ -56,6 +56,16 @@ For pushes and manual runs in this repository, disposable GitHub-hosted desktops
 - Review two people with the same name, a photo with several faces and a stack with multiple versions. Confirm that Discover can include single-photo groups. Test an accepted match, a rejected match, a stale preview and Undo. Check a viewer with access to only one folder.
 - Change image search quality with an incomplete replacement index. The current search should remain available. Restore the missing media and check that switching completes only after the replacement vectors are readable.
 
+## Check large libraries
+
+Use a dedicated runner with several GB of free disk and memory. After building the web interface, run the following from the repository root.
+
+```sh
+cargo test -p truongphoto-server --release --locked --test soak_500k -- --ignored --nocapture
+```
+
+The test creates a temporary database and synthetic vectors. It does not need models or a photo library. Keep the reported times for ingest, index rebuild, timeline, map and filtered searches. Check the first query after releasing the index, then compare 67 searches against exact results. The concurrent test uses 16 readers and eight writers. It checks saved favorites and the totals used by Ask AI. The smaller 20,000-photo test runs in the regular suite.
+
 ## Before publishing
 
 Verify that the packaged app launches and that the bundled helpers and map work on each supported operating system. Confirm installer checksums, signed updater artifacts and an update from the last public version. Keep the build logs, versions and rollback result with the release record. Leave private paths, photo names and embeddings out of shared logs.
