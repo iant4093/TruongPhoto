@@ -1952,6 +1952,7 @@ pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<()
             let Ok(_batch) = st.ai.worker_lock.try_lock() else {
                 return;
             };
+            st.ai.release_idle_graphs();
             st.ai
                 .pipeline()
                 .ort

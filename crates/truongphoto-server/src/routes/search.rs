@@ -635,7 +635,19 @@ async fn rank(
                 return Err(AiError::Cancelled);
             }
             let _span = host.resources.activity.search.start();
-            pipeline.vision.embed_text(active_tier, &q_embed)
+            let started = Instant::now();
+            let result = pipeline.vision.embed_text(active_tier, &q_embed);
+            if chat.is_some() {
+                let finished = Instant::now();
+                if let Some(used) = pipeline
+                    .ort
+                    .text_last_used(active_tier)
+                    .filter(|at| (started..=finished).contains(at))
+                {
+                    host.resources.note_text_inference(active_tier, used);
+                }
+            }
+            result
         })
         .await
         .map_err(|e| AppError::internal(format!("Search text embed worker panicked: {e}")))?;

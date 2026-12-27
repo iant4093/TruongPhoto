@@ -306,6 +306,37 @@ impl OrtRuntimeManager {
         evicted
     }
 
+    /// Read the time of actual text inference. A cached query vector can
+    /// satisfy a search without loading or touching the encoder at all.
+    pub fn text_last_used(&self, tier: AiTier) -> Option<Instant> {
+        let slot = self
+            .sessions
+            .lock()
+            .get(&SessionKey::VisionText(tier))
+            .cloned()?;
+        let guard = slot.try_lock()?;
+        guard.as_ref().map(|session| session.last_used)
+    }
+
+    /// A later search, a reload or a currently running inference owns the
+    /// session now. An earlier Chat timeout must leave that session alone.
+    pub fn evict_text_if_unchanged(&self, tier: AiTier, used: Instant) {
+        let key = SessionKey::VisionText(tier);
+        let Some(slot) = self.sessions.lock().get(&key).cloned() else {
+            return;
+        };
+        let Some(mut guard) = slot.try_lock() else {
+            return;
+        };
+        let Some(cached) = guard.as_ref().filter(|s| s.last_used == used) else {
+            return;
+        };
+        if cached.is_cpu {
+            self.cpu_fallback_keys.lock().remove(&key);
+        }
+        *guard = None;
+    }
+
     /// Immediately drops a specific cached ONNX Runtime session to free RAM.
     pub fn evict_session(&self, key: SessionKey) -> bool {
         let slot = self.sessions.lock().get(&key).cloned();

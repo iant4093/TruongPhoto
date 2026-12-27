@@ -2056,11 +2056,14 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                 }
             }
             state.resources.expire_previews();
-            if state.ai.pipeline().chat.is_loaded() && !state.resources.busy() {
+            let fullscreen = fullscreen_active(&state);
+            if (state.ai.pipeline().chat.is_loaded()
+                || state.resources.text_release_due(fullscreen))
+                && !state.resources.busy()
+            {
                 let st = state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    st.resources
-                        .idle_evict(st.ai.pipeline(), fullscreen_active(&st));
+                    st.resources.idle_evict(st.ai.pipeline(), fullscreen);
                 })
                 .await;
             }

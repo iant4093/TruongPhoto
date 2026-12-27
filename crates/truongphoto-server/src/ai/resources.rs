@@ -154,6 +154,8 @@ pub struct Resources {
     pub pending_plan: Mutex<Option<(std::time::Instant, String, truongphoto_core::RouterPlan)>>,
     pub(crate) insights: crate::routes::insights::InsightCache,
     pub(crate) search_pages: Mutex<std::collections::VecDeque<crate::routes::search::Snapshot>>,
+    // At most one timestamp per vision tier. No timers or tasks per prompt.
+    chat_text: Mutex<std::collections::HashMap<truongphoto_core::AiTier, std::time::Instant>>,
     pub health_lock: Arc<tokio::sync::Mutex<()>>,
     pub dashboard: tokio::sync::Mutex<Option<QueueSample>>,
     pub available: std::sync::atomic::AtomicU64,
@@ -481,6 +483,34 @@ impl Resources {
         std::time::Duration::from_secs(seconds)
     }
 
+    pub(crate) fn note_text_inference(
+        &self,
+        tier: truongphoto_core::AiTier,
+        used: std::time::Instant,
+    ) {
+        if self.policy.read().mode == Mode::Balanced {
+            self.chat_text.lock().insert(tier, used);
+        }
+    }
+
+    pub(super) fn text_release_due(&self, fullscreen: bool) -> bool {
+        let timeout = self.idle_timeout(fullscreen);
+        self.chat_text
+            .lock()
+            .values()
+            .any(|used| used.elapsed() >= timeout)
+    }
+
+    fn take_idle_text(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Vec<(truongphoto_core::AiTier, std::time::Instant)> {
+        self.chat_text
+            .lock()
+            .extract_if(|_, used| used.elapsed() >= timeout)
+            .collect()
+    }
+
     pub fn idle_evict(&self, pipeline: &AiPipeline, fullscreen: bool) {
         // Serialize with begin/config changes without blocking status or Stop
         // on a child process which is still being reaped.
@@ -488,7 +518,13 @@ impl Resources {
             return;
         };
         if !self.busy() {
-            pipeline.chat.evict_idle(self.idle_timeout(fullscreen));
+            let timeout = self.idle_timeout(fullscreen);
+            pipeline.chat.evict_idle(timeout);
+            let due = self.take_idle_text(timeout);
+            drop(_guard);
+            for (tier, used) in due {
+                pipeline.ort.evict_text_if_unchanged(tier, used);
+            }
         }
     }
 }
@@ -560,6 +596,30 @@ mod tests {
             recommended_chat_tier: ChatTier::Tier2,
         }
     }
+    #[test]
+    fn balanced_search_obeys_chat_timeout_without_touching_other_tiers() {
+        use std::time::{Duration, Instant};
+        let host = Resources::default();
+        let recent = Instant::now();
+        let earlier = recent - Duration::from_secs(35);
+        host.note_text_inference(AiTier::Tier1, earlier);
+        host.note_text_inference(AiTier::Tier2, recent);
+        assert!(!host.text_release_due(false));
+        host.left_chat();
+        assert!(host.text_release_due(false));
+        assert_eq!(
+            host.take_idle_text(host.idle_timeout(false)),
+            [(AiTier::Tier1, earlier)]
+        );
+        assert!(!host.text_release_due(false));
+        host.policy.write().mode = Mode::Maximum;
+        host.note_text_inference(AiTier::Tier3, earlier);
+        assert_eq!(
+            host.take_idle_text(Duration::ZERO),
+            [(AiTier::Tier2, recent)]
+        );
+    }
+
     #[tokio::test]
     async fn late_driver_results_are_discarded_when_gaming_starts() {
         let host = Resources::default();
