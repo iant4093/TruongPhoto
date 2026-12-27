@@ -120,8 +120,18 @@ pub fn group_duplicates(
     dismissed: &HashSet<(String, String)>,
     similarity: &dyn Fn(usize, usize) -> Option<f32>,
 ) -> Vec<(Vec<usize>, bool)> {
-    let confirmed =
-        |a: usize, b: usize| similarity(a, b).is_none_or(|s| s >= VISUAL_CONFIRM_MIN_SIMILARITY);
+    try_group_duplicates(candidates, dismissed, |a, b| {
+        Ok::<_, std::convert::Infallible>(similarity(a, b))
+    })
+    .expect("infallible comparison")
+}
+
+/// A disk error must not silently broaden the set of suggested duplicates.
+pub fn try_group_duplicates<E>(
+    candidates: &[DuplicateCandidate],
+    dismissed: &HashSet<(String, String)>,
+    mut similarity: impl FnMut(usize, usize) -> Result<Option<f32>, E>,
+) -> Result<Vec<(Vec<usize>, bool)>, E> {
     let mut hash_counts: HashMap<i64, usize> = HashMap::new();
     for c in candidates {
         *hash_counts.entry(c.dhash64).or_insert(0) += 1;
@@ -134,7 +144,12 @@ pub fn group_duplicates(
     let mut order: Vec<usize> = (0..candidates.len())
         .filter(|&i| usable(&candidates[i]))
         .collect();
-    order.sort_by_key(|&i| candidates[i].capture_at_ms);
+    order.sort_unstable_by(|&a, &b| {
+        candidates[a]
+            .capture_at_ms
+            .cmp(&candidates[b].capture_at_ms)
+            .then_with(|| candidates[a].id.cmp(&candidates[b].id))
+    });
 
     let mut parent: Vec<usize> = (0..candidates.len()).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -144,33 +159,58 @@ pub fn group_duplicates(
         }
         x
     }
+    let rejected: HashSet<(&str, &str)> = dismissed
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
     let linkable = |a: &DuplicateCandidate, b: &DuplicateCandidate| {
         if a.stack_group_id.is_some() && a.stack_group_id == b.stack_group_id {
             return false;
         }
-        !dismissed.contains(&ordered_pair(&a.id, &b.id))
+        if rejected.is_empty() {
+            return true;
+        }
+        let pair = if a.id <= b.id {
+            (a.id.as_str(), b.id.as_str())
+        } else {
+            (b.id.as_str(), a.id.as_str())
+        };
+        !rejected.contains(&pair)
     };
-    // Members of each group by root, so two groups never join when any photo in one was
-    // answered "not a duplicate" of a photo in the other (a third photo looking like both must
-    // not bring a dismissed group back).
-    let mut members_of: Vec<Vec<usize>> = (0..candidates.len()).map(|i| vec![i]).collect();
-    let union = |parent: &mut Vec<usize>, members_of: &mut Vec<Vec<usize>>, a: usize, b: usize| {
-        let (ra, rb) = (find(parent, a), find(parent, b));
+    // Only matched groups need a member list. A bridge photo cannot bring
+    // a dismissed pair or two versions from the same stack back together.
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut union = |parent: &mut [usize], a: usize, b: usize| {
+        let (mut ra, mut rb) = (find(parent, a), find(parent, b));
         if ra == rb {
             return;
         }
-        if !dismissed.is_empty()
-            && members_of[ra].iter().any(|&x| {
-                members_of[rb].iter().any(|&y| {
-                    dismissed.contains(&ordered_pair(&candidates[x].id, &candidates[y].id))
-                })
-            })
-        {
+        let left = groups
+            .get(&ra)
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&ra));
+        let right = groups
+            .get(&rb)
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&rb));
+        if left.iter().any(|&x| {
+            right
+                .iter()
+                .any(|&y| !linkable(&candidates[x], &candidates[y]))
+        }) {
             return;
         }
-        parent[ra] = rb;
-        let moved = std::mem::take(&mut members_of[ra]);
-        members_of[rb].extend(moved);
+        if left.len() < right.len() {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        parent[rb] = ra;
+        let moved = groups.remove(&rb);
+        let target = groups.entry(ra).or_insert_with(|| vec![ra]);
+        if let Some(rows) = moved {
+            target.extend(rows);
+        } else {
+            target.push(rb);
+        }
     };
 
     // Identical fingerprints: confirmed by AI at any time, otherwise taken within a day.
@@ -182,46 +222,52 @@ pub fn group_duplicates(
         for (k, &a) in members.iter().enumerate() {
             for &b in &members[k + 1..] {
                 let (ca, cb) = (&candidates[a], &candidates[b]);
-                let same_photo = match similarity(a, b) {
+                if !linkable(ca, cb) || find(&mut parent, a) == find(&mut parent, b) {
+                    continue;
+                }
+                let same_photo = match similarity(a, b)? {
                     Some(s) => s >= VISUAL_CONFIRM_MIN_SIMILARITY,
                     None => {
-                        (cb.capture_at_ms - ca.capture_at_ms).abs()
-                            <= IDENTICAL_WITHOUT_AI_WINDOW_MS
+                        ca.capture_at_ms.abs_diff(cb.capture_at_ms)
+                            <= IDENTICAL_WITHOUT_AI_WINDOW_MS as u64
                     }
                 };
-                if linkable(ca, cb) && same_photo {
-                    union(&mut parent, &mut members_of, a, b);
+                if same_photo {
+                    union(&mut parent, a, b);
                 }
             }
         }
     }
-    // Near-identical fingerprints taken close together.
     for (k, &a) in order.iter().enumerate() {
         let ca = &candidates[a];
         for &b in &order[k + 1..] {
             let cb = &candidates[b];
-            if cb.capture_at_ms - ca.capture_at_ms > NEAR_DUPLICATE_WINDOW_MS {
+            let elapsed = cb.capture_at_ms.saturating_sub(ca.capture_at_ms);
+            if elapsed > NEAR_DUPLICATE_WINDOW_MS {
                 break;
             }
-            let dist = ((ca.dhash64 as u64) ^ (cb.dhash64 as u64)).count_ones();
-            if !linkable(ca, cb) {
+            // Identical hashes have already been checked. Avoid allocating IDs
+            // and reading vectors just to reject a pair outside the time window.
+            let dist = (ca.dhash64 ^ cb.dhash64).count_ones();
+            let near = dist <= NEAR_DUPLICATE_MAX_BITS;
+            if dist == 0
+                || (!near && elapsed > VISUAL_MATCH_WINDOW_MS)
+                || !linkable(ca, cb)
+                || find(&mut parent, a) == find(&mut parent, b)
+            {
                 continue;
             }
-            let near = dist <= NEAR_DUPLICATE_MAX_BITS && confirmed(a, b);
-            let visual = !near
-                && cb.capture_at_ms - ca.capture_at_ms <= VISUAL_MATCH_WINDOW_MS
-                && similarity(a, b).is_some_and(|s| s >= VISUAL_MATCH_MIN_SIMILARITY);
-            if near || visual {
-                union(&mut parent, &mut members_of, a, b);
+            let same_photo = match similarity(a, b)? {
+                Some(s) if near => s >= VISUAL_CONFIRM_MIN_SIMILARITY,
+                Some(s) => s >= VISUAL_MATCH_MIN_SIMILARITY,
+                None => near,
+            };
+            if same_photo {
+                union(&mut parent, a, b);
             }
         }
     }
 
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &i in &order {
-        let root = find(&mut parent, i);
-        groups.entry(root).or_default().push(i);
-    }
     let mut out: Vec<(Vec<usize>, bool)> = groups
         .into_values()
         .filter(|m| m.len() > 1)
@@ -241,8 +287,9 @@ pub fn group_duplicates(
         candidates[b.0[0]]
             .capture_at_ms
             .cmp(&candidates[a.0[0]].capture_at_ms)
+            .then_with(|| candidates[b.0[0]].id.cmp(&candidates[a.0[0]].id))
     });
-    out
+    Ok(out)
 }
 
 /// Visible photo tiles (stacks collapsed) taken on `month`/`day` in years before `before_year`,
@@ -806,8 +853,8 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(
             ids,
-            ["a", "b", "f", "g"],
-            "a year apart is not linked without AI"
+            ["a", "b", "f"],
+            "skip the second stacked version and the unconfirmed match a year later"
         );
         assert!(!groups[0].1);
 
@@ -818,9 +865,9 @@ mod tests {
         let mut ids = group_ids(&groups);
         assert_eq!(ids[0], "d", "newest first");
         ids.sort_unstable();
-        assert_eq!(ids, ["a", "b", "d", "f", "g"]);
+        assert_eq!(ids, ["a", "b", "d", "f"]);
 
-        // Dismissing a-b and a-d leaves only the stack-separated near copies f/g linked via b.
+        // A rejected pair cannot reappear through another copy.
         let mut dismissed = HashSet::new();
         dismissed.insert(ordered_pair("a", "b"));
         dismissed.insert(ordered_pair("a", "d"));
@@ -832,7 +879,7 @@ mod tests {
             .flat_map(|g| g.0.iter().map(|&i| candidates[i].id.as_str()))
             .collect();
         assert!(!ids.contains("a"));
-        assert!(ids.contains("b") && ids.contains("f"));
+        assert!(ids.contains("b") && ids.contains("f") && !ids.contains("g"));
     }
 
     #[test]
@@ -888,6 +935,28 @@ mod tests {
         // Nearly blank frames (almost no gradient bits) never match either.
         let blank = vec![cand("p", 0b11, 0, None), cand("q", 0b11, 1, None)];
         assert!(group_duplicates(&blank, &HashSet::new(), &no_similarity).is_empty());
+    }
+
+    #[test]
+    fn compare_each_pair_once_and_stop_on_read_error() {
+        let base = 0x5a58_79b4_b0b0_342c;
+        let candidates = vec![
+            cand("a", base, 0, None),
+            cand("b", base, 0, None),
+            cand("c", base ^ 1, 0, None),
+        ];
+        let mut seen = HashSet::new();
+        let groups = try_group_duplicates(&candidates, &HashSet::new(), |a, b| {
+            assert!(seen.insert((a, b)));
+            Ok::<_, ()>(Some(0.1))
+        })
+        .unwrap();
+        assert!(groups.is_empty());
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            try_group_duplicates(&candidates, &HashSet::new(), |_, _| Err("disk")),
+            Err("disk")
+        );
     }
 
     #[test]

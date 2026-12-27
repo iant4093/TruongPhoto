@@ -159,7 +159,11 @@ fn inspect(
     let mut rows = stmt.query([tier.as_str()])?;
     while let Some(r) = rows.next()? {
         let slot = r.get(2)?;
-        if !vision.is_some_and(|idx| idx.has_embedding(slot)) {
+        if !vision
+            .map(|idx| idx.has_embedding(slot))
+            .transpose()?
+            .unwrap_or(false)
+        {
             scan.report.missing_vision_vectors += 1;
             scan.entry(r.get(0)?, r.get(1)?).mask |= 1;
         }

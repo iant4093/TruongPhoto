@@ -1,4 +1,4 @@
-use crate::vector::flat_store::{l2_normalize, top_k_sort, FlatVectorStore};
+use crate::vector::flat_store::{l2_normalize, top_k_sort, FlatReader, FlatVectorStore};
 use crate::AiError;
 use parking_lot::RwLock;
 use rayon::prelude::*;
@@ -53,7 +53,7 @@ impl std::fmt::Debug for HybridVectorIndex {
 /// Read-only snapshot for an explicit health check. This does not build
 /// a delta, load or repair HNSW, or keep a model/index resident afterwards.
 pub struct VectorCoverage {
-    flat: FlatVectorStore,
+    flat: parking_lot::Mutex<FlatReader>,
     tombstones: RoaringBitmap,
 }
 impl VectorCoverage {
@@ -62,12 +62,20 @@ impl VectorCoverage {
         if !path.try_exists()? {
             return Ok(None);
         }
-        let flat = FlatVectorStore::inspect(&path, dim)?;
+        let flat = parking_lot::Mutex::new(FlatReader::open(&path, dim)?);
         let tombstones = load_tombstones(&dir.join(format!("{name}.tombstones.roar")))?;
         Ok(Some(Self { flat, tombstones }))
     }
-    pub fn has_embedding(&self, id: u32) -> bool {
-        !self.tombstones.contains(id) && self.flat.has_embedding(id)
+    pub fn has_embedding(&self, id: u32) -> std::io::Result<bool> {
+        Ok(!self.tombstones.contains(id) && self.flat.lock().read(id, |_| ())?.is_some())
+    }
+    /// An absent slot, tombstone or zero row carries no evidence for a match.
+    pub fn get_f32(&self, id: u32) -> std::io::Result<Option<Vec<f32>>> {
+        use half::slice::HalfFloatSliceExt;
+        if self.tombstones.contains(id) {
+            return Ok(None);
+        }
+        self.flat.lock().read(id, |row| row.to_f32_vec())
     }
 }
 

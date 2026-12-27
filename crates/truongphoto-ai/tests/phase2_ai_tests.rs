@@ -659,9 +659,12 @@ fn diagnostic_snapshot_and_cancelled_rebuild_preserve_live_vectors() {
     index.add(8, &[1., 0., 0., 0.]).unwrap();
     index.mark_deleted(1).unwrap();
     let view = VectorCoverage::open(disk, "sample", 4).unwrap().unwrap();
-    assert!(!view.has_embedding(1));
-    assert!(!view.has_embedding(5));
-    assert!(view.has_embedding(8));
+    assert!(!view.has_embedding(1).unwrap());
+    assert!(!view.has_embedding(5).unwrap());
+    assert!(view.has_embedding(8).unwrap());
+    assert_eq!(view.get_f32(8).unwrap().unwrap(), [1., 0., 0., 0.]);
+    assert!(view.get_f32(1).unwrap().is_none());
+    assert!(view.get_f32(5).unwrap().is_none());
     assert!(!index.base_path().exists());
     index.rebuild_from_flat().unwrap();
     let before = std::fs::read(index.base_path()).unwrap();
@@ -673,7 +676,25 @@ fn diagnostic_snapshot_and_cancelled_rebuild_preserve_live_vectors() {
     assert_eq!(std::fs::read(index.base_path()).unwrap(), before);
     assert_eq!(index.delta_len(), 1);
     assert!(index.has_embedding(10));
-    assert!(!view.has_embedding(10));
+    assert!(!view.has_embedding(10).unwrap());
+}
+
+#[test]
+fn a_read_only_scan_does_not_block_live_file_growth_or_expose_new_slots() {
+    use truongphoto_ai::VectorCoverage;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.f16");
+    let store = FlatVectorStore::open(&path, 4).unwrap();
+    store.write_vector(0, &[0., 0., 1., 0.]).unwrap();
+    let view = VectorCoverage::open(dir.path(), "sample", 4)
+        .unwrap()
+        .unwrap();
+    let extra = truongphoto_ai::vector::CHUNK_VECTORS as u32 + 2;
+    store.write_vector(extra, &[0., 1., 0., 0.]).unwrap();
+    assert!(view.has_embedding(0).unwrap());
+    assert!(view.get_f32(extra).unwrap().is_none());
+    assert_eq!(view.get_f32(0).unwrap().unwrap(), [0., 0., 1., 0.]);
+    assert!(store.has_embedding(extra));
 }
 
 /// Simulate a paired restore without a .usearch file. All writes, including

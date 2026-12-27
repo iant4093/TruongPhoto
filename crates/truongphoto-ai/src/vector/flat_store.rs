@@ -86,63 +86,24 @@ impl FlatVectorStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
-        Self::map_file(path, dim, file, true)
-    }
-
-    /// Map an existing file for diagnostics. An empty or truncated file is
-    /// reported to the caller and never initialized by a read-only scan.
-    pub(crate) fn inspect(path: &Path, dim: usize) -> Result<Self, AiError> {
-        if dim == 0 {
-            return Err(AiError::InvalidInput("vector dimension must be > 0".into()));
-        }
-        Self::map_file(path, dim, File::open(path)?, false)
-    }
-
-    fn map_file(
-        path: &Path,
-        dim: usize,
-        mut file: File,
-        initialize: bool,
-    ) -> Result<Self, AiError> {
         let existing_len = file.metadata()?.len();
         let row_bytes = (dim as u64) * 2;
         let chunk_bytes = (CHUNK_VECTORS as u64) * row_bytes;
 
-        let (count, allocated_bytes) = if existing_len == 0 && initialize {
+        let (count, allocated_bytes) = if existing_len == 0 {
             let initial_bytes = (FLAT_HEADER_BYTES as u64) + chunk_bytes;
             file.set_len(initial_bytes)?;
             write_header(&mut file, dim as u32, 0, 0)?;
             file.flush()?;
             (0, initial_bytes)
         } else {
-            if existing_len < FLAT_HEADER_BYTES as u64 {
-                return Err(AiError::VectorIndex(format!(
-                    "corrupt flat vector header in {} ({existing_len} bytes)",
-                    path.display()
-                )));
-            }
-            let (file_dim, file_count) = read_header(&mut file)?;
-            if file_dim as usize != dim {
-                return Err(AiError::VectorIndex(format!(
-                    "dimension mismatch in {}: expected {dim}, found {file_dim}",
-                    path.display()
-                )));
-            }
-            // Never extend a truncated store with silent zero embeddings.
-            // Spare preallocated space is optional in portable backups.
-            if file_count > (existing_len - FLAT_HEADER_BYTES as u64) / row_bytes
-                || file_count > u64::from(u32::MAX) + 1
-            {
-                return Err(AiError::VectorIndex(format!(
-                    "truncated vector data in {}. Restore the matching analysis backup before opening this library.",path.display()
-                )));
-            }
+            let file_count = checked_count(path, &mut file, existing_len, dim)?;
             (file_count, existing_len)
         };
 
@@ -366,6 +327,89 @@ fn write_header_count(file: &mut File, count: u64) -> Result<(), AiError> {
     file.seek(SeekFrom::Start(16))?;
     file.write_all(&count.to_le_bytes())?;
     Ok(())
+}
+
+fn checked_count(
+    path: &Path,
+    file: &mut File,
+    existing_len: u64,
+    dim: usize,
+) -> Result<u64, AiError> {
+    let row_bytes = (dim as u64) * 2;
+    if existing_len < FLAT_HEADER_BYTES as u64 {
+        return Err(AiError::VectorIndex(format!(
+            "corrupt flat vector header in {} ({existing_len} bytes)",
+            path.display()
+        )));
+    }
+    let (file_dim, file_count) = read_header(file)?;
+    if file_dim as usize != dim {
+        return Err(AiError::VectorIndex(format!(
+            "dimension mismatch in {}: expected {dim}, found {file_dim}",
+            path.display()
+        )));
+    }
+    // Never extend a truncated store with silent zero embeddings.
+    // Spare preallocated space is optional in portable backups.
+    if file_count > (existing_len - FLAT_HEADER_BYTES as u64) / row_bytes
+        || file_count > u64::from(u32::MAX) + 1
+    {
+        return Err(AiError::VectorIndex(format!(
+                    "truncated vector data in {}. Restore the matching analysis backup before opening this library.",path.display()
+                )));
+    }
+    Ok(file_count)
+}
+
+/// A diagnostics or duplicate scan must not create an index, pin a full mmap,
+/// or prevent the live writer from extending the file on Windows.
+pub(super) struct FlatReader {
+    file: std::io::BufReader<File>,
+    next: u64,
+    count: u64,
+    row: Vec<f16>,
+}
+
+impl FlatReader {
+    pub(super) fn open(path: &Path, dim: usize) -> Result<Self, AiError> {
+        if dim == 0 {
+            return Err(AiError::InvalidInput("vector dimension must be > 0".into()));
+        }
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let count = checked_count(path, &mut file, len, dim)?;
+        Ok(Self {
+            file: std::io::BufReader::new(file),
+            next: 0,
+            count,
+            row: vec![f16::ZERO; dim],
+        })
+    }
+
+    // The validated slot count is frozen when the reader opens. Reuse one
+    // row buffer and stream sequential health checks without extra seeks.
+    pub(super) fn read<T>(
+        &mut self,
+        id: u32,
+        extract: impl FnOnce(&[f16]) -> T,
+    ) -> std::io::Result<Option<T>> {
+        let slot = u64::from(id);
+        if slot >= self.count {
+            return Ok(None);
+        }
+        if self.next != slot {
+            let offset = FLAT_HEADER_BYTES as u64 + slot * self.row.len() as u64 * 2;
+            self.file.seek(SeekFrom::Start(offset))?;
+        }
+        self.next = u64::MAX;
+        self.file
+            .read_exact(bytemuck::cast_slice_mut(&mut self.row))?;
+        self.next = slot + 1;
+        if self.row.iter().any(|x| !x.is_finite()) || self.row.iter().all(|x| *x == f16::ZERO) {
+            return Ok(None);
+        }
+        Ok(Some(extract(&self.row)))
+    }
 }
 
 fn read_header(file: &mut File) -> Result<(u32, u64), AiError> {
