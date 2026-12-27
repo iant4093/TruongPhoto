@@ -3,11 +3,17 @@ description: "Check frontend code and prepare FFmpeg for the shared desktop buil
 runs:
   using: composite
   steps:
+    # ort-sys downloads its verified native archive outside Cargo's target
+    # directory. A restored Cargo cache can refer to the previous runner's
+    # archive, especially if a run stopped between clippy and cargo test.
+    - name: Refresh the ONNX Runtime link paths for this runner
+      shell: bash
+      run: cargo clean --locked --package ort-sys
     - name: Check frontend lint and formatting
       if: runner.os == 'Windows'
       shell: bash
       run: |
-        npm run lint
+        npm run lint -- --max-warnings 0
         npm run format:check
     # The pinned Windows build is deleted upstream after a few weeks; keep a copy here.
     - name: Cache bundled ffmpeg (Windows download)

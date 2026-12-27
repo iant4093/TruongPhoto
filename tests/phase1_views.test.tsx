@@ -419,6 +419,28 @@ describe('App Upload button RBAC', () => {
 });
 
 describe('Trash cleanup', () => {
+  it('ignores stale Trash results and stops outstanding reads on exit', async () => {
+    const reads: Array<{ signal: AbortSignal; finish: (r: Response) => void }> = [];
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((finish) => reads.push({ signal: init.signal!, finish })),
+    );
+    useAppStore.setState({ user: sampleAdmin, folders: [sampleFolder] });
+    const view = render(<TrashView />);
+    act(() => useAppStore.getState().bumpLibraryRevision());
+    expect(reads[0].signal.aborted).toBe(true);
+    await act(async () => reads[1].finish(jsonResponse({ items: [], total_count: 0 })));
+    expect(screen.getByText('Trash is empty')).toBeTruthy();
+    const stale = { ...rawLiveAssetSummary, deleted_at_ms: Date.now() };
+    await act(async () => reads[0].finish(jsonResponse({ items: [stale], total_count: 1 })));
+    expect(screen.getByText('Trash is empty')).toBeTruthy();
+    act(() => useAppStore.getState().bumpLibraryRevision());
+    view.unmount();
+    expect(reads[2].signal.aborted).toBe(true);
+    reads[2].finish(jsonResponse({ items: [], total_count: 0 }));
+  });
+
   it('explains mixed cleanup by folder before acting and leaves both items alone on cancel', async () => {
     const items = [
       { ...rawLiveAssetSummary, id: 'a', deleted_at_ms: 100, allow_disk_delete: true },

@@ -39,11 +39,9 @@ export const TrashView: React.FC = () => {
   const requestRef = useRef<AbortController | null>(null);
   const actionRef = useRef(false);
   const [shownCount, setShownCount] = useState(TRASH_PAGE);
-  const seqRef = useRef(0);
   const loadedOnceRef = useRef(false);
 
   const load = useCallback(async () => {
-    const seq = ++seqRef.current;
     requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
@@ -53,7 +51,7 @@ export const TrashView: React.FC = () => {
     setError(null);
     try {
       const res = await listTrash(controller.signal);
-      if (seq !== seqRef.current) return;
+      if (controller.signal.aborted) return;
       loadedOnceRef.current = true;
       setItems(res.items);
       setTotalCount(res.total_count);
@@ -67,10 +65,11 @@ export const TrashView: React.FC = () => {
         return next;
       });
     } catch (err) {
-      if (seq !== seqRef.current) return;
+      if (controller.signal.aborted) return;
       setError(errorMessage(err));
     } finally {
-      if (seq === seqRef.current) {
+      if (!controller.signal.aborted) {
+        requestRef.current = null;
         setLoading(false);
       }
     }
@@ -80,8 +79,8 @@ export const TrashView: React.FC = () => {
     if (busy) return;
     void load();
     return () => {
-      seqRef.current++;
       requestRef.current?.abort();
+      requestRef.current = null;
     };
   }, [load, libraryRevision, busy]);
 
@@ -302,7 +301,7 @@ export const TrashView: React.FC = () => {
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
           <span>{error}</span>
-          <button type="button" className="button" onClick={() => void load()}>
+          <button type="button" className="button" disabled={busy} onClick={() => void load()}>
             Retry
           </button>
         </div>
