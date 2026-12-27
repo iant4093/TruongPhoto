@@ -2020,6 +2020,10 @@ pub struct ChatMessageView {
     pub content: String,
     pub plan: Option<RouterPlan>,
     pub hits: Vec<SearchHit>,
+    /// Opt-in preview of a new reply. Navigation only needs IDs for the
+    /// remaining results until their metadata is explicitly requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_hit_ids: Vec<String>,
     pub reranked: bool,
     pub planner_mode: Option<PlannerMode>,
     pub elapsed_ms: Option<u64>,
@@ -2575,6 +2579,7 @@ mod tests {
                 content: "beach in Tokyo".to_string(),
                 plan: None,
                 hits: vec![],
+                remaining_hit_ids: Vec::new(),
                 reranked: false,
                 planner_mode: None,
                 elapsed_ms: None,
@@ -2587,6 +2592,7 @@ mod tests {
                 content: "Found 1 match.".to_string(),
                 plan: Some(plan.clone()),
                 hits: vec![sample_hit.clone()],
+                remaining_hit_ids: Vec::new(),
                 reranked: true,
                 planner_mode: Some(PlannerMode::ExactSimd),
                 elapsed_ms: Some(42),

@@ -338,9 +338,13 @@ function createThrottledTask(task: () => void, intervalMs: number) {
 }
 
 function chatPreview(message: ChatMessageView): ChatMessageView {
-  return message.hits.length > 8
-    ? { ...message, hits: message.hits.slice(0, 8), has_more_hits: true }
-    : message;
+  if (message.hits.length <= 8 && !message.remaining_hit_ids?.length) return message;
+  return {
+    ...message,
+    hits: message.hits.slice(0, 8),
+    remaining_hit_ids: undefined,
+    has_more_hits: true,
+  };
 }
 
 // Screens showing the AI queue numbers (status drawer, Settings AI panel). The queue is only

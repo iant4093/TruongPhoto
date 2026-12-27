@@ -1114,6 +1114,7 @@ export interface ChatSessionDetail {
 
 export interface ChatMessageView {
   has_more_hits?: boolean;
+  remaining_hit_ids?: string[];
   id: string;
   session_id: string;
   role: ChatRole;

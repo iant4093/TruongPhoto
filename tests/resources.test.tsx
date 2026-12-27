@@ -897,6 +897,52 @@ describe('AI resources and browser memory', () => {
     expect(decodedUrlSet.size).toBe(0);
   });
 
+  it('requests new replies once as previews, retains full viewer navigation and loads the rest on demand', async () => {
+    const session = { id: 's', title: 'Photos', created_at_ms: 1, updated_at_ms: 1 };
+    const hits = Array.from({ length: 60 }, (_, i) => ({
+      asset: { id: String(i), title: `Picture ${i}` },
+    }));
+    const ids = hits.map((h) => h.asset.id);
+    let expansions = 0;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/chat/runtime?compact=true') return json(status);
+      if (url === '/api/chat/sessions') return json({ items: [session] });
+      if (url === '/api/chat/sessions/s/messages') {
+        expect(new Headers(init?.headers).get('X-Chat-Preview')).toBe('1');
+        return json({
+          user_message: message('q'),
+          hits: [],
+          assistant_message: {
+            ...message('a'),
+            role: 'assistant',
+            hits: hits.slice(0, 8),
+            remaining_hit_ids: ids.slice(8),
+          },
+        });
+      }
+      if (url === '/api/chat/sessions/s/messages/a/hits') {
+        expansions++;
+        return json(hits);
+      }
+      return new Response(null, { status: 204 });
+    });
+    useAppStore.setState({ chatSessions: [session], activeChatSessionId: 's' });
+    const response = await store().sendChatPrompt('Show my photos');
+    expect(response.hits).toBe(response.assistant_message.hits);
+    const view = render(<ChatView />);
+    expect(screen.getAllByRole('button', { name: /Open Picture/ })).toHaveLength(8);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Picture 2' }));
+    expect(store().lightboxAssetIds).toEqual(ids);
+    expect(expansions).toBe(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Show all results' }));
+    await screen.findByRole('button', { name: 'Open Picture 59' });
+    expect(expansions).toBe(1);
+    view.unmount();
+    expect(store().chatMessages.at(-1)?.remaining_hit_ids).toBeUndefined();
+    expect(store().chatMessages.at(-1)?.hits).toHaveLength(8);
+    expect(store().chatMessages.at(-1)?.has_more_hits).toBe(true);
+  });
+
   it('fetches a preview of past results and retrieves only the expanded reply', async () => {
     const calls: string[] = [];
     let preview: string | null = null;

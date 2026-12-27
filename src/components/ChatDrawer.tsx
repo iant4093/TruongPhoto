@@ -351,7 +351,9 @@ export const ChatDrawer: React.FC = () => {
 
               const filterChips = buildFilterChips(msg.plan);
               // A photo can match more than once (a video at several moments): list it once.
-              const allHitIds = Array.from(new Set(msg.hits.map((h) => h.asset.id)));
+              const allHitIds = Array.from(
+                new Set([...msg.hits.map((h) => h.asset.id), ...(msg.remaining_hit_ids ?? [])]),
+              );
               const suggestions = msg.plan?.follow_up_suggestions ?? [];
 
               return (

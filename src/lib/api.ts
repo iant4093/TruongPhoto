@@ -1390,7 +1390,7 @@ export const deleteChatSession = (id: string): Promise<void> =>
     method: 'DELETE',
   });
 
-export const sendChatMessage = (
+export const sendChatMessage = async (
   sessionId: string,
   content: string,
   limit?: number,
@@ -1403,15 +1403,21 @@ export const sendChatMessage = (
     limit !== undefined
       ? { content, limit, tz_offset_minutes: tzOffsetMinutes }
       : { content, tz_offset_minutes: tzOffsetMinutes };
-  return request<SendChatMessageResponse>(
+  const data = await request<SendChatMessageResponse>(
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: 'POST',
       body: JSON.stringify({ ...body, person_choices: personChoices }),
-      headers: requestId ? { 'X-Chat-Request': requestId } : undefined,
+      headers: { 'X-Chat-Preview': '1', ...(requestId ? { 'X-Chat-Request': requestId } : {}) },
       signal,
     },
   );
+  // New hosts send one preview and retain full matches for /hits. Preserve
+  // the existing client API with a shared reference. Older hosts send both.
+  const reply = data.assistant_message;
+  if (reply.remaining_hit_ids?.length) reply.has_more_hits = true;
+  if (!data.hits?.length) data.hits = reply.hits;
+  return data;
 };
 
 export const setAiChatTier = (req: SetChatTierRequest): Promise<AiIndexStateView> =>

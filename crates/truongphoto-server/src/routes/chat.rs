@@ -43,6 +43,7 @@ impl CachedSummary {
 
 const DEFAULT_CHAT_LIMIT: usize = 60;
 const MAX_CHAT_LIMIT: usize = 500;
+const CHAT_PREVIEW_HITS: usize = 8;
 const MAX_VLM_RERANK_CANDIDATES: usize = 10;
 const RECENT_TURNS_WINDOW: usize = 6;
 const UNMATCHED_PERSON_SENTINEL: &str = "__unmatched_person__";
@@ -531,8 +532,8 @@ pub async fn get_session(
             let mut more_hits = Vec::new();
             let mut ids = HashSet::new();
             for msg in &mut stored {
-                if previews && msg.hit_refs.len() > 8 {
-                    msg.hit_refs.truncate(8);
+                if previews && msg.hit_refs.len() > CHAT_PREVIEW_HITS {
+                    msg.hit_refs.truncate(CHAT_PREVIEW_HITS);
                     more_hits.push(msg.id.clone());
                 }
                 ids.extend(msg.hit_refs.iter().map(|h| h.asset_id.clone()));
@@ -554,6 +555,7 @@ pub async fn get_session(
                 content: msg.content,
                 plan: msg.plan,
                 hits,
+                remaining_hit_ids: Vec::new(),
                 reranked: msg.reranked,
                 planner_mode: msg.planner_mode,
                 elapsed_ms: msg.elapsed_ms,
@@ -1714,19 +1716,32 @@ pub async fn send_message(
         content: stored_user.content,
         plan: None,
         hits: Vec::new(),
+        remaining_hit_ids: Vec::new(),
         reranked: false,
         planner_mode: None,
         elapsed_ms: None,
         created_at_ms: stored_user.created_at_ms,
     };
 
+    // Persist the full ordered hit list first. Opt-in clients only need the
+    // first row of thumbnails and an ID list for lightbox navigation. Older
+    // clients continue to receive the full results in both original fields.
+    let (hits, remaining_hit_ids) = if headers.get("x-chat-preview").is_some_and(|h| h == "1") {
+        let mut items = std::mem::take(&mut search_resp.items);
+        let start = CHAT_PREVIEW_HITS.min(items.len());
+        let ids = items.drain(start..).map(|hit| hit.asset.id).collect();
+        (items, ids)
+    } else {
+        (search_resp.items.clone(), Vec::new())
+    };
     let assistant_message = ChatMessageView {
         id: stored_asst.id,
         session_id: stored_asst.session_id,
         role: stored_asst.role,
         content: stored_asst.content,
         plan: stored_asst.plan,
-        hits: search_resp.items.clone(),
+        hits,
+        remaining_hit_ids,
         reranked,
         planner_mode: Some(planner_mode),
         elapsed_ms: Some(elapsed_ms),

@@ -1826,6 +1826,81 @@ async fn opening_chat_skips_host_diagnostics_and_model_inventory() {
 }
 
 #[tokio::test]
+async fn chat_reply_preview_keeps_navigation_and_full_results_on_demand() {
+    let app = TestHarness::new_deterministic();
+    let (_, cookie) = app.initialize_admin().await;
+    let root = app._tmp.path().join("preview");
+    let folder = app.create_folder(&cookie, "Preview", &root).await;
+    for i in 0..12u8 {
+        write_solid_png(
+            &root.join(format!("frame-{i}.png")),
+            96,
+            96,
+            [i * 17, 100, 44],
+        );
+    }
+    app.scan_folder_and_wait(&cookie, &folder).await;
+    let (_, _, create) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/chat/sessions",
+            &[&cookie],
+            Some(json!({"title":"Preview"})),
+        ))
+        .await;
+    let sid = create["session"]["id"].as_str().unwrap();
+    let path = format!("/api/chat/sessions/{sid}/messages");
+    let post = || {
+        TestHarness::req_json(
+            Method::POST,
+            &path,
+            &[&cookie],
+            Some(json!({"content":"Show my newest photos"})),
+        )
+    };
+    let mut req = post();
+    req.headers_mut()
+        .insert("x-chat-preview", "1".parse().unwrap());
+    let (status, _, preview) = app.send(req).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["total_count"], 12);
+    assert_eq!(preview["hits"], json!([]));
+    let reply = &preview["assistant_message"];
+    let first = reply["hits"].as_array().unwrap();
+    let rest = reply["remaining_hit_ids"].as_array().unwrap();
+    assert_eq!((first.len(), rest.len()), (8, 4));
+    let id = reply["id"].as_str().unwrap();
+    let (status, _, expanded) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            &format!("{path}/{id}/hits"),
+            &[&cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let all = expanded.as_array().unwrap();
+    assert_eq!(all.len(), 12);
+    let ids = |hits: &[Value]| {
+        hits.iter()
+            .map(|hit| hit["asset"]["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(first), ids(&all[..8]));
+    assert_eq!(rest, &ids(&all[8..]));
+    let (status, _, original) = app.send(post()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(original["hits"].as_array().unwrap().len(), 12);
+    assert_eq!(original["assistant_message"]["hits"], original["hits"]);
+    assert!(original["assistant_message"]
+        .get("remaining_hit_ids")
+        .is_none());
+    assert!(
+        serde_json::to_vec(&preview).unwrap().len() < serde_json::to_vec(&original).unwrap().len()
+    );
+}
+
+#[tokio::test]
 async fn chat_disambiguates_same_names_and_reuses_the_choice_in_search() {
     let app = TestHarness::new_deterministic();
     let (_, cookie) = app.initialize_admin().await;

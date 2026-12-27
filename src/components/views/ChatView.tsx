@@ -670,7 +670,12 @@ export const ChatView: React.FC = () => {
         const filterChips = buildFilterChips(msg.plan);
         const expanded = expandedHits?.id === msg.id;
         const hits = expanded ? expandedHits.hits : msg.hits;
-        const allHitIds = Array.from(new Set(hits.map((h) => h.asset.id)));
+        const allHitIds = Array.from(
+          new Set([
+            ...hits.map((h) => h.asset.id),
+            ...(expanded ? [] : (msg.remaining_hit_ids ?? [])),
+          ]),
+        );
         const suggestions = msg.plan?.follow_up_suggestions ?? [];
         const isLastMessage = msgIndex === chatMessages.length - 1;
 
