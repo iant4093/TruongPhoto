@@ -2,8 +2,18 @@
 // signed release to create the source schema, then verify a curated profile
 // survives the new installation and its next cold start.
 import assert from 'node:assert/strict';
+import { randomInt } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -49,7 +59,7 @@ export function installWindows(setup, conf) {
   throw new Error('Windows setup did not install the desktop application');
 }
 
-async function launch(exe, root, port, settle) {
+async function launch(exe, root, port, settle, exercise) {
   const host = '127.0.0.1';
   const logPath = join(root, `launch-${port}.log`);
   const log = openSync(logPath, 'w');
@@ -78,7 +88,9 @@ async function launch(exe, root, port, settle) {
   try {
     await Promise.race([closed, delay(settle * 1000, undefined, { ref: false })]);
     if (finished) throw new Error(`App failed at startup (${finished})`);
-    await verifyWebApp(`http://${host}:${port}`);
+    const address = `http://${host}:${port}`;
+    await verifyWebApp(address);
+    if (exercise) await exercise(address);
     if (finished) throw new Error(`App exited during launch checks (${finished})`);
   } catch (error) {
     console.error(readFileSync(logPath, 'utf8').split('\n').slice(-24).join('\n'));
@@ -129,6 +141,105 @@ async function baselineApp(root, conf) {
   return macExecutable(join(root, `${conf.productName}.app`));
 }
 
+// Use only a synthetic account and a single repository-owned PNG in the
+// disposable runner. Reopen the same photo and conversation via the public
+// API after each restart, independently of the database format checks.
+function upgradeLibrary(root) {
+  const serverPin = String(randomInt(100000, 1000000));
+  const profilePin = String(randomInt(1000, 10000));
+  const photos = join(root, 'sample');
+  mkdirSync(photos);
+  const photo = join(photos, 'sample.png');
+  const source = join(process.cwd(), 'public', 'app-icon.png');
+  copyFileSync(source, photo);
+  let user, asset, conversation;
+  const question = 'Show my favorites';
+
+  return async (address) => {
+    const first = !user;
+    let cookie;
+    const request = async (path, data, method = data ? 'POST' : 'GET') => {
+      const headers = { origin: address };
+      if (data) headers['content-type'] = 'application/json';
+      if (cookie) headers.cookie = cookie;
+      const response = await fetch(address + path, {
+        headers,
+        method,
+        body: data ? JSON.stringify(data) : undefined,
+        signal: AbortSignal.timeout(20000),
+        redirect: 'error',
+      });
+      if (!response.ok) throw new Error(`${method} ${path} returned ${response.status}`);
+      if (!cookie && method === 'POST') {
+        cookie = response.headers
+          .getSetCookie()
+          .find((v) => v.startsWith('tp_session='))
+          ?.split(';')[0];
+        assert.ok(cookie, 'Missing test account session');
+      }
+      return response.json();
+    };
+    const setup = await request('/api/setup/status');
+    assert.equal(setup.is_direct_loopback, true);
+    assert.equal(setup.initialized, !first);
+    if (first) {
+      const created = await request('/api/setup/initialize', {
+        admin_username: 'fixture',
+        admin_display_name: 'Desktop fixture',
+        admin_profile_pin: profilePin,
+        server_pin: serverPin,
+        managed_uploads_dir: join(root, 'uploads'),
+        thumbnails_dir: join(root, 'thumbs'),
+        cache_dir: join(root, 'cache'),
+        backup_dir: join(root, 'backups'),
+        initial_folder_path: photos,
+        initial_folder_name: 'Samples',
+      });
+      user = created.user.id;
+      assert.ok(user);
+      await request('/api/admin/ai/chat-tier', { tier: 'tier0', vlm_rerank_enabled: false });
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        const listing = await request('/api/assets');
+        if (listing.items.length) {
+          assert.equal(listing.total_count, 1);
+          asset = listing.items[0].id;
+          break;
+        }
+        await delay(1000);
+      }
+      assert.ok(asset, 'The previous desktop did not import the sample');
+      await request(`/api/assets/${asset}/favorite`, { is_favorite: true }, 'PATCH');
+      const thread = await request('/api/chat/sessions', { title: 'Saved conversation' });
+      conversation = thread.session.id;
+      assert.ok(conversation);
+      const turn = await request(`/api/chat/sessions/${conversation}/messages`, {
+        content: question,
+      });
+      assert.equal(turn.assistant_message.role, 'assistant');
+    } else {
+      const login = await request('/api/auth/login', {
+        user_id: user,
+        profile_pin: profilePin,
+        server_pin: serverPin,
+      });
+      assert.equal(login.user.id, user);
+      const runtime = await request('/api/chat/runtime?compact=true');
+      assert.equal(runtime.active_chat_tier, 'tier0');
+      assert.equal(runtime.chat_bytes, 0);
+    }
+    const favorites = await request('/api/assets?favorite=true');
+    assert.equal(favorites.total_count, 1);
+    assert.equal(favorites.items[0].id, asset);
+    assert.equal(favorites.items[0].is_favorite, true);
+    const saved = await request(`/api/chat/sessions/${conversation}`);
+    assert.equal(saved.messages.length, 2);
+    assert.equal(saved.messages.find((m) => m.role === 'user')?.content, question);
+    assert.equal(await fileDigest(photo), await fileDigest(source), 'Original photo was changed');
+    console.log('Verified fixture account, favorite, original photo and Basic chat history');
+  };
+}
+
 async function checkProfile(root, seed) {
   const { DatabaseSync } = await import('node:sqlite');
   const path = join(root, 'profile', 'data', 'library.db');
@@ -168,16 +279,17 @@ export async function prepareLaunchCheck(conf) {
     process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
     ['push', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME);
   const settle = Number(process.env.SMOKE_SECONDS || 20);
+  const exercise = upgrade ? upgradeLibrary(root) : undefined;
   if (upgrade) {
     const previous = await baselineApp(root, conf);
-    await launch(previous, root, 38421, settle);
+    await launch(previous, root, 38421, settle, exercise);
     await checkProfile(root, true);
   }
   return async (exe) => {
-    await launch(exe, root, 38420, settle);
+    await launch(exe, root, 38420, settle, exercise);
     if (upgrade) {
       await checkProfile(root, false);
-      await launch(exe, root, 38422, settle);
+      await launch(exe, root, 38422, settle, exercise);
       await checkProfile(root, false);
       console.log('1.0.234 upgrade and second launch passed');
     }
