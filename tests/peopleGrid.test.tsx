@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   PeopleView,
@@ -100,6 +100,93 @@ describe('People grid', () => {
     render(<PeopleView />);
     await screen.findByText('3 matches to check');
     expect(queries).toEqual(['/api/people/merge-suggestions?cached_only=true&count_only=true']);
+  });
+
+  it.each(['cancel', 'separate', 'merge'])(
+    'resolves ambiguous names only by explicit choice (%s)',
+    async (choice) => {
+      const source = person(1);
+      const target = { ...person(2), name: 'Alex', is_hidden: true };
+      const other = { ...person(3), name: 'ALEX', is_pinned: true };
+      const writes: { url: string; body: unknown }[] = [];
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.body) {
+          writes.push({ url, body: JSON.parse(String(init.body)) });
+          if (url === '/api/people/merge')
+            return jsonResponse({ person: target, merged_faces: 11, merged_ids: [source.id] });
+          return jsonResponse({ ...source, name: 'Alex' });
+        }
+        if (url.includes('section=exact')) {
+          expect(url).toContain('include_hidden=true');
+          return jsonResponse({ items: [other, target] });
+        }
+        if (url.startsWith('/api/people?')) return jsonResponse({ items: [source] });
+        return jsonResponse({ items: [] });
+      });
+      useAppStore.setState({ initialized: true, authenticated: true, user: admin });
+      render(<PeopleView />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Rename' }));
+      fireEvent.change(screen.getByLabelText('Rename Person 1'), { target: { value: 'Alex' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save name' }));
+      await screen.findByRole('dialog', { name: 'Who is Alex?' });
+      const merge = screen.getByRole('button', {
+        name: 'Merge into selected',
+      }) as HTMLButtonElement;
+      expect(merge.disabled).toBe(true);
+      expect(screen.getAllByRole('radio')).toHaveLength(2);
+      expect(writes).toEqual([]);
+      if (choice === 'cancel') {
+        fireEvent.keyDown(document, { key: 'Escape' });
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+        expect(writes).toEqual([]);
+      } else if (choice === 'separate') {
+        fireEvent.click(screen.getByRole('button', { name: 'Keep separate' }));
+        await waitFor(() =>
+          expect(writes).toEqual([{ url: '/api/people/p-1', body: { name: 'Alex' } }]),
+        );
+      } else {
+        fireEvent.click(screen.getByRole('radio', { name: /Hidden/ }));
+        expect(screen.getByText(/combined profile will stay hidden/)).toBeTruthy();
+        fireEvent.click(merge);
+        await waitFor(() => expect(writes).toHaveLength(1));
+        expect(writes[0]).toEqual({
+          url: '/api/people/merge',
+          body: {
+            source_person_ids: ['p-1'],
+            target_person_id: 'p-2',
+            expected_versions: { 'p-1': source.updated_at_ms, 'p-2': target.updated_at_ms },
+          },
+        });
+      }
+    },
+  );
+
+  it('refreshes all expanded pages together after a change in the library', async () => {
+    let revised = false;
+    const limits: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'https://example.test');
+      if (url.pathname !== '/api/people') return jsonResponse({ items: [] });
+      const after = url.searchParams.get('cursor');
+      const limit = Number(url.searchParams.get('limit'));
+      if (revised) limits.push(String(limit));
+      if (after) return jsonResponse({ items: [person(101)] });
+      const rows = Array.from({ length: 100 }, (_, i) => person(i));
+      if (limit > 100)
+        return jsonResponse({ items: [{ ...person(101), name: 'Updated' }, ...rows] });
+      return jsonResponse({ items: rows, next_cursor: 'next' });
+    });
+    useAppStore.setState({ initialized: true, authenticated: true, user: admin });
+    render(<PeopleView />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Show more people' }));
+    await screen.findByText('101 people visible in your allowed folders');
+    revised = true;
+    act(() => useAppStore.getState().bumpLibraryRevision());
+    await screen.findByText('Updated');
+    expect(limits).toEqual(['101']);
+    expect(screen.getAllByText('Person 1')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Show more people' })).toBeNull();
   });
 
   it('redraws only the card being renamed while typing its new name', async () => {

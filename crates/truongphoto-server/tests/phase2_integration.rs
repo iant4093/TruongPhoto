@@ -1529,6 +1529,43 @@ async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
         .send(people("/api/people?section=exact&q=%C4%91%E1%BB%A9c"))
         .await;
     assert_eq!(exact["items"][0]["name"], "ĐỨC");
+    let exact_path = "/api/people?section=exact&include_hidden=true&q=Alex&limit=5";
+    let (_, _, visible) = app.send(people(exact_path)).await;
+    assert_eq!(visible["total_count"], 558);
+    assert!(visible["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["is_hidden"] == false));
+    let (_, _, all) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            exact_path,
+            &[&admin],
+            None,
+        ))
+        .await;
+    assert_eq!(all["total_count"], 559);
+    assert!(all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["is_hidden"] == true));
+    let (status, _, _) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/people/merge",
+            &[&admin],
+            Some(json!({
+                "source_person_ids":["a0005"],
+                "target_person_id":"a0004",
+                "expected_versions":{"a0005":1, "a0004":0}
+            })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, _, unchanged) = app.send(people("/api/people?ids=a0004,a0005")).await;
+    assert_eq!(unchanged["items"].as_array().unwrap().len(), 2);
     let (_, _, discover) = app.send(people("/api/people?section=discover")).await;
     assert_eq!(discover["items"][0]["id"], "a0001");
     assert_eq!(

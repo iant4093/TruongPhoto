@@ -10,14 +10,12 @@ import {
   Pencil,
   Pin,
   Sparkles,
-  User,
   Users,
   X,
   MoreHorizontal,
 } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  faceThumbUrl,
   getCachedMatchCount,
   getPersonLookalikes,
   applyTimelinePlaceholders,
@@ -32,7 +30,7 @@ import {
 } from '../../lib/api';
 import { assetsTrashedRevision, observeAssetsTrashed } from '../../lib/assetPatches';
 import { plural } from '../../lib/format';
-import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
+import { notifyError, notifySuccess } from '../../store/feedback';
 import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
@@ -42,30 +40,9 @@ import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { Badge, EmptyState, ViewHeader } from '../ui';
 
-export const PersonAvatar: React.FC<{
-  person: PersonSummary;
-  size?: number;
-}> = ({ person, size = 84 }) => {
-  const [failedFaceId, setFailedFaceId] = useState<string | null>(null);
-  const faceId = person.cover_face_id;
-  const showImage = Boolean(faceId && failedFaceId !== faceId);
+import { PersonAvatar, useNameReview } from './NameConflictReview';
 
-  return (
-    <div className="person-avatar" style={{ width: size, height: size }}>
-      {showImage ? (
-        <img
-          src={faceThumbUrl(faceId!)}
-          alt={person.name || 'Unnamed'}
-          loading="lazy"
-          decoding="async"
-          onError={() => setFailedFaceId(faceId)}
-        />
-      ) : (
-        <User size={Math.round(size * 0.36)} strokeWidth={1.3} aria-hidden="true" />
-      )}
-    </div>
-  );
-};
+export { PersonAvatar } from './NameConflictReview';
 
 interface PersonDetailProps {
   person: PersonSummary;
@@ -74,48 +51,6 @@ interface PersonDetailProps {
   onPersonUpdated: (updated: PersonSummary) => void;
   /** The person was merged into `target` (renamed to a name someone already had). */
   onMergedInto: (target: PersonSummary) => void;
-}
-
-/** Another person already called `name` (ignoring case and spaces), hidden people included. */
-async function findSameNamedPerson(name: string, excludeId: string): Promise<PersonSummary | null> {
-  const key = name.trim().toLowerCase();
-  if (!key) return null;
-  try {
-    const visible = await listPeople({ section: 'exact', q: key, limit: 2 });
-    const existing = visible.items.find(
-      (p) => p.id !== excludeId && p.name?.trim().toLowerCase() === key,
-    );
-    if (existing) return existing;
-    const res = await listPeople({ section: 'hidden', include_hidden: true, q: key, limit: 100 });
-    return (
-      res.items.find((p) => p.id !== excludeId && (p.name ?? '').trim().toLowerCase() === key) ??
-      null
-    );
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Renaming someone to a name another person already has: offer to merge them into that person.
- * Returns the person kept when merged; null when there is no such person or the user declined
- * (the caller then just renames).
- */
-async function mergeIfNameTaken(personId: string, name: string): Promise<PersonSummary | null> {
-  const existing = await findSameNamedPerson(name, personId);
-  if (!existing) return null;
-  const existingName = existing.name?.trim() || name.trim();
-  const ok = await confirmAction(
-    `Merge into existing ${existingName}?`,
-    'Merge',
-    `Someone is already called ${existingName}. Merge combines them into one person; Cancel just renames.`,
-  );
-  if (!ok) return null;
-  const res = await mergePeople({ source_person_ids: [personId], target_person_id: existing.id });
-  notifySuccess(`Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`);
-  // Other views (Same person?, people pages, counts) must drop the merged-away person.
-  useAppStore.getState().bumpLibraryRevision();
-  return res.person;
 }
 
 /** Only unnamed, unpinned look-alikes can start ticked. */
@@ -179,6 +114,12 @@ export const PersonMatchCard: React.FC<{
         source_person_ids: merged,
         target_person_id: keep.id,
         respect_not_same: true,
+        expected_versions: Object.fromEntries(
+          [keep, ...candidates.map((candidate) => candidate.merge)].map((p) => [
+            p.id,
+            p.updated_at_ms,
+          ]),
+        ),
         dismiss_ids: dismissed,
       });
       if (res.merged_ids && res.merged_ids.length !== merged.length) {
@@ -418,12 +359,14 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
     setTotalCount((prev) => Math.max(0, prev - trashedIds.length));
   }, []);
 
+  const { reviewName, nameDialog } = useNameReview(person.id);
   const handleSaveName = async (nameInput: string) => {
-    if (!isAdmin) return;
+    if (!isAdmin || savingMeta) return;
     setSavingMeta(true);
     try {
-      const merged = await mergeIfNameTaken(person.id, nameInput);
-      if (merged) {
+      const merged = await reviewName(person, nameInput);
+      if (merged === 'cancel') return;
+      if (merged !== 'separate') {
         onMergedInto(merged);
         return;
       }
@@ -462,6 +405,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 
   return (
     <div>
+      {nameDialog}
       <div style={{ marginBottom: 14 }}>
         <button type="button" className="button button-quiet" onClick={onBack}>
           <ArrowLeft size={14} />
@@ -957,6 +901,7 @@ export const PeopleView: React.FC = () => {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
   const [savingRename, setSavingRename] = useState(false);
+  const { reviewName, nameDialog } = useNameReview(selectedPersonId ?? renamingId);
 
   // Admin merge mode state
   const [mergeMode, setMergeMode] = useState(false);
@@ -988,6 +933,10 @@ export const PeopleView: React.FC = () => {
           : section;
   const key = JSON.stringify([user?.id, requestedSection, query]);
   const loaded = useRef(remembered ? key : '');
+  const depth = useRef(items.length);
+  useLayoutEffect(() => {
+    depth.current = items.length;
+  }, [items.length]);
   const load = useCallback(
     async (cursor?: string) => {
       listRequest.current?.abort();
@@ -995,23 +944,43 @@ export const PeopleView: React.FC = () => {
       listRequest.current = controller;
       const { signal } = controller;
       const revision = useAppStore.getState().libraryRevision;
-      if (cursor) setPaging(true);
-      else if (loaded.current !== key) {
+      const refreshing = !cursor && loaded.current === key;
+      if (cursor || refreshing) setPaging(true);
+      else {
         setItems([]);
         setInfo({});
         setLoading(true);
       }
       setError(null);
       try {
-        const { items: page, ...metadata } = await listPeople({
-          section: requestedSection,
-          signal,
-          limit: 100,
-          q: query,
-          cursor,
-          ...(requestedSection === 'hidden' && isAdmin ? { include_hidden: true } : {}),
-        });
-        if (signal.aborted) return;
+        // A rename, pin, rescan or undo can reorder the list. Keep the
+        // current depth and replace the refreshed rows together to avoid a
+        // temporary jump back to page one or duplicate cards at the boundary.
+        const target = refreshing ? depth.current : 0;
+        const page: PersonSummary[] = [];
+        const ids = new Set<string>();
+        let next = cursor;
+        let metadata: PageInfo = {};
+        do {
+          const { items: chunk, ...counts } = await listPeople({
+            section: requestedSection,
+            signal,
+            limit: Math.min(500, Math.max(100, target - page.length)),
+            q: query,
+            cursor: next,
+            ...(requestedSection === 'hidden' && isAdmin ? { include_hidden: true } : {}),
+          });
+          if (signal.aborted) return;
+          metadata = counts;
+          const before = page.length;
+          for (const item of chunk) {
+            if (ids.has(item.id)) continue;
+            page.push(item);
+            ids.add(item.id);
+          }
+          if (page.length === before || counts.next_cursor === next) break;
+          next = counts.next_cursor ?? undefined;
+        } while (next && page.length < target);
         loaded.current = key;
         setInfo(metadata);
         setItems((prev) => {
@@ -1019,7 +988,7 @@ export const PeopleView: React.FC = () => {
           const seen = new Set(prev.map((p) => p.id));
           return [...prev, ...page.filter((p) => !seen.has(p.id))];
         });
-        if (!cursor && requestedSection === 'people' && !query) {
+        if (!cursor && requestedSection === 'people' && !query && page.length <= 100) {
           lastPeople = {
             key: user?.id ?? '',
             revision,
@@ -1240,6 +1209,9 @@ export const PeopleView: React.FC = () => {
       const res = await mergePeople({
         source_person_ids: sourceIds,
         target_person_id: targetId,
+        expected_versions: Object.fromEntries(
+          [...selection.current.values()].map((p) => [p.id, p.updated_at_ms]),
+        ),
       });
       notifySuccess(
         `Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`,
@@ -1278,11 +1250,13 @@ export const PeopleView: React.FC = () => {
   const handleInlineRenameSubmit = async (event: React.FormEvent, personId: string) => {
     event.preventDefault();
     event.stopPropagation();
-    if (!isAdmin) return;
+    const source = items.find((item) => item.id === personId);
+    if (!source || !isAdmin || savingRename) return;
     setSavingRename(true);
     try {
-      const merged = await mergeIfNameTaken(personId, renameText);
-      if (merged) {
+      const merged = await reviewName(source, renameText);
+      if (merged === 'cancel') return;
+      if (merged !== 'separate') {
         setItems((prev) =>
           prev.filter((p) => p.id !== personId).map((p) => (p.id === merged.id ? merged : p)),
         );
@@ -1366,6 +1340,7 @@ export const PeopleView: React.FC = () => {
   };
   return (
     <div>
+      {nameDialog}
       <ViewHeader
         title="People"
         subtitle={

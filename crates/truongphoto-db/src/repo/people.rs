@@ -217,19 +217,32 @@ pub fn people_page(
     limit: usize,
     after: Option<PeopleAfter>,
 ) -> DbResult<PeoplePage> {
-    let limit = limit.clamp(1, 200);
+    // Normal paging uses 100. A refresh of an already expanded grid can
+    // fetch up to five pages from one scoped count and sort.
+    let limit = limit.clamp(1, 500);
     let q = query.trim().to_lowercase();
+    let visibility = match section {
+        "hidden" => 1,
+        "exact_all" if matches!(scope, RbacScope::AdminAll) && !q.is_empty() => 2,
+        "exact_all" => {
+            return Err(DbError::InvalidArgument(
+                "An admin and a profile name are required.".into(),
+            ))
+        }
+        _ => 0,
+    };
     // SQLite's default lower() only folds ASCII. Match international
     // names consistently with the chat resolver before counting faces.
     let selected = if q.is_empty() {
         Value::Null
     } else {
-        let mut stmt = db.prepare_cached("SELECT id,name FROM people WHERE is_hidden=?1")?;
-        let mut rows = stmt.query([section == "hidden"])?;
+        let mut stmt =
+            db.prepare_cached("SELECT id,name FROM people WHERE is_hidden=?1 OR ?1=2")?;
+        let mut rows = stmt.query([visibility])?;
         let mut matched = Vec::new();
         while let Some(r) = rows.next()? {
             let name = r.get::<_, Option<String>>(1)?;
-            let yes = if section == "exact" {
+            let yes = if matches!(section, "exact" | "exact_all") {
                 name.is_some_and(|n| n.trim().to_lowercase() == q)
             } else {
                 name.as_deref()
@@ -249,7 +262,7 @@ pub fn people_page(
     let mut args = vec![
         selected,
         Value::Integer((limit + 1) as i64),
-        Value::Integer(i64::from(section == "hidden")),
+        Value::Integer(visibility),
     ];
     let allowed = rbac_sql::folder_clause("a", scope, &mut args);
     // A stack or a photo with repeated detections counts once when
@@ -261,7 +274,7 @@ pub fn people_page(
         "people" => "small=0",
         "discover" => "small=1",
         "recurring" => "recurring=1",
-        "named" | "exact" => "named=1",
+        "named" | "exact" | "exact_all" => "named=1",
         "hidden" | "all" => "1",
         _ => return Err(DbError::InvalidArgument("Unknown People section.".into())),
     };
@@ -290,7 +303,7 @@ pub fn people_page(
       SELECT p.id,-p.is_pinned AS pin,p.created_at_ms AS created,(COALESCE(trim(p.name),'')!='') AS named,
         (SELECT COUNT(*) FROM faces f JOIN assets a ON a.id=f.asset_id
            WHERE f.person_id=p.id AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND {allowed}) AS sightings
-      FROM people p WHERE p.is_hidden=?3 AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
+      FROM people p WHERE (p.is_hidden=?3 OR ?3=2) AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
     ), sources AS MATERIALIZED (
       SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
         SELECT COUNT(*) FROM (

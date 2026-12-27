@@ -665,6 +665,11 @@ describe('PeopleView RBAC & Interactions', () => {
       target_person_id: samplePeople[0].id,
       respect_not_same: true,
       dismiss_ids: ['p-unsure'],
+      expected_versions: {
+        [samplePeople[0].id]: samplePeople[0].updated_at_ms,
+        'p-twin': twin.updated_at_ms,
+        'p-unsure': unsure.updated_at_ms,
+      },
     });
     view.unmount();
   });

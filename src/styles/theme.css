@@ -5390,3 +5390,16 @@ input[type="search"]::-webkit-search-decoration {
 .theme-swatch-preview > span:first-child { position: absolute; inset: 0 auto 0 0; width: 30%; }
 .theme-swatch-preview > span:last-child { position: absolute; right: 7px; bottom: 7px; width: 10px; height: 10px; border-radius: 50%; }
 .theme-swatch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Confirm the exact profile when a name is shared. */
+dialog.person-name-review { width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); margin: auto; overflow: auto; background: var(--surface-card); border: 1px solid var(--border-strong); border-radius: 14px; color: var(--text-primary); overflow-wrap: anywhere; }
+.person-name-review::backdrop { background: rgba(0, 0, 0, .6); }
+.person-name-source, .person-name-option { display: flex; align-items: center; gap: 12px; padding: 10px; font-size: 14px; }
+.person-name-source { padding: 6px 0 16px; }
+.person-name-review small { display: block; margin-top: 3px; color: var(--text-secondary); }
+.person-name-options { display: grid; gap: 4px; max-height: min(36dvh, 320px); overflow: auto; margin: 0 0 12px; }
+.person-name-option { border: 1px solid var(--border); border-radius: 10px; cursor: pointer; }
+.person-name-option:has(input:checked) { border-color: var(--accent-blue); background: color-mix(in srgb, var(--accent-blue) 8%, transparent); }
+.person-name-option:focus-within { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
+.person-name-option input { accent-color: var(--accent-blue); }
+.person-name-review .confirm-actions { flex-wrap: wrap; }

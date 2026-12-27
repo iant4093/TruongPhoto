@@ -220,8 +220,11 @@ pub async fn list_people(
         || query.q.is_some()
         || query.cursor.is_some()
     {
-        let section = query.section.unwrap_or_else(|| "all".into());
-        if section == "hidden" && !rbac.auth.user.role.is_admin() {
+        let mut section = query.section.unwrap_or_else(|| "all".into());
+        if section == "exact" && include_hidden {
+            section = "exact_all".into();
+        }
+        if matches!(section.as_str(), "hidden" | "exact_all") && !rbac.auth.user.role.is_admin() {
             return Err(AppError::forbidden(
                 "Hidden profiles are available to administrators.",
             ));
@@ -458,6 +461,7 @@ pub async fn merge_people(
     let source_ids = req.source_person_ids;
     let respect_not_same = req.respect_not_same;
     let dismissed = req.dismiss_ids;
+    let versions = req.expected_versions;
     if dismissed
         .iter()
         .any(|id| id == &target_id || source_ids.contains(id))
@@ -485,6 +489,31 @@ pub async fn merge_people(
                             |r| r.get(0),
                         )?)
                     };
+                    if !versions.is_empty() {
+                        let mut check = conn.prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM people WHERE id=?1 AND updated_at_ms=?2)",
+                        )?;
+                        for id in std::iter::once(&target_id)
+                            .chain(source_ids.iter())
+                            .chain(dismissed.iter())
+                        {
+                            let version = versions.get(id).ok_or_else(|| {
+                                DbError::InvalidArgument(
+                                    "Missing profile revision. Refresh People and try again."
+                                        .into(),
+                                )
+                            })?;
+                            if !check
+                                .query_row(truongphoto_db::rusqlite::params![id, version], |r| {
+                                    r.get::<_, bool>(0)
+                                })?
+                            {
+                                return Err(DbError::Conflict(
+                                    "A selected profile changed. Review the matches again.".into(),
+                                ));
+                            }
+                        }
+                    }
                     if !exists(&target_id)? {
                         return Err(DbError::NotFound("Target person not found.".into()));
                     }

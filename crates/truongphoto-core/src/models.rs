@@ -1550,6 +1550,9 @@ pub struct MergePeopleRequest {
     /// Unchecked suggestions saved with this edit and undone together.
     #[serde(default)]
     pub dismiss_ids: Vec<String>,
+    /// Reviewed profiles must still have these updated_at_ms values at commit time.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub expected_versions: std::collections::BTreeMap<String, i64>,
 }
 
 /// Response returned by `POST /api/people/merge`.

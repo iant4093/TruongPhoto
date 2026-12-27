@@ -953,6 +953,7 @@ export interface MergePeopleRequest {
   /** Skip anyone answered "not the same" as the target or another source ("Merge all"). */
   respect_not_same?: boolean;
   dismiss_ids?: string[];
+  expected_versions?: Record<string, number>;
 }
 
 export interface MergePeopleResponse {
