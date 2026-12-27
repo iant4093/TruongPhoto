@@ -674,6 +674,22 @@ describe('AI resources and browser memory', () => {
     expect(useChatDrafts.getState().drafts.size).toBe(0);
   });
 
+  it('keeps a complete Unicode character at the end of a new conversation title', async () => {
+    const title = 'a'.repeat(47) + '\u{1F5FB}';
+    const prompt = title + ' in winter';
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url === '/api/chat/sessions') {
+        expect(JSON.parse(String(init.body)).title).toBe(title);
+        return json({ session: { id: 's', title, created_at_ms: 1, updated_at_ms: 1 } });
+      }
+      expect(url).toBe('/api/chat/sessions/s/messages');
+      expect(JSON.parse(String(init.body)).content).toBe(prompt);
+      return json({ user_message: message('user'), assistant_message: message('reply') });
+    });
+    await store().sendChatPrompt(prompt);
+    expect(store().activeChatSessionId).toBe('s');
+  });
+
   it('caps drafts without evicting unsent text and counts Unicode characters like the server', async () => {
     vi.stubGlobal('fetch', async (url: string) => {
       if (url === '/api/chat/runtime?compact=true') return json(status);

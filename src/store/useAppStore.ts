@@ -999,7 +999,9 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         let sessionId = get().activeChatSessionId;
         if (!sessionId) {
-          const derivedTitle = content.trim().slice(0, 48) || undefined;
+          // Keep non-BMP characters intact at the title boundary. A lone
+          // surrogate cannot be decoded as a Rust String on the server.
+          const derivedTitle = Array.from(content.trim()).slice(0, 48).join('') || undefined;
           const created = await createChatSession(derivedTitle, controller?.signal);
           if (seq !== chatSeq) {
             throw new Error('Chat session reset while sending message');
