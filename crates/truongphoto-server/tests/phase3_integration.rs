@@ -1126,6 +1126,42 @@ async fn map_clustering_rbac_config_and_pmtiles_range_security() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(viewer_points["total_count"], 2);
+    let points_url = "/api/map/points?min_lat=-90&max_lat=90&min_lng=-180&max_lng=180&limit=1";
+    let (status, _, first) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            points_url,
+            &[&viewer_cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["total_count"], 2);
+    assert_eq!(first["items"][0]["id"], viewer_points["items"][0]["id"]);
+    let cursor = first["next_cursor"].as_str().expect("map continuation");
+    let (status, _, second) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            &format!("{points_url}&cursor={cursor}"),
+            &[&viewer_cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["items"][0]["id"], viewer_points["items"][1]["id"]);
+    assert_eq!(second["total_count"], 2);
+    assert!(second["next_cursor"].is_null());
+    let (status, _, _) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            &format!("{points_url}&cursor=bad"),
+            &[&viewer_cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
     let v_pts = viewer_points["items"].as_array().unwrap();
     assert_eq!(v_pts.len(), 2);
     assert!(v_pts.iter().all(|p| p["folder_id"] == folder_a_id));

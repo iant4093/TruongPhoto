@@ -1491,6 +1491,28 @@ input[type='number'].text-input { width: 90px; }
   box-shadow: 0 8px 24px #000a;
 }
 
+.map-photo-strip > .row > .row {
+  min-width: 0;
+}
+.map-place-name {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.map-strip-pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.map-strip-pages .icon-button {
+  flex: none;
+  min-width: 36px;
+  min-height: 36px;
+}
 .map-photo-strip-grid {
   display: flex;
   gap: 8px;

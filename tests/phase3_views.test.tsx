@@ -556,29 +556,161 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
 });
 
 describe('MapView offline-first jsdom fallback & cluster strip', () => {
+  const mapConfig: MapConfigResponse = {
+    tile_mode: 'offline_pmtiles',
+    available_pmtiles: [],
+    pmtiles_url: null,
+    online_style_url: 'https://tiles.openfreemap.org/styles/dark',
+    total_geotagged: 14,
+  };
+
+  const tokyoCluster: MapCluster = {
+    id: 'c-tokyo',
+    lat: 35.6762,
+    lon: 139.6503,
+    count: 14,
+    cover_asset_id: 'asset-tokyo-photo',
+    min_lat: 35.6,
+    max_lat: 35.75,
+    min_lon: 139.6,
+    max_lon: 139.8,
+    label: 'Tokyo, Japan',
+  };
+
+  const installMap = (
+    points: (url: URL, signal?: AbortSignal | null) => Response | Promise<Response>,
+  ) => {
+    const seoul = {
+      ...tokyoCluster,
+      id: 'c-seoul',
+      label: 'Seoul, Korea',
+      min_lat: 37,
+      min_lon: 126,
+      max_lat: 38,
+      max_lon: 128,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), 'http://test.invalid');
+        if (url.pathname === '/api/map/config') return jsonResponse(mapConfig);
+        if (url.pathname === '/api/map/clusters')
+          return jsonResponse({ clusters: [tokyoCluster, seoul], total_in_view: 28 });
+        if (url.pathname === '/api/map/points') return points(url, init?.signal);
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleViewer,
+      folders: [sampleFolder],
+    });
+    return render(<MapView />);
+  };
+
+  it('retries a failed continuation in place, then pages forward and back with only the visible lightbox items', async () => {
+    const cursors: Array<string | null> = [];
+    let fail = true;
+    installMap((url) => {
+      const cursor = url.searchParams.get('cursor');
+      cursors.push(cursor);
+      if (!cursor)
+        return jsonResponse({
+          items: [tokyoPhotoAsset],
+          total_count: 2,
+          next_cursor: '100:tokyo+id',
+        });
+      if (fail) {
+        fail = false;
+        return jsonResponse({ error: { message: 'Offline' } }, 500);
+      }
+      return jsonResponse({ items: [tokyoVideoAsset], total_count: 2 });
+    });
+    fireEvent.click(await screen.findByRole('button', { name: /Tokyo, Japan/i }));
+    const next = await screen.findByRole('button', { name: 'Next photos at this place' });
+    fireEvent.click(next);
+    const retry = await screen.findByText('Retry photos');
+    expect(screen.getByText('1 of 2 photos')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Open Tokyo Ramen/i })).toBeTruthy();
+    fireEvent.click(retry);
+    const video = await screen.findByRole('button', { name: 'Open Shibuya Rain Clip' });
+    expect(screen.getByText('2 of 2 photos')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Open Tokyo Ramen/i })).toBeNull();
+    expect((next as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(video);
+    expect(useAppStore.getState().lightboxAssetIds).toEqual([tokyoVideoAsset.id]);
+    fireEvent.click(screen.getByRole('button', { name: 'Previous photos at this place' }));
+    expect(await screen.findByRole('button', { name: /Open Tokyo Ramen/i })).toBeTruthy();
+    expect(cursors).toEqual([null, '100:tokyo+id', '100:tokyo+id', null]);
+  });
+
+  it('aborts on a new place, close and unmount and ignores late responses even when the transport cannot cancel', async () => {
+    const pending: Array<{ signal?: AbortSignal | null; resolve: (response: Response) => void }> =
+      [];
+    const { unmount } = installMap((url, signal) => {
+      if (url.searchParams.get('min_lat') === '37')
+        return jsonResponse({ items: [tokyoVideoAsset], total_count: 1 });
+      return new Promise<Response>((resolve) => pending.push({ signal, resolve }));
+    });
+    const tokyo = await screen.findByRole('button', { name: /Tokyo, Japan/i });
+    fireEvent.click(tokyo);
+    fireEvent.click(screen.getByRole('button', { name: /Seoul, Korea/i }));
+    expect(pending[0].signal?.aborted).toBe(true);
+    expect(await screen.findByRole('button', { name: 'Open Shibuya Rain Clip' })).toBeTruthy();
+    const complete = (i: number) =>
+      pending[i].resolve(jsonResponse({ items: [tokyoPhotoAsset], total_count: 1 }));
+    await act(async () => {
+      complete(0);
+    });
+    expect(screen.getByRole('button', { name: 'Open Shibuya Rain Clip' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Open Tokyo Ramen/i })).toBeNull();
+    fireEvent.click(tokyo);
+    expect(screen.queryByRole('button', { name: 'Open Shibuya Rain Clip' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Close cluster photos' }));
+    expect(pending[1].signal?.aborted).toBe(true);
+    await act(async () => {
+      complete(1);
+    });
+    expect(screen.queryByRole('region', { name: /Photos in/i })).toBeNull();
+    fireEvent.click(tokyo);
+    unmount();
+    expect(pending[2].signal?.aborted).toBe(true);
+    await act(async () => {
+      complete(2);
+    });
+  });
+
+  it('returns to the first page if changes to the library invalidate the current page', async () => {
+    let total = 2;
+    const cursors: Array<string | null> = [];
+    installMap((url) => {
+      const cursor = url.searchParams.get('cursor');
+      cursors.push(cursor);
+      return jsonResponse(
+        cursor
+          ? { items: total > 1 ? [tokyoVideoAsset] : [], total_count: total }
+          : {
+              items: [tokyoPhotoAsset],
+              total_count: total,
+              next_cursor: total > 1 ? '100:tokyo' : undefined,
+            },
+      );
+    });
+    fireEvent.click(await screen.findByRole('button', { name: /Tokyo, Japan/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Next photos at this place' }));
+    await screen.findByRole('button', { name: 'Open Shibuya Rain Clip' });
+    total = 1;
+    await act(async () => {
+      useAppStore.setState((state) => ({ libraryRevision: state.libraryRevision + 1 }));
+    });
+    expect(await screen.findByRole('button', { name: /Open Tokyo Ramen/i })).toBeTruthy();
+    expect(screen.queryByRole('group', { name: 'Place photo pages' })).toBeNull();
+    expect(cursors).toEqual([null, '100:tokyo', '100:tokyo', null]);
+  });
+
   it('renders cleanly in jsdom without WebGL, shows Offline Map pill + geotagged count, loads cluster points, and opens Lightbox', async () => {
     expect(hasWebGLSupport()).toBe(false);
-
-    const mapConfig: MapConfigResponse = {
-      tile_mode: 'offline_pmtiles',
-      available_pmtiles: [],
-      pmtiles_url: null,
-      online_style_url: 'https://tiles.openfreemap.org/styles/dark',
-      total_geotagged: 14,
-    };
-
-    const tokyoCluster: MapCluster = {
-      id: 'c-tokyo',
-      lat: 35.6762,
-      lon: 139.6503,
-      count: 14,
-      cover_asset_id: 'asset-tokyo-photo',
-      min_lat: 35.6,
-      max_lat: 35.75,
-      min_lon: 139.6,
-      max_lon: 139.8,
-      label: 'Tokyo, Japan',
-    };
 
     const requestedUrls: string[] = [];
     vi.stubGlobal(

@@ -567,6 +567,7 @@ async fn soak_500k() {
         Role::Viewer,
         vec![folder_ids[0].clone(), folder_ids[1].clone()],
     );
+    let points_scope = rbac_50_scope.clone();
     let t2 = Instant::now();
     let clusters = db
         .read(move |conn| {
@@ -585,6 +586,47 @@ async fn soak_500k() {
         map_ms < 100.0,
         "Map clustering SLO failed: {map_ms:.2} ms >= 100 ms"
     );
+
+    // Exercise both ends of the location paging contract on a large,
+    // folder-restricted library. Only one page should be needed per request.
+    let t_points = Instant::now();
+    let (first, second) = db
+        .read(move |conn| {
+            let first =
+                repo::map::list_map_points(conn, &points_scope, -10.0, 25.0, -60.0, 60.0, 100)?;
+            let second = repo::map::list_map_points_page(
+                conn,
+                &points_scope,
+                -10.0,
+                25.0,
+                -60.0,
+                60.0,
+                repo::map::MapPointPage {
+                    limit: 100,
+                    cursor: Some(
+                        first
+                            .next_cursor
+                            .as_deref()
+                            .expect("large viewport continuation"),
+                    ),
+                },
+            )?;
+            Ok((first, second))
+        })
+        .await
+        .expect("map photos");
+    let points_ms = t_points.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!((first.items.len(), second.items.len()), (100, 100));
+    assert_eq!(first.total_count, clusters.total_in_view);
+    assert_eq!(second.total_count, clusters.total_in_view);
+    let ids: std::collections::HashSet<_> = first
+        .items
+        .iter()
+        .chain(&second.items)
+        .map(|asset| &asset.id)
+        .collect();
+    assert_eq!(ids.len(), 200);
+    println!("[soak_500k] Two scoped location pages (200 distinct photos): {points_ms:.2} ms");
 
     // SLO 4: Narrow 1% RBAC semantic query (5,000 allowed -> ExactSimd) < 15 ms, 100.0% recall@10
     let query = centroids[0].clone();

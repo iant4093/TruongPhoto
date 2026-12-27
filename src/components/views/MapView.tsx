@@ -11,14 +11,13 @@ import {
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { Protocol } from 'pmtiles';
-import { Globe, MapPin, Maximize2, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Globe, MapPin, Maximize2, X } from 'lucide-react';
 import { getMapClusters, getMapConfig, getMapPoints, mediaThumbUrl } from '../../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatDateTime, plural } from '../../lib/format';
 import { WORLD_GRATICULE_GEOJSON, WORLD_LAND_GEOJSON } from '../../lib/worldGeoJson';
-import { notifyError } from '../../store/feedback';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
-import type { AssetSummary, MapCluster, MapConfigResponse } from '../../types/api';
+import type { MapCluster, MapConfigResponse, MapPointsResponse } from '../../types/api';
 import { Badge, EmptyState } from '../ui';
 
 const INITIAL_BBOX = {
@@ -196,6 +195,23 @@ function lngRange(west: number, east: number): { min_lng: number; max_lng: numbe
   return { min_lng: min, max_lng: max <= 180 ? max : max - 360 };
 }
 
+interface StripAnchor {
+  cursor: string;
+  start: number;
+  total: number;
+}
+
+interface StripPage extends MapPointsResponse {
+  history: StripAnchor[];
+}
+
+function replaceRequest(ref: React.RefObject<AbortController | null>) {
+  ref.current?.abort();
+  const controller = new AbortController();
+  ref.current = controller;
+  return controller.signal;
+}
+
 export const MapView: React.FC = () => {
   const openLightbox = useAppStore((s) => s.openLightbox);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
@@ -208,10 +224,15 @@ export const MapView: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const [selectedCluster, setSelectedCluster] = useState<MapCluster | null>(null);
-  const [stripAssets, setStripAssets] = useState<AssetSummary[]>([]);
-  // How many photos the place has in all; the strip shows only the first page of them.
-  const [stripTotal, setStripTotal] = useState(0);
+  // Retain just one page of photo metadata and a cursor for each previous page.
+  const [strip, setStrip] = useState<StripPage | null>(null);
   const [loadingStrip, setLoadingStrip] = useState(false);
+  const [failedPage, setFailedPage] = useState<StripAnchor[] | null>(null);
+  const stripStart = strip?.history.at(-1)?.start ?? 0;
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const pointsRequest = useRef<AbortController | null>(null);
+  const clustersRequest = useRef<AbortController | null>(null);
+  const configRequest = useRef<AbortController | null>(null);
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<MapLibreMap | null>(null);
@@ -229,146 +250,136 @@ export const MapView: React.FC = () => {
     >
   >(new Map());
   const selectClusterRef = useRef<(c: MapCluster) => void>(() => {});
-  const pointsSeqRef = useRef(0);
-  const clustersSeqRef = useRef(0);
-
-  const loadInitialMap = useCallback(async (forceWorldBounds = false) => {
-    setLoading(true);
-    setError(null);
-    const seq = ++clustersSeqRef.current;
-    try {
-      const cfg = await getMapConfig();
-      const map = !forceWorldBounds ? mapInstanceRef.current : null;
-      const queryBbox = map
-        ? (() => {
-            const bounds = map.getBounds();
-            return {
-              min_lat: Math.max(-85, bounds.getSouth()),
-              max_lat: Math.min(85, bounds.getNorth()),
-              ...lngRange(bounds.getWest(), bounds.getEast()),
-              zoom: Math.max(0, Math.min(20, Math.round(map.getZoom()))),
-            };
-          })()
+  const loadClusters = useCallback(async (fitAll = false) => {
+    const map = mapInstanceRef.current;
+    const signal = replaceRequest(clustersRequest);
+    const bounds = !fitAll && map ? map.getBounds() : null;
+    const area =
+      bounds && map
+        ? {
+            min_lat: Math.max(-85, bounds.getSouth()),
+            max_lat: Math.min(85, bounds.getNorth()),
+            ...lngRange(bounds.getWest(), bounds.getEast()),
+            zoom: Math.max(0, Math.min(20, Math.round(map.getZoom()))),
+          }
         : INITIAL_BBOX;
-      const clusterRes = await getMapClusters(queryBbox);
-      if (seq !== clustersSeqRef.current) return;
-      setConfig(cfg);
-      setClusters(clusterRes.clusters);
-    } catch (err) {
-      if (seq !== clustersSeqRef.current) return;
-      setError(errorMessage(err));
-    } finally {
-      if (seq === clustersSeqRef.current) {
-        setLoading(false);
+    try {
+      const response = await getMapClusters(area, signal);
+      if (signal.aborted) return;
+      setClusters(response.clusters);
+      setError(null);
+      if (fitAll && map && map === mapInstanceRef.current) {
+        if (!response.clusters.length) {
+          map.flyTo({ center: [0, 20], zoom: 2 });
+          return;
+        }
+        const extent = new LngLatBounds();
+        for (const c of response.clusters) {
+          extent.extend([c.min_lon, c.min_lat]);
+          extent.extend([c.max_lon, c.max_lat]);
+        }
+        map.fitBounds(extent, { padding: 64, maxZoom: 12 });
       }
+    } catch (err) {
+      if (!signal.aborted) setError(errorMessage(err));
     }
   }, []);
 
+  const loadInitialMap = useCallback(async () => {
+    const signal = replaceRequest(configRequest);
+    setLoading(true);
+    setError(null);
+    try {
+      const cfg = await getMapConfig(signal);
+      if (signal.aborted) return;
+      setConfig(cfg);
+      await loadClusters();
+    } catch (err) {
+      if (!signal.aborted) setError(errorMessage(err));
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [loadClusters]);
+
   useEffect(() => {
     void loadInitialMap();
+    return () => {
+      configRequest.current?.abort();
+      clustersRequest.current?.abort();
+      pointsRequest.current?.abort();
+    };
   }, [loadInitialMap, libraryRevision]);
 
-  // Refresh open cluster photo strip ONLY when libraryRevision actually increments
-  // (avoid clobbering handleSelectCluster's pointsSeqRef and leaving loadingStrip stuck true).
+  const closeStrip = useCallback(() => {
+    pointsRequest.current?.abort();
+    setSelectedCluster(null);
+    setStrip(null);
+    setFailedPage(null);
+    setLoadingStrip(false);
+  }, []);
+
+  const loadStrip = useCallback(async (cluster: MapCluster, history: StripAnchor[]) => {
+    const signal = replaceRequest(pointsRequest);
+    setLoadingStrip(true);
+    setFailedPage(null);
+    const fetchPage = (cursor?: string) =>
+      getMapPoints(
+        {
+          min_lat: cluster.min_lat,
+          max_lat: cluster.max_lat,
+          min_lng: cluster.min_lon,
+          max_lng: cluster.max_lon,
+          limit: 100,
+          cursor,
+        },
+        signal,
+      );
+    try {
+      const page = await fetchPage(history.at(-1)?.cursor);
+      if (signal.aborted) return;
+      // A scan or deletion can move the page boundary. Return to the
+      // first page rather than showing an out-of-range position.
+      if (history.length && (!page.items.length || page.total_count !== history.at(-1)?.total)) {
+        const first = page.total_count ? await fetchPage() : page;
+        if (!signal.aborted) setStrip({ ...first, history: [] });
+      } else {
+        setStrip({ ...page, history });
+      }
+    } catch {
+      if (!signal.aborted) setFailedPage(history);
+    } finally {
+      if (!signal.aborted) setLoadingStrip(false);
+    }
+  }, []);
+
   const prevLibraryRevisionRef = useRef(libraryRevision);
   useEffect(() => {
     if (libraryRevision === prevLibraryRevisionRef.current) return;
     prevLibraryRevisionRef.current = libraryRevision;
-    if (!selectedCluster) return;
-    const seq = ++pointsSeqRef.current;
-    void getMapPoints({
-      min_lat: selectedCluster.min_lat,
-      max_lat: selectedCluster.max_lat,
-      min_lng: selectedCluster.min_lon,
-      max_lng: selectedCluster.max_lon,
-      limit: 100,
-    })
-      .then((res) => {
-        if (seq === pointsSeqRef.current) {
-          setStripAssets(res.items);
-          setStripTotal(res.total_count);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (seq === pointsSeqRef.current) {
-          setLoadingStrip(false);
-        }
-      });
-  }, [libraryRevision, selectedCluster]);
+    if (selectedCluster) void loadStrip(selectedCluster, strip?.history ?? []);
+  }, [libraryRevision, selectedCluster, strip, loadStrip]);
 
-  const handleSelectCluster = useCallback(async (cluster: MapCluster) => {
-    setSelectedCluster(cluster);
-    // Another place's photos must not show under this place's name while it loads.
-    setStripAssets([]);
-    setLoadingStrip(true);
-    const seq = ++pointsSeqRef.current;
-
-    const map = mapInstanceRef.current;
-    if (map) {
-      const currentZoom = map.getZoom();
-      if (currentZoom < 14) {
+  const handleSelectCluster = useCallback(
+    (cluster: MapCluster) => {
+      setSelectedCluster(cluster);
+      setStrip(null);
+      void loadStrip(cluster, []);
+      const map = mapInstanceRef.current;
+      if (map && map.getZoom() < 14) {
         map.flyTo({
           center: [cluster.lon, cluster.lat],
-          zoom: Math.min(14, Math.max(Math.floor(currentZoom) + 2, 6)),
+          zoom: Math.min(14, Math.max(Math.floor(map.getZoom()) + 2, 6)),
         });
       }
-    }
+    },
+    [loadStrip],
+  );
 
-    try {
-      const res = await getMapPoints({
-        min_lat: cluster.min_lat,
-        max_lat: cluster.max_lat,
-        min_lng: cluster.min_lon,
-        max_lng: cluster.max_lon,
-        limit: 100,
-      });
-      if (seq !== pointsSeqRef.current) return;
-      setStripAssets(res.items);
-      setStripTotal(res.total_count);
-    } catch (err) {
-      if (seq !== pointsSeqRef.current) return;
-      notifyError(err, 'Could not load cluster photos');
-    } finally {
-      if (seq === pointsSeqRef.current) {
-        setLoadingStrip(false);
-      }
-    }
-  }, []);
-
-  const handleFitAll = useCallback(async () => {
-    const map = mapInstanceRef.current;
-    try {
-      const worldRes = await getMapClusters(INITIAL_BBOX);
-      const worldClusters = worldRes.clusters;
-      if (map && worldClusters.length > 0) {
-        const bounds = new LngLatBounds();
-        for (const c of worldClusters) {
-          bounds.extend([c.min_lon, c.min_lat]);
-          bounds.extend([c.max_lon, c.max_lat]);
-        }
-        setClusters(worldClusters);
-        map.fitBounds(bounds, { padding: 64, maxZoom: 12 });
-        return;
-      }
-    } catch {
-      // Fall through to current clusters or world view
-    }
-    if (map && clusters.length > 0) {
-      const bounds = new LngLatBounds();
-      for (const c of clusters) {
-        bounds.extend([c.lon, c.lat]);
-      }
-      map.fitBounds(bounds, { padding: 64, maxZoom: 12 });
-      return;
-    }
-    if (map) {
-      map.flyTo({ center: [0, 20], zoom: 2 });
-    }
-    setSelectedCluster(null);
-    setStripAssets([]);
-    void loadInitialMap(true);
-  }, [clusters, loadInitialMap]);
+  const handleFitAll = useCallback(() => {
+    closeStrip();
+    if (listRef.current) listRef.current.scrollTop = 0;
+    if (mapInstanceRef.current) void loadClusters(true);
+  }, [closeStrip, loadClusters]);
 
   const mapTileMode = config?.tile_mode ?? null;
   const mapPmtilesUrl = config?.pmtiles_url ?? null;
@@ -406,21 +417,7 @@ export const MapView: React.FC = () => {
     setMapInstanceVersion((v) => v + 1);
 
     const onMoveEnd = () => {
-      const bounds = map.getBounds();
-      const zoom = Math.max(0, Math.min(20, Math.round(map.getZoom())));
-      const seq = ++clustersSeqRef.current;
-      void getMapClusters({
-        min_lat: Math.max(-85, bounds.getSouth()),
-        max_lat: Math.min(85, bounds.getNorth()),
-        ...lngRange(bounds.getWest(), bounds.getEast()),
-        zoom,
-      })
-        .then((res) => {
-          if (seq === clustersSeqRef.current) {
-            setClusters(res.clusters);
-          }
-        })
-        .catch(() => {});
+      void loadClusters();
     };
 
     const markers = markersByIdRef.current;
@@ -435,7 +432,7 @@ export const MapView: React.FC = () => {
       map.remove();
       mapInstanceRef.current = null;
     };
-  }, [webglAvailable, mapTileMode, mapPmtilesUrl, mapOnlineStyleUrl]);
+  }, [webglAvailable, mapTileMode, mapPmtilesUrl, mapOnlineStyleUrl, loadClusters]);
 
   selectClusterRef.current = (c) => {
     void handleSelectCluster(c);
@@ -457,6 +454,7 @@ export const MapView: React.FC = () => {
         existing.marker.setLngLat([cluster.lon, cluster.lat]);
         const nextLabel = `${clusterDisplayLabel(cluster)} (${plural(cluster.count, 'photo')})`;
         existing.el.setAttribute('aria-label', nextLabel);
+        existing.img.alt = clusterDisplayLabel(cluster);
         const nextSrc = mediaThumbUrl(cluster.cover_asset_id);
         if (existing.img.getAttribute('src') !== nextSrc) {
           existing.img.src = nextSrc;
@@ -501,7 +499,7 @@ export const MapView: React.FC = () => {
     }
   }, [webglAvailable, clusters, mapInstanceVersion]);
 
-  const stripAssetIds = useMemo(() => stripAssets.map((a) => a.id), [stripAssets]);
+  const stripAssetIds = useMemo(() => strip?.items.map((a) => a.id) ?? [], [strip]);
   const modeLabel = formatModePillLabel(config);
   const totalGeotagged = config?.total_geotagged ?? 0;
 
@@ -513,8 +511,7 @@ export const MapView: React.FC = () => {
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
         event.stopPropagation();
-        setSelectedCluster(null);
-        setStripAssets([]);
+        closeStrip();
       }
     };
     document.addEventListener('keydown', onKeyDown);
@@ -522,7 +519,7 @@ export const MapView: React.FC = () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
     };
-  }, [hasSelectedCluster]);
+  }, [hasSelectedCluster, closeStrip]);
 
   return (
     <div className="map-view-shell">
@@ -567,8 +564,17 @@ export const MapView: React.FC = () => {
       ) : webglAvailable ? (
         <div ref={mapContainerRef} className="map-canvas" data-testid="map-canvas" />
       ) : (
-        <div className="map-fallback-list" data-testid="map-fallback-list">
-          {clusters.length === 0 ? (
+        <div
+          ref={listRef}
+          className="map-fallback-list"
+          data-testid="map-fallback-list"
+          style={selectedCluster ? { paddingBottom: 224 } : undefined}
+        >
+          {!clusters.length && loading ? (
+            <div className="view-loading" role="status">
+              Loading places…
+            </div>
+          ) : !clusters.length && error ? null : !clusters.length ? (
             <EmptyState
               icon={<MapPin size={28} strokeWidth={1.3} />}
               title="No Geotagged Photos in View"
@@ -581,6 +587,7 @@ export const MapView: React.FC = () => {
               return (
                 <button
                   key={cluster.id}
+                  aria-pressed={isSelected}
                   type="button"
                   className="card card-body row"
                   style={{
@@ -588,14 +595,16 @@ export const MapView: React.FC = () => {
                     textAlign: 'left',
                     borderColor: isSelected ? '#e5e5e5' : undefined,
                   }}
-                  onClick={() => void handleSelectCluster(cluster)}
+                  onClick={() => handleSelectCluster(cluster)}
                 >
                   <div className="row" style={{ gap: 12, minWidth: 0 }}>
                     <img
                       src={mediaThumbUrl(cluster.cover_asset_id)}
-                      alt={label}
+                      alt=""
                       width={44}
                       height={44}
+                      loading="lazy"
+                      decoding="async"
                       style={{ borderRadius: 6, objectFit: 'cover', flexShrink: 0 }}
                     />
                     <div style={{ minWidth: 0 }}>
@@ -616,27 +625,39 @@ export const MapView: React.FC = () => {
       {selectedCluster && (
         <section
           className="map-photo-strip"
+          aria-busy={loadingStrip}
           aria-label={`Photos in ${clusterDisplayLabel(selectedCluster)}`}
         >
           <div className="row" style={{ justifyContent: 'space-between', gap: 8 }}>
             <div className="row" style={{ gap: 8 }}>
-              <strong style={{ fontSize: 13 }}>{clusterDisplayLabel(selectedCluster)}</strong>
-              <Badge>{plural(selectedCluster.count, 'photo')}</Badge>
+              <strong className="map-place-name" title={clusterDisplayLabel(selectedCluster)}>
+                {clusterDisplayLabel(selectedCluster)}
+              </strong>
+              <Badge>{plural(strip?.total_count ?? selectedCluster.count, 'photo')}</Badge>
             </div>
             <button
               type="button"
               className="icon-button"
               aria-label="Close cluster photos"
-              onClick={() => {
-                setSelectedCluster(null);
-                setStripAssets([]);
-              }}
+              onClick={closeStrip}
             >
               <X size={15} />
             </button>
           </div>
 
-          {loadingStrip && stripAssets.length === 0 ? (
+          {failedPage && (
+            <div className="row" role="alert" style={{ flexWrap: 'wrap', gap: 8 }}>
+              Could not load photos here.
+              <button
+                type="button"
+                className="button"
+                onClick={() => void loadStrip(selectedCluster, failedPage)}
+              >
+                Retry photos
+              </button>
+            </div>
+          )}
+          {loadingStrip && !strip ? (
             <div
               className="view-subtitle"
               role="status"
@@ -644,19 +665,22 @@ export const MapView: React.FC = () => {
             >
               Loading cluster photos…
             </div>
-          ) : stripAssets.length === 0 ? (
-            <div
-              className="view-subtitle"
-              style={{ minHeight: 76, display: 'flex', alignItems: 'center' }}
-            >
-              No photos found in this cluster.
-            </div>
+          ) : !strip?.items.length ? (
+            failedPage ? null : (
+              <div
+                className="view-subtitle"
+                style={{ minHeight: 76, display: 'flex', alignItems: 'center' }}
+              >
+                No photos found in this cluster.
+              </div>
+            )
           ) : (
             <div
+              key={strip.history.at(-1)?.cursor ?? 'first'}
               className="map-photo-strip-grid"
               style={{ opacity: loadingStrip ? 0.65 : 1, transition: 'opacity 140ms ease' }}
             >
-              {stripAssets.map((asset) => {
+              {strip.items.map((asset) => {
                 const title = asset.title || formatDateTime(asset.capture_at_ms);
                 return (
                   <button
@@ -678,11 +702,48 @@ export const MapView: React.FC = () => {
               })}
             </div>
           )}
-          {stripAssets.length > 0 && stripTotal > stripAssets.length && (
-            <div className="view-subtitle" style={{ marginTop: 6 }}>
-              Showing {stripAssets.length.toLocaleString()} of {plural(stripTotal, 'photo')}
+          {strip && strip.items.length > 0 && (strip.next_cursor || strip.history.length > 0) ? (
+            <div className="map-strip-pages" role="group" aria-label="Place photo pages">
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Previous photos at this place"
+                disabled={loadingStrip || !strip.history.length}
+                onClick={() => void loadStrip(selectedCluster, strip.history.slice(0, -1))}
+              >
+                <ChevronLeft size={18} />
+              </button>
+              <span className="view-subtitle" aria-live="polite">
+                {(stripStart + 1).toLocaleString()}
+                {strip.items.length > 1 &&
+                  `–${(stripStart + strip.items.length).toLocaleString()}`}{' '}
+                of {plural(strip.total_count, 'photo')}
+              </span>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Next photos at this place"
+                disabled={loadingStrip || !strip.next_cursor}
+                onClick={() => {
+                  if (strip.next_cursor)
+                    void loadStrip(selectedCluster, [
+                      ...strip.history,
+                      {
+                        cursor: strip.next_cursor,
+                        start: stripStart + strip.items.length,
+                        total: strip.total_count,
+                      },
+                    ]);
+                }}
+              >
+                <ChevronRight size={18} />
+              </button>
             </div>
-          )}
+          ) : strip && strip.items.length > 0 && strip.total_count > strip.items.length ? (
+            <div className="view-subtitle">
+              Showing {strip.items.length.toLocaleString()} of {plural(strip.total_count, 'photo')}
+            </div>
+          ) : null}
         </section>
       )}
     </div>

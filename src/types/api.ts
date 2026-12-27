@@ -1183,6 +1183,7 @@ export interface MapClustersResponse {
 export interface MapPointsResponse {
   items: AssetSummary[];
   total_count: number;
+  next_cursor?: string;
 }
 
 // Phase 4 Tailscale, Rolling Backups & Throttling DTOs matching crates/truongphoto-core/src/models.rs

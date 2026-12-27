@@ -764,6 +764,35 @@ async fn map_clustering_and_points_enforce_rbac_and_antimeridian_wraparound() {
         // Ordered newest-first: a_samoa (4000) then a_fiji (3000)
         assert_eq!(pt_ids, vec![a_samoa.as_str(), a_fiji.as_str()]);
 
+        assert!(viewer_antimeridian_pts.next_cursor.is_none());
+        // Two identical timestamps must page by asset id. The summary's
+        // effective timestamp can differ from the indexed sort key.
+        conn.execute("UPDATE asset_geo_index SET capture_at_ms=1234", [])?;
+        let page = |cursor| {
+            repo::map::list_map_points_page(
+                conn,
+                &viewer_scope,
+                -30.0,
+                0.0,
+                170.0,
+                -170.0,
+                repo::map::MapPointPage { limit: 1, cursor },
+            )
+        };
+        let first = page(None)?;
+        let second = page(Some(first.next_cursor.as_deref().expect("continuation")))?;
+        assert_eq!((first.total_count, second.total_count), (2, 2));
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(second.items.len(), 1);
+        assert!(first.items[0].id > second.items[0].id);
+        assert!(first
+            .items
+            .iter()
+            .chain(&second.items)
+            .all(|asset| pt_ids.contains(&asset.id.as_str())));
+        assert!(second.next_cursor.is_none());
+        assert!(page(Some("bad-cursor")).is_err());
+
         Ok(())
     })
     .await

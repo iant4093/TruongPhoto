@@ -1,9 +1,9 @@
 use crate::error::DbResult;
 use crate::rbac_sql;
-use crate::repo::assets::{row_to_asset_summary, ASSET_SUMMARY_COLUMNS};
+use crate::repo::assets::{parse_cursor, row_to_asset_summary, ASSET_SUMMARY_COLUMNS};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
-use truongphoto_core::models::{MapCluster, MapClustersResponse, MapPointsResponse};
+use truongphoto_core::models::{AssetSummary, MapCluster, MapClustersResponse, MapPointsResponse};
 use truongphoto_core::rbac::RbacScope;
 
 const DEFAULT_MAP_POINTS_LIMIT: usize = 100;
@@ -311,6 +311,37 @@ pub fn list_map_points(
     max_lng: f64,
     limit: usize,
 ) -> DbResult<MapPointsResponse> {
+    list_map_points_page(
+        conn,
+        scope,
+        min_lat,
+        max_lat,
+        min_lng,
+        max_lng,
+        MapPointPage {
+            limit,
+            cursor: None,
+        },
+    )
+}
+
+pub struct MapPointPage<'a> {
+    pub limit: usize,
+    pub cursor: Option<&'a str>,
+}
+
+/// Page within the same geographic bounds. Always reapply the folder scope
+/// and count the entire place, even for a continuation request.
+pub fn list_map_points_page(
+    conn: &Connection,
+    scope: &RbacScope,
+    min_lat: f64,
+    max_lat: f64,
+    min_lng: f64,
+    max_lng: f64,
+    MapPointPage { limit, cursor }: MapPointPage<'_>,
+) -> DbResult<MapPointsResponse> {
+    let cursor = cursor.map(parse_cursor).transpose()?;
     let effective_limit = if limit == 0 {
         DEFAULT_MAP_POINTS_LIMIT
     } else {
@@ -324,6 +355,7 @@ pub fn list_map_points(
         return Ok(MapPointsResponse {
             items: Vec::new(),
             total_count: 0,
+            next_cursor: None,
         });
     };
 
@@ -333,25 +365,49 @@ pub fn list_map_points(
             row.get(0)
         })?;
 
+    let after = if let Some((time, id)) = cursor {
+        let time_idx = params.len() + 1;
+        let id_idx = time_idx + 1;
+        params.push(Value::Integer(time));
+        params.push(Value::Text(id));
+        format!(" AND (g.capture_at_ms, g.asset_id) < (?{time_idx}, ?{id_idx})")
+    } else {
+        String::new()
+    };
     let limit_idx = params.len() + 1;
-    params.push(Value::Integer(effective_limit as i64));
+    params.push(Value::Integer((effective_limit + 1) as i64));
 
+    // Resolve metadata only for the visible page and one look-ahead row.
+    // Use the index timestamp for the cursor, matching the ordered pair
+    // even while a metadata correction is being propagated.
     let list_sql = format!(
-        "SELECT {ASSET_SUMMARY_COLUMNS}
-         FROM asset_geo_index g
-         JOIN v_assets_effective v ON v.id = g.asset_id
-         WHERE {where_clause}
-         ORDER BY g.capture_at_ms DESC, g.asset_id DESC
-         LIMIT ?{limit_idx}"
+        "WITH page AS MATERIALIZED (
+            SELECT g.asset_id, g.capture_at_ms FROM asset_geo_index g
+            WHERE {where_clause}{after}
+            ORDER BY g.capture_at_ms DESC, g.asset_id DESC
+            LIMIT ?{limit_idx}
+         )
+         SELECT {ASSET_SUMMARY_COLUMNS}, page.capture_at_ms AS geo_time
+         FROM page JOIN v_assets_effective v ON v.id = page.asset_id
+         ORDER BY page.capture_at_ms DESC, page.asset_id DESC"
     );
-
     let mut stmt = conn.prepare(&list_sql)?;
-    let items = stmt
-        .query_map(params_from_iter(params), row_to_asset_summary)?
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let time_idx = stmt.column_index("geo_time")?;
+    let mut rows = stmt.query(params_from_iter(params))?;
+    let mut items: Vec<AssetSummary> = Vec::with_capacity(effective_limit);
+    let mut last_time = 0i64;
+    let mut next_cursor = None;
+    while let Some(row) = rows.next()? {
+        if items.len() == effective_limit {
+            next_cursor = items.last().map(|a| format!("{last_time}:{}", a.id));
+            break;
+        }
+        items.push(row_to_asset_summary(row)?);
+        last_time = row.get(time_idx)?;
+    }
     Ok(MapPointsResponse {
         items,
+        next_cursor,
         total_count: u64::try_from(total_count_i64).unwrap_or(0),
     })
 }

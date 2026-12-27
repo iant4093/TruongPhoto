@@ -43,6 +43,8 @@ pub struct MapPointsQuery {
     pub max_lng: f64,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 fn validate_bbox(min_lat: f64, max_lat: f64, min_lng: f64, max_lng: f64) -> Result<(), AppError> {
@@ -200,8 +202,17 @@ pub async fn list_map_points(
     let resp = state
         .db
         .read(move |conn| {
-            repo::map::list_map_points(
-                conn, &scope, q.min_lat, q.max_lat, q.min_lng, q.max_lng, limit,
+            repo::map::list_map_points_page(
+                conn,
+                &scope,
+                q.min_lat,
+                q.max_lat,
+                q.min_lng,
+                q.max_lng,
+                repo::map::MapPointPage {
+                    limit,
+                    cursor: q.cursor.as_deref(),
+                },
             )
         })
         .await?;

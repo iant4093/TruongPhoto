@@ -2095,6 +2095,8 @@ pub struct MapClustersResponse {
 pub struct MapPointsResponse {
     pub items: Vec<AssetSummary>,
     pub total_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Unified sleep, battery, and CPU thermal throttling state.
@@ -2648,6 +2650,7 @@ mod tests {
         let points = MapPointsResponse {
             items: vec![sample_asset],
             total_count: 1,
+            next_cursor: None,
         };
         assert_eq!(
             serde_json::from_str::<MapPointsResponse>(&serde_json::to_string(&points).unwrap())

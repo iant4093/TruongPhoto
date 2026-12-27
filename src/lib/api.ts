@@ -1436,16 +1436,19 @@ export const checkForUpdates = (): Promise<UpdateCheckResponse> =>
     method: 'GET',
   });
 
-export const getMapConfig = (): Promise<MapConfigResponse> =>
-  request<MapConfigResponse>('/api/map/config', { method: 'GET' });
+export const getMapConfig = (signal?: AbortSignal): Promise<MapConfigResponse> =>
+  request<MapConfigResponse>('/api/map/config', { method: 'GET', signal });
 
-export const getMapClusters = (bbox: {
-  min_lat: number;
-  max_lat: number;
-  min_lng: number;
-  max_lng: number;
-  zoom: number;
-}): Promise<MapClustersResponse> => {
+export const getMapClusters = (
+  bbox: {
+    min_lat: number;
+    max_lat: number;
+    min_lng: number;
+    max_lng: number;
+    zoom: number;
+  },
+  signal?: AbortSignal,
+): Promise<MapClustersResponse> => {
   const query = new URLSearchParams({
     min_lat: String(bbox.min_lat),
     max_lat: String(bbox.max_lat),
@@ -1455,16 +1458,21 @@ export const getMapClusters = (bbox: {
   });
   return request<MapClustersResponse>(`/api/map/clusters?${query.toString()}`, {
     method: 'GET',
+    signal,
   });
 };
 
-export const getMapPoints = (bbox: {
-  min_lat: number;
-  max_lat: number;
-  min_lng: number;
-  max_lng: number;
-  limit?: number;
-}): Promise<MapPointsResponse> => {
+export const getMapPoints = (
+  bbox: {
+    min_lat: number;
+    max_lat: number;
+    min_lng: number;
+    max_lng: number;
+    limit?: number;
+    cursor?: string;
+  },
+  signal?: AbortSignal,
+): Promise<MapPointsResponse> => {
   const query = new URLSearchParams({
     min_lat: String(bbox.min_lat),
     max_lat: String(bbox.max_lat),
@@ -1474,8 +1482,10 @@ export const getMapPoints = (bbox: {
   if (bbox.limit !== undefined) {
     query.set('limit', String(bbox.limit));
   }
+  if (bbox.cursor) query.set('cursor', bbox.cursor);
   return request<MapPointsResponse>(`/api/map/points?${query.toString()}`, {
     method: 'GET',
+    signal,
   });
 };
 
