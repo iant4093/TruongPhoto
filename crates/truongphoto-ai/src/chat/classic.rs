@@ -35,6 +35,10 @@ impl ClassicChatRouter {
             return merged;
         }
 
+        if let Some(plan) = filter_control(&text, &input.prior_filters) {
+            return plan;
+        }
+
         // 0. Deterministic single-filter removal ("remove the location filter", clickable chip removal).
         let lower_raw = text.to_ascii_lowercase();
         if try_apply_filter_removal(&lower_raw, &input.prior_filters, &mut turn) {
@@ -375,6 +379,70 @@ impl ChatRouterBackend for ClassicChatRouter {
     fn is_loaded(&self) -> bool {
         false
     }
+}
+
+/// Handle the controls emitted by ChatView without inference. Match the
+/// label independently of its value: a tag can itself contain a command or
+/// a word like "filter", and a place and a person can have the same name.
+pub fn filter_control(message: &str, prior: &RouterPlan) -> Option<RouterPlan> {
+    let lower = message.trim().to_lowercase();
+    let mut next = if matches!(
+        lower.as_str(),
+        "clear filters" | "reset filters" | "start over"
+    ) {
+        RouterPlan::default()
+    } else {
+        let chip = lower.strip_prefix("remove the ")?.strip_suffix(" filter")?;
+        let mut next = prior.clone();
+        match chip.split_once(':') {
+            Some((field, value)) => {
+                let value = value.trim();
+                let keep = |s: &String| s.trim().to_lowercase() != value;
+                match field {
+                    "search" => next.semantic_query = None,
+                    "kind" => next.kind = None,
+                    "exclude" => next.exclude_kind = None,
+                    "location" => next.location_query = None,
+                    "not in" => next.exclude_location_query = None,
+                    "person" => next.person_names.retain(keep),
+                    "without" => next.exclude_person_names.retain(keep),
+                    "people" => next.has_people = None,
+                    "faces" => (next.min_faces, next.max_faces) = (None, None),
+                    "tag" => next.tags.retain(keep),
+                    "ocr" => next.ocr_terms = None,
+                    "camera" => next.camera_model = None,
+                    "lens" => next.lens_model = None,
+                    "orientation" => next.orientation = None,
+                    "focal" => (next.focal_length_min_mm, next.focal_length_max_mm) = (None, None),
+                    "aperture" => (next.aperture_min_f, next.aperture_max_f) = (None, None),
+                    "shutter" => {
+                        (next.shutter_speed_min_sec, next.shutter_speed_max_sec) = (None, None)
+                    }
+                    "iso" => (next.iso_min, next.iso_max) = (None, None),
+                    "sort" => next.sort_by = None,
+                    "date" => (next.date_from_ms, next.date_to_ms) = (None, None),
+                    _ => return None,
+                }
+            }
+            None if matches!(chip, "favorites" | "exclude favorites") => next.favorite = None,
+            None if chip.starts_with("from ") || chip.starts_with("until ") || chip == "date" => {
+                (next.date_from_ms, next.date_to_ms) = (None, None);
+            }
+            _ => return None,
+        }
+        next
+    };
+    next.intent = Some("search".to_string());
+    next.clear_prior_filters = true;
+    next.person_choices.retain(|key, _| {
+        next.person_names
+            .iter()
+            .chain(&next.exclude_person_names)
+            .any(|name| name.trim().to_lowercase() == *key)
+    });
+    next.assistant_reply = build_assistant_reply(&next);
+    next.follow_up_suggestions = build_suggestions(&next);
+    Some(next)
 }
 
 /// Recognize only short, self-contained filter commands. Words left over
@@ -2819,6 +2887,66 @@ mod tests {
             current_date_utc: Utc.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap(),
             tz_offset_minutes: None,
         }
+    }
+
+    #[test]
+    fn filter_controls_preserve_unrelated_exclusions_and_chosen_people() {
+        let prior = RouterPlan {
+            favorite: Some(false),
+            person_names: vec!["Alex".into()],
+            person_choices: [("alex".to_string(), "b".to_string())].into(),
+            has_people: Some(true),
+            exclude_person_names: vec!["Paris".into(), "Sebastian".into()],
+            exclude_location_query: Some("Paris".into()),
+            exclude_kind: Some(AssetKind::LivePhoto),
+            tags: vec!["Filter Coffee".into(), "Can't include videos too".into()],
+            date_from_ms: Some(1234),
+            ..Default::default()
+        };
+        let remove = |label: &str| {
+            let text = format!("Remove the {label} filter");
+            let edit = filter_control(&text, &prior).expect("recognized control");
+            assert_eq!(
+                ClassicChatRouter::new().parse_turn(&test_input(&text, prior.clone())),
+                edit
+            );
+            edit
+        };
+        let result = remove("Exclude Favorites");
+        assert_eq!(result.favorite, None);
+        assert_eq!(result.person_choices, prior.person_choices);
+        assert_eq!(result.exclude_person_names, prior.exclude_person_names);
+        assert_eq!(result.exclude_location_query, prior.exclude_location_query);
+        assert_eq!(result.exclude_kind, prior.exclude_kind);
+        let result = remove("Without: Paris");
+        assert_eq!(result.exclude_person_names, ["Sebastian"]);
+        assert_eq!(result.exclude_location_query, prior.exclude_location_query);
+        let result = remove("Not in: Paris");
+        assert_eq!(result.exclude_location_query, None);
+        assert_eq!(result.exclude_person_names, prior.exclude_person_names);
+        let result = remove("Exclude: Live Photo");
+        assert_eq!(result.exclude_kind, None);
+        assert_eq!(result.exclude_person_names, prior.exclude_person_names);
+        assert_eq!(
+            remove("Tag: Filter Coffee").tags,
+            ["Can't include videos too"]
+        );
+        assert_eq!(
+            remove("Tag: Can't include videos too").tags,
+            ["Filter Coffee"]
+        );
+        assert_eq!(remove("From 1/1/1970").date_from_ms, None);
+        let result = remove("People: Present");
+        assert_eq!(result.has_people, None);
+        assert_eq!(result.person_names, prior.person_names);
+        assert_eq!(result.person_choices, prior.person_choices);
+        let result = remove("Person: Alex");
+        assert!(result.person_names.is_empty() && result.person_choices.is_empty());
+        let cleared = filter_control("Clear filters", &prior).unwrap();
+        assert!(!plan_has_any_criteria(&cleared));
+        assert!(cleared.person_choices.is_empty());
+        assert!(filter_control("Remove the mountains from my photo", &prior).is_none());
+        assert!(filter_control("Remove the sunset filter", &prior).is_none());
     }
 
     #[test]

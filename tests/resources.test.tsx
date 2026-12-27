@@ -664,6 +664,57 @@ describe('AI resources and browser memory', () => {
     expect(useChatDrafts.getState().drafts.size).toBe(0);
   });
 
+  it('shows older filter labels without letting them remove the current filters', async () => {
+    const sent: string[] = [];
+    const saved = { id: 's', title: 'Locations', created_at_ms: 1, updated_at_ms: 1 };
+    const filters = {
+      location_query: 'Kyoto',
+      semantic_query: null,
+      ocr_terms: null,
+      person_names: [],
+      camera_model: null,
+      tags: [],
+      kind: null,
+      favorite: null,
+      date_from_ms: null,
+      date_to_ms: null,
+      clear_prior_filters: false,
+      assistant_reply: 'Kyoto',
+      follow_up_suggestions: [],
+    };
+    useAppStore.setState({
+      chatSessions: [saved],
+      activeChatSessionId: 's',
+      chatActiveFilters: filters,
+      chatMessages: [
+        { ...message('previous'), role: 'assistant', plan: { ...filters, location_query: 'Rome' } },
+        { ...message('current'), role: 'assistant', plan: filters },
+      ],
+    });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url === '/api/chat/runtime?compact=true') return json(status);
+      if (url === '/api/chat/sessions') return json({ items: [saved] });
+      if (url === '/api/chat/sessions/s/messages') {
+        sent.push(JSON.parse(String(init.body)).content);
+        return json({
+          user_message: message('remove'),
+          assistant_message: { ...message('done'), role: 'assistant' },
+          active_filters: null,
+        });
+      }
+      return new Response(null, { status: 204 });
+    });
+    render(<ChatView />);
+    expect(screen.getByText('Location: Rome').closest('button')).toBeNull();
+    const edits = screen.getAllByRole('button', { name: 'Remove Location: Kyoto' });
+    expect(edits).toHaveLength(2);
+    fireEvent.click(edits[0]);
+    await waitFor(() => expect(store().chatSending).toBe(false));
+    expect(sent).toEqual(['Remove the Location: Kyoto filter']);
+    expect(screen.queryByRole('button', { name: 'Remove Location: Kyoto' })).toBeNull();
+    expect(screen.getByText('Location: Kyoto').closest('button')).toBeNull();
+  });
+
   it('keeps a failed first question editable, then clears only the successfully submitted text', async () => {
     const session = { id: 's', title: 'Snow', created_at_ms: 1, updated_at_ms: 1 };
     let fail = true;

@@ -701,19 +701,28 @@ export const ChatView: React.FC = () => {
 
               {filterChips.length > 0 && (
                 <div className="chat-filter-chips" aria-label="Applied filters">
-                  {filterChips.map((chip) => (
-                    <button
-                      key={chip}
-                      type="button"
-                      className="chat-filter-chip is-removable"
-                      title={`Click to remove ${chip}`}
-                      disabled={composerDisabled}
-                      onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
-                    >
-                      <span>{chip}</span>
-                      <X size={10} aria-hidden="true" />
-                    </button>
-                  ))}
+                  {filterChips.map((chip) =>
+                    // Past results describe their own search. Only the current
+                    // filter set can be edited by the next message.
+                    !isLastMessage || !activeFilterBarChips.includes(chip) ? (
+                      <span className="chat-filter-chip" key={chip}>
+                        <span>{chip}</span>
+                      </span>
+                    ) : (
+                      <button
+                        key={chip}
+                        type="button"
+                        className="chat-filter-chip is-removable"
+                        aria-label={`Remove ${chip}`}
+                        title={`Remove ${chip}`}
+                        disabled={composerDisabled}
+                        onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
+                      >
+                        <span>{chip}</span>
+                        <X size={10} aria-hidden="true" />
+                      </button>
+                    ),
+                  )}
                 </div>
               )}
 
@@ -826,6 +835,7 @@ export const ChatView: React.FC = () => {
       }),
     [
       chatMessages,
+      activeFilterBarChips,
       composerDisabled,
       expandedHits,
       handleOpenInSearch,
@@ -1253,7 +1263,8 @@ export const ChatView: React.FC = () => {
                     key={chip}
                     type="button"
                     className="chat-filter-chip is-removable"
-                    title={`Click to remove ${chip}`}
+                    aria-label={`Remove ${chip}`}
+                    title={`Remove ${chip}`}
                     disabled={composerDisabled}
                     onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
                   >

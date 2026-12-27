@@ -1896,6 +1896,35 @@ async fn chat_disambiguates_same_names_and_reuses_the_choice_in_search() {
         ))
         .await;
     assert_eq!(exclude["exclude_person_ids"], json!(["a"]));
+
+    for text in [
+        "Only show favorites",
+        "Remove the Favorites filter",
+        "Clear filters",
+    ] {
+        let (code, _, response) = app
+            .send(TestHarness::req_json(
+                Method::POST,
+                &path,
+                &[&cookie],
+                Some(json!({"content":text})),
+            ))
+            .await;
+        assert_eq!(code, StatusCode::OK, "{text}: {response}");
+        let filters = &response["active_filters"];
+        if text == "Clear filters" {
+            assert!(filters["person_choices"]["alex"].is_null());
+            assert_eq!(filters["person_names"], json!([]));
+        } else {
+            assert_eq!(filters["person_choices"]["alex"], "b", "{text}: {response}");
+            if text == "Remove the Favorites filter" {
+                assert!(filters["favorite"].is_null());
+                assert_eq!(response["total_count"], 1);
+            } else {
+                assert_eq!(filters["favorite"], true);
+            }
+        }
+    }
 }
 
 #[tokio::test]

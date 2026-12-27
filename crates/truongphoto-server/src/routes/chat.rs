@@ -1019,6 +1019,7 @@ pub async fn send_message(
 
     let (
         session,
+        control,
         recent_turns,
         visible_people,
         known_cameras,
@@ -1032,8 +1033,21 @@ pub async fn send_message(
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &sid_read)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
-            let recent = repo::chat::recent_text(conn, &sid_read, RECENT_TURNS_WINDOW as i64)?;
-            let people = repo::people::named_people(conn, &scope)?;
+            let control =
+                truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters);
+            let recent = if control.is_some() {
+                Vec::new()
+            } else {
+                repo::chat::recent_text(conn, &sid_read, RECENT_TURNS_WINDOW as i64)?
+            };
+            let people = if control
+                .as_ref()
+                .is_some_and(|p| p.person_names.is_empty() && p.exclude_person_names.is_empty())
+            {
+                Vec::new()
+            } else {
+                repo::people::named_people(conn, &scope)?
+            };
             let quick = repo::search::quick_chat_summary(conn, &scope)?;
             let names =
                 |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
@@ -1041,7 +1055,7 @@ pub async fn send_message(
             // questions only. Never make a basic search wait for those scans.
             let cameras = names(&quick.camera_counts);
             let lenses = names(&quick.lens_counts);
-            let library_summary = if detailed && !cancel.is_cancelled() {
+            let library_summary = if detailed && control.is_none() && !cancel.is_cancelled() {
                 let generation = host.db.any_generation();
                 let cached = host
                     .resources
@@ -1072,6 +1086,7 @@ pub async fn send_message(
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
             Ok((
                 session,
+                control,
                 recent,
                 people,
                 cameras,
@@ -1133,9 +1148,11 @@ pub async fn send_message(
     let policy = state.resources.policy.read().clone();
     // Dates, favorites and sort controls need neither a GPU sample nor a
     // model launch. Keep Maximum available for testing every model request.
-    let filter_only = policy.mode == crate::ai::resources::Mode::Balanced
-        && ai_state.active_chat_tier != ChatTier::Tier0
-        && truongphoto_ai::chat::classic::is_filter_only_request(&turn_input);
+    let editing_filters = control.is_some();
+    let filter_only = editing_filters
+        || (policy.mode == crate::ai::resources::Mode::Balanced
+            && ai_state.active_chat_tier != ChatTier::Tier0
+            && truongphoto_ai::chat::classic::is_filter_only_request(&turn_input));
     if !filter_only
         && policy.mode == crate::ai::resources::Mode::Balanced
         && policy.gpu_layers > 0
@@ -1191,7 +1208,7 @@ pub async fn send_message(
             None
         }
     };
-    let mut plan = if let Some(plan) = reuse {
+    let mut plan = if let Some(plan) = control.or(reuse) {
         plan
     } else {
         let lease = turn.lease.clone();
@@ -1210,7 +1227,9 @@ pub async fn send_message(
 
     turn.check()?;
     let is_answer_only = plan.intent.as_deref() == Some("answer");
-    plan.person_choices = if plan.clear_prior_filters {
+    // Removing a single chip replaces the filter snapshot but preserves
+    // the identities selected for any names that are still present.
+    plan.person_choices = if plan.clear_prior_filters && !editing_filters {
         Choices::new()
     } else {
         session.active_filters.person_choices.clone()
