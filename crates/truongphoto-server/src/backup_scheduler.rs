@@ -12,7 +12,7 @@ pub static LAST_SCHEDULED_BACKUP_ERROR: parking_lot::Mutex<Option<String>> =
     parking_lot::Mutex::new(None);
 use tokio_util::sync::CancellationToken;
 use truongphoto_core::BackupSnapshotView;
-use truongphoto_db::repo;
+use truongphoto_db::{backup::snapshot_started_ms, repo};
 
 const BACKUP_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
@@ -30,13 +30,6 @@ impl SnapshotRecord {
             None => generation == 0,
         }
     }
-}
-
-/// Start time of a `library-YYYYMMDD-HHMMSS-mmm.db` snapshot, from its name.
-fn snapshot_started_ms(filename: &str) -> Option<i64> {
-    let stamp = filename.strip_prefix("library-")?.strip_suffix(".db")?;
-    let started = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S-%3f").ok()?;
-    Some(started.and_utc().timestamp_millis())
 }
 
 fn modified_ms(path: &Path) -> Option<i64> {
@@ -90,7 +83,7 @@ pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
         else {
             continue;
         };
-        if !filename.starts_with("library-") || !filename.ends_with(".db") {
+        if snapshot_started_ms(&filename).is_none() {
             continue;
         }
 
@@ -149,7 +142,7 @@ pub async fn run_scheduled_backup_check(
     let now_ms = Utc::now().timestamp_millis();
 
     let db_path = state.db.db_path().to_path_buf();
-    if let Some(latest) = existing.first() {
+    if let Some(latest) = existing.iter().find(|b| b.created_at_ms <= now_ms) {
         if now_ms.saturating_sub(latest.created_at_ms) < interval_ms {
             return Ok(None);
         }

@@ -241,6 +241,109 @@ mod tests {
         Ok(db)
     }
 
+    #[tokio::test]
+    async fn desktop_upgrade_and_paired_restore_preserve_people_and_search() -> DbResult<()> {
+        use crate::{backup, DbHandle};
+        use std::{fs, path::Path};
+
+        fn vector(dim: usize, hot: usize) -> Vec<u8> {
+            let mut bytes = vec![0; 32 + dim * 2];
+            bytes[..8].copy_from_slice(b"TPVEC16\0");
+            bytes[8..12].copy_from_slice(&(dim as u32).to_le_bytes());
+            bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
+            bytes[32 + hot * 2..34 + hot * 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            bytes
+        }
+
+        fn copy_pair(db: &Path, vectors: &Path, destination: &Path) -> DbResult<()> {
+            let target = destination.join("vectors");
+            fs::create_dir_all(&target)?;
+            fs::copy(db, destination.join("library.db"))?;
+            for file in ["faces.f16", "vision_tier1.f16"] {
+                fs::copy(vectors.join(file), target.join(file))?;
+            }
+            Ok(())
+        }
+
+        fn check(dir: &Path, version: i64) -> DbResult<()> {
+            let db = Connection::open_with_flags(
+                dir.join("library.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+            assert_eq!(count("SELECT MAX(version) FROM schema_migrations")?, version);
+            assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check")?, 0);
+            assert_eq!(
+                db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))?,
+                "ok"
+            );
+            let joins = "SELECT COUNT(*) FROM faces f JOIN people p ON p.id=f.person_id
+                JOIN face_embeddings e ON e.face_id=f.id AND f.vector_id=e.vector_id
+                JOIN vision_embeddings v ON v.asset_id=f.asset_id AND v.model_tier='tier1'
+                JOIN person_merge_dismissals m ON m.person_b=p.id
+                JOIN people other ON m.person_a=other.id
+                WHERE p.is_pinned=1 AND p.cover_face_id=f.id AND f.assigned_by='manual'
+                  AND other.is_hidden=1 AND e.vector_id=0 AND v.vector_id=0";
+            assert_eq!(count(joins)?, 1);
+            assert_eq!(count("SELECT COUNT(*) FROM ai_skipped_assets")?, 1);
+            assert_eq!(fs::read(dir.join("vectors/faces.f16"))?, vector(512, 73));
+            let image = dir.join("vectors/vision_tier1.f16");
+            assert_eq!(fs::read(image)?, vector(768, 99));
+            Ok(())
+        }
+
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("original");
+        let files = original.join("vectors");
+        fs::create_dir_all(&files)?;
+        let path = original.join("library.db");
+        let old = legacy_schema(18)?;
+        old.execute_batch(
+            "INSERT INTO folders(id,name,root_path,is_offline,created_at_ms,updated_at_ms)
+             VALUES('online','Sample','/sample',0,1,1),('offline','Unavailable','/off',1,1,1);
+             INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+             VALUES('a','online','photo',22,1,1),('b','offline','photo',23,1,1);
+             INSERT INTO ai_skipped_assets VALUES('b',1);
+             INSERT INTO people(id,name,is_hidden,is_pinned,created_at_ms,updated_at_ms)
+             VALUES('pinned','Sample A',0,1,1,1),('hidden','Sample B',1,0,1,1);
+             INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,
+                 vector_id,assigned_by,created_at_ms,updated_at_ms)
+             VALUES('face0','a','pinned',.1,.1,.3,.3,.98,0,'manual',1,1);
+             UPDATE people SET cover_face_id='face0' WHERE id='pinned';
+             INSERT INTO face_embeddings VALUES(0,'face0',1);
+             INSERT INTO vision_embeddings VALUES('tier1',0,'a',0,1);
+             INSERT INTO person_merge_dismissals VALUES('hidden','pinned',1);",
+        )?;
+        old.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
+        drop(old);
+        fs::write(files.join("faces.f16"), vector(512, 73))?;
+        fs::write(files.join("vision_tier1.f16"), vector(768, 99))?;
+        check(&original, 18)?;
+
+        let working = root.path().join("working");
+        copy_pair(&path, &files, &working)?;
+        let current = working.join("library.db");
+        let latest = MIGRATIONS.last().unwrap().version;
+        for _ in 0..2 {
+            DbHandle::open(&current)?.shutdown().await?;
+            check(&working, latest)?;
+        }
+        let saved = backup::backup_blocking(
+            &current,
+            &root.path().join("backups"),
+            1,
+            Some(&working.join("vectors")),
+        )?;
+        assert!(backup::companion_size(&saved.path).is_some());
+        let restored = root.path().join("restored");
+        copy_pair(&saved.path, &saved.path.with_extension("vectors"), &restored)?;
+        DbHandle::open(restored.join("library.db"))?
+            .shutdown()
+            .await?;
+        check(&restored, latest)?;
+        check(&original, 18)
+    }
+
     #[test]
     fn preview_migrations_keep_choices_and_add_desktop_steps_once() -> DbResult<()> {
         let mut db = legacy_schema(15)?;
