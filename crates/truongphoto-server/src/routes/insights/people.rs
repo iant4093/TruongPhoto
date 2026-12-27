@@ -34,7 +34,7 @@ const SUGGESTION_ALWAYS_SIMILARITY: f32 = 0.55;
 const MAX_MERGE_SUGGESTIONS: usize = 400;
 /// At this scale a bounded parallel scan of normalized 512D rows is faster
 /// than building a temporary graph. Larger collections retain the index.
-const EXACT_REVIEW_LIMIT: usize = 8192;
+const EXACT_REVIEW_LIMIT: usize = truongphoto_ai::clustering::EXACT_FACE_LIMIT;
 
 /// No centroid alone can authorize a merge. Even the broadest preset
 /// requires three distinct, unambiguous sample votes.
@@ -165,6 +165,40 @@ impl PeopleGraph {
         use rayon::prelude::*;
         if cancelled() {
             return None;
+        }
+        if self.neighbors.get().is_none() {
+            if let Some(scan) = truongphoto_ai::clustering::FaceComparisons::new(
+                self.centroids.iter().map(Vec::as_slice),
+            ) {
+                // Four 128-row blocks keep the bounded pool busy. Hand
+                // smaller batches to the ranking and vote logic so even
+                // dense lookalikes never produce a full in-memory pair list.
+                for start in (0..self.people.len()).step_by(512) {
+                    let end = (start + 512).min(self.people.len());
+                    let rows = scan.nearest_until(
+                        start..end,
+                        min,
+                        MAX_MERGE_SUGGESTIONS,
+                        true,
+                        |a, b| !self.seen_together(a, b) && self.may_be_same(a, b),
+                        cancelled,
+                    )?;
+                    for (offset, chunk) in rows.chunks(PAIR_ROWS).enumerate() {
+                        let base = start + offset * PAIR_ROWS;
+                        let pairs: Vec<_> = chunk
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(i, row)| {
+                                row.iter().map(move |&(j, sim)| (base + i, j, sim))
+                            })
+                            .collect();
+                        if !pairs.is_empty() {
+                            visit(pairs)?;
+                        }
+                    }
+                }
+                return (!cancelled()).then_some(());
+            }
         }
         if self.people.len() > EXACT_REVIEW_LIMIT && self.neighbors.get().is_none() {
             let index = truongphoto_ai::clustering::FaceNeighbors::new_until(

@@ -66,6 +66,7 @@ blake3 = "1.8.7"
 
 # Vector Engine & Offline AI (Phase 2)
 usearch = "2.26.6"
+ndarray = "0.17.2"
 memmap2 = "0.9.12"
 half = { version = "2.7.1", features = ["bytemuck", "use-intrinsics"] }
 bytemuck = { version = "1.22.0", features = ["derive"] }

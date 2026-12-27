@@ -7190,6 +7190,7 @@ dependencies = [
  "image",
  "llama-cpp-2",
  "memmap2",
+ "ndarray",
  "ort",
  "parking_lot",
  "rayon",

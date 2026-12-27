@@ -4,6 +4,9 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::{HashMap, HashSet};
 
+mod tiles;
+pub use tiles::{FaceComparisons, EXACT_FACE_LIMIT};
+
 /// Default Stage 1 cosine similarity threshold for matching a face to existing named people.
 pub const DEFAULT_FACE_MATCH_THRESHOLD: f32 = 0.52;
 
@@ -465,6 +468,21 @@ pub fn cluster_faces_in_place_until(
         }
         crate::vector::flat_store::normalize_in_place(v);
     }
+    if nodes.len() < min_cluster_size || min_cluster_size == 0 {
+        return Some(Vec::new());
+    }
+    if let Some(batch) = FaceComparisons::new(nodes.iter().map(|(_, v)| v.as_slice())) {
+        let photos = photos.filter(|p| p.len() == nodes.len());
+        let rows = batch.nearest_until(
+            0..nodes.len(),
+            sim_threshold,
+            CW_KNN_K,
+            false,
+            |i, j| photos.is_none_or(|p| p[i] != p[j]),
+            cancelled,
+        )?;
+        return propagate_labels_until(nodes, photos, min_cluster_size, seed, rows, cancelled);
+    }
     // Index only larger sets. Re-score candidates with the original normalized vectors.
     let graph = FaceNeighbors::new_until(nodes.iter().map(|(_, v)| v.as_slice()), cancelled)?;
     cluster_with_until(
@@ -601,6 +619,25 @@ fn cluster_with_until(
                 .collect::<Option<Vec<_>>>()
         })?;
 
+    propagate_labels_until(
+        nodes,
+        photos,
+        min_cluster_size,
+        seed,
+        per_node_neighbors,
+        cancelled,
+    )
+}
+
+fn propagate_labels_until(
+    nodes: &[(u32, Vec<f32>)],
+    photos: Option<&[String]>,
+    min_cluster_size: usize,
+    seed: u64,
+    per_node_neighbors: Vec<Vec<(usize, f32)>>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Vec<u32>>> {
+    let n = nodes.len();
     // Reuse the forward rows. Only reverse original edges, never ones we just
     // appended. This avoids a second set of per-face adjacency allocations.
     let mut adj = per_node_neighbors;
@@ -708,6 +745,33 @@ fn cluster_with_until(
 #[cfg(test)]
 mod photo_tests {
     use super::*;
+
+    #[test]
+    fn tiled_grouping_keeps_faces_from_the_same_photo_separate() {
+        let mut nodes = Vec::new();
+        let mut pictures = Vec::new();
+        for group in 0..180u32 {
+            for shot in 0..3 {
+                let mut vector = vec![0.; 512];
+                vector[group as usize] = 1.;
+                nodes.push((group * 3 + shot, vector));
+                pictures.push(format!("picture-{shot}"));
+            }
+        }
+        let groups =
+            cluster_faces_in_place_until(&mut nodes, Some(&pictures), 0.55, 3, 10, &|| false)
+                .unwrap();
+        assert_eq!(groups.len(), 180);
+        assert!(groups
+            .iter()
+            .all(|g| g.len() == 3 && g.iter().all(|id| id / 3 == g[0] / 3)));
+        pictures.fill("one-photo".into());
+        assert!(
+            cluster_faces_in_place_until(&mut nodes, Some(&pictures), 0.55, 3, 10, &|| false)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn grouping_reuses_worker_buffers_and_preserves_photo_constraints() {
