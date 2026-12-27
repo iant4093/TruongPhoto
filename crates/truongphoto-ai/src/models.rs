@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use truongphoto_core::AiTier;
 
@@ -16,7 +16,7 @@ pub struct ModelFileSpec {
     pub approx_bytes: u64,
 }
 
-/// Authoritative specification for an Apache-2.0 / MIT local ONNX model.
+/// Describes a downloadable model or offline map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {
     pub id: &'static str,
@@ -32,107 +32,107 @@ pub struct ModelSpec {
 const SIGLIP2_BASE_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         filename: "onnx/vision_model_fp16.onnx",
-        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_fp16.onnx",
-        expected_sha256: None,
-        approx_bytes: 190_000_000,
+        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/vision_model_fp16.onnx",
+        expected_sha256: Some("a1959f7bd3993a607e48839f6d01e25b876fe76afda301b028b78eef68aabd95"),
+        approx_bytes: 186_039_516,
     },
     ModelFileSpec {
         filename: "onnx/text_model_fp16.onnx",
-        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/text_model_fp16.onnx",
-        expected_sha256: None,
-        approx_bytes: 190_000_000,
+        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/text_model_fp16.onnx",
+        expected_sha256: Some("711da56ada0a4aa11c7dd3320df741081a3cae4f0ae1b5e5c6d5b294738d0eb0"),
+        approx_bytes: 564_862_230,
     },
     ModelFileSpec {
         filename: "tokenizer.json",
-        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/tokenizer.json",
-        expected_sha256: None,
-        approx_bytes: 2_500_000,
+        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/tokenizer.json",
+        expected_sha256: Some("cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322"),
+        approx_bytes: 34_363_039,
     },
 ];
 
 const SIGLIP2_LARGE_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         filename: "onnx/vision_model_fp16.onnx",
-        url: "https://huggingface.co/onnx-community/siglip2-large-patch16-256-ONNX/resolve/main/onnx/vision_model_fp16.onnx",
-        expected_sha256: None,
-        approx_bytes: 620_000_000,
+        url: "https://huggingface.co/onnx-community/siglip2-large-patch16-256-ONNX/resolve/c03fb63ddd5fe363212cbd08110f92a35250db6a/onnx/vision_model_fp16.onnx",
+        expected_sha256: Some("f7f719385d406bde52e638069d04fc82453deff9df6aad69426375a78450fd1a"),
+        approx_bytes: 632_433_061,
     },
     ModelFileSpec {
         filename: "onnx/text_model_fp16.onnx",
-        url: "https://huggingface.co/onnx-community/siglip2-large-patch16-256-ONNX/resolve/main/onnx/text_model_fp16.onnx",
-        expected_sha256: None,
-        approx_bytes: 580_000_000,
+        url: "https://huggingface.co/onnx-community/siglip2-large-patch16-256-ONNX/resolve/c03fb63ddd5fe363212cbd08110f92a35250db6a/onnx/text_model_fp16.onnx",
+        expected_sha256: Some("bf7195836ddeb5beea9277e689ffa8142cbdbb375e2e4b699487f50234884280"),
+        approx_bytes: 1_131_647_648,
     },
     ModelFileSpec {
         filename: "tokenizer.json",
-        url: "https://huggingface.co/onnx-community/siglip2-large-patch16-256-ONNX/resolve/main/tokenizer.json",
-        expected_sha256: None,
-        approx_bytes: 2_500_000,
+        url: "https://huggingface.co/onnx-community/siglip2-large-patch16-256-ONNX/resolve/c03fb63ddd5fe363212cbd08110f92a35250db6a/tokenizer.json",
+        expected_sha256: Some("cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322"),
+        approx_bytes: 34_363_039,
     },
 ];
 
 const SIGLIP2_SO400M_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         filename: "onnx/vision_model_fp16.onnx",
-        url: "https://huggingface.co/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/main/onnx/vision_model_fp16.onnx",
-        expected_sha256: None,
-        approx_bytes: 860_000_000,
+        url: "https://huggingface.co/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/8ecf3f2bbb135bec33f4bb721c11479bf6a8a254/onnx/vision_model_fp16.onnx",
+        expected_sha256: Some("7eff9ceb868eceea1aed8d9c5fa3da358eec042abf3f2c8bced5d97de065f9f3"),
+        approx_bytes: 857_034_174,
     },
     ModelFileSpec {
         filename: "onnx/text_model_fp16.onnx",
-        url: "https://huggingface.co/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/main/onnx/text_model_fp16.onnx",
-        expected_sha256: None,
-        approx_bytes: 820_000_000,
+        url: "https://huggingface.co/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/8ecf3f2bbb135bec33f4bb721c11479bf6a8a254/onnx/text_model_fp16.onnx",
+        expected_sha256: Some("21086ca63010a7f9a4310c362ff351f26499f64461c942a0a71732daaba226ac"),
+        approx_bytes: 1_416_135_143,
     },
     ModelFileSpec {
         filename: "tokenizer.json",
-        url: "https://huggingface.co/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/main/tokenizer.json",
-        expected_sha256: None,
-        approx_bytes: 2_500_000,
+        url: "https://huggingface.co/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/8ecf3f2bbb135bec33f4bb721c11479bf6a8a254/tokenizer.json",
+        expected_sha256: Some("cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322"),
+        approx_bytes: 34_363_039,
     },
 ];
 
 const YUNET_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "face_detection_yunet_2023mar.onnx",
-    url: "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
-    expected_sha256: None,
-    approx_bytes: 230_000,
+    url: "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx",
+    expected_sha256: Some("8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"),
+    approx_bytes: 232_589,
 }];
 
 const AURAFACE_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "glintr100.onnx",
-    url: "https://huggingface.co/fal/AuraFace-v1/resolve/main/glintr100.onnx",
-    expected_sha256: None,
-    approx_bytes: 260_000_000,
+    url: "https://huggingface.co/fal/AuraFace-v1/resolve/af6d057c9b0ec4071d4c49c80e3539258798b609/glintr100.onnx",
+    expected_sha256: Some("a7933ea5330113b01c9b60351d8f4c33003f145d8470ac5f0e52ee2effe25c60"),
+    approx_bytes: 260_694_151,
 }];
 
 const PP_OCRV6_DET_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         filename: "inference.onnx",
-        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx",
-        expected_sha256: None,
-        approx_bytes: 4_800_000,
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
+        expected_sha256: Some("d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e"),
+        approx_bytes: 9_880_512,
     },
     ModelFileSpec {
         filename: "inference.yml",
-        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.yml",
-        expected_sha256: None,
-        approx_bytes: 4_096,
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.yml",
+        expected_sha256: Some("193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516"),
+        approx_bytes: 885,
     },
 ];
 
 const PP_OCRV6_REC_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         filename: "inference.onnx",
-        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx",
-        expected_sha256: None,
-        approx_bytes: 11_000_000,
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.onnx",
+        expected_sha256: Some("5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634"),
+        approx_bytes: 21_159_378,
     },
     ModelFileSpec {
         filename: "inference.yml",
-        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml",
-        expected_sha256: None,
-        approx_bytes: 64_000,
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/b8f84f0b80c529de40b4fbb3544b84fa7233a513/inference.yml",
+        expected_sha256: Some("ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"),
+        approx_bytes: 150_579,
     },
 ];
 
@@ -172,24 +172,24 @@ const PP_OCRV6_MEDIUM_REC_FILES: &[ModelFileSpec] = &[
 const GEMMA4_E2B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "gemma-4-E2B-it-Q4_0.gguf",
     url:
-        "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
-    expected_sha256: None,
-    approx_bytes: 1_600_000_000,
+        "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4687953a86c422c7c623cfd022880/gemma-4-E2B-it-Q4_0.gguf",
+    expected_sha256: Some("8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52"),
+    approx_bytes: 2_841_481_184,
 }];
 
 const GEMMA4_E4B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "gemma-4-E4B-it-Q4_0.gguf",
     url:
-        "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_0.gguf",
-    expected_sha256: None,
-    approx_bytes: 2_800_000_000,
+        "https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/resolve/8903cb408c7df39cde2ed15fac397e6d7be92951/gemma-4-E4B-it-Q4_0.gguf",
+    expected_sha256: Some("a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2"),
+    approx_bytes: 4_590_807_392,
 }];
 
 const QWEN35_4B_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     filename: "Qwen3.5-4B-Q4_K_M.gguf",
-    url: "https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
-    expected_sha256: None,
-    approx_bytes: 2_700_000_000,
+    url: "https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/Qwen3.5-4B-Q4_K_M.gguf",
+    expected_sha256: Some("217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14"),
+    approx_bytes: 3_032_091_584,
 }];
 
 // Google's official quantization-aware-trained Q4_0 build. The chat sidecar treats the first file
@@ -212,15 +212,15 @@ const GEMMA4_12B_FILES: &[ModelFileSpec] = &[
 const GEMMA4_26B_A4B_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         filename: "gemma-4-26B-A4B-it-Q4_0.gguf",
-        url: "https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-Q4_0.gguf",
-        expected_sha256: None,
-        approx_bytes: 14_500_000_000,
+        url: "https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF/resolve/1ca99aae748b4b01f609fa51eb23682ee5f00b85/gemma-4-26B-A4B-it-Q4_0.gguf",
+        expected_sha256: Some("d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03"),
+        approx_bytes: 14_618_145_824,
     },
     ModelFileSpec {
         filename: "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
-        url: "https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF/resolve/main/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
-        expected_sha256: None,
-        approx_bytes: 600_000_000,
+        url: "https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF/resolve/1ca99aae748b4b01f609fa51eb23682ee5f00b85/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf",
+        expected_sha256: Some("cc4e855736da450bf1e162d8cccfe0ad685727d0c9e04ef7dd8d884f3121039b"),
+        approx_bytes: 806_408_320,
     },
 ];
 
@@ -234,7 +234,19 @@ const WORLD_BASEMAP_PMTILES_FILES: &[ModelFileSpec] = &[ModelFileSpec {
     approx_bytes: 45_147_986,
 }];
 
-/// Verified 100% Apache-2.0 / MIT local ONNX / GGUF model and basemap manifest.
+// The byte counts from each pinned revision also determine whether a
+// cold chat start fits within the machine's memory reserves.
+const fn download_bytes(files: &[ModelFileSpec]) -> u64 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < files.len() {
+        total += files[i].approx_bytes;
+        i += 1;
+    }
+    total
+}
+
+/// Pinned model and offline map downloads.
 pub const MODEL_MANIFEST: &[ModelSpec] = &[
     ModelSpec {
         id: "siglip2-base",
@@ -243,7 +255,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "onnx-community/siglip2-base-patch16-224-ONNX",
         tier: Some(AiTier::Tier1),
-        approx_bytes: 382_500_000,
+        approx_bytes: download_bytes(SIGLIP2_BASE_FILES),
         files: SIGLIP2_BASE_FILES,
     },
     ModelSpec {
@@ -253,7 +265,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "onnx-community/siglip2-large-patch16-256-ONNX",
         tier: Some(AiTier::Tier2),
-        approx_bytes: 1_202_500_000,
+        approx_bytes: download_bytes(SIGLIP2_LARGE_FILES),
         files: SIGLIP2_LARGE_FILES,
     },
     ModelSpec {
@@ -263,7 +275,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "onnx-community/siglip2-so400m-patch14-384-ONNX",
         tier: Some(AiTier::Tier3),
-        approx_bytes: 1_682_500_000,
+        approx_bytes: download_bytes(SIGLIP2_SO400M_FILES),
         files: SIGLIP2_SO400M_FILES,
     },
     ModelSpec {
@@ -273,7 +285,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "MIT",
         hf_repo: "opencv/face_detection_yunet",
         tier: None,
-        approx_bytes: 230_000,
+        approx_bytes: download_bytes(YUNET_FILES),
         files: YUNET_FILES,
     },
     ModelSpec {
@@ -283,7 +295,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "fal/AuraFace-v1",
         tier: None,
-        approx_bytes: 260_000_000,
+        approx_bytes: download_bytes(AURAFACE_FILES),
         files: AURAFACE_FILES,
     },
     ModelSpec {
@@ -293,7 +305,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "PaddlePaddle/PP-OCRv6_small_det_onnx",
         tier: None,
-        approx_bytes: 4_804_096,
+        approx_bytes: download_bytes(PP_OCRV6_DET_FILES),
         files: PP_OCRV6_DET_FILES,
     },
     ModelSpec {
@@ -303,7 +315,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "PaddlePaddle/PP-OCRv6_small_rec_onnx",
         tier: None,
-        approx_bytes: 11_064_000,
+        approx_bytes: download_bytes(PP_OCRV6_REC_FILES),
         files: PP_OCRV6_REC_FILES,
     },
     ModelSpec {
@@ -313,7 +325,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
         tier: None,
-        approx_bytes: 62_033_723,
+        approx_bytes: download_bytes(PP_OCRV6_MEDIUM_DET_FILES),
         files: PP_OCRV6_MEDIUM_DET_FILES,
     },
     ModelSpec {
@@ -323,7 +335,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
         tier: None,
-        approx_bytes: 76_705_559,
+        approx_bytes: download_bytes(PP_OCRV6_MEDIUM_REC_FILES),
         files: PP_OCRV6_MEDIUM_REC_FILES,
     },
     ModelSpec {
@@ -333,7 +345,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "ggml-org/gemma-4-E2B-it-GGUF",
         tier: Some(AiTier::Tier1),
-        approx_bytes: 1_600_000_000,
+        approx_bytes: download_bytes(GEMMA4_E2B_FILES),
         files: GEMMA4_E2B_FILES,
     },
     ModelSpec {
@@ -343,7 +355,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "ggml-org/gemma-4-E4B-it-GGUF",
         tier: Some(AiTier::Tier2),
-        approx_bytes: 2_800_000_000,
+        approx_bytes: download_bytes(GEMMA4_E4B_FILES),
         files: GEMMA4_E4B_FILES,
     },
     ModelSpec {
@@ -353,7 +365,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "ggml-org/Qwen3.5-4B-GGUF",
         tier: Some(AiTier::Tier2),
-        approx_bytes: 2_700_000_000,
+        approx_bytes: download_bytes(QWEN35_4B_FILES),
         files: QWEN35_4B_FILES,
     },
     ModelSpec {
@@ -363,7 +375,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "google/gemma-4-12B-it-qat-q4_0-gguf",
         tier: None,
-        approx_bytes: 7_150_994_912,
+        approx_bytes: download_bytes(GEMMA4_12B_FILES),
         files: GEMMA4_12B_FILES,
     },
     ModelSpec {
@@ -373,7 +385,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "Apache-2.0",
         hf_repo: "ggml-org/gemma-4-26B-A4B-it-GGUF",
         tier: Some(AiTier::Tier3),
-        approx_bytes: 15_100_000_000,
+        approx_bytes: download_bytes(GEMMA4_26B_A4B_FILES),
         files: GEMMA4_26B_A4B_FILES,
     },
     ModelSpec {
@@ -383,7 +395,7 @@ pub const MODEL_MANIFEST: &[ModelSpec] = &[
         license: "ODbL/BSD",
         hf_repo: "Protomaps / OpenStreetMap",
         tier: None,
-        approx_bytes: 35_000_000,
+        approx_bytes: download_bytes(WORLD_BASEMAP_PMTILES_FILES),
         files: WORLD_BASEMAP_PMTILES_FILES,
     },
 ];
@@ -425,6 +437,50 @@ fn validate_rel_filename(filename: &str) -> Result<PathBuf, AiError> {
         }
     }
     Ok(clean)
+}
+
+// Called only by explicit downloads. Checking a multi-GB file must not
+// block request handling or keep a response open until the resume point.
+async fn hash_existing(path: &Path, cancel: &CancellationToken) -> Result<(Sha256, u64), AiError> {
+    let path = path.to_owned();
+    let token = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut buf = vec![0u8; 512 * 1024];
+        let mut hash = Sha256::new();
+        let mut bytes = 0u64;
+        loop {
+            if token.is_cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            let count = file.read(&mut buf)?;
+            if count == 0 {
+                return Ok((hash, bytes));
+            }
+            hash.update(&buf[..count]);
+            bytes += count as u64;
+        }
+    })
+    .await
+    .map_err(|e| AiError::ModelDownload(format!("file verification: {e}")))?
+}
+
+async fn finish_download(
+    part: PathBuf,
+    dest: PathBuf,
+    cancel: &CancellationToken,
+) -> Result<(), AiError> {
+    if cancel.is_cancelled() {
+        return Err(AiError::Cancelled);
+    }
+    // Keep a verified part file if the destination is temporarily in use.
+    tokio::task::spawn_blocking(move || {
+        truongphoto_core::process::rename_with_windows_retry(&part, &dest)
+    })
+    .await
+    .map_err(|e| AiError::ModelDownload(format!("rename join error: {e}")))??;
+    Ok(())
 }
 
 /// Streaming HTTP downloader with incremental SHA-256 verification and atomic `.part` swap.
@@ -534,26 +590,35 @@ impl ModelDownloader {
         let final_path = target_dir.join(&rel_path);
         let part_path = PathBuf::from(format!("{}.part", final_path.display()));
 
-        if expected_sha256.is_none() {
-            if let Ok(meta) = tokio::fs::metadata(&final_path).await {
-                if meta.is_file() && meta.len() > 0 {
-                    let existing_len = meta.len();
-                    // Verify existing file length against remote Content-Length when reachable so
-                    // truncated/corrupt files are re-downloaded instead of permanently stuck.
-                    let remote_len = tokio::select! {
-                        _ = cancel.cancelled() => return Err(AiError::Cancelled),
-                        result = self.client.head(url).send() => result,
-                    }
-                    .ok()
-                    .filter(|r| r.status().is_success())
-                    .and_then(|r| r.content_length());
-                    if remote_len.is_none_or(|len| len == existing_len) {
-                        let effective_total =
-                            total_hint.max(prior_bytes.saturating_add(existing_len));
-                        on_progress(prior_bytes.saturating_add(existing_len), effective_total);
-                        return Ok((String::new(), existing_len));
-                    }
-                    let _ = tokio::fs::remove_file(&final_path).await;
+        if let Some(expected) = expected_sha256 {
+            if tokio::fs::metadata(&final_path)
+                .await
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                let (hash, size) = hash_existing(&final_path, cancel).await?;
+                let digest = hex::encode(hash.finalize());
+                if digest.eq_ignore_ascii_case(expected.trim()) {
+                    let done = prior_bytes.saturating_add(size);
+                    on_progress(done, total_hint.max(done));
+                    return Ok((digest, size));
+                }
+            }
+        } else if let Ok(meta) = tokio::fs::metadata(&final_path).await {
+            if meta.is_file() && meta.len() > 0 {
+                let existing_len = meta.len();
+                // Verify existing file length against remote Content-Length when reachable so
+                // truncated/corrupt files are re-downloaded instead of permanently stuck.
+                let remote_len = tokio::select! {
+                    _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                    result = self.client.head(url).send() => result,
+                }
+                .ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| r.content_length());
+                if remote_len.is_none_or(|len| len == existing_len) {
+                    let effective_total = total_hint.max(prior_bytes.saturating_add(existing_len));
+                    on_progress(prior_bytes.saturating_add(existing_len), effective_total);
+                    return Ok((String::new(), existing_len));
                 }
             }
         }
@@ -563,12 +628,27 @@ impl ModelDownloader {
         }
 
         // Check whether a partial download exists so large model files can resume via HTTP Range.
-        let mut existing_part_len = tokio::fs::metadata(&part_path)
+        let (mut hasher, mut existing_part_len) = if tokio::fs::metadata(&part_path)
             .await
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
-            .unwrap_or(0);
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            hash_existing(&part_path, cancel).await?
+        } else {
+            (Sha256::new(), 0)
+        };
+        if existing_part_len > 0 {
+            // Cancellation or a failed rename can leave a complete .part.
+            // A range request at EOF would return 416 and discard the download.
+            if let Some(expected) = expected_sha256 {
+                let digest = hex::encode(hasher.clone().finalize());
+                if digest.eq_ignore_ascii_case(expected.trim()) {
+                    finish_download(part_path, final_path, cancel).await?;
+                    let done = prior_bytes.saturating_add(existing_part_len);
+                    on_progress(done, total_hint.max(done));
+                    return Ok((digest, existing_part_len));
+                }
+            }
+        }
 
         let mut req = self.client.get(url);
         if existing_part_len > 0 {
@@ -646,24 +726,8 @@ impl ModelDownloader {
         let content_len = exact_content_len.unwrap_or(approx_bytes.max(resumed_offset));
         let effective_total = total_hint.max(prior_bytes.saturating_add(content_len));
 
-        let mut hasher = Sha256::new();
         let mut downloaded_this_file: u64 = resumed_offset;
-
         let mut file = if is_resumed {
-            // Hash existing partial bytes so end-to-end SHA-256 verification remains exact.
-            let mut reader = tokio::fs::File::open(&part_path).await?;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(AiError::Cancelled);
-                }
-                let n = reader.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            drop(reader);
             on_progress(
                 prior_bytes.saturating_add(downloaded_this_file),
                 effective_total,
@@ -673,6 +737,8 @@ impl ModelDownloader {
                 .open(&part_path)
                 .await?
         } else {
+            // A 200 response to a range request restarts from byte zero.
+            hasher = Sha256::new();
             let _ = tokio::fs::remove_file(&part_path).await;
             tokio::fs::File::create(&part_path).await?
         };
@@ -756,23 +822,7 @@ impl ModelDownloader {
             }
         }
 
-        if cancel.is_cancelled() {
-            return Err(AiError::Cancelled);
-        }
-        let part_for_rename = part_path.clone();
-        let final_for_rename = final_path.clone();
-        let rename_res = tokio::task::spawn_blocking(move || {
-            truongphoto_core::process::rename_with_windows_retry(
-                &part_for_rename,
-                &final_for_rename,
-            )
-        })
-        .await
-        .map_err(|e| AiError::ModelDownload(format!("rename join error: {e}")))?;
-        if let Err(e) = rename_res {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(AiError::Io(e));
-        }
+        finish_download(part_path, final_path, cancel).await?;
         Ok((actual_sha256, downloaded_this_file))
     }
 }

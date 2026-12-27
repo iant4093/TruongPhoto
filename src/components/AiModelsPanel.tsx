@@ -35,6 +35,7 @@ import {
   aiModelInfo,
   askAiCanDoubleCheck,
   askAiLabel,
+  formatModelSize,
   searchQualityLabel,
   textQualityChoice,
   type AiFeature,
@@ -596,7 +597,7 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
               style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, paddingTop: 4 }}
             >
               <span className="view-subtitle" style={{ marginTop: 0 }}>
-                Download required ({formatBytes(visionStatus.bytesTotal)})
+                Download required ({formatModelSize(visionStatus.bytesTotal)})
               </span>
               <button
                 type="button"
@@ -633,7 +634,8 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
             <div className="stack" style={{ gap: 4 }}>
               <div className="row" style={{ justifyContent: 'space-between', fontSize: 11 }}>
                 <span>
-                  {formatBytes(faceStatus.bytesDownloaded)} / {formatBytes(faceStatus.bytesTotal)}
+                  {formatModelSize(faceStatus.bytesDownloaded)} /{' '}
+                  {formatModelSize(faceStatus.bytesTotal)}
                 </span>
                 <span>{faceStatus.pct}%</span>
               </div>
@@ -656,7 +658,7 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
             <span className="view-subtitle" style={{ marginTop: 0 }}>
               {faceStatus.status === 'installed'
                 ? 'Face detector & recognizer installed'
-                : `Download size: ${formatBytes(faceStatus.bytesTotal)}`}
+                : `Download size: ${formatModelSize(faceStatus.bytesTotal)}`}
             </span>
             {(faceStatus.status === 'not_installed' || faceStatus.status === 'error') && (
               <button
@@ -718,7 +720,8 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
             <div className="stack" style={{ gap: 4 }}>
               <div className="row" style={{ justifyContent: 'space-between', fontSize: 11 }}>
                 <span>
-                  {formatBytes(ocrStatus.bytesDownloaded)} / {formatBytes(ocrStatus.bytesTotal)}
+                  {formatModelSize(ocrStatus.bytesDownloaded)} /{' '}
+                  {formatModelSize(ocrStatus.bytesTotal)}
                 </span>
                 <span>{ocrStatus.pct}%</span>
               </div>
@@ -741,7 +744,7 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
             <span className="view-subtitle" style={{ marginTop: 0 }}>
               {ocrStatus.status === 'installed'
                 ? 'Text detector & reader installed'
-                : `Download size: ${formatBytes(ocrStatus.bytesTotal)}`}
+                : `Download size: ${formatModelSize(ocrStatus.bytesTotal)}`}
             </span>
             {(ocrStatus.status === 'not_installed' || ocrStatus.status === 'error') && (
               <button
@@ -849,7 +852,7 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
                   style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
                 >
                   <span className="view-subtitle" style={{ marginTop: 0 }}>
-                    Model download required ({formatBytes(activeChatModel.approx_bytes)})
+                    Model download required ({formatModelSize(activeChatModel.approx_bytes)})
                   </span>
                   <button
                     type="button"
@@ -968,7 +971,9 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
                         </div>
 
                         <div className="row" style={{ gap: 8 }}>
-                          <span className="property-value">{formatBytes(model.approx_bytes)}</span>
+                          <span className="property-value">
+                            {formatModelSize(model.approx_bytes)}
+                          </span>
 
                           {(model.status === 'not_installed' || model.status === 'error') && (
                             <button
@@ -1021,7 +1026,8 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
                             style={{ justifyContent: 'space-between', fontSize: 11 }}
                           >
                             <span>
-                              {formatBytes(model.bytes_downloaded)} / {formatBytes(totalBytes)}
+                              {formatModelSize(model.bytes_downloaded)} /{' '}
+                              {formatModelSize(totalBytes)}
                             </span>
                             <span className="property-value">{pct}%</span>
                           </div>

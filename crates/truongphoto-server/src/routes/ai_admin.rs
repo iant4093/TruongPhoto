@@ -109,12 +109,18 @@ pub async fn list_ai_models(
                     };
                     (
                         effective_status,
-                        if row.bytes_total > 0 {
+                        // Completed rows from older versions stored rough
+                        // download estimates. Only live progress overrides the manifest.
+                        if active_dl && row.bytes_total > 0 {
                             row.bytes_total
                         } else {
                             spec.approx_bytes
                         },
-                        row.bytes_downloaded,
+                        if effective_status == AiModelStatus::Installed {
+                            spec.approx_bytes
+                        } else {
+                            row.bytes_downloaded.min(spec.approx_bytes)
+                        },
                         if effective_status == AiModelStatus::Installed {
                             None
                         } else {

@@ -1,0 +1,17 @@
+{
+  "siglip2-base": 785264785,
+  "siglip2-large": 1798443748,
+  "siglip2-so400m": 2307532356,
+  "yunet": 232589,
+  "auraface-v1": 260694151,
+  "pp-ocrv6-det": 9881397,
+  "pp-ocrv6-rec": 21309957,
+  "pp-ocrv6-medium-det": 62033723,
+  "pp-ocrv6-medium-rec": 76705559,
+  "gemma4-e2b": 2841481184,
+  "gemma4-e4b": 4590807392,
+  "qwen3.5-4b": 3032091584,
+  "gemma4-12b": 7150994912,
+  "gemma4-26b-a4b": 15424554144,
+  "world-basemap-pmtiles": 45147986
+}

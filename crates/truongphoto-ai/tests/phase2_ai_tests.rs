@@ -465,6 +465,69 @@ async fn spawn_mock_http_server(payload: Vec<u8>) -> (String, tokio::task::JoinH
 }
 
 #[tokio::test]
+async fn model_download_resumes_or_restarts_without_counting_the_prefix_twice() {
+    let body: &[u8] = b"some file contents for a partial download";
+    let prefix_len = 7;
+    let digest = hex::encode(Sha256::digest(body));
+    let sha: &'static str = Box::leak(digest.clone().into_boxed_str());
+    for resume in [true, false] {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("file.part"), &body[..prefix_len]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(request)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("range: bytes=7-"));
+            let (headers, start) = if resume {
+                (
+                    format!(
+                        "206 Partial Content\r\nContent-Range: bytes {prefix_len}-{}/{}",
+                        body.len() - 1,
+                        body.len()
+                    ),
+                    prefix_len,
+                )
+            } else {
+                ("200 OK".to_owned(), 0)
+            };
+            let data = &body[start..];
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {headers}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(data).await.unwrap();
+        });
+        let files = [ModelFileSpec {
+            filename: "file",
+            url: Box::leak(url.into_boxed_str()),
+            expected_sha256: Some(sha),
+            approx_bytes: body.len() as u64,
+        }];
+        let manifest = ModelDownloader::new()
+            .unwrap()
+            .download_files_into(dir.path(), &files, CancellationToken::new(), |_, _| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(manifest["file"], digest);
+        assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), body);
+    }
+}
+
+#[tokio::test]
 async fn model_downloader_sha256_success_and_mismatch_cleanup() {
     assert_eq!(MODEL_MANIFEST.len(), 15);
     for id in [
@@ -536,6 +599,28 @@ async fn model_downloader_sha256_success_and_mismatch_cleanup() {
     assert!(final_file.is_file());
     assert!(!tmp_ok.path().join("weights.onnx.part").exists());
     assert_eq!(std::fs::read(&final_file).unwrap(), payload);
+
+    // The HTTP fixture has stopped. Reuse verified files locally, including
+    // a complete .part left by an interruption immediately before rename.
+    for pending in [false, true] {
+        if pending {
+            std::fs::rename(&final_file, tmp_ok.path().join("weights.onnx.part")).unwrap();
+        }
+        let mut progress = None;
+        let verified = downloader
+            .download_files_into(
+                tmp_ok.path(),
+                &ok_files,
+                CancellationToken::new(),
+                |done, total| progress = Some((done, total)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verified, manifest);
+        assert_eq!(progress, Some((payload.len() as u64, payload.len() as u64)));
+        assert_eq!(std::fs::read(&final_file).unwrap(), payload);
+        assert!(!tmp_ok.path().join("weights.onnx.part").exists());
+    }
 
     // 2. Mismatched SHA-256 fails cleanly, removing `.part` and leaving zero corrupt final file.
     let (bad_url, bad_srv) = spawn_mock_http_server(payload.clone()).await;

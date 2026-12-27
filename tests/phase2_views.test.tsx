@@ -840,7 +840,7 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
 
     // Tier switcher
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /1\.7 GB download/ }));
+      fireEvent.click(screen.getByRole('button', { name: /2\.3 GB download/ }));
     });
     expect(
       calls.some(
@@ -856,7 +856,7 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
       screen.getByRole('button', { name: /31 MB download/ }).getAttribute('aria-pressed'),
     ).toBe('true');
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /140 MB download/ }));
+      fireEvent.click(screen.getByRole('button', { name: /139 MB download/ }));
     });
     expect(
       calls.some(

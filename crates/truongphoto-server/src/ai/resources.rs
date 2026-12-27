@@ -564,13 +564,16 @@ impl Resources {
         };
         let gib = headroom / (1 << 30);
         let total = host.total_ram_bytes / (1 << 30);
-        if gib >= 19 && total >= 48 {
+        // The coarse hardware tiers are a ceiling. The current context
+        // and pinned weights must also fit under the same limits used on send.
+        let fits = |tier| !self.exceeds_reserve(host, tier, false, &policy);
+        if gib >= 19 && total >= 48 && fits(Tier3) {
             Tier3
-        } else if gib >= 10 && total >= 28 {
+        } else if gib >= 10 && total >= 28 && fits(Tier2Plus) {
             Tier2Plus
-        } else if gib >= 5 && total >= 16 {
+        } else if gib >= 5 && total >= 16 && fits(Tier2) {
             Tier2
-        } else if gib >= 3 && total >= 8 {
+        } else if gib >= 3 && total >= 8 && fits(Tier1) {
             Tier1
         } else {
             Tier0
@@ -705,6 +708,26 @@ mod tests {
         resume.send(()).unwrap();
         let _next = host.config_lock.lock().await;
         assert!(applied.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn recommended_chat_fits_the_pinned_weights_and_selected_context() {
+        let r = Resources::default();
+        let hardware = host();
+        let reserve = r.policy.read().ram_reserve(hardware.total_ram_bytes);
+        let check = |gib: u64, expected| {
+            r.available.store(reserve + (gib << 30), Ordering::Relaxed);
+            assert_eq!(r.suggested_tier(&hardware), expected);
+            assert!(!r.cold_start_limited(&hardware, expected, false, false));
+        };
+        check(3, ChatTier::Tier0);
+        assert!(r.cold_start_limited(&hardware, ChatTier::Tier1, false, false));
+        check(4, ChatTier::Tier1);
+        check(5, ChatTier::Tier1);
+        assert!(r.cold_start_limited(&hardware, ChatTier::Tier2, false, false));
+        check(6, ChatTier::Tier2);
+        r.policy.write().context = 32768;
+        check(6, ChatTier::Tier1);
     }
 
     #[test]

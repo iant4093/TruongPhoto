@@ -580,13 +580,27 @@ fn phase3_manifest_entries_are_apache2_and_exact_filenames() {
         gemma_12b.files[1].filename,
         "mmproj-gemma-4-12b-it-qat-q4_0.gguf"
     );
-    assert!(gemma_12b.files.iter().all(|f| f
-        .expected_sha256
-        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))));
-    assert_eq!(
-        gemma_12b.approx_bytes,
-        gemma_12b.files.iter().map(|f| f.approx_bytes).sum::<u64>()
-    );
+    let ui_sizes: std::collections::HashMap<String, u64> =
+        serde_json::from_str(include_str!("../../../src/lib/aiDownloads.json")).unwrap();
+    assert_eq!(ui_sizes.len(), MODEL_MANIFEST.len());
+    for spec in MODEL_MANIFEST {
+        assert_eq!(
+            ui_sizes[spec.id], spec.approx_bytes,
+            "download size for {}",
+            spec.id
+        );
+        assert_eq!(
+            spec.approx_bytes,
+            spec.files.iter().map(|file| file.approx_bytes).sum::<u64>()
+        );
+        for file in spec.files {
+            assert!(file.approx_bytes > 0);
+            assert!(!file.url.contains("/resolve/main/"));
+            assert!(file
+                .expected_sha256
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        }
+    }
 
     let basemap = find_model_spec("world-basemap-pmtiles").expect("world-basemap-pmtiles missing");
     assert_eq!(basemap.hf_repo, "Protomaps / OpenStreetMap");

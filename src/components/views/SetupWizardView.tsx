@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, FolderOpen, Sparkles } from 'lucide-react';
+import { downloadSize, searchQualityLabel, type DownloadId } from '../../lib/aiCatalog';
 import { downloadAiModel, setAiChatTier, setAiVisionTier } from '../../lib/api';
 import { formatBytes } from '../../lib/format';
 import { isTauri, pickFolderDialog } from '../../lib/tauri';
@@ -20,7 +21,7 @@ function basename(path: string): string {
   return parts[parts.length - 1] || 'Photos';
 }
 
-function visionModelIdForTier(tier: AiTier): string {
+function visionModelIdForTier(tier: AiTier): DownloadId {
   switch (tier) {
     case 'tier1':
       return 'siglip2-base';
@@ -31,16 +32,8 @@ function visionModelIdForTier(tier: AiTier): string {
   }
 }
 
-function presetSummaryLabel(tier: AiTier): string {
-  switch (tier) {
-    case 'tier1':
-      return 'Fast & Lightweight (~660 MB)';
-    case 'tier2':
-      return 'Balanced Quality (~1.5 GB)';
-    case 'tier3':
-      return 'Maximum Accuracy (~2.0 GB)';
-  }
-}
+const setupModels = ['yunet', 'auraface-v1', 'pp-ocrv6-det', 'pp-ocrv6-rec'] as const;
+const presetSize = (tier: AiTier) => downloadSize(visionModelIdForTier(tier), ...setupModels);
 
 export const SetupWizardView: React.FC = () => {
   const setupStatus = useAppStore((s) => s.setupStatus);
@@ -113,6 +106,14 @@ export const SetupWizardView: React.FC = () => {
     );
   }
 
+  const recommendation = setupStatus.hardware.recommended_chat_tier;
+  const initialChatTier =
+    recommendation === 'tier1' || recommendation === 'tier0' ? 'tier1' : 'tier2';
+  const chatModelId = initialChatTier === 'tier1' ? 'gemma4-e2b' : 'gemma4-e4b';
+  const modelsToDownload: DownloadId[] = [visionModelIdForTier(selectedVisionTier), ...setupModels];
+  if (includeChatModel) modelsToDownload.push(chatModelId);
+  const setupSummary = `${searchQualityLabel(selectedVisionTier)} · ${downloadSize(...modelsToDownload)} total`;
+
   const handleStep2Next = (event: React.FormEvent) => {
     event.preventDefault();
     setError(null);
@@ -176,20 +177,6 @@ export const SetupWizardView: React.FC = () => {
   const startInitialTasksInBackground = () => {
     if (!autoDownloadAi) return;
 
-    const visionModelId = visionModelIdForTier(selectedVisionTier);
-    const modelsToDownload = [
-      visionModelId,
-      'yunet',
-      'auraface-v1',
-      'pp-ocrv6-det',
-      'pp-ocrv6-rec',
-    ];
-    if (includeChatModel) {
-      modelsToDownload.push(
-        setupStatus.hardware.recommended_chat_tier === 'tier1' ? 'gemma4-e2b' : 'gemma4-e4b',
-      );
-    }
-
     void (async () => {
       try {
         await setAiVisionTier(selectedVisionTier);
@@ -197,10 +184,8 @@ export const SetupWizardView: React.FC = () => {
         // Ignore tier switch failure during bootstrap
       }
       if (includeChatModel) {
-        const targetChatTier =
-          setupStatus.hardware.recommended_chat_tier === 'tier1' ? 'tier1' : 'tier2';
         try {
-          await setAiChatTier({ tier: targetChatTier });
+          await setAiChatTier({ tier: initialChatTier });
         } catch {
           // Ignore chat tier switch failure during bootstrap
         }
@@ -331,15 +316,15 @@ export const SetupWizardView: React.FC = () => {
                   >
                     <span style={{ fontSize: 12, fontWeight: 500 }}>AI Quality Preset</span>
                     <span className="view-subtitle" style={{ marginTop: 0 }}>
-                      {presetSummaryLabel(selectedVisionTier)}
+                      {setupSummary}
                     </span>
                   </div>
                   <div className="preset-pill-grid">
                     {(
                       [
-                        ['tier1', 'Fast', 'Smallest download (~660 MB)'],
-                        ['tier2', 'Balanced', 'Recommended (~1.5 GB)'],
-                        ['tier3', 'Max Accuracy', 'Best for large libraries (~2.0 GB)'],
+                        ['tier1', 'Fast', 'Smallest download'],
+                        ['tier2', 'Balanced', 'Everyday use'],
+                        ['tier3', 'Max Accuracy', 'Most detailed search'],
                       ] as const
                     ).map(([tier, title, desc]) => {
                       const active = selectedVisionTier === tier;
@@ -359,7 +344,7 @@ export const SetupWizardView: React.FC = () => {
                             {isRec && <Badge tone="info">Suggested</Badge>}
                           </div>
                           <span className="view-subtitle" style={{ marginTop: 2 }}>
-                            {desc}
+                            {desc} · {presetSize(tier)}
                           </span>
                         </button>
                       );
@@ -375,7 +360,7 @@ export const SetupWizardView: React.FC = () => {
                       checked={includeChatModel}
                       onChange={(e) => setIncludeChatModel(e.target.checked)}
                     />
-                    <span>Also download Ask AI (~1.6–2.8 GB, optional)</span>
+                    <span>Also download Ask AI (+{downloadSize(chatModelId)}, optional)</span>
                   </label>
                 </div>
               )}
@@ -627,8 +612,7 @@ export const SetupWizardView: React.FC = () => {
                   onChange={(e) => setAutoDownloadAi(e.target.checked)}
                 />
                 <span style={{ fontSize: 12 }}>
-                  Download recommended AI models in the background (
-                  {presetSummaryLabel(selectedVisionTier)})
+                  Download recommended AI models in the background ({setupSummary})
                 </span>
               </div>
               <Badge tone={autoDownloadAi ? 'ok' : 'muted'}>

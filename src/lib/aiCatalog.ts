@@ -1,6 +1,22 @@
 // Plain-language descriptions of the on-device AI models, shared by Settings, the status drawer
 // and Ask AI so people who do not know model names can still tell what each choice does.
+import downloads from './aiDownloads.json';
 import type { AiTier, ChatTier, OcrQuality } from '../types/api';
+
+// The manifest test compares these totals with the pinned server files.
+// Setup needs them before the admin dashboard is available.
+export type DownloadId = keyof typeof downloads;
+
+export function formatModelSize(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
+  if (bytes >= 1e3) return `${Math.round(bytes / 1e3)} KB`;
+  return `${bytes} B`;
+}
+
+export function downloadSize(...ids: DownloadId[]): string {
+  return formatModelSize(ids.reduce((sum, id) => sum + downloads[id], 0));
+}
 
 export interface AiChoice<T extends string> {
   tier: T;
@@ -21,21 +37,21 @@ export const SEARCH_QUALITY_CHOICES: ReadonlyArray<AiChoice<AiTier>> = [
     modelId: 'siglip2-base',
     label: 'Fast',
     summary: 'Finds everyday things like beaches, dogs or cars. Analyzes photos quickest.',
-    requirements: '380 MB download · any computer',
+    requirements: `${downloadSize('siglip2-base')} download · any computer`,
   },
   {
     tier: 'tier2',
     modelId: 'siglip2-large',
     label: 'Balanced',
     summary: 'Better at telling similar scenes apart and at more specific searches.',
-    requirements: '1.2 GB download · 16 GB+ memory',
+    requirements: `${downloadSize('siglip2-large')} download · 16 GB+ memory`,
   },
   {
     tier: 'tier3',
     modelId: 'siglip2-so400m',
     label: 'Best',
     summary: 'Most accurate search and auto-tags. Analyzing a large library takes longest.',
-    requirements: '1.7 GB download · 32 GB+ memory',
+    requirements: `${downloadSize('siglip2-so400m')} download · 32 GB+ memory`,
   },
 ];
 
@@ -53,14 +69,14 @@ export const ASK_AI_CHOICES: ReadonlyArray<AiChoice<ChatTier>> = [
     modelId: 'gemma4-e2b',
     label: 'Fast',
     summary: 'Understands everyday sentences and follow-up questions.',
-    requirements: '1.6 GB download · 8 GB+ memory',
+    requirements: `${downloadSize('gemma4-e2b')} download · 8 GB+ memory`,
   },
   {
     tier: 'tier2',
     modelId: 'gemma4-e4b',
     label: 'Smart',
     summary: 'Handles longer, more detailed questions with better answers.',
-    requirements: '2.8 GB download · 16 GB+ memory',
+    requirements: `${downloadSize('gemma4-e4b')} download · 16 GB+ memory`,
   },
   {
     tier: 'tier2_plus',
@@ -68,14 +84,14 @@ export const ASK_AI_CHOICES: ReadonlyArray<AiChoice<ChatTier>> = [
     label: 'Smarter',
     summary:
       'Sharper answers to tricky questions, and it looks at the top photos to double-check results.',
-    requirements: '7.2 GB download · 32 GB+ memory',
+    requirements: `${downloadSize('gemma4-12b')} download · 32 GB+ memory`,
   },
   {
     tier: 'tier3',
     modelId: 'gemma4-26b-a4b',
     label: 'Best',
     summary: 'Smartest answers, and it looks at the top photos to double-check results.',
-    requirements: '15 GB download · 48 GB+ memory',
+    requirements: `${downloadSize('gemma4-26b-a4b')} download · 48 GB+ memory`,
   },
 ];
 
@@ -102,14 +118,14 @@ export const TEXT_QUALITY_CHOICES: ReadonlyArray<TextQualityChoice> = [
     modelIds: ['pp-ocrv6-det', 'pp-ocrv6-rec'],
     label: 'Standard',
     summary: 'Reads clear text on signs, receipts, notes and screenshots. Quickest.',
-    requirements: '31 MB download · any computer',
+    requirements: `${downloadSize('pp-ocrv6-det', 'pp-ocrv6-rec')} download · any computer`,
   },
   {
     quality: 'better',
     modelIds: ['pp-ocrv6-medium-det', 'pp-ocrv6-medium-rec'],
     label: 'Better',
     summary: 'Reads small, faded or tilted text more accurately. Takes a little longer per photo.',
-    requirements: '140 MB download · 8 GB+ memory',
+    requirements: `${downloadSize('pp-ocrv6-medium-det', 'pp-ocrv6-medium-rec')} download · 8 GB+ memory`,
   },
 ];
 
