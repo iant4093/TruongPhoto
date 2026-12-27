@@ -1,8 +1,14 @@
 name: "TruongPhoto: FFmpeg for media and video tests"
-description: "FFmpeg for media and video tests, run by the shared CI workflow (ci-prepare)."
+description: "Check frontend code and prepare FFmpeg for the shared desktop build."
 runs:
   using: composite
   steps:
+    - name: Check frontend lint and formatting
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        npm run lint
+        npm run format:check
     # The pinned Windows build is deleted upstream after a few weeks; keep a copy here.
     - name: Cache bundled ffmpeg (Windows download)
       if: runner.os == 'Windows'

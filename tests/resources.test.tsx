@@ -499,8 +499,10 @@ describe('AI resources and browser memory', () => {
 
   it('aborts superseded chat pages and never sends to the previous conversation during a switch', async () => {
     const requests: { signal: AbortSignal; send: (res: Response) => void }[] = [];
-    vi.stubGlobal('fetch', (_url: string, init: RequestInit) =>
-      new Promise<Response>((send) => requests.push({ signal: init.signal!, send })),
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((send) => requests.push({ signal: init.signal!, send })),
     );
     useAppStore.setState({ activeChatSessionId: 'old', chatMessages: [message('saved')] });
     const early = store().selectChatSession('early');
