@@ -519,6 +519,26 @@ impl Resources {
             .collect()
     }
 
+    // These callers run on blocking workers. The last monitor sample can
+    // still include several GiB of weights for up to five seconds after
+    // exit. Refresh RAM alone before the next cold start is evaluated.
+    pub(crate) fn evict_chat(&self, pipeline: &AiPipeline, timeout: std::time::Duration) {
+        if pipeline.chat.evict_idle(timeout) > 0 {
+            self.refresh_available_ram();
+        }
+    }
+
+    pub(crate) fn refresh_available_ram(&self) {
+        use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+        let sys = System::new_with_specifics(
+            RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+        );
+        let available = sys.available_memory();
+        if available != 0 {
+            self.available.store(available, Ordering::Relaxed);
+        }
+    }
+
     pub fn idle_evict(&self, pipeline: &AiPipeline, fullscreen: bool) {
         // Serialize with begin/config changes without blocking status or Stop
         // on a child process which is still being reaped.
@@ -527,7 +547,7 @@ impl Resources {
         };
         if !self.busy() {
             let timeout = self.idle_timeout(fullscreen);
-            pipeline.chat.evict_idle(timeout);
+            self.evict_chat(pipeline, timeout);
             let due = self.take_idle_text(timeout);
             drop(_guard);
             for (tier, used) in due {

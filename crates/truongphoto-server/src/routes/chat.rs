@@ -1155,13 +1155,28 @@ pub async fn send_message(
         || (policy.mode == crate::ai::resources::Mode::Balanced
             && ai_state.active_chat_tier != ChatTier::Tier0
             && truongphoto_ai::chat::classic::is_filter_only_request(&turn_input));
-    if !filter_only
+    let cold_start = !filter_only
         && policy.mode == crate::ai::resources::Mode::Balanced
-        && policy.gpu_layers > 0
         && ai_state.active_chat_tier != ChatTier::Tier0
         && !state.ai.pipeline().chat.is_loaded()
-        && !state.resources.constrained()
+        && !state.resources.constrained();
+    // Stop can reap the process asynchronously. A prompt sent immediately
+    // afterwards should recheck a stale estimate before falling back to Basic.
+    if cold_start
+        && state.resources.cold_start_limited(
+            &state.hardware,
+            ai_state.active_chat_tier,
+            false,
+            false,
+        )
     {
+        let host = state.clone();
+        tokio::task::spawn_blocking(move || host.resources.refresh_available_ram())
+            .await
+            .map_err(|e| AppError::internal(e.to_string()))?;
+        turn.check()?;
+    }
+    if cold_start && policy.gpu_layers > 0 {
         // The first prompt can arrive before the background monitor sees
         // demand. Keep a slow or unavailable GPU driver off the hot path.
         let _ = tokio::time::timeout(
@@ -1454,7 +1469,8 @@ pub async fn send_message(
             if policy.mode == crate::ai::resources::Mode::Balanced
                 && pipeline.chat.runtime_info().visual
             {
-                pipeline.chat.evict_idle(std::time::Duration::ZERO);
+                host.resources
+                    .evict_chat(&pipeline, std::time::Duration::ZERO);
             }
             result
         })
@@ -2006,7 +2022,8 @@ pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<()
     }
     let st = state.clone();
     tokio::task::spawn_blocking(move || {
-        st.ai.pipeline().chat.evict_idle(std::time::Duration::ZERO);
+        st.resources
+            .evict_chat(st.ai.pipeline(), std::time::Duration::ZERO);
         if idle_only {
             // Do not tear down sessions being used by an indexing batch.
             let Ok(_batch) = st.ai.worker_lock.try_lock() else {
