@@ -1497,6 +1497,78 @@ fn grouping_interrupted(state: &AppState, epoch: u64, incremental: bool) -> bool
             != epoch
 }
 
+// Grouping runs every 256 new assets and at the end of an import.
+// For one batch a direct scan, or a saved graph with a flat overlay, is
+// much cheaper than rebuilding a graph over all earlier detections.
+const GROUP_BATCH: usize = 256;
+
+fn pending_face_neighborhood(
+    index: &truongphoto_ai::HybridVectorIndex,
+    pending: &roaring::RoaringBitmap,
+    allowed: &roaring::RoaringBitmap,
+    threshold: f32,
+    stop: impl Fn() -> bool + Sync,
+) -> Result<Option<Vec<u32>>, AiError> {
+    if stop() {
+        return Err(AiError::Cancelled);
+    }
+    let pending = pending & allowed;
+    let small = pending.len() <= GROUP_BATCH as u64
+        || allowed.len() <= truongphoto_ai::vector::DELTA_COMPACT_THRESHOLD as u64;
+    if !small && !index.prepare_grouping(allowed, &stop)? {
+        return Ok(None);
+    }
+    let mut affected = pending.clone();
+    for slot in pending {
+        if stop() {
+            return Err(AiError::Cancelled);
+        }
+        let Some(v) = index.flat().get_f32(slot) else {
+            return Ok(None);
+        };
+        let hits = if small {
+            index.search_hybrid_until(&v, allowed, 96, &stop)?.0
+        } else {
+            index.search_hnsw(&v, allowed, 96)?
+        };
+        affected.extend(
+            hits.into_iter()
+                .filter_map(|(id, sim)| (sim >= threshold).then_some(id)),
+        );
+    }
+    if stop() {
+        return Err(AiError::Cancelled);
+    }
+    Ok(Some(affected.into_iter().collect()))
+}
+
+#[test]
+fn small_face_batch_finds_prior_neighbors_without_building_a_graph() {
+    use roaring::RoaringBitmap;
+    let tmp = tempfile::tempdir().unwrap();
+    let index = truongphoto_ai::HybridVectorIndex::open_deferred(tmp.path(), "faces", 4).unwrap();
+    let q = [1., 0., 0., 0.];
+    for i in [0, 2, 3, 4] {
+        index.add(i, &q).unwrap();
+    }
+    index.add(1, &[0., 1., 0., 0.]).unwrap();
+    index.add(5, &[0.8, 0.6, 0., 0.]).unwrap();
+    index.mark_deleted(3).unwrap();
+    let pending = RoaringBitmap::from_iter([0, 4]);
+    let mut allowed = RoaringBitmap::new();
+    allowed.insert_range(0..1500);
+    allowed.remove(4);
+    let nearby = pending_face_neighborhood(&index, &pending, &allowed, 0.54, || false).unwrap();
+    assert_eq!(nearby.unwrap(), [0, 2, 5]);
+    assert!(!index.graph_loaded());
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let interrupted = pending_face_neighborhood(&index, &pending, &allowed, 0.54, || {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2
+    });
+    assert!(matches!(interrupted, Err(AiError::Cancelled)));
+    assert!(!index.graph_loaded());
+}
+
 async fn group_faces(
     state: &Arc<AppState>,
     incremental: bool,
@@ -1542,31 +1614,19 @@ async fn group_faces(
             let monitor = state.clone();
             tokio::task::spawn_blocking(move || {
                 let stop = || analysis_interrupted(&monitor, epoch);
-                match idx.prepare_grouping(&allowed, stop) {
-                    Ok(true) => {}
-                    Err(AiError::Cancelled) => {
-                        return Err(AppError::conflict("Face grouping paused."))
-                    }
-                    Ok(false) | Err(_) => return Ok(None),
+                match pending_face_neighborhood(
+                    &idx,
+                    &pending,
+                    &allowed,
+                    cluster_score - 0.04,
+                    stop,
+                ) {
+                    Ok(rows) => Ok(rows),
+                    Err(AiError::Cancelled) => Err(AppError::conflict("Face grouping paused.")),
+                    // A missing or damaged accelerator should still allow
+                    // the full grouping pass to consider all unassigned rows.
+                    Err(_) => Ok(None),
                 }
-                let mut affected = pending.clone();
-                for slot in &pending {
-                    if analysis_interrupted(&monitor, epoch) {
-                        return Err(AppError::conflict("Face grouping paused."));
-                    }
-                    let Some(v) = idx.flat().get_f32(slot) else {
-                        return Ok(None);
-                    };
-                    let Ok(hits) = idx.search_hnsw(&v, &allowed, 96) else {
-                        return Ok(None);
-                    };
-                    affected.extend(
-                        hits.into_iter()
-                            .filter(|(_, sim)| *sim >= cluster_score - 0.04)
-                            .map(|(id, _)| id),
-                    );
-                }
-                Ok(Some(affected.into_iter().collect::<Vec<u32>>()))
             })
             .await
             .map_err(|e| AppError::internal(e.to_string()))??
@@ -1961,7 +2021,7 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                     Ok(n) => {
                         ANALYSING.store(true, std::sync::atomic::Ordering::Relaxed);
                         processed_since_cluster += n;
-                        if processed_since_cluster >= 256
+                        if processed_since_cluster >= GROUP_BATCH
                             && !is_paused_by_power_or_throttle(&worker_state)
                         {
                             let _guard = worker_state.ai.worker_lock.lock().await;
