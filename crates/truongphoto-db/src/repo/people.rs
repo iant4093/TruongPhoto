@@ -1214,7 +1214,9 @@ pub fn sample_face_vector_ids_for(
                 samples.rows.clear();
             }
         }
-        samples.rows.push((vid, row.get(2)?, row.get(4)?, row.get(3)?));
+        samples
+            .rows
+            .push((vid, row.get(2)?, row.get(4)?, row.get(3)?));
     }
     if let Some(id) = last_person {
         out.insert(id, samples.best(per_person));

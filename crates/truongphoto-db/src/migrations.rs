@@ -271,7 +271,10 @@ mod tests {
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )?;
             let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0));
-            assert_eq!(count("SELECT MAX(version) FROM schema_migrations")?, version);
+            assert_eq!(
+                count("SELECT MAX(version) FROM schema_migrations")?,
+                version
+            );
             assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check")?, 0);
             assert_eq!(
                 db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))?,
@@ -336,7 +339,11 @@ mod tests {
         )?;
         assert!(backup::companion_size(&saved.path).is_some());
         let restored = root.path().join("restored");
-        copy_pair(&saved.path, &saved.path.with_extension("vectors"), &restored)?;
+        copy_pair(
+            &saved.path,
+            &saved.path.with_extension("vectors"),
+            &restored,
+        )?;
         DbHandle::open(restored.join("library.db"))?
             .shutdown()
             .await?;
