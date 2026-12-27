@@ -1690,7 +1690,9 @@ export interface RuntimeStatus {
   throttle?: string;
 }
 export const getRuntime = (details = false, signal?: AbortSignal) =>
-  request<RuntimeStatus>('/api/chat/runtime' + (details ? '?details=true' : ''), { signal });
+  request<RuntimeStatus>('/api/chat/runtime' + (details ? '?details=true' : '?compact=true'), {
+    signal,
+  });
 export const stopChat = (id: string) =>
   request<void>(`/api/chat/stop/${encodeURIComponent(id)}`, { method: 'POST' });
 export const unloadAi = (hidden = false) =>

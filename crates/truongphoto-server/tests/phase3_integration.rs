@@ -1770,6 +1770,26 @@ async fn local_installed_models_release() {
 }
 
 #[tokio::test]
+async fn opening_chat_skips_host_diagnostics_and_model_inventory() {
+    let app = TestHarness::new_deterministic();
+    let (_, cookie) = app.initialize_admin().await;
+    let query = |url: &str| app.send(TestHarness::req_json(Method::GET, url, &[&cookie], None));
+    let (code, _, status) = query("/api/chat/runtime?compact=true").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(status["chat_bytes"], 0);
+    assert!(status["policy"].is_object());
+    assert!(status.get("analysis_available").is_none());
+    assert!(status.get("system_cpu_percent").is_none());
+    assert!(app.state.resources.usage.lock().is_none());
+    assert!(!app.state.ai.pipeline().chat.is_loaded());
+
+    let (_, _, full) = query("/api/chat/runtime").await;
+    assert_eq!(full["phase"], status["phase"]);
+    assert!(full["analysis_available"].is_boolean());
+    assert!(full["system_cpu_percent"].is_number());
+}
+
+#[tokio::test]
 async fn chat_disambiguates_same_names_and_reuses_the_choice_in_search() {
     let app = TestHarness::new_deterministic();
     let (_, cookie) = app.initialize_admin().await;

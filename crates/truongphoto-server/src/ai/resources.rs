@@ -311,10 +311,12 @@ impl Resources {
 
     /// A visual pass replaces the text process. Only budget the extra
     /// projector, context and image buffers for an already resident model.
+    /// A delayed clarification can reuse a plan after the text model unloaded.
     pub fn visual_limited(
         &self,
         host: &truongphoto_core::HardwareInfo,
         tier: truongphoto_core::ChatTier,
+        resident: bool,
     ) -> bool {
         if self.constrained() {
             return true;
@@ -322,6 +324,9 @@ impl Resources {
         let policy = self.policy.read();
         if policy.mode != Mode::Balanced {
             return false;
+        }
+        if !resident {
+            return self.exceeds_reserve(host, tier, true, &policy);
         }
         let projector = tier
             .chat_model_id()
@@ -535,6 +540,16 @@ mod tests {
         assert!(limited());
         assert!(!r.cold_start_limited(&host(), ChatTier::Tier0, false, false));
     }
+    #[test]
+    fn cold_visual_pass_budgets_weights_after_an_idle_unload() {
+        let r = Resources::default();
+        r.available.store(10 << 30, Ordering::Relaxed);
+        assert!(r.visual_limited(&host(), ChatTier::Tier3, false));
+        assert!(!r.visual_limited(&host(), ChatTier::Tier3, true));
+        r.pressure.store(true, Ordering::Relaxed);
+        assert!(r.visual_limited(&host(), ChatTier::Tier3, true));
+    }
+
     #[test]
     fn old_policy_loads_new_defaults_without_changing_existing_user_choices() {
         let mut p: Policy =

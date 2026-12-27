@@ -1331,9 +1331,12 @@ pub async fn send_message(
         && ai_state.vlm_rerank_enabled
         && search_resp.items.len() >= 2
         && should_trigger_vlm_rerank(&content, &plan)
-        && !state
-            .resources
-            .visual_limited(&state.hardware, active_chat_tier)
+        && !state.ai.pipeline().chat.runtime_info().fallback
+        && !state.resources.visual_limited(
+            &state.hardware,
+            active_chat_tier,
+            state.ai.pipeline().chat.is_loaded(),
+        )
     {
         let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
         let candidate_meta: Vec<(String, f32, Option<String>, Option<String>)> = search_resp
@@ -1745,6 +1748,8 @@ pub async fn warmup_chat(
 pub struct RuntimeQuery {
     #[serde(default)]
     pub details: bool,
+    #[serde(default)]
+    pub compact: bool,
 }
 pub async fn runtime(
     auth: AuthSession,
@@ -1786,6 +1791,30 @@ pub async fn runtime(
     let mut result = json!({"active_chat_tier":st.active_chat_tier,"phase":phase,"mode":mode,"busy":busy,
         "memory_limited":limited,"pressure":state.resources.constrained() && !state.resources.gaming()});
     if auth.user.role.is_admin() {
+        if limited && !busy {
+            if let Some(layers) = state
+                .resources
+                .lighter_layers(&state.hardware, st.active_chat_tier)
+            {
+                result["lighter_layers"] = json!(layers);
+            }
+        }
+        result["policy"] = json!(policy);
+        result["automatic"] = json!(automatic);
+        result["cpu_only"] = json!(runtime.cpu_only);
+        // Chat and the tray don't need a filesystem inventory or a host
+        // CPU sample. A cold chat has no child process to measure either.
+        if q.compact && !q.details {
+            let bytes = if runtime.pid.is_some() {
+                tokio::task::spawn_blocking(move || state.process_usage().chat_bytes)
+                    .await
+                    .map_err(|e| AppError::internal(e.to_string()))?
+            } else {
+                0
+            };
+            result["chat_bytes"] = json!(bytes);
+            return Ok(Json(result));
+        }
         if q.details && !state.resources.gaming() {
             state
                 .resources
@@ -1793,9 +1822,19 @@ pub async fn runtime(
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let host = state.clone();
-        let usage = tokio::task::spawn_blocking(move || host.process_usage())
-            .await
-            .map_err(|e| AppError::internal(e.to_string()))?;
+        let (usage, analysis_available) = tokio::task::spawn_blocking(move || {
+            let pipe = host.ai.pipeline();
+            let available = if let Some(tier) = st.staging_vision_tier {
+                pipe.vision.is_tier_available(tier)
+            } else {
+                pipe.vision.is_tier_available(st.active_vision_tier)
+                    || pipe.faces.available()
+                    || pipe.ocr.available()
+            };
+            (host.process_usage(), available)
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?;
         let available = state
             .resources
             .available
@@ -1815,16 +1854,6 @@ pub async fn runtime(
         result["analysis_sessions"] = json!(state.ai.pipeline().ort.cached_session_count());
         result["paused"] = json!(st.paused);
         result["throttle"] = json!(state.throttle_rx.borrow().reason);
-        if limited && !busy {
-            if let Some(layers) = state
-                .resources
-                .lighter_layers(&state.hardware, st.active_chat_tier)
-            {
-                result["lighter_layers"] = json!(layers);
-            }
-        }
-        result["policy"] = json!(policy);
-        result["automatic"] = json!(automatic);
         result["auto_supported"] = json!(cfg!(windows));
         result["direct_load"] = json!(runtime.direct_load);
         if q.details {
@@ -1835,19 +1864,11 @@ pub async fn runtime(
         result["visual"] = json!(runtime.visual);
         result["context"] = json!(runtime.context);
         result["activity"] = state.resources.activity.snapshot();
-        let pipe = state.ai.pipeline();
-        result["analysis_available"] = json!(if let Some(tier) = st.staging_vision_tier {
-            pipe.vision.is_tier_available(tier)
-        } else {
-            pipe.vision.is_tier_available(st.active_vision_tier)
-                || pipe.faces.available()
-                || pipe.ocr.available()
-        });
+        result["analysis_available"] = json!(analysis_available);
         result["cpu_percent"] = json!(usage.cpu_percent);
         result["system_cpu_percent"] = json!(usage.system_cpu_percent);
         result["chat_cpu_percent"] = json!(usage.chat_cpu_percent);
         result["model"] = json!(runtime.model);
-        result["cpu_only"] = json!(runtime.cpu_only);
         result["ram_bytes"] = json!(usage.ram_bytes);
         result["chat_bytes"] = json!(usage.chat_bytes);
         result["idle_secs"] = json!(runtime.idle_secs);

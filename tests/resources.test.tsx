@@ -292,7 +292,7 @@ describe('AI resources and browser memory', () => {
       },
     });
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      if (url === '/api/chat/runtime')
+      if (url === '/api/chat/runtime?compact=true')
         return json({
           ...status,
           memory_limited: true,
@@ -325,18 +325,21 @@ describe('AI resources and browser memory', () => {
     const requests: string[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       requests.push(`${init?.method ?? 'GET'} ${url}`);
-      return json(url === '/api/chat/runtime' ? status : { items: [] });
+      return json(url === '/api/chat/runtime?compact=true' ? status : { items: [] });
     });
     render(<ChatView />);
     expect(await screen.findByText('Loads on first message')).toBeTruthy();
-    expect(requests.sort()).toEqual(['GET /api/chat/runtime', 'GET /api/chat/sessions']);
+    expect(requests.sort()).toEqual([
+      'GET /api/chat/runtime?compact=true',
+      'GET /api/chat/sessions',
+    ]);
   });
 
   it('lets the first prompt pick between identical names without opening a second thread', async () => {
     const sends: Array<{ content: string; person_choices?: Record<string, string> }> = [];
     let creates = 0;
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      if (url === '/api/chat/runtime') return json(status);
+      if (url === '/api/chat/runtime?compact=true') return json(status);
       if (url === '/api/chat/sessions') {
         if (init?.method !== 'POST') return json({ items: [] });
         creates++;
@@ -501,7 +504,7 @@ describe('AI resources and browser memory', () => {
     }));
     const old = { ...sessions[0], id: 'older' };
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-      if (url === '/api/chat/runtime') return json(status);
+      if (url === '/api/chat/runtime?compact=true') return json(status);
       expect(new Headers(init?.headers).get('X-Chat-Preview')).toBe('1');
       if (url === '/api/chat/sessions') return json({ items: sessions, has_older: true });
       if (url === '/api/chat/sessions?before_ms=1&before_id=s-49')
@@ -561,7 +564,7 @@ describe('AI resources and browser memory', () => {
     }));
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       calls.push(url);
-      if (url === '/api/chat/runtime') return json(status);
+      if (url === '/api/chat/runtime?compact=true') return json(status);
       if (url === '/api/chat/sessions') return json({ items: [] });
       if (url === '/api/chat/sessions/s') {
         preview = new Headers(init?.headers).get('X-Chat-Preview');

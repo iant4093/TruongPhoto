@@ -29,7 +29,11 @@ export function useRuntime(working = false, details = false) {
       const data = await getRuntime(details, controller.signal).catch(() => undefined);
       if (controller.signal.aborted) return;
       pending = undefined;
-      if (data?.phase) setStatus(data);
+      if (data?.phase) {
+        setStatus((prev) =>
+          !details && JSON.stringify(prev) === JSON.stringify(data) ? prev : data,
+        );
+      }
       timer = window.setTimeout(refresh, working || data?.busy ? 1500 : 10000);
     };
     void refresh();

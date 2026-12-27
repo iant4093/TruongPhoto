@@ -61,6 +61,13 @@ enum StartupRetry {
     Cpu,
 }
 
+// A second load of the large tiers can move many GiB onto the CPU at
+// precisely the moment the machine is under pressure. Keep CPU-only an
+// explicit choice there. Maximum retains the automatic recovery path.
+fn allow_cpu_retry(tier: ChatTier, options: ChatOptions) -> bool {
+    options.gpu_layers > 0 && !(options.balanced && tier.is_large_model())
+}
+
 fn gpu_resource_error(text: &str) -> bool {
     [
         "out of device memory",
@@ -110,7 +117,7 @@ fn startup_retry(stderr: &str, launch: ServerLaunch<'_>) -> Option<StartupRetry>
         return Some(StartupRetry::DisableReasoningBudget);
     }
     if !launch.cpu_only && gpu_resource_error(&text) {
-        return Some(StartupRetry::Cpu);
+        return allow_cpu_retry(launch.tier, launch.options).then_some(StartupRetry::Cpu);
     }
     if launch.direct_load
         && mentions(&[
@@ -267,6 +274,7 @@ pub struct SidecarLlamaRouter {
     /// Set if an older `llama-server` binary rejects `--reasoning-budget`.
     no_reasoning_budget: AtomicBool,
     direct_load_failed: AtomicBool,
+    retry_after: Mutex<Option<(ChatTier, ChatOptions, Instant)>>,
     in_flight: AtomicUsize,
     shutting_down: AtomicBool,
     cancelled: AtomicBool,
@@ -297,6 +305,7 @@ impl SidecarLlamaRouter {
             cpu_fallback_tiers: Mutex::new(HashSet::new()),
             no_reasoning_budget: AtomicBool::new(false),
             direct_load_failed: AtomicBool::new(false),
+            retry_after: Mutex::new(None),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -530,8 +539,25 @@ impl SidecarLlamaRouter {
         Ok(Some(port))
     }
 
+    // Don't repeat a failed multi-GB startup for every follow-up. Changing
+    // options, changing tiers or explicitly unloading permits an immediate retry.
+    fn defer_failed_start(&self, tier: ChatTier) {
+        let options = *self.options.lock();
+        if options.balanced && !self.stopped() {
+            let until = Instant::now() + Duration::from_secs(60);
+            *self.retry_after.lock() = Some((tier, options, until));
+        }
+    }
+
+    fn retry_deferred(&self, tier: ChatTier) -> bool {
+        let options = *self.options.lock();
+        self.retry_after
+            .lock()
+            .is_some_and(|(t, o, until)| t == tier && o == options && Instant::now() < until)
+    }
+
     fn ensure_server_port(&self, tier: ChatTier) -> Result<Option<u16>, AiError> {
-        if tier == ChatTier::Tier0 || self.stopped() {
+        if tier == ChatTier::Tier0 || self.stopped() || self.retry_deferred(tier) {
             return Ok(None);
         }
         let Some(bin_path) = discover_llama_server_bin_with_models_dir(&self.models_dir) else {
@@ -568,12 +594,12 @@ impl SidecarLlamaRouter {
                 existing.last_used = Instant::now();
                 return Ok(Some(existing.port));
             }
-            // Tier, offload mode, or mmproj availability changed, or child exited; drop and respawn cleanly.
-            *guard = None;
             self.loaded.store(false, Ordering::Release);
         }
-
+        // Waiting for the previous process must not hold up Stop or status.
+        let old = guard.take();
         drop(guard);
+        drop(old);
         let direct_load = cfg!(windows)
             && options.prefer_direct_load
             && options.balanced
@@ -701,6 +727,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             Ok(Some(port)) => port,
             Ok(None) => return self.classic_fallback(tier, input),
             Err(err) => {
+                self.defer_failed_start(tier);
                 tracing::warn!(tier = %tier, error = %err, "llama-server startup failed; falling back to ClassicChatRouter");
                 return self.classic_fallback(tier, input);
             }
@@ -769,8 +796,12 @@ impl ChatRouterBackend for SidecarLlamaRouter {
                 let died = self.clear_if_dead();
                 let err_low = err.to_string().to_ascii_lowercase();
                 let is_gpu_or_oom = died || gpu_resource_error(&err_low);
-                // Only latch CPU fallback on genuine sidecar crash/GPU/VRAM failure — NEVER on HTTP 400 or read timeout.
-                if is_gpu_or_oom && self.latch_cpu_fallback_and_restart(tier) {
+                // A bad request or a slow reply does not indicate a GPU failure.
+                let options = *self.options.lock();
+                if is_gpu_or_oom && !allow_cpu_retry(tier, options) {
+                    self.evict_idle(Duration::ZERO);
+                    self.defer_failed_start(tier);
+                } else if is_gpu_or_oom && self.latch_cpu_fallback_and_restart(tier) {
                     tracing::warn!(tier = %tier, error = %err, "llama-server inference failed on GPU; retrying on CPU");
                     if let Ok(Some(cpu_port)) = self.ensure_server_port(tier) {
                         if let Ok(c) =
@@ -1002,8 +1033,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         if !max_idle.is_zero() && self.in_flight.load(Ordering::Acquire) > 0 {
             return 0;
         }
-        // The lock is held while the server starts (up to minutes): it is in use, so not idle,
-        // and the periodic sweep must not wait for it. A forced eviction (`ZERO`) still waits.
+        // The periodic sweep must not wait for a busy slot. A forced eviction still waits.
         let mut guard = if max_idle.is_zero() {
             self.process.lock()
         } else {
@@ -1120,6 +1150,8 @@ impl ChatRouterBackend for SidecarLlamaRouter {
     fn clear_cpu_fallback(&self) {
         self.cpu_fallback_tiers.lock().clear();
         self.direct_load_failed.store(false, Ordering::Release);
+        self.fallback.store(false, Ordering::Release);
+        self.retry_after.lock().take();
     }
 
     fn shutdown(&self) {
@@ -3496,6 +3528,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_starts_back_off_only_for_the_same_balanced_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = SidecarLlamaRouter::new(dir.path());
+        let tier = ChatTier::Tier3;
+        router.defer_failed_start(tier);
+        assert!(router.retry_deferred(tier));
+        assert!(!router.retry_deferred(ChatTier::Tier1));
+        router.prepare(ChatOptions {
+            context: 4096,
+            ..Default::default()
+        });
+        assert!(!router.retry_deferred(tier));
+        router.defer_failed_start(tier);
+        router.clear_cpu_fallback();
+        assert!(!router.retry_deferred(tier));
+        router.interrupt();
+        router.defer_failed_start(tier);
+        assert!(!router.retry_deferred(tier));
+        router.prepare(ChatOptions {
+            balanced: false,
+            ..Default::default()
+        });
+        router.defer_failed_start(tier);
+        assert!(!router.retry_deferred(tier));
+    }
+
+    #[test]
     fn startup_retry_targets_the_failing_feature() {
         let launch = ServerLaunch {
             bin_path: Path::new("llama-server"),
@@ -3537,10 +3596,16 @@ mod tests {
             ),
             None
         );
-        assert_eq!(
-            startup_retry("vk_error_out_of_device_memory", launch),
-            Some(StartupRetry::Cpu)
-        );
+        let oom = "vk_error_out_of_device_memory";
+        assert_eq!(startup_retry(oom, launch), None);
+        let mut maximum = launch;
+        maximum.options.balanced = false;
+        assert_eq!(startup_retry(oom, maximum), Some(StartupRetry::Cpu));
+        maximum.options.gpu_layers = 0;
+        assert_eq!(startup_retry(oom, maximum), None);
+        let mut small = launch;
+        small.tier = ChatTier::Tier1;
+        assert_eq!(startup_retry(oom, small), Some(StartupRetry::Cpu));
         assert_eq!(
             startup_retry(
                 "out of memory",
