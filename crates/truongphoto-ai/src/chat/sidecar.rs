@@ -2468,6 +2468,46 @@ fn sanitize_sidecar_plan_with_tz(
         return;
     }
 
+    // Keep explicit rolling periods grounded in the user's local calendar.
+    // Small models may guess the wrong year or turn the date into a place.
+    // Leave quoted, negated and compound ranges to the model.
+    if plan.ocr_terms.is_none()
+        && (lower.contains("last ") || lower.contains("past "))
+        && ![
+            "before ",
+            "after ",
+            "until ",
+            "between ",
+            "except ",
+            "not ",
+            "excluding ",
+            "‘",
+            "“",
+            "\"",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        if let Some(((start, end), phrase)) =
+            super::classic::recent_date_range(&lower, now_utc.date_naive())
+        {
+            plan.date_from_ms = Some(start);
+            plan.date_to_ms = Some(end);
+            let short = phrase
+                .split_once(' ')
+                .map_or(phrase, |(_, rest)| rest.trim());
+            for field in [&mut plan.location_query, &mut plan.semantic_query] {
+                if field.as_deref().is_some_and(|value| {
+                    let clean = value.trim().to_ascii_lowercase();
+                    let clean = clean.strip_prefix("the ").unwrap_or(&clean);
+                    clean == phrase || clean == short
+                }) {
+                    *field = None;
+                }
+            }
+        }
+    }
+
     // Shift newly parsed LLM calendar-date UTC midnights to true local-day UTC timestamps BEFORE
     // any downstream merge/entity-swap logic compares them against `prior.date_*_ms`.
     shift_plan_dates_to_utc(plan, tz_offset_minutes);
@@ -3138,12 +3178,6 @@ fn sanitize_sidecar_plan_with_tz(
             let e =
                 Utc.from_utc_datetime(&today.and_hms_milli_opt(23, 59, 59, 999).expect("valid"));
             Some(((s.timestamp_millis(), e.timestamp_millis()), "last week"))
-        } else if lower.contains("last 30 days") || lower.contains("past 30 days") {
-            let start = today - chrono::Duration::days(30);
-            let s = Utc.from_utc_datetime(&start.and_hms_opt(0, 0, 0).expect("valid"));
-            let e =
-                Utc.from_utc_datetime(&today.and_hms_milli_opt(23, 59, 59, 999).expect("valid"));
-            Some(((s.timestamp_millis(), e.timestamp_millis()), "last 30 days"))
         } else if lower.contains("this month") {
             let s_d = NaiveDate::from_ymd_opt(cur_y, cur_m, 1).expect("valid");
             let e_d = NaiveDate::from_ymd_opt(cur_y, cur_m, calendar_month_last_day(cur_y, cur_m))
@@ -3803,6 +3837,52 @@ mod tests {
         assert!(!pid_file.exists());
         let status = child.wait().expect("wait");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn local_recent_ranges_replace_guessed_dates_without_shifting_twice() {
+        let mut plan = RouterPlan {
+            intent: Some("search".into()),
+            date_from_ms: Some(0),
+            date_to_ms: Some(1),
+            location_query: Some("the last two weeks".into()),
+            semantic_query: Some("Two weeks".into()),
+            ..Default::default()
+        };
+        sanitize_sidecar_plan_with_tz(
+            "Show my photos from the last two weeks",
+            &RouterPlan::default(),
+            &[],
+            &[],
+            fixed_now(),
+            Some(-480),
+            &mut plan,
+        );
+        let utc = |day| {
+            Utc.with_ymd_and_hms(2026, 11, day, 8, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        assert_eq!(plan.date_from_ms, Some(utc(8)));
+        assert_eq!(plan.date_to_ms, Some(utc(23) - 1));
+        assert_eq!(plan.location_query, None);
+        assert_eq!(plan.semantic_query, None);
+
+        let mut text = RouterPlan {
+            ocr_terms: Some("past 2 weeks".into()),
+            ..Default::default()
+        };
+        sanitize_sidecar_plan_with_tz(
+            "Find text saying \"past 2 weeks\"",
+            &RouterPlan::default(),
+            &[],
+            &[],
+            fixed_now(),
+            Some(-480),
+            &mut text,
+        );
+        assert_eq!(text.date_from_ms, None);
+        assert_eq!(text.date_to_ms, None);
     }
 
     #[test]

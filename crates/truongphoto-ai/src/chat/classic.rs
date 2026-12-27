@@ -548,6 +548,10 @@ fn parse_month_name(token: &str) -> Option<u32> {
 
 fn strip_optional_leading_prep(text: &str, match_start: usize) -> usize {
     let prefix = text[..match_start].trim_end();
+    let prefix = prefix
+        .strip_suffix_ci_word("the")
+        .unwrap_or(prefix)
+        .trim_end();
     for prep in ["during", "from", "in", "on", "of", "since", "past", "over"] {
         if let Some(stripped) = prefix.strip_suffix_ci_word(prep) {
             return stripped.len();
@@ -588,6 +592,52 @@ type DateBounds = (Option<i64>, Option<i64>);
 fn closed_date_range_ms(start: NaiveDate, end: NaiveDate) -> DateBounds {
     let (s, e) = date_range_ms(start, end);
     (Some(s), Some(e))
+}
+
+fn duration_quantity(word: &str) -> Option<i64> {
+    const WORDS: [&str; 12] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    word.parse::<i64>().ok().or_else(|| {
+        WORDS
+            .iter()
+            .position(|s| word.eq_ignore_ascii_case(s))
+            .map(|index| index as i64 + 1)
+    })
+}
+
+fn recent_period(
+    tokens: &[(&str, usize, usize)],
+    today: NaiveDate,
+) -> Option<(NaiveDate, usize, usize)> {
+    tokens.windows(3).find_map(|win| {
+        let (prefix, start, _) = win[0];
+        if !prefix.eq_ignore_ascii_case("last") && !prefix.eq_ignore_ascii_case("past") {
+            return None;
+        }
+        let n = duration_quantity(win[1].0).filter(|n| (1..=3650).contains(n))?;
+        let (unit, _, end) = win[2];
+        let days = match unit.to_ascii_lowercase().as_str() {
+            "day" | "days" => n,
+            "week" | "weeks" => n * 7,
+            "month" | "months" => n * 30,
+            "year" | "years" => n * 365,
+            _ => return None,
+        };
+        Some((
+            today.checked_sub_signed(ChronoDuration::days(days))?,
+            start,
+            end,
+        ))
+    })
+}
+
+/// Keep relative day ranges consistent when a local model misses the dates
+/// or interprets the time expression as a location or a visual description.
+pub(super) fn recent_date_range(text: &str, today: NaiveDate) -> Option<((i64, i64), &str)> {
+    let (from, start, end) = recent_period(&tokenize_with_spans(text), today)?;
+    Some((date_range_ms(from, today), &text[start..end]))
 }
 
 fn extract_date_range(
@@ -647,33 +697,13 @@ fn extract_date_range(
         }
     }
 
-    // 1. "last/past N days/weeks/months/years" (e.g., "last 30 days", "past 2 weeks", "last 2 years").
-    for win in tokens.windows(3) {
-        let (w0, s0, _) = win[0];
-        let (w1, _, _) = win[1];
-        let (w2, _, e2) = win[2];
-        if (w0.eq_ignore_ascii_case("last") || w0.eq_ignore_ascii_case("past"))
-            && w1.chars().all(|c| c.is_ascii_digit())
-        {
-            if let Ok(n) = w1.parse::<i64>() {
-                if (1..=3650).contains(&n) {
-                    let start_opt = match w2.to_ascii_lowercase().as_str() {
-                        "day" | "days" => Some(today - ChronoDuration::days(n)),
-                        "week" | "weeks" => Some(today - ChronoDuration::days(n * 7)),
-                        "month" | "months" => Some(today - ChronoDuration::days(n * 30)),
-                        "year" | "years" => Some(today - ChronoDuration::days(n * 365)),
-                        _ => None,
-                    };
-                    if let Some(d_start) = start_opt {
-                        let span_start = strip_optional_leading_prep(text, s0);
-                        return (
-                            Some(closed_date_range_ms(d_start, today)),
-                            remove_span(text, span_start, e2),
-                        );
-                    }
-                }
-            }
-        }
+    // 1. "last 30 days", "past two weeks", "last 2 years".
+    if let Some((from, start, end)) = recent_period(&tokens, today) {
+        let start = strip_optional_leading_prep(text, start);
+        return (
+            Some(closed_date_range_ms(from, today)),
+            remove_span(text, start, end),
+        );
     }
 
     // 1b. "older than N days/weeks/months/years" (e.g., "older than 2 years").
@@ -682,11 +712,8 @@ fn extract_date_range(
         let (w1, _, _) = win[1];
         let (w2, _, _) = win[2];
         let (w3, _, e3) = win[3];
-        if w0.eq_ignore_ascii_case("older")
-            && w1.eq_ignore_ascii_case("than")
-            && w2.chars().all(|c| c.is_ascii_digit())
-        {
-            if let Ok(n) = w2.parse::<i64>() {
+        if w0.eq_ignore_ascii_case("older") && w1.eq_ignore_ascii_case("than") {
+            if let Some(n) = duration_quantity(w2) {
                 if (1..=1000).contains(&n) {
                     let cutoff_opt = match w3.to_ascii_lowercase().as_str() {
                         "day" | "days" => Some(today - ChronoDuration::days(n)),
@@ -709,8 +736,8 @@ fn extract_date_range(
         let (w0, s0, _) = win[0];
         let (w1, _, _) = win[1];
         let (w2, _, e2) = win[2];
-        if w0.chars().all(|c| c.is_ascii_digit()) && w2.eq_ignore_ascii_case("ago") {
-            if let Ok(n) = w0.parse::<i64>() {
+        if w2.eq_ignore_ascii_case("ago") {
+            if let Some(n) = duration_quantity(w0) {
                 if (1..=3650).contains(&n) {
                     let range_opt = match w1.to_ascii_lowercase().as_str() {
                         "day" | "days" => {
@@ -2717,6 +2744,35 @@ mod tests {
             current_date_utc: Utc.with_ymd_and_hms(2026, 11, 22, 12, 0, 0).unwrap(),
             tz_offset_minutes: None,
         }
+    }
+
+    #[test]
+    fn word_durations_do_not_become_location_or_semantic_queries() {
+        let router = ClassicChatRouter::new();
+        let parse = |text| router.parse_turn(&test_input(text, RouterPlan::default()));
+        for (words, numbers) in [
+            (
+                "Show my photos from the last two weeks",
+                "Show my photos from the last 2 weeks",
+            ),
+            ("Photos in the past THREE days", "Photos in the past 3 days"),
+            ("Photos older than four years", "Photos older than 4 years"),
+            ("Photos five months ago", "Photos 5 months ago"),
+        ] {
+            let actual = parse(words);
+            let expected = parse(numbers);
+            assert!(
+                actual.date_from_ms.is_some() || actual.date_to_ms.is_some(),
+                "{words}"
+            );
+            assert_eq!(actual.date_from_ms, expected.date_from_ms);
+            assert_eq!(actual.date_to_ms, expected.date_to_ms);
+            assert_eq!(actual.location_query, None, "{words}");
+            assert_eq!(actual.semantic_query, None, "{words}");
+        }
+        let scoped = parse("Show me cats in the past two days");
+        assert_eq!(scoped.semantic_query.as_deref(), Some("cats"));
+        assert!(scoped.date_from_ms.is_some());
     }
 
     #[test]
