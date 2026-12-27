@@ -140,10 +140,16 @@ impl PeopleGraph {
     /// Two people the user named differently, or said are different, are never the same.
     fn may_be_same(&self, a: usize, b: usize) -> bool {
         let (pa, pb) = (&self.people[a], &self.people[b]);
-        let left = name_key(pa.name.as_deref());
-        let right = name_key(pb.name.as_deref());
-        (left.is_none() || right.is_none() || left == right)
-            && !repo::insights::is_dismissed_pair(&self.dismissed, &pa.id, &pb.id)
+        if let (Some(a), Some(b)) = (pa.name.as_deref(), pb.name.as_deref()) {
+            if !a.trim().is_empty()
+                && !b.trim().is_empty()
+                && name_key(Some(a)) != name_key(Some(b))
+            {
+                return false;
+            }
+        }
+        self.dismissed.is_empty()
+            || !repo::insights::is_dismissed_pair(&self.dismissed, &pa.id, &pb.id)
     }
 
     fn neighbors(&self, i: usize) -> Option<Vec<usize>> {
@@ -251,12 +257,13 @@ impl PeopleGraph {
     /// For each sampled face of person `a`, the other person it is closest to (when at least
     /// [`AGREEMENT_MIN_FACE_SIMILARITY`] alike). Returns `(person -> faces, faces read)`.
     fn closest_people(&self, a: usize, faces: &HybridVectorIndex) -> (HashMap<usize, u32>, u32) {
-        let competitors: Vec<usize> = self
-            .neighbors(a)
-            .unwrap_or_else(|| (0..self.people.len()).collect())
-            .into_iter()
-            .filter(|&j| j != a && self.sim(a, j) >= AGREEMENT_COMPETITOR_SIMILARITY)
-            .collect();
+        // The exact path can consider thousands of people. Only allocate
+        // room for the few who could compete for an actual vote.
+        let competes = |&j: &usize| j != a && self.sim(a, j) >= AGREEMENT_COMPETITOR_SIMILARITY;
+        let competitors: Vec<usize> = match self.neighbors(a) {
+            Some(ids) => ids.into_iter().filter(competes).collect(),
+            None => (0..self.people.len()).filter(competes).collect(),
+        };
         let mut counts: HashMap<usize, u32> = HashMap::new();
         let mut read = 0u32;
         for &vid in &self.samples[a] {
@@ -1045,6 +1052,130 @@ mod auto_merge_tests {
             .is_empty());
         }
         assert_eq!(votes.between(0, 1), 1.);
+    }
+
+    /// Uses no model, external library or identifying data. Each planted
+    /// pair has four distinct sample vectors per profile. Exercise the
+    /// same review and voting code as the UI.
+    #[test]
+    #[ignore = "large synthetic People benchmark (use --release -- --ignored --nocapture)"]
+    fn synthetic_people_scale() {
+        use std::time::Instant;
+        const PROFILES: usize = 24_000;
+        let mut seed = 928_371u64;
+        let mut face = || {
+            let v: Vec<_> = (0..512)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 40) as f32 / 8_388_608. - 1.
+                })
+                .collect();
+            l2_normalize(&v)
+        };
+        let mix = |v: &[f32], noise: &[f32], ratio: f32| {
+            let varied: Vec<_> = v.iter().zip(noise).map(|(x, y)| x + ratio * y).collect();
+            l2_normalize(&varied)
+        };
+        let pair = |a: &str, b: &str| (a.min(b).to_owned(), a.max(b).to_owned());
+        let tmp = tempfile::tempdir().unwrap();
+        let index = HybridVectorIndex::open_deferred(tmp.path(), "faces", 512).unwrap();
+        let mut g = graph(
+            (0..PROFILES)
+                .map(|i| (person(&format!("p{i:05}"), None, 4), face()))
+                .collect(),
+        );
+        let mut expected = HashSet::new();
+        for i in 0..160 {
+            let j = PROFILES - 1 - i;
+            g.centroids[j] = mix(&g.centroids[i], &face(), 0.75);
+            for who in [i, j] {
+                for _ in 0..4 {
+                    let slot = index.flat_count() as u32;
+                    index
+                        .add(slot, &mix(&g.centroids[who], &face(), 0.32))
+                        .unwrap();
+                    g.samples[who].push(slot);
+                }
+            }
+            let ids = pair(&g.people[i].id, &g.people[j].id);
+            match i {
+                0..100 => {
+                    expected.insert(ids);
+                }
+                100..120 => {
+                    g.photos[i].assets.insert(i as u32);
+                    g.photos[j].assets.insert(i as u32);
+                }
+                120..140 => {
+                    g.dismissed.insert(ids);
+                }
+                _ => {
+                    g.people[i].name = Some("Person A".into());
+                    g.people[j].name = Some("Person B".into());
+                }
+            }
+        }
+        let start = Instant::now();
+        let cards = review_candidates(&g, &index);
+        let review_time = start.elapsed();
+        assert_eq!(cards.len(), expected.len());
+        assert_eq!(
+            cards
+                .iter()
+                .map(|p| pair(&p.keep.id, &p.merge.id))
+                .collect::<HashSet<_>>(),
+            expected
+        );
+        let start = Instant::now();
+        let mut votes = Agreement::new(&g, &index);
+        let plan = plan_auto_merges(&g, Sensitivity::Balanced, &mut |a, b| {
+            votes.towards(a, b, 3)
+        });
+        let plan_time = start.elapsed();
+        assert_eq!(plan.len(), expected.len());
+        assert_eq!(
+            plan.iter()
+                .map(|(id, others)| {
+                    assert_eq!(others.len(), 1);
+                    pair(id, &others[0])
+                })
+                .collect::<HashSet<_>>(),
+            expected
+        );
+        assert!(!index.graph_loaded());
+        println!("[people] {PROFILES} profiles, 100 correct pairs and 60 exclusions, review {review_time:.2?}, plan {plan_time:.2?}");
+
+        drop(votes);
+        drop(g);
+        let mut nodes = Vec::new();
+        let mut photos = Vec::new();
+        for p in 0..2000u32 {
+            let base = face();
+            for shot in 0..6 {
+                nodes.push((p * 6 + shot, mix(&base, &face(), 0.55)));
+                photos.push(format!("picture-{shot}"));
+            }
+        }
+        let start = Instant::now();
+        let groups = truongphoto_ai::clustering::cluster_faces_in_place_until(
+            &mut nodes,
+            Some(&photos),
+            0.55,
+            3,
+            42,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(groups.len(), 2000);
+        assert!(groups
+            .iter()
+            .all(|g| g.len() == 6 && g.iter().all(|id| id / 6 == g[0] / 6)));
+        println!(
+            "[people] 12,000 faces, 2,000 complete groups, no mixed groups in {:.2?}",
+            start.elapsed()
+        );
     }
 
     /// Exercise the actual review and automatic rules without running a

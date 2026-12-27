@@ -66,6 +66,14 @@ cargo test -p truongphoto-server --release --locked --test soak_500k -- --ignore
 
 The test creates a temporary database and synthetic vectors. It does not need models or a photo library. Keep the reported times for ingest, index rebuild, timeline, map and filtered searches. Check the first query after releasing the index, then compare 67 searches against exact results. The concurrent test uses 16 readers and eight writers. It checks saved favorites and the totals used by Ask AI. The smaller 20,000-photo test runs in the regular suite.
 
+To check duplicate handling separately, run this test in the same environment.
+
+```sh
+cargo test -p truongphoto-server --release --locked --lib synthetic_people_scale -- --ignored --nocapture
+```
+
+The synthetic review includes 24,000 profiles. It expects 100 matches and checks that 60 excluded pairs stay separate because of shared photos, different names or a previous dismissal. It then groups 12,000 synthetic face vectors and checks membership for all 2,000 groups. This checks the grouping code in isolation. Verify detection and recognition separately with sample photos.
+
 ## Before publishing
 
 Verify that the packaged app launches and that the bundled helpers and map work on each supported operating system. Confirm installer checksums, signed updater artifacts and an update from the last public version. Keep the build logs, versions and rollback result with the release record. Leave private paths, photo names and embeddings out of shared logs.
