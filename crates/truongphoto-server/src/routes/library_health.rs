@@ -77,7 +77,7 @@ fn thumbnail_page(db: &Connection, after: &str) -> DbResult<Vec<Thumbnail>> {
         "SELECT a.id,a.updated_at_ms,a.thumb_rel_path FROM assets a
         WHERE a.id>?1 AND a.thumb_ready=1 AND {ONLINE} ORDER BY a.id LIMIT ?2"
     ))?;
-    let rows = stmt.query_map(params![after, PAGE], |r| {
+    let rows = stmt.query_map(params![after, PAGE as i64], |r| {
         Ok(Thumbnail {
             id: r.get(0)?,
             updated: r.get(1)?,
