@@ -1636,6 +1636,8 @@ async fn recurring_people_use_distinct_stacks_in_visible_folders() {
         tx.execute(
             "INSERT INTO assets(id,folder_id,kind,stack_group_id,capture_at_ms,created_at_ms,updated_at_ms)
              VALUES ('raw',?1,'photo','one',10,1,1),('jpg',?1,'photo','one',11,1,1),
+                    ('v1',?1,'photo','one',12,1,1),('v2',?1,'photo','one',13,1,1),
+                    ('v3',?1,'photo','one',14,1,1),('v4',?1,'photo','one',15,1,1),
                     ('next',?1,'photo',NULL,40,1,1),('restricted',?2,'photo',NULL,55,1,1)",
             truongphoto_db::rusqlite::params![allow,other],
         )?;
@@ -1670,6 +1672,8 @@ async fn recurring_people_use_distinct_stacks_in_visible_folders() {
         ))
         .await;
     assert_eq!(all["total_count"], 2);
+    assert_eq!(all["items"][0]["id"], "once");
+    assert_eq!(all["items"][0]["face_count"], 6);
     let (_, _, admin_page) = app
         .send(TestHarness::req_json(
             Method::GET,

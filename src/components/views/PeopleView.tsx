@@ -907,7 +907,7 @@ export function reuseUnchangedPeople(
 const personCardSelector = (personId: string) =>
   `[data-person-id="${personId.replace(/["\\]/g, '\\$&')}"]`;
 
-/** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
+/** Fallback for older servers without stack-aware People sections. */
 const MIN_PERSON_FACES = 6;
 
 /** The people list as last shown, so coming back to People draws instantly while it refreshes. */
@@ -1324,7 +1324,11 @@ export const PeopleView: React.FC = () => {
     if (section === 'hidden' ? !p.is_hidden : p.is_hidden) return false;
     if (query) return (p.name ?? 'Unnamed').toLowerCase().includes(query);
     if (mergeMode || section === 'hidden') return true;
-    if (section === 'discover') return isSmallGroup(p);
+    if (section === 'discover') {
+      // A single stack can have many faces. Only the server knows how
+      // many independent photos the profile spans in this user's folders.
+      return info.small_count != null || isSmallGroup(p);
+    }
     return showSmallGroups || !isSmallGroup(p);
   });
   cardHandlersRef.current = {
@@ -1631,7 +1635,7 @@ export const PeopleView: React.FC = () => {
           }
           description={
             section === 'people'
-              ? 'Name someone in Discover to add them here. Groups with six or more faces also appear here.'
+              ? 'Name someone in Discover to add them here. Groups from six or more photos also appear here.'
               : section === 'discover' && !showSingleStack && smallGroupCount > 0
                 ? 'Include groups from just one photo above to review them.'
                 : 'New groups appear here when available.'

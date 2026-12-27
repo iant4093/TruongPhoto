@@ -547,7 +547,7 @@ describe('PeopleView RBAC & Interactions', () => {
   });
 
   it('starts Discover with recurring people and reveals single-stack profiles on demand', async () => {
-    const one = { ...samplePeople[1], id: 'one', face_count: 2 };
+    const one = { ...samplePeople[1], id: 'one', face_count: 6 };
     const recurring = { ...samplePeople[1], id: 'multi', face_count: 4 };
     vi.stubGlobal(
       'fetch',
@@ -565,9 +565,9 @@ describe('PeopleView RBAC & Interactions', () => {
     await screen.findByText('Alice');
     fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
     expect(await screen.findByText('4 faces')).toBeTruthy();
-    expect(screen.queryByText('2 faces')).toBeNull();
+    expect(screen.queryByText('6 faces')).toBeNull();
     fireEvent.click(screen.getByRole('checkbox', { name: /Include groups from just one photo/ }));
-    expect(await screen.findByText('2 faces')).toBeTruthy();
+    expect(await screen.findByText('6 faces')).toBeTruthy();
     view.unmount();
   });
 

@@ -39,33 +39,14 @@ fn same_detection([x, y, w, h]: [f64; 4], [a, b, c, d]: [f64; 4]) -> bool {
 /// initial profile. All good matches can still be assigned to the person.
 /// The input is ordered best first, with one detection per photo.
 fn independent_samples<'a>(faces: &[&'a repo::ai::PendingFace]) -> Vec<&'a repo::ai::PendingFace> {
-    let mut stacks = std::collections::HashSet::new();
-    let mut sorted: Vec<_> = faces
-        .iter()
-        .copied()
-        .filter(|face| stacks.insert(&face.sighting))
-        .collect();
-    sorted.sort_by_key(|f| f.captured);
-    let mut last = HashMap::<&str, (i64, usize)>::new();
-    let mut samples = Vec::<&repo::ai::PendingFace>::new();
-    for f in sorted {
-        if let Some(camera) = f.camera.as_deref().filter(|s| !s.is_empty()) {
-            if let Some((ts, pos)) = last.get_mut(camera) {
-                let same_burst = ts.abs_diff(f.captured) < 3000;
-                *ts = f.captured;
-                if same_burst {
-                    if f.quality > samples[*pos].quality {
-                        samples[*pos] = f;
-                    }
-                    continue;
-                }
-            }
-            last.insert(camera, (f.captured, samples.len()));
-        }
-        samples.push(f);
-    }
-    samples.sort_by(|a, b| b.quality.total_cmp(&a.quality));
-    samples
+    repo::people::independent_sightings(
+        faces
+            .iter()
+            .map(|f| (f.sighting.as_str(), f.camera.as_deref(), f.captured)),
+    )
+    .into_iter()
+    .map(|i| faces[i])
+    .collect()
 }
 
 #[test]

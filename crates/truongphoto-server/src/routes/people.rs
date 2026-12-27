@@ -83,25 +83,29 @@ pub(crate) fn recompute_person_centroid(
             r.get::<_, Option<String>>(5)?,
         ))
     })?;
-    let mut face_count = 0;
+    let candidates = vids.collect::<Result<Vec<_>, _>>()?;
+    drop(query);
+    let face_count = candidates.len();
+    let valid: Vec<_> = candidates
+        .into_iter()
+        .filter(|(vid, quality, manual, ..)| {
+            vid.is_some() && (*manual || *quality >= MIN_SEED_FACE_QUALITY)
+        })
+        .collect();
+    let selected = repo::people::independent_sightings(
+        valid
+            .iter()
+            .map(|(_, _, _, stack, time, camera)| (stack.as_str(), camera.as_deref(), *time)),
+    );
     let mut samples = Vec::new();
-    let mut sources = repo::people::SampleSources::default();
-    for row in vids {
-        let (vid, quality, manual, stack, captured, camera) = row?;
-        face_count += 1;
-        let Some(vid) = vid else {
+    for rank in selected {
+        let (Some(vid), quality, manual, ..) = valid[rank] else {
             continue;
         };
-        if !manual && quality < MIN_SEED_FACE_QUALITY {
+        if !faces_index.has_embedding(vid) {
             continue;
         }
         if let Some(vec) = faces_index.flat().get_f32(vid) {
-            if !vec.iter().all(|x| x.is_finite()) || !vec.iter().any(|x| x.abs() > 1e-6) {
-                continue;
-            }
-            if !sources.accept(stack, camera, captured) {
-                continue;
-            }
             let weight = if manual { 1.0 } else { quality.clamp(0.3, 1.0) };
             samples.push((l2_normalize(&vec), weight, manual));
             if samples.len() >= 128 {
@@ -109,7 +113,6 @@ pub(crate) fn recompute_person_centroid(
             }
         }
     }
-    drop(query);
     // Use a preliminary center to trim distant automatic outliers. Manual
     // assignments always participate. This never deletes a face or changes a label.
     let mut sum = vec![0.0; faces_index.flat().dim()];
@@ -640,12 +643,11 @@ pub async fn sample_faces(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Vec<String>>, AppError> {
-    Ok(Json(state.db.read(move|db|{
-        let mut q=db.prepare("SELECT f.id FROM faces f JOIN assets a ON a.id=f.asset_id WHERE f.person_id=?1 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL
-            GROUP BY COALESCE(a.stack_group_id,a.id) ORDER BY MAX(COALESCE(f.quality,0.3)*f.det_score) DESC LIMIT 5")?;
-        let rows=q.query_map([id],|r|r.get(0))?;
-        Ok(rows.collect::<Result<Vec<String>,_>>()?)
-    }).await?))
+    let samples = state
+        .db
+        .read(move |db| repo::people::review_examples(db, &id))
+        .await?;
+    Ok(Json(samples))
 }
 pub async fn history(
     RequireAdmin(_): RequireAdmin,

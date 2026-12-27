@@ -252,20 +252,11 @@ pub fn people_page(
         Value::Integer(i64::from(section == "hidden")),
     ];
     let allowed = rbac_sql::folder_clause("a", scope, &mut args);
-    // Discover can omit profiles from a single photo/stack without
-    // hiding them. Count independent sources only for small groups and
-    // reuse the same visibility predicate as the main face count.
-    let recurring = if section == "recurring" {
-        format!(
-            "CASE WHEN sightings BETWEEN 2 AND 5 AND pin=0 AND named=0 THEN
-            (SELECT COUNT(DISTINCT COALESCE(a.stack_group_id,a.id))>1 FROM faces f
-             JOIN assets a ON a.id=f.asset_id
-             WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
-               AND a.deleted_at_ms IS NULL AND {allowed}) ELSE 0 END"
-        )
-    } else {
-        "0".to_owned()
-    };
+    // A stack or a photo with repeated detections counts once when
+    // deciding where to show a group. Keep the raw face count on its card.
+    // Stop at six distinct sources and avoid the second lookup entirely
+    // for named, pinned and already-small groups on the main page.
+    let check_from = if section == "recurring" { 2 } else { 6 };
     let condition = match section {
         "people" => "small=0",
         "discover" => "small=1",
@@ -300,10 +291,19 @@ pub fn people_page(
         (SELECT COUNT(*) FROM faces f JOIN assets a ON a.id=f.asset_id
            WHERE f.person_id=p.id AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND {allowed}) AS sightings
       FROM people p WHERE p.is_hidden=?3 AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
-    ), groups AS MATERIALIZED (
-      SELECT id,pin,-sightings AS weight,created,named,(named=0 AND pin=0 AND sightings<6) AS small,
-        {recurring} AS recurring
+    ), sources AS MATERIALIZED (
+      SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
+        SELECT COUNT(*) FROM (
+          SELECT DISTINCT COALESCE(a.stack_group_id,a.id) FROM faces f JOIN assets a ON a.id=f.asset_id
+          WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
+            AND a.deleted_at_ms IS NULL AND {allowed} LIMIT 6
+        )
+      ) ELSE sightings END AS photos
       FROM visible WHERE sightings>0
+    ), groups AS MATERIALIZED (
+      SELECT id,pin,-sightings AS weight,created,named,(named=0 AND pin=0 AND photos<6) AS small,
+        (named=0 AND pin=0 AND photos BETWEEN 2 AND 5) AS recurring
+      FROM sources
     ), stats AS (
       SELECT COUNT(*) FILTER (WHERE {condition}) AS n,COUNT(*) FILTER(WHERE small=1) AS small_count,COUNT(*) AS visible FROM groups
     ), page AS MATERIALIZED (
@@ -1072,32 +1072,96 @@ pub fn create_person_for_cluster(
     Ok(person_id)
 }
 
-/// Use only one representative from a stack or short burst when computing
-/// a profile or voting on an identity. Call in preference order (manual
-/// confirmations first, then quality). Callers cap the number of samples.
-#[derive(Default)]
-pub struct SampleSources {
-    stacks: HashSet<String>,
-    times: Vec<(String, i64)>,
+/// Input is ordered by preference (manual choices, then quality). Keep the
+/// best row for each stack and each continuous burst from the same camera.
+/// Group chronologically before picking winners so that a long burst cannot
+/// collect extra votes just because the strongest shots are far apart.
+pub fn independent_sightings<'a>(
+    ranked: impl Iterator<Item = (&'a str, Option<&'a str>, i64)>,
+) -> Vec<usize> {
+    let mut stacks = HashSet::new();
+    let mut bursts = Vec::new();
+    let mut selected = Vec::new();
+    for (rank, (stack, camera, captured)) in ranked.enumerate() {
+        if !stacks.insert(stack) {
+            continue;
+        }
+        if let Some(model) = camera.map(str::trim).filter(|s| !s.is_empty()) {
+            bursts.push((model, captured, rank));
+        } else {
+            selected.push(rank);
+        }
+    }
+    bursts.sort_unstable();
+    let mut previous = None;
+    for (camera, time, rank) in bursts {
+        if let Some((model, last, position)) = previous {
+            if camera == model && time.abs_diff(last) < 3000 {
+                selected[position] = rank.min(selected[position]);
+                previous = Some((camera, time, position));
+                continue;
+            }
+        }
+        previous = Some((camera, time, selected.len()));
+        selected.push(rank);
+    }
+    selected.sort_unstable();
+    selected
 }
 
-impl SampleSources {
-    pub fn accept(&mut self, stack: String, camera: Option<String>, captured: i64) -> bool {
-        if !self.stacks.insert(stack) {
-            return false;
-        }
-        if let Some(camera) = camera.filter(|s| !s.is_empty()) {
-            if self
-                .times
+#[test]
+fn continuous_camera_bursts_vote_once_even_when_the_middle_shots_rank_last() {
+    let ranked = [
+        ("raw", Some("Phone"), 0),
+        ("end", Some("Phone"), 6000),
+        ("raw", Some("Phone"), 10000),
+        ("alt", Some("Other"), 1),
+        ("later", Some("Phone"), 9000),
+        ("mid2", Some("Phone"), 4000),
+        ("mid1", Some("Phone"), 2000),
+        ("unknown", None, 2000),
+    ];
+    assert_eq!(independent_sightings(ranked.into_iter()), [0, 3, 4, 7]);
+}
+
+/// One profile at a time. We keep only small row descriptors while grouping
+/// bursts, never the decoded 512-dimensional vectors.
+#[derive(Default)]
+struct RankedFaces<T> {
+    rows: Vec<(T, String, Option<String>, i64)>,
+}
+
+impl<T: Clone> RankedFaces<T> {
+    fn best(&self, limit: usize) -> Vec<T> {
+        independent_sightings(
+            self.rows
                 .iter()
-                .any(|(other, ts)| *other == camera && ts.abs_diff(captured) < 3000)
-            {
-                return false;
-            }
-            self.times.push((camera, captured));
-        }
-        true
+                .map(|(_, stack, camera, time)| (stack.as_str(), camera.as_deref(), *time)),
+        )
+        .into_iter()
+        .take(limit)
+        .map(|rank| self.rows[rank].0.clone())
+        .collect()
     }
+}
+
+/// Choose examples using the same independent sources as merge voting.
+pub fn review_examples(conn: &Connection, person_id: &str) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.id, COALESCE(a.stack_group_id,a.id), meta.camera_model, a.capture_at_ms
+         FROM faces f JOIN assets a ON a.id=f.asset_id
+         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         WHERE f.person_id=?1 AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL
+         ORDER BY (f.assigned_by='manual') DESC, COALESCE(f.quality,0.3)*f.det_score DESC, f.id",
+    )?;
+    let mut samples = RankedFaces::<String>::default();
+    let mut rows = stmt.query([person_id])?;
+    while let Some(row) = rows.next()? {
+        samples
+            .rows
+            .push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+    }
+    Ok(samples.best(5))
 }
 
 /// Up to `per_person` face vector ids for every person (visible photos only), best-quality
@@ -1134,26 +1198,26 @@ pub fn sample_face_vector_ids_for(
            AND a.deleted_at_ms IS NULL AND a.is_hidden=0
            AND COALESCE(fe.vector_id,f.vector_id) IS NOT NULL
          ORDER BY f.person_id,(f.assigned_by='manual') DESC,COALESCE(f.quality,0.3) DESC, f.det_score DESC, vid ASC"))?;
-    let mut out: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
-    let mut last_person = String::new();
-    let mut sources = SampleSources::default();
+    let mut out = std::collections::HashMap::new();
+    let mut last_person: Option<String> = None;
+    let mut samples = RankedFaces::<u32>::default();
     let mut rows = stmt.query(params_from_iter(args))?;
     while let Some(row) = rows.next()? {
-        let person: String = row.get(0)?;
+        let person = row.get_ref(0)?.as_str().map_err(|e| to_sql_err(e, 0))?;
         let vid: i64 = row.get(1)?;
         let Ok(vid) = u32::try_from(vid) else {
             continue;
         };
-        if person != last_person {
-            last_person = person.clone();
-            sources.stacks.clear();
-            sources.times.clear();
+        if last_person.as_deref() != Some(person) {
+            if let Some(id) = last_person.replace(person.to_owned()) {
+                out.insert(id, samples.best(per_person));
+                samples.rows.clear();
+            }
         }
-        let list = out.entry(person).or_default();
-        if list.len() >= per_person || !sources.accept(row.get(2)?, row.get(4)?, row.get(3)?) {
-            continue;
-        }
-        list.push(vid);
+        samples.rows.push((vid, row.get(2)?, row.get(4)?, row.get(3)?));
+    }
+    if let Some(id) = last_person {
+        out.insert(id, samples.best(per_person));
     }
     Ok(out)
 }
