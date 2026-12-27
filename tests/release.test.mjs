@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
-import { verifyRuntime, verifyWebApp } from '../scripts/verify-package.mjs';
+import { verifyRuntime, verifyToolVersion, verifyWebApp } from '../scripts/verify-package.mjs';
 import { runtimeCache } from '../scripts/runtime-cache.mjs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   pickUpdatedArchive,
   releaseOptions,
@@ -141,6 +141,22 @@ describe('Bundled runtime cache', () => {
 });
 
 describe('Installed application', () => {
+  it('runs bundled helpers from their own directory even when the bundle path is relative', () => {
+    const dir = join('target', 'release', 'TruongPhoto.app', 'Contents', 'Resources', 'ffmpeg');
+    verifyToolVersion(dir, 'ffmpeg', '-version', (exe, flags, options) => {
+      expect(options.cwd).toBe(resolve(dir));
+      expect(exe).toBe(resolve(dir, 'ffmpeg'));
+      expect(flags).toEqual(['-version']);
+      return { status: 0, stdout: 'ffmpeg version 1', stderr: '' };
+    });
+    expect(() =>
+      verifyToolVersion(dir, 'ffprobe', '-version', () => ({
+        status: 1,
+        stdout: '',
+        stderr: 'failed to start',
+      })),
+    ).toThrow(/failed to start/);
+  });
   it('rejects a missing or modified helper even if the directory and manifest are present', async () => {
     const root = temporaryRoot();
     const cache = runtimeCache(root, 'llama', 'pin', ['tool']);

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { basemap, fileDigest } from './runtime-cache.mjs';
 
 export async function verifyRuntime(source, installed, signedMac) {
@@ -27,27 +27,37 @@ export async function verifyRuntime(source, installed, signedMac) {
   return entries.length;
 }
 
+export function verifyToolVersion(installed, tool, flag, run = spawnSync) {
+  // The workflow passes a relative macOS bundle path. Resolve it before
+  // switching to the helper directory for its adjacent dynamic libraries.
+  const cwd = resolve(installed);
+  const probe = run(join(cwd, tool), [flag], {
+    cwd,
+    timeout: 30_000,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (probe.error) throw probe.error;
+  const output = `${probe.stdout}\n${probe.stderr}`.trim();
+  assert.equal(
+    probe.status,
+    0,
+    `${tool} version check failed (${probe.status}) ${output.slice(-500)}`,
+  );
+  assert.match(output, /version/i, `${tool} returned no version`);
+}
+
 export async function verifyResources(stagedRoot, resourceRoot) {
   const mac = process.platform === 'darwin';
   for (const name of ['ffmpeg', 'llama']) {
     const installed = join(resourceRoot, name);
     const count = await verifyRuntime(join(stagedRoot, name), installed, mac);
     for (const tool of name === 'llama' ? ['llama-server'] : ['ffmpeg', 'ffprobe']) {
-      const executable = join(installed, mac ? tool : `${tool}.exe`);
-      const probe = spawnSync(executable, [name === 'llama' ? '--version' : '-version'], {
-        cwd: installed,
-        timeout: 30_000,
-        encoding: 'utf8',
-        windowsHide: true,
-      });
-      if (probe.error) throw probe.error;
-      const output = `${probe.stdout}\n${probe.stderr}`.trim();
-      assert.equal(
-        probe.status,
-        0,
-        `${tool} version check failed (${probe.status}) ${output.slice(-500)}`,
+      verifyToolVersion(
+        installed,
+        mac ? tool : `${tool}.exe`,
+        name === 'llama' ? '--version' : '-version',
       );
-      assert.match(output, /version/i, `${tool} returned no version`);
     }
     console.log(`Validated ${count} installed ${name} files and version output`);
   }
