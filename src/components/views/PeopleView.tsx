@@ -1499,7 +1499,8 @@ export const PeopleView: React.FC = () => {
       {!mergeMode && section === 'discover' && !query && (
         <div className="discover-choices">
           <p className="view-subtitle">
-            Name or pin a person to move them to People. A stack counts as one photo.
+            Name or pin a person to move them to People. A stack or copies of the same file count as
+            one photo.
           </p>
           <label>
             <input

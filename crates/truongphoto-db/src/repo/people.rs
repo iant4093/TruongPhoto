@@ -237,6 +237,16 @@ pub fn summaries_by_id(
         .collect())
 }
 
+/// Use the same evidence for grouping, profile placement, examples and
+/// review votes. Prefer a stack, then the stored primary file fingerprint.
+/// This is only a conservative vote discount. It never identifies a face,
+/// merges assets or removes a file. The caller must use `assets a`.
+pub const FACE_SOURCE_SQL: &str = "COALESCE(a.stack_group_id,
+    (SELECT 'copy:' || af.partial_blake3 FROM asset_files af
+       WHERE af.id=a.primary_file_id AND af.asset_id=a.id
+         AND af.file_size>0 AND length(af.partial_blake3)=64),
+    a.id)";
+
 /// Count only allowed sightings. Do not sort or decode all cover faces to
 /// discard most of them while paging. The cursor includes every tie-breaker.
 pub fn people_page(
@@ -295,7 +305,7 @@ pub fn people_page(
         Value::Integer(visibility),
     ];
     let allowed = rbac_sql::folder_clause("a", scope, &mut args);
-    // A stack or a photo with repeated detections counts once when
+    // A stack, copied file or photo with repeated detections counts once when
     // deciding where to show a group. Keep the raw face count on its card.
     // Stop at six distinct sources and avoid the second lookup entirely
     // for named, pinned and already-small groups on the main page.
@@ -337,7 +347,7 @@ pub fn people_page(
     ), sources AS MATERIALIZED (
       SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
         SELECT COUNT(*) FROM (
-          SELECT DISTINCT COALESCE(a.stack_group_id,a.id) FROM faces f JOIN assets a ON a.id=f.asset_id
+          SELECT DISTINCT {FACE_SOURCE_SQL} FROM faces f JOIN assets a ON a.id=f.asset_id
           WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
             AND a.deleted_at_ms IS NULL AND {allowed} LIMIT 6
         )
@@ -1153,6 +1163,51 @@ pub fn independent_sightings<'a>(
 }
 
 #[test]
+fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbResult<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    crate::migrations::run_migrations(&mut db)?;
+    db.execute_batch(
+        "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+         VALUES ('one','One','/one',1,1),('two','Two','/two',1,1);
+         INSERT INTO people(id,created_at_ms,updated_at_ms) VALUES('p',1,1);
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<6)
+         INSERT INTO assets(id,folder_id,kind,primary_file_id,capture_at_ms,created_at_ms,updated_at_ms)
+         SELECT 'a'||i,CASE WHEN i<=3 THEN 'one' ELSE 'two' END,'photo','file-a'||i,i*5000,1,1 FROM seq;
+         INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,
+                                 file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+         SELECT primary_file_id,id,folder_id,id||'.jpg','primary','image/jpeg','jpg',
+                6000,1,printf('%064x',1),1,1 FROM assets;
+         INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,vector_id,created_at_ms,updated_at_ms)
+         SELECT 'face-'||id,id,0,0,0.4,0.4,0.95,0.9,capture_at_ms/5000,1,1 FROM assets;",
+    )?;
+    let unassigned = ai::list_unassigned_faces_with_quality(&db)?;
+    assert_eq!(unassigned.len(), 6);
+    assert!(unassigned
+        .iter()
+        .all(|r| r.sighting == unassigned[0].sighting));
+    db.execute("UPDATE faces SET person_id='p',assigned_by='auto'", [])?;
+    let page = |section| people_page(&db, &RbacScope::AdminAll, section, "", 50, None);
+    assert_eq!(page("people")?.total_count, 0);
+    assert_eq!(page("recurring")?.total_count, 0);
+    assert_eq!(page("discover")?.items[0].face_count, 6);
+    assert_eq!(review_examples(&db, "p")?.len(), 1);
+    assert_eq!(sample_face_vector_ids_by_person(&db, 24)?["p"].len(), 1);
+
+    // Different primary files with the same size still count separately.
+    db.execute(
+        "UPDATE asset_files SET partial_blake3=printf('%064x',rowid)",
+        [],
+    )?;
+    assert_eq!(page("people")?.items[0].face_count, 6);
+    assert_eq!(sample_face_vector_ids_by_person(&db, 24)?["p"].len(), 6);
+    // Old libraries without usable file information retain per-photo evidence.
+    db.execute("UPDATE assets SET primary_file_id=NULL", [])?;
+    assert_eq!(page("people")?.total_count, 1);
+    Ok(())
+}
+
+#[test]
 fn continuous_camera_bursts_vote_once_even_when_the_middle_shots_rank_last() {
     let ranked = [
         ("raw", Some("Phone"), 0),
@@ -1190,13 +1245,13 @@ impl<T: Clone> RankedFaces<T> {
 
 /// Choose examples using the same independent sources as merge voting.
 pub fn review_examples(conn: &Connection, person_id: &str) -> DbResult<Vec<String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT f.id, COALESCE(a.stack_group_id,a.id), meta.camera_model, a.capture_at_ms
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT f.id, {FACE_SOURCE_SQL}, meta.camera_model, a.capture_at_ms
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
          WHERE f.person_id=?1 AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL
          ORDER BY (f.assigned_by='manual') DESC, COALESCE(f.quality,0.3)*f.det_score DESC, f.id",
-    )?;
+    ))?;
     let mut samples = RankedFaces::<String>::default();
     let mut rows = stmt.query([person_id])?;
     while let Some(row) = rows.next()? {
@@ -1231,7 +1286,7 @@ pub fn sample_face_vector_ids_for(
     };
     let args = people.map(serde_json::to_string).transpose()?;
     let mut stmt=conn.prepare(&format!(
-        "SELECT f.person_id,COALESCE(fe.vector_id,f.vector_id) AS vid,COALESCE(a.stack_group_id,a.id),
+        "SELECT f.person_id,COALESCE(fe.vector_id,f.vector_id) AS vid,{FACE_SOURCE_SQL},
                 a.capture_at_ms,meta.camera_model
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
