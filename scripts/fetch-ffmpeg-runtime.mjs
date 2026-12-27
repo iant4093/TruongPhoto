@@ -25,6 +25,7 @@ import {
 import { cpus, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runtimeCache } from './runtime-cache.mjs';
 
 const WIN_BUILD_TAG = 'autobuild-2026-12-18-12-47';
 const WIN_ARCHIVE = 'ffmpeg-n9.1-55-g7b14643730-win64-lgpl-shared-9.1.zip';
@@ -57,19 +58,35 @@ const MAC_CONFIGURE_FLAGS = [
 ];
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const destDir = join(root, 'src-tauri', 'resources', 'ffmpeg');
 const isWin = process.platform === 'win32' && process.arch === 'x64';
 const isMac = process.platform === 'darwin' && process.arch === 'arm64';
-const exe = isWin ? '.exe' : '';
 
 if (!isWin && !isMac) {
   console.log(`[ffmpeg-runtime] Skipping bundled ffmpeg on ${process.platform}-${process.arch}`);
   process.exit(0);
 }
 
-mkdirSync(destDir, { recursive: true });
-if (existsSync(join(destDir, `ffmpeg${exe}`)) && existsSync(join(destDir, `ffprobe${exe}`))) {
-  console.log(`[ffmpeg-runtime] Already present at ${destDir}`);
+const runtime = runtimeCache(
+  root,
+  'ffmpeg',
+  isWin ? WIN_SHA256 : [SRC_SHA256, ...MAC_CONFIGURE_FLAGS].join(' '),
+  isWin
+    ? [
+        'ffmpeg.exe',
+        'ffprobe.exe',
+        'LICENSE-ffmpeg.txt',
+        'avcodec-63.dll',
+        'avformat-63.dll',
+        'avutil-61.dll',
+        'avfilter-12.dll',
+        'avdevice-63.dll',
+        'swscale-10.dll',
+        'swresample-7.dll',
+      ]
+    : ['ffmpeg', 'ffprobe', 'LICENSE-ffmpeg.txt', 'BUILD-INFO.txt'],
+);
+if (await runtime.ready()) {
+  console.log(`[ffmpeg-runtime] Verified staged files at ${runtime.dest}`);
   process.exit(0);
 }
 
@@ -80,7 +97,22 @@ const run = (cmd, args, opts = {}) => {
 
 const download = (url, dest, sha256) => {
   console.log(`[ffmpeg-runtime] Downloading ${url}...`);
-  run('curl', ['-fSL', '--retry', '3', '-o', dest, url]);
+  const result = spawnSync(
+    'curl',
+    ['-fSL', '--retry', '3', '-w', '%{http_code}', '-o', dest, url],
+    {
+      stdio: ['ignore', 'pipe', 'inherit'],
+      encoding: 'utf8',
+    },
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    const error = new Error(
+      `curl failed for ${url} (HTTP ${result.stdout}, exit ${result.status})`,
+    );
+    error.httpStatus = result.stdout?.trim();
+    throw error;
+  }
   const digest = createHash('sha256').update(readFileSync(dest)).digest('hex');
   if (digest !== sha256) {
     throw new Error(`SHA-256 mismatch for ${url}: expected ${sha256}, got ${digest}`);
@@ -91,8 +123,10 @@ const download = (url, dest, sha256) => {
 const downloadWindowsBuild = (dest) => {
   try {
     download(WIN_URL, dest, WIN_SHA256);
-    return;
+    return WIN_ARCHIVE;
   } catch (err) {
+    // Only switch builds if the provider has removed the dated release.
+    if (!['404', '410'].includes(err.httpStatus)) throw err;
     console.warn(
       `[ffmpeg-runtime] Pinned build unavailable (${err.message}); using ${WIN_LATEST_ARCHIVE}`,
     );
@@ -107,6 +141,7 @@ const downloadWindowsBuild = (dest) => {
     throw new Error(`No checksum for ${WIN_LATEST_ARCHIVE}`);
   }
   download(`${WIN_LATEST_BASE}/${WIN_LATEST_ARCHIVE}`, dest, line[0]);
+  return `${WIN_LATEST_ARCHIVE} (${line[0]})`;
 };
 
 const workDir = join(tmpdir(), `truongphoto-ffmpeg-${Date.now()}`);
@@ -115,25 +150,24 @@ mkdirSync(workDir, { recursive: true });
 try {
   if (isWin) {
     const archivePath = join(workDir, WIN_ARCHIVE);
-    downloadWindowsBuild(archivePath);
+    const source = downloadWindowsBuild(archivePath);
     const extractDir = join(workDir, 'extract');
     mkdirSync(extractDir, { recursive: true });
-    run('powershell', [
-      '-NoProfile',
-      '-Command',
-      `Expand-Archive -Path '${archivePath}' -DestinationPath '${extractDir}' -Force`,
-    ]);
+    const tar = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+    run(tar, ['-xf', archivePath, '-C', extractDir]);
     const [topLevel] = readdirSync(extractDir);
     const buildDir = join(extractDir, topLevel);
     const binDir = join(buildDir, 'bin');
-    for (const name of readdirSync(binDir)) {
-      const lower = name.toLowerCase();
-      if (lower === 'ffmpeg.exe' || lower === 'ffprobe.exe' || lower.endsWith('.dll')) {
-        copyFileSync(join(binDir, name), join(destDir, name));
+    await runtime.stage(source, (destDir) => {
+      for (const name of readdirSync(binDir)) {
+        const lower = name.toLowerCase();
+        if (lower === 'ffmpeg.exe' || lower === 'ffprobe.exe' || lower.endsWith('.dll')) {
+          copyFileSync(join(binDir, name), join(destDir, name));
+        }
       }
-    }
-    const license = join(buildDir, 'LICENSE.txt');
-    if (existsSync(license)) copyFileSync(license, join(destDir, 'LICENSE-ffmpeg.txt'));
+      const license = join(buildDir, 'LICENSE.txt');
+      if (existsSync(license)) copyFileSync(license, join(destDir, 'LICENSE-ffmpeg.txt'));
+    });
   } else {
     const archivePath = join(workDir, SRC_ARCHIVE);
     download(SRC_URL, archivePath, SRC_SHA256);
@@ -143,26 +177,23 @@ try {
     console.log('[ffmpeg-runtime] Building LGPL ffmpeg for macOS arm64 (a few minutes)...');
     run('./configure', [`--prefix=${prefix}`, ...MAC_CONFIGURE_FLAGS], { cwd: srcDir });
     run('make', [`-j${Math.max(2, cpus().length)}`], { cwd: srcDir });
-    for (const bin of ['ffmpeg', 'ffprobe']) {
-      copyFileSync(join(srcDir, bin), join(destDir, bin));
-      chmodSync(join(destDir, bin), 0o755);
-    }
-    copyFileSync(join(srcDir, 'COPYING.LGPLv2.1'), join(destDir, 'LICENSE-ffmpeg.txt'));
-    writeFileSync(
-      join(destDir, 'BUILD-INFO.txt'),
-      [
-        `FFmpeg ${SRC_VERSION}, built unmodified from ${SRC_URL}`,
-        `(SHA-256 ${SRC_SHA256}) under the GNU LGPL 2.1 or later.`,
-        `configure ${MAC_CONFIGURE_FLAGS.join(' ')}`,
-        '',
-      ].join('\n'),
-    );
+    await runtime.stage(SRC_ARCHIVE, (destDir) => {
+      for (const bin of ['ffmpeg', 'ffprobe']) {
+        copyFileSync(join(srcDir, bin), join(destDir, bin));
+        chmodSync(join(destDir, bin), 0o755);
+      }
+      copyFileSync(join(srcDir, 'COPYING.LGPLv2.1'), join(destDir, 'LICENSE-ffmpeg.txt'));
+      writeFileSync(
+        join(destDir, 'BUILD-INFO.txt'),
+        [
+          `FFmpeg ${SRC_VERSION}, built unmodified from ${SRC_URL}`,
+          `(SHA-256 ${SRC_SHA256}) under the GNU LGPL 2.1 or later.`,
+          `configure ${MAC_CONFIGURE_FLAGS.join(' ')}`,
+          '',
+        ].join('\n'),
+      );
+    });
   }
-
-  if (!existsSync(join(destDir, `ffmpeg${exe}`)) || !existsSync(join(destDir, `ffprobe${exe}`))) {
-    throw new Error('ffmpeg / ffprobe missing after staging');
-  }
-  console.log(`[ffmpeg-runtime] Staged LGPL ffmpeg into ${destDir}`);
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

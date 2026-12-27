@@ -492,6 +492,7 @@ pub fn merge_router_plan(prior: &RouterPlan, next: &RouterPlan) -> RouterPlan {
             intent: next_intent,
             semantic_query: normalize_opt_string(next.semantic_query.clone()),
             ocr_terms: normalize_opt_string(next.ocr_terms.clone()),
+            person_choices: Default::default(),
             person_names: normalize_entity_vec(next.person_names.clone()),
             exclude_person_names: normalize_entity_vec(next.exclude_person_names.clone()),
             location_query: normalize_entity_opt_string(next.location_query.clone()),
@@ -663,6 +664,7 @@ pub fn merge_router_plan(prior: &RouterPlan, next: &RouterPlan) -> RouterPlan {
             .or_else(|| normalize_opt_string(prior.semantic_query.clone())),
         ocr_terms: normalize_opt_string(next.ocr_terms.clone())
             .or_else(|| normalize_opt_string(prior.ocr_terms.clone())),
+        person_choices: Default::default(),
         person_names: merged_people,
         exclude_person_names: merged_exclude_people,
         location_query: merged_loc,

@@ -21,6 +21,8 @@ use truongphoto_db::DbHandle;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessUsage {
     pub ram_bytes: u64,
+    pub chat_bytes: u64,
+    pub chat_cpu_percent: f32,
     pub cpu_percent: f32,
     pub system_cpu_percent: f32,
 }
@@ -30,6 +32,9 @@ pub struct AppState {
     pub db: DbHandle,
     /// Upload requests being received right now (an automatic update waits for them).
     pub uploads_in_flight: std::sync::atomic::AtomicUsize,
+    /// Shared by user-initiated and scheduled purges. Held through disk
+    /// moves and database finalization, even if the caller disconnects.
+    pub(crate) trash_lock: Arc<tokio::sync::Mutex<()>>,
     pub config: ServerConfig,
     pub default_paths: StoragePaths,
     pub started_at: Instant,
@@ -48,12 +53,44 @@ pub struct AppState {
     pub scanner: Arc<ScanCoordinator>,
     pub watcher: Arc<FolderWatcherManager>,
     pub ai: Arc<AiCoordinator>,
+    pub resources: crate::ai::resources::Resources,
     pub tailscale: Arc<TailscaleManager>,
     sys: Mutex<System>,
     pid: Pid,
 }
 
 impl AppState {
+    /// Operations which can outlive the requesting window and don't appear
+    /// in the import/export queue. Idle models and cached replies are safe.
+    pub fn restart_blocker(&self) -> Option<&'static str> {
+        if self
+            .uploads_in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            return Some("Photos are uploading");
+        }
+        if self.trash_lock.try_lock().is_err() {
+            return Some("Trash cleanup is in progress");
+        }
+        if self.resources.backup_lock.try_lock().is_err() {
+            return Some("A library backup is running");
+        }
+        if self.resources.busy() {
+            return Some("Ask AI is answering a question");
+        }
+        if self.ai.downloads.in_progress() {
+            return Some("An AI model is downloading");
+        }
+        if self.resources.health_lock.try_lock().is_err() {
+            return Some("A library health check or repair is in progress");
+        }
+        if self.resources.config_lock.try_lock().is_err() {
+            return Some("AI settings are being applied");
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbHandle,
@@ -66,6 +103,32 @@ impl AppState {
         bound_port: u16,
         shutdown_token: CancellationToken,
     ) -> Self {
+        Self::try_new(
+            db,
+            config,
+            gate_key,
+            ws_tx,
+            power_rx,
+            mdns,
+            hardware,
+            bound_port,
+            shutdown_token,
+        )
+        .expect("initialize test server state")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        db: DbHandle,
+        config: ServerConfig,
+        gate_key: [u8; 32],
+        ws_tx: broadcast::Sender<WsServerEvent>,
+        power_rx: watch::Receiver<PowerState>,
+        mdns: MdnsHandle,
+        hardware: HardwareInfo,
+        bound_port: u16,
+        shutdown_token: CancellationToken,
+    ) -> Result<Self, truongphoto_ai::AiError> {
         let default_paths = StoragePaths::from_data_dir(config.data_dir.clone());
         let desktop_secret = config.desktop_bootstrap_token.clone();
         let pid = Pid::from_u32(std::process::id());
@@ -73,12 +136,13 @@ impl AppState {
         let cache_mgr = Arc::new(CacheManager::new(db.clone()));
         let scanner = Arc::new(ScanCoordinator::new());
         let watcher = Arc::new(FolderWatcherManager::new());
-        let ai = Arc::new(AiCoordinator::production(&default_paths));
+        let ai = Arc::new(AiCoordinator::production(&default_paths)?);
         let tailscale = Arc::new(TailscaleManager::new(Arc::new(SystemTailscaleRunner)));
         let (throttle_tx, throttle_rx) = watch::channel(ThrottleStatus::default());
 
-        Self {
+        Ok(Self {
             db,
+            trash_lock: Arc::default(),
             uploads_in_flight: std::sync::atomic::AtomicUsize::new(0),
             config,
             default_paths,
@@ -98,10 +162,11 @@ impl AppState {
             scanner,
             watcher,
             ai,
+            resources: Default::default(),
             tailscale,
             sys: Mutex::new(sys),
             pid,
-        }
+        })
     }
 
     /// Returns a snapshot of the current process HMAC key used to sign `tp_gate` cookies.
@@ -135,9 +200,26 @@ impl AppState {
     /// This process's resident memory (bytes) and CPU use (percent of the whole computer), and
     /// the whole computer's CPU use. CPU figures cover the time since the previous call.
     pub fn process_usage(&self) -> ProcessUsage {
+        let pid = self.ai.pipeline().chat.runtime_info().pid;
+        let mut cached = self.resources.usage.lock();
+        if let Some((when, prev, usage)) = *cached {
+            if pid == prev && when.elapsed() < std::time::Duration::from_secs(2) {
+                return usage;
+            }
+        }
         let mut sys = self.sys.lock();
+        let chat_pid = pid.map(Pid::from_u32);
+        let mut pids = vec![self.pid];
+        pids.extend(chat_pid);
+        // Include the previous child in the refresh once so sysinfo drops
+        // its per-process state after the chat process has exited.
+        if let Some((_, Some(previous), _)) = *cached {
+            if Some(previous) != pid {
+                pids.push(Pid::from_u32(previous));
+            }
+        }
         sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[self.pid]),
+            ProcessesToUpdate::Some(&pids),
             true,
             ProcessRefreshKind::nothing().with_memory().with_cpu(),
         );
@@ -154,10 +236,16 @@ impl AppState {
                 0.0
             }
         };
-        ProcessUsage {
-            ram_bytes,
-            cpu_percent: clamp(cpu),
+        let child = chat_pid.and_then(|pid| sys.process(pid));
+        let chat_bytes = child.map_or(0, |p| p.memory());
+        let usage = ProcessUsage {
+            chat_bytes,
+            chat_cpu_percent: clamp(child.map_or(0., |p| p.cpu_usage() / cores)),
+            ram_bytes: ram_bytes.saturating_add(chat_bytes),
+            cpu_percent: clamp(cpu + child.map_or(0.0, |p| p.cpu_usage() / cores)),
             system_cpu_percent: clamp(sys.global_cpu_usage()),
-        }
+        };
+        *cached = Some((Instant::now(), pid, usage));
+        usage
     }
 }

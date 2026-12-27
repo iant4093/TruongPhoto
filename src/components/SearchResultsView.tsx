@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Image as ImageIcon, Play, Search } from 'lucide-react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { mediaThumbUrl } from '../lib/api';
 import { subscribeAssetPatches } from '../lib/assetPatches';
 import { formatDateTime } from '../lib/format';
@@ -105,6 +106,91 @@ const SearchHitCard: React.FC<{
   );
 };
 
+// Keep the keyboard-friendly natural grid for small searches. Large lists
+// measure rows as they appear, including multi-line OCR snippets and badges.
+function HitGrid({
+  hits,
+  loading,
+  open,
+}: {
+  hits: SearchHit[];
+  loading: boolean;
+  open: (hit: SearchHit) => void;
+}) {
+  const element = React.useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState({ width: 0, margin: 0 });
+  const viewport = React.useCallback(
+    () => element.current?.closest<HTMLElement>('.content-viewport') ?? null,
+    [],
+  );
+  React.useLayoutEffect(() => {
+    const grid = element.current,
+      host = viewport();
+    if (!grid || !host || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const width = grid.clientWidth;
+      const margin = Math.round(
+        grid.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop,
+      );
+      setLayout((old) => (old.width === width && old.margin === margin ? old : { width, margin }));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(grid);
+    observer.observe(host);
+    if (grid.parentElement) observer.observe(grid.parentElement);
+    measure();
+    return () => observer.disconnect();
+  }, [viewport]);
+  const columns = Math.max(
+    1,
+    Math.floor((layout.width + 14) / ((window.innerWidth < 760 ? 156 : 210) + 14)),
+  );
+  const virtual = layout.width > 0 && hits.length > 180;
+  const rows = useVirtualizer({
+    count: virtual ? Math.ceil(hits.length / columns) : 0,
+    getScrollElement: viewport,
+    estimateSize: () => Math.ceil((layout.width / columns) * 0.75) + 110,
+    overscan: 4,
+    scrollMargin: layout.margin,
+    enabled: virtual,
+  });
+  React.useLayoutEffect(() => {
+    rows.measure();
+  }, [rows, columns, layout.width]);
+  const card = (hit: SearchHit) => <SearchHitCard key={hit.asset.id} hit={hit} onOpen={open} />;
+  const className = `search-hit-grid${loading ? ' is-refreshing' : ''}`;
+  return (
+    <div
+      ref={element}
+      style={virtual ? { position: 'relative', height: rows.getTotalSize() } : undefined}
+    >
+      {virtual ? (
+        rows.getVirtualItems().map((row) => (
+          <div
+            key={row.key}
+            className={className}
+            ref={rows.measureElement}
+            data-index={row.index}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              width: '100%',
+              paddingBottom: 14,
+              gridTemplateColumns: `repeat(${columns},minmax(0,1fr))`,
+              transform: `translateY(${row.start - layout.margin}px)`,
+            }}
+          >
+            {hits.slice(row.index * columns, (row.index + 1) * columns).map(card)}
+          </div>
+        ))
+      ) : (
+        <div className={className}>{hits.map(card)}</div>
+      )}
+    </div>
+  );
+}
+
 /** Results per page for a search (matches the server's default page). */
 const SEARCH_PAGE_SIZE = 60;
 /** The viewer loads the next page of results this many photos before the end. */
@@ -133,6 +219,7 @@ export const SearchResultsView: React.FC = () => {
   const clearSearch = useAppStore((s) => s.clearSearch);
   const openLightbox = useAppStore((s) => s.openLightbox);
 
+  const [stale, setStale] = useState(false);
   const refreshResults = React.useCallback(() => {
     // "Similar photos" results are not a text query and cannot be re-run here.
     const st = useAppStore.getState();
@@ -140,6 +227,10 @@ export const SearchResultsView: React.FC = () => {
     // Re-run for everything already loaded, so "Load more" pages aren't lost when a favourite
     // or scan refreshes the results.
     const loaded = st.searchResponse?.items.length ?? 0;
+    if (loaded > 500) {
+      setStale(true);
+      return;
+    }
     const refreshLimit = Math.min(Math.max(SEARCH_PAGE_SIZE, loaded), 500);
     // The search that is showing, not text half-typed in the search box since.
     void runSearch(
@@ -189,13 +280,19 @@ export const SearchResultsView: React.FC = () => {
     [refreshResults],
   );
 
+  React.useEffect(() => {
+    if (searchLoading) setStale(false);
+  }, [searchLoading]);
   const hits = useMemo(() => searchResponse?.items ?? [], [searchResponse]);
   const totalCount = searchResponse?.total_count ?? 0;
-  const hasMore = hits.length < totalCount;
+  const hasMore =
+    searchResponse?.next_cursor === undefined
+      ? hits.length < totalCount
+      : !!searchResponse.next_cursor;
   const allHitIds = useMemo(() => Array.from(new Set(hits.map((h) => h.asset.id))), [hits]);
 
   const telemetryText = searchResponse
-    ? `${searchResponse.total_count} results · ${formatPlannerMode(searchResponse.planner_mode)} · ${searchResponse.elapsed_ms} ms`
+    ? `${searchResponse.total_count.toLocaleString()}${searchResponse.partial ? '+' : ''} results · ${formatPlannerMode(searchResponse.planner_mode)} · ${searchResponse.elapsed_ms} ms`
     : null;
 
   // The list the viewer was opened with from these results, so Next can go past the loaded page.
@@ -289,6 +386,17 @@ export const SearchResultsView: React.FC = () => {
       />
 
       {!searchSimilarTo && <SearchFilterBar />}
+      {hits.length > 0 && (
+        <details className="search-explanation">
+          <summary>Why these results?</summary>
+          <p>
+            {searchSimilarTo
+              ? 'Similar photos are ranked by visual likeness. Other versions in the same stack are excluded.'
+              : 'Your filters narrow the library first. Metadata matches saved photo information, OCR matches words in the image, and Semantic compares the image with your query.'}{' '}
+            Visual similarity scores help rank matches. They do not measure certainty.
+          </p>
+        </details>
+      )}
 
       {searchError && (
         <div
@@ -321,15 +429,29 @@ export const SearchResultsView: React.FC = () => {
         </div>
       ) : hits.length > 0 ? (
         <>
-          <div className={`search-hit-grid${searchLoading ? ' is-refreshing' : ''}`}>
-            {hits.map((hit) => (
-              <SearchHitCard
-                key={`${hit.asset.id}-${hit.timestamp_sec ?? 'photo'}`}
-                hit={hit}
-                onOpen={handleOpenHit}
-              />
-            ))}
-          </div>
+          {stale && (
+            <div role="status" className="row">
+              The library changed.{' '}
+              <button
+                type="button"
+                className="button"
+                onClick={() =>
+                  void runSearch(
+                    { offset: 0, query: useAppStore.getState().searchRequest.query ?? '' },
+                    { keepInput: true },
+                  ).catch(() => {})
+                }
+              >
+                Refresh results
+              </button>
+            </div>
+          )}
+          <HitGrid hits={hits} loading={searchLoading} open={handleOpenHit} />
+          {searchResponse?.partial && !hasMore && (
+            <p className="view-subtitle">
+              Showing the highest-ranked matches. Narrow the search to see more.
+            </p>
+          )}
           {hasMore && (
             <div style={{ display: 'flex', justifyContent: 'center', marginTop: 18 }}>
               <button
@@ -344,7 +466,9 @@ export const SearchResultsView: React.FC = () => {
               >
                 {searchLoadingMore
                   ? 'Loading more…'
-                  : `Load More (${hits.length} of ${totalCount.toLocaleString()})`}
+                  : searchResponse?.partial
+                    ? `Load More (${hits.length.toLocaleString()} shown)`
+                    : `Load More (${hits.length} of ${totalCount.toLocaleString()})`}
               </button>
             </div>
           )}

@@ -55,6 +55,12 @@ pub fn spawn_load_monitor(
     tokio::spawn(async move {
         let mut sys = System::new();
         sys.refresh_cpu_usage();
+        // A prompt can arrive before the first five-second CPU sample.
+        sys.refresh_memory();
+        state
+            .resources
+            .available
+            .store(sys.available_memory(), std::sync::atomic::Ordering::Relaxed);
 
         let mut interval = tokio::time::interval(LOAD_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -78,8 +84,66 @@ pub fn spawn_load_monitor(
             };
 
             if refresh_cpu {
+                crate::ai::gaming::poll(&state).await;
                 sys.refresh_cpu_usage();
                 last_cpu = sys.global_cpu_usage();
+                sys.refresh_memory();
+                // Leave headroom for foreground apps. Hysteresis avoids restarting
+                // a large model repeatedly at the threshold.
+                let pressure = &state.resources.pressure;
+                let old = pressure.load(std::sync::atomic::Ordering::Relaxed);
+                let avail = sys.available_memory();
+                state
+                    .resources
+                    .available
+                    .store(avail, std::sync::atomic::Ordering::Relaxed);
+                // Avoid waking a discrete GPU just because a tray process is
+                // running. An open resources panel explicitly requests details.
+                let gaming = state.resources.gaming();
+                let demand = state
+                    .resources
+                    .gpu_requested
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    || state.ai.pipeline().chat.is_loaded()
+                    || state.ai.pipeline().chat.runtime_info().loading
+                    || state.ai.pipeline().ort.cached_session_count() > 0;
+                state.resources.sample_gpu(demand, 20).await;
+                let (reserve, gpu_reserve) = {
+                    let policy = state.resources.policy.read();
+                    (
+                        policy.ram_reserve(sys.total_memory()),
+                        policy.vram_reserve(),
+                    )
+                };
+                let vram_low = state
+                    .resources
+                    .gpu
+                    .read()
+                    .is_some_and(|m| m.free < gpu_reserve + if old { 512 << 20 } else { 0 });
+                let low = vram_low
+                    || (avail > 0
+                        && avail < reserve + if old { (reserve / 2).min(2 << 30) } else { 0 });
+                pressure.store(low, std::sync::atomic::Ordering::Relaxed);
+                if (low || gaming) && state.resources.constrained() {
+                    if low && !gaming && !old {
+                        state.resources.interrupt_analysis();
+                    }
+                    // The first sweep can skip an active session. Revisit it
+                    // once the in-flight operation releases its lock, even
+                    // when the normal idle timeout is disabled.
+                    if state.ai.pipeline().ort.cached_session_count() > 0
+                        || state.ai.has_idle_graph()
+                    {
+                        let ai = state.ai.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            ai.release_idle_graphs();
+                            ai.pipeline()
+                                .ort
+                                .evict_idle_sessions(Duration::from_millis(1))
+                        })
+                        .await;
+                    }
+                }
                 fullscreen = truongphoto_core::process::fullscreen_app_running();
             }
 

@@ -1,14 +1,16 @@
+import { notifyTrashed } from '../../lib/trashFeedback';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, RefreshCw, Trash2 } from 'lucide-react';
 import { dismissDuplicates, getDuplicates, mediaThumbUrl, trashAssets } from '../../lib/api';
 import { formatDateTime, plural } from '../../lib/format';
-import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
+import { confirmAction, notifyError } from '../../store/feedback';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, DuplicateGroup } from '../../types/api';
 import { EmptyState, ViewHeader } from '../ui';
 import { type CleanupTab, useCleanupTab } from '../../store/cleanupTab';
 import { BlurryPanel } from './BlurryPanel';
 import { MergeSuggestionsPanel } from './MergeSuggestionsPanel';
+import { DuplicateCompare } from './DuplicateCompare';
 import { TrashView } from './TrashView';
 
 /** Groups rendered at first; more are added with "Show more". */
@@ -58,6 +60,7 @@ const DuplicateGroupsPanel: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [compare, setCompare] = useState<string | null>(null);
   const [busyGroup, setBusyGroup] = useState<string | null>(null);
 
   const [refreshing, setRefreshing] = useState(false);
@@ -162,11 +165,13 @@ const DuplicateGroupsPanel: React.FC = () => {
     setBusyGroup(key);
     try {
       const res = await trashAssets(ids);
-      notifySuccess(`Moved ${plural(res.trashed_count, 'photo')} to Trash`);
-      removeGroup(
-        key,
-        group.items.map((a) => a.id),
-      );
+      notifyTrashed(res, `Moved ${plural(res.trashed_count, 'photo')} to Trash`, load);
+      if (res.incomplete || res.trashed_count !== ids.length) await load();
+      else
+        removeGroup(
+          key,
+          group.items.map((a) => a.id),
+        );
       bumpLibraryRevision();
       // This list already removed the group: skip the re-check the new revision would start.
       seenRevision.current = useAppStore.getState().libraryRevision;
@@ -246,8 +251,12 @@ const DuplicateGroupsPanel: React.FC = () => {
         <div className="view-loading" role="status">
           Looking for duplicates…
         </div>
-      ) : groups.length === 0 ? (
-        <EmptyState icon={<Copy size={28} strokeWidth={1.3} />} title="No duplicates found" />
+      ) : error && groups.length === 0 ? null : groups.length === 0 ? (
+        <EmptyState
+          icon={<Copy size={28} strokeWidth={1.3} />}
+          title="No duplicates found"
+          description="Photos that look the same (burst shots, re-saved or copied files) will be grouped here."
+        />
       ) : (
         <div className="duplicate-groups">
           {groups.slice(0, visibleCount).map((group) => {
@@ -266,7 +275,16 @@ const DuplicateGroupsPanel: React.FC = () => {
                     {' · '}
                     {formatDateTime(group.items[0]?.capture_at_ms ?? 0)}
                   </span>
+                  <button
+                    type="button"
+                    className="button"
+                    aria-expanded={compare === key}
+                    onClick={() => setCompare(compare === key ? null : key)}
+                  >
+                    {compare === key ? 'Close comparison' : 'Compare'}
+                  </button>
                 </div>
+                {compare === key && <DuplicateCompare group={group} best={best} />}
                 <div className="duplicate-group-items">
                   {group.items.map((asset) => {
                     const isSelected = selected.has(asset.id);

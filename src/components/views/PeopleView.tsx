@@ -1,12 +1,6 @@
-import React, {
-  useCallback,
-  useDeferredValue,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { onProfileReset } from '../../lib/profileCache';
+import { FaceSamples, RebuildPeople, UndoPeople, RepeatedAssignments } from '../FaceReview';
+import React, { useCallback, useLayoutEffect, useMemo, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -16,18 +10,16 @@ import {
   Pencil,
   Pin,
   Sparkles,
-  User,
   Users,
   X,
   MoreHorizontal,
 } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  dismissMergeSuggestion,
-  applyTimelinePlaceholders,
-  faceThumbUrl,
-  getMergeSuggestions,
+  ApiClientError,
+  getCachedMatchCount,
   getPersonLookalikes,
+  applyTimelinePlaceholders,
   getTimelineLayout,
   getTimelinePlaceholders,
   layoutMatchesAssets,
@@ -39,7 +31,7 @@ import {
 } from '../../lib/api';
 import { assetsTrashedRevision, observeAssetsTrashed } from '../../lib/assetPatches';
 import { plural } from '../../lib/format';
-import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
+import { notifyError, notifySuccess } from '../../store/feedback';
 import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
@@ -49,30 +41,9 @@ import { Dropdown } from '../Dropdown';
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { Badge, EmptyState, ViewHeader } from '../ui';
 
-export const PersonAvatar: React.FC<{
-  person: PersonSummary;
-  size?: number;
-}> = ({ person, size = 84 }) => {
-  const [failedFaceId, setFailedFaceId] = useState<string | null>(null);
-  const faceId = person.cover_face_id;
-  const showImage = Boolean(faceId && failedFaceId !== faceId);
+import { PersonAvatar, useNameReview } from './NameConflictReview';
 
-  return (
-    <div className="person-avatar" style={{ width: size, height: size }}>
-      {showImage ? (
-        <img
-          src={faceThumbUrl(faceId!)}
-          alt={person.name || 'Unnamed'}
-          loading="lazy"
-          decoding="async"
-          onError={() => setFailedFaceId(faceId)}
-        />
-      ) : (
-        <User size={Math.round(size * 0.36)} strokeWidth={1.3} aria-hidden="true" />
-      )}
-    </div>
-  );
-};
+export { PersonAvatar } from './NameConflictReview';
 
 interface PersonDetailProps {
   person: PersonSummary;
@@ -83,50 +54,21 @@ interface PersonDetailProps {
   onMergedInto: (target: PersonSummary) => void;
 }
 
-/** Another person already called `name` (ignoring case and spaces), hidden people included. */
-async function findSameNamedPerson(name: string, excludeId: string): Promise<PersonSummary | null> {
-  const key = name.trim().toLowerCase();
-  if (!key) return null;
-  try {
-    const res = await listPeople({ include_hidden: true });
-    return (
-      res.items.find((p) => p.id !== excludeId && (p.name ?? '').trim().toLowerCase() === key) ??
-      null
-    );
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Renaming someone to a name another person already has: offer to merge them into that person.
- * Returns the person kept when merged; null when there is no such person or the user declined
- * (the caller then just renames).
- */
-async function mergeIfNameTaken(personId: string, name: string): Promise<PersonSummary | null> {
-  const existing = await findSameNamedPerson(name, personId);
-  if (!existing) return null;
-  const existingName = existing.name?.trim() || name.trim();
-  const ok = await confirmAction(
-    `Merge into existing ${existingName}?`,
-    'Merge',
-    `Someone is already called ${existingName}. Merge combines them into one person; Cancel just renames.`,
-  );
-  if (!ok) return null;
-  const res = await mergePeople({ source_person_ids: [personId], target_person_id: existing.id });
-  notifySuccess(`Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`);
-  // Other views (Same person?, people pages, counts) must drop the merged-away person.
-  useAppStore.getState().bumpLibraryRevision();
-  return res.person;
-}
-
-/** Look-alikes at least this confident (share of their faces closest to the person) start ticked. */
-const PRESELECT_CONFIDENCE = 0.5;
+/** Only unnamed, unpinned look-alikes can start ticked. */
+const PRESELECT_CONFIDENCE = 0.85;
 
 /** The look-alikes ticked before anyone changes them. */
 export function defaultTicked(candidates: PersonMergeSuggestion[]): Set<string> {
   return new Set(
-    candidates.filter((c) => (c.confidence ?? 0) >= PRESELECT_CONFIDENCE).map((c) => c.merge.id),
+    candidates
+      .filter(
+        (c) =>
+          !c.merge.is_pinned &&
+          !c.merge.name?.trim() &&
+          (c.confidence ?? 0) >= PRESELECT_CONFIDENCE &&
+          c.similarity >= 0.7,
+      )
+      .map((c) => c.merge.id),
   );
 }
 
@@ -145,11 +87,12 @@ export const PersonMatchCard: React.FC<{
   candidates: PersonMergeSuggestion[];
   onDone: (result: MatchResult) => void;
   onLater?: () => void;
+  onStale?: () => void;
   /** Ticked groups, when the parent keeps them (for "merge all"); otherwise kept here. */
   ticked?: Set<string>;
   onTickedChange?: (next: Set<string>) => void;
   disabled?: boolean;
-}> = ({ keep, candidates, onDone, onLater, ticked, onTickedChange, disabled = false }) => {
+}> = ({ keep, candidates, onDone, onLater, onStale, ticked, onTickedChange, disabled = false }) => {
   const [ownTicked, setOwnTicked] = useState<Set<string>>(() => defaultTicked(candidates));
   const selected = ticked ?? ownTicked;
   const [ownBusy, setBusy] = useState(false);
@@ -165,23 +108,37 @@ export const PersonMatchCard: React.FC<{
   };
 
   const submit = async () => {
-    const merged = candidates.map((c) => c.merge.id).filter((id) => selected.has(id));
+    let merged = candidates.map((c) => c.merge.id).filter((id) => selected.has(id));
     const dismissed = candidates.map((c) => c.merge.id).filter((id) => !selected.has(id));
     setBusy(true);
     try {
-      let person: PersonSummary | undefined;
-      if (merged.length > 0) {
-        const res = await mergePeople({ source_person_ids: merged, target_person_id: keep.id });
-        person = res.person;
-        useAppStore.getState().bumpLibraryRevision();
-        notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${keep.name || 'this person'}`);
+      const res = await mergePeople({
+        source_person_ids: merged,
+        target_person_id: keep.id,
+        respect_not_same: true,
+        expected_versions: Object.fromEntries(
+          [keep, ...candidates.map((candidate) => candidate.merge)].map((p) => [
+            p.id,
+            p.updated_at_ms,
+          ]),
+        ),
+        dismiss_ids: dismissed,
+      });
+      if (res.merged_ids && res.merged_ids.length !== merged.length) {
+        notifyError(
+          new Error('Some groups conflict with earlier answers or appear together.'),
+          'Partial merge',
+        );
+        merged = res.merged_ids;
       }
-      // "Not the same" answers only stop repeat suggestions: a failed one must not keep the
-      // card (and its already-merged groups) on screen.
-      await Promise.allSettled(dismissed.map((id) => dismissMergeSuggestion(keep.id, id)));
-      onDone({ merged, dismissed, person });
+      if (merged.length || dismissed.length) useAppStore.getState().bumpLibraryRevision();
+      if (merged.length)
+        notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${keep.name || 'this person'}`);
+      setBusy(false);
+      onDone({ merged, dismissed, person: res.person });
     } catch (err) {
-      notifyError(err, 'Could not save your answer');
+      if (onStale && err instanceof ApiClientError && err.status === 409) onStale();
+      else notifyError(err, 'Could not save your answer');
       setBusy(false);
     }
   };
@@ -220,6 +177,14 @@ export const PersonMatchCard: React.FC<{
           );
         })}
       </div>
+      <small>Unticked groups will be remembered as different people.</small>
+      <details className="face-samples">
+        <summary>Compare more photos</summary>
+        <FaceSamples person={keep} />
+        {candidates.map((c) => (
+          <FaceSamples key={c.merge.id} person={c.merge} />
+        ))}
+      </details>
       <div className="match-card-actions">
         <button
           type="button"
@@ -248,21 +213,20 @@ const Lookalikes: React.FC<{
   const [items, setItems] = useState<PersonMergeSuggestion[] | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
+    const request = new AbortController();
     setItems(null);
-    getPersonLookalikes(person.id)
+    getPersonLookalikes(person.id, request.signal)
       .then((res) => {
-        if (!cancelled) setItems(Array.isArray(res?.items) ? res.items : []);
+        if (!request.signal.aborted) setItems(Array.isArray(res?.items) ? res.items : []);
       })
       .catch(() => {
-        if (!cancelled) setItems([]);
+        if (!request.signal.aborted) setItems([]);
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => request.abort();
   }, [person.id]);
 
-  if (!person.name || !items || items.length === 0) return null;
+  if (!person.name || !items?.length || items[0].keep.updated_at_ms !== person.updated_at_ms)
+    return null;
 
   return (
     <section className="lookalikes" aria-label={`Is this also ${person.name}?`}>
@@ -272,7 +236,8 @@ const Lookalikes: React.FC<{
         candidates={items}
         onDone={(result) => {
           if (result.person) onMerged(result.person);
-          setItems([]);
+          const done = new Set([...result.merged, ...result.dismissed]);
+          setItems(items.filter((s) => !done.has(s.merge.id)));
         }}
       />
     </section>
@@ -396,12 +361,14 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
     setTotalCount((prev) => Math.max(0, prev - trashedIds.length));
   }, []);
 
+  const { reviewName, nameDialog } = useNameReview(person.id);
   const handleSaveName = async (nameInput: string) => {
-    if (!isAdmin) return;
+    if (!isAdmin || savingMeta) return;
     setSavingMeta(true);
     try {
-      const merged = await mergeIfNameTaken(person.id, nameInput);
-      if (merged) {
+      const merged = await reviewName(person, nameInput);
+      if (merged === 'cancel') return;
+      if (merged !== 'separate') {
         onMergedInto(merged);
         return;
       }
@@ -440,11 +407,13 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 
   return (
     <div>
+      {nameDialog}
       <div style={{ marginBottom: 14 }}>
         <button type="button" className="button button-quiet" onClick={onBack}>
           <ArrowLeft size={14} />
           <span>Back to People</span>
         </button>
+        {isAdmin && <UndoPeople />}
       </div>
 
       <div className="person-detail-header">
@@ -493,8 +462,9 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
         )}
       </div>
 
-      {isAdmin && (
+      {isAdmin && !person.is_hidden && !!person.name?.trim() && (
         <Lookalikes
+          key={`${person.id}:${person.updated_at_ms}`}
           person={person}
           onMerged={(updated) => {
             onPersonUpdated(updated);
@@ -884,16 +854,22 @@ export function reuseUnchangedPeople(
 const personCardSelector = (personId: string) =>
   `[data-person-id="${personId.replace(/["\\]/g, '\\$&')}"]`;
 
-/** Unnamed people with fewer faces than this are tucked behind "Show small groups". */
-const MIN_PERSON_FACES = 3;
+/** Fallback for older servers without stack-aware People sections. */
+const MIN_PERSON_FACES = 6;
 
 /** The people list as last shown, so coming back to People draws instantly while it refreshes. */
+type PageInfo = Omit<import('../../types/api').PersonListResponse, 'items'>;
 let lastPeople: {
   key: string;
   revision: number;
   trashRevision: number;
   items: PersonSummary[];
+  info: PageInfo;
 } | null = null;
+
+onProfileReset(() => {
+  lastPeople = null;
+});
 
 export const PeopleView: React.FC = () => {
   const user = useAppStore((s) => s.user);
@@ -904,17 +880,21 @@ export const PeopleView: React.FC = () => {
 
   // Only reused while nothing in the library changed since (a merge or trash elsewhere would
   // otherwise show stale groups that then reshuffle).
-  const [remembered] = useState(() =>
-    lastPeople?.key === `${user?.id ?? ''}|false` &&
-    lastPeople.revision === useAppStore.getState().libraryRevision &&
+  const remembered =
+    !searchQuery.trim() &&
+    lastPeople?.key === (user?.id ?? '') &&
+    lastPeople.revision === libraryRevision &&
     lastPeople.trashRevision === assetsTrashedRevision()
       ? lastPeople
-      : null,
-  );
+      : null;
   const [items, setItems] = useState<PersonSummary[]>(() => remembered?.items ?? []);
   const [loading, setLoading] = useState(() => !remembered);
   const [error, setError] = useState<string | null>(null);
+  const [section, setSection] = useState<'people' | 'discover' | 'hidden'>('people');
+  const [info, setInfo] = useState<PageInfo>(remembered?.info ?? {});
+  const [paging, setPaging] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
+  const [showSingleStack, setShowSingleStack] = useState(false);
   const [showSmallGroups, setShowSmallGroups] = useState(false);
 
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
@@ -924,6 +904,7 @@ export const PeopleView: React.FC = () => {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
   const [savingRename, setSavingRename] = useState(false);
+  const { reviewName, nameDialog } = useNameReview(selectedPersonId ?? renamingId);
 
   // Admin merge mode state
   const [mergeMode, setMergeMode] = useState(false);
@@ -938,57 +919,110 @@ export const PeopleView: React.FC = () => {
     offset: 0,
   });
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
+  const selection = useRef(new Map<string, PersonSummary>());
   const [merging, setMerging] = useState(false);
 
   // Admin clustering state
   const [clustering, setClustering] = useState(false);
-  const listSeqRef = useRef(0);
-  const hasLoadedOnceRef = useRef(Boolean(remembered));
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
-
+  const listRequest = useRef<AbortController | null>(null);
+  const query = searchQuery.trim().toLowerCase();
+  const requestedSection =
+    section === 'hidden'
+      ? 'hidden'
+      : mergeMode || showSmallGroups || query
+        ? 'all'
+        : section === 'discover' && !showSingleStack
+          ? 'recurring'
+          : section;
+  const key = JSON.stringify([user?.id, requestedSection, query]);
+  const loaded = useRef(remembered ? key : '');
+  const depth = useRef(items.length);
+  useLayoutEffect(() => {
+    depth.current = items.length;
+  }, [items.length]);
   const load = useCallback(
-    async (includeHidden = showHidden) => {
-      const seq = ++listSeqRef.current;
-      if (!hasLoadedOnceRef.current) {
+    async (cursor?: string) => {
+      listRequest.current?.abort();
+      const controller = new AbortController();
+      listRequest.current = controller;
+      const { signal } = controller;
+      const revision = useAppStore.getState().libraryRevision;
+      const refreshing = !cursor && loaded.current === key;
+      if (cursor || refreshing) setPaging(true);
+      else {
+        setItems([]);
+        setInfo({});
         setLoading(true);
       }
       setError(null);
       try {
-        const res = await listPeople(
-          isAdmin && includeHidden ? { include_hidden: true } : undefined,
-        );
-        if (seq !== listSeqRef.current) return;
-        hasLoadedOnceRef.current = true;
-        // Unchanged people keep their objects, so their cards aren't redrawn by a refresh.
-        const nextItems = reuseUnchangedPeople(itemsRef.current, res.items);
-        setItems(nextItems);
-        lastPeople = {
-          key: `${user?.id ?? ''}|${String(isAdmin && includeHidden)}`,
-          revision: useAppStore.getState().libraryRevision,
-          trashRevision: assetsTrashedRevision(),
-          items: nextItems,
-        };
+        // A rename, pin, rescan or undo can reorder the list. Keep the
+        // current depth and replace the refreshed rows together to avoid a
+        // temporary jump back to page one or duplicate cards at the boundary.
+        const target = refreshing ? depth.current : 0;
+        const page: PersonSummary[] = [];
+        const ids = new Set<string>();
+        let next = cursor;
+        let metadata: PageInfo = {};
+        do {
+          const { items: chunk, ...counts } = await listPeople({
+            section: requestedSection,
+            signal,
+            limit: Math.min(500, Math.max(100, target - page.length)),
+            q: query,
+            cursor: next,
+            ...(requestedSection === 'hidden' && isAdmin ? { include_hidden: true } : {}),
+          });
+          if (signal.aborted) return;
+          metadata = counts;
+          const before = page.length;
+          for (const item of chunk) {
+            if (ids.has(item.id)) continue;
+            page.push(item);
+            ids.add(item.id);
+          }
+          if (page.length === before || counts.next_cursor === next) break;
+          next = counts.next_cursor ?? undefined;
+        } while (next && page.length < target);
+        loaded.current = key;
+        setInfo(metadata);
+        setItems((prev) => {
+          if (!cursor) return reuseUnchangedPeople(prev, page);
+          const seen = new Set(prev.map((p) => p.id));
+          return [...prev, ...page.filter((p) => !seen.has(p.id))];
+        });
+        if (!cursor && requestedSection === 'people' && !query && page.length <= 100) {
+          lastPeople = {
+            key: user?.id ?? '',
+            revision,
+            trashRevision: assetsTrashedRevision(),
+            items: page,
+            info: metadata,
+          };
+        }
       } catch (err) {
-        if (seq !== listSeqRef.current) return;
-        setError(errorMessage(err));
+        if (!signal.aborted) setError(errorMessage(err));
       } finally {
-        if (seq === listSeqRef.current) {
+        if (!signal.aborted) {
           setLoading(false);
+          setPaging(false);
         }
       }
     },
-    [isAdmin, showHidden, user?.id],
+    [isAdmin, key, query, requestedSection, user?.id],
   );
-
   useEffect(() => {
-    void load(showHidden);
-  }, [load, showHidden, libraryRevision]);
-  // Photos trashed in place (a person's grid, the viewer) change counts and covers.
-  useEffect(() => observeAssetsTrashed(() => void load(showHidden)), [load, showHidden]);
+    const timer = query ? window.setTimeout(() => void load(), 180) : undefined;
+    if (!query) void load();
+    return () => {
+      listRequest.current?.abort();
+      window.clearTimeout(timer);
+    };
+  }, [load, query, libraryRevision]);
+  useEffect(() => observeAssetsTrashed(() => void load()), [load]);
 
   // "These look like the same person" suggestions (admins only, since merging is admin-only).
-  const [suggestions, setSuggestions] = useState<PersonMergeSuggestion[]>([]);
+  const [matchCount, setMatchCount] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -1012,18 +1046,25 @@ export const PeopleView: React.FC = () => {
       popEscapeLayer(layer);
     };
   }, [menuOpen]);
+  const suggestionRequest = useRef<AbortController | null>(null);
   const loadSuggestions = useCallback(async () => {
     if (!isAdmin) return;
+    suggestionRequest.current?.abort();
+    const controller = new AbortController();
+    suggestionRequest.current = controller;
+    const { signal } = controller;
     try {
-      const res = await getMergeSuggestions();
-      const items = Array.isArray(res?.items) ? res.items : [];
-      setSuggestions(items.filter((s) => s?.keep?.id && s?.merge?.id));
+      const count = await getCachedMatchCount(signal);
+      if (!signal.aborted) setMatchCount(count);
     } catch {
-      setSuggestions([]);
+      if (!signal.aborted) setMatchCount(0);
     }
   }, [isAdmin]);
   useEffect(() => {
     void loadSuggestions();
+    return () => {
+      suggestionRequest.current?.abort();
+    };
   }, [loadSuggestions, libraryRevision]);
 
   // A person's page opens at the top; "Back to People" returns to where the grid was.
@@ -1090,37 +1131,11 @@ export const PeopleView: React.FC = () => {
     }
   }, [selectedPersonFromList]);
 
-  const handlePersonUpdated = useCallback(
-    (updated: PersonSummary) => {
-      // Hidden people leave the grid unless hidden people are shown (also when hidden from
-      // their own page).
-      setItems((prev) => {
-        if (updated.is_hidden && !showHidden) return prev.filter((p) => p.id !== updated.id);
-        // Unhidden again from their own page: back in the grid.
-        if (!prev.some((p) => p.id === updated.id)) return [...prev, updated];
-        return prev.map((p) => (p.id === updated.id ? updated : p));
-      });
-      setSelectedPersonSnapshot((prev) => (prev?.id === updated.id ? updated : prev));
-    },
-    [showHidden],
-  );
-
-  // Filtering redraws cards, so it trails the search box while typing instead of holding it up.
-  const deferredSearch = useDeferredValue(searchQuery).trim();
-  const query = deferredSearch.toLowerCase();
-  // Unnamed groups with only a couple of faces are mostly the same people seen from another
-  // angle or in poor light; keep them out of the way unless asked for (or searched by name).
-  const { visible, smallGroupCount } = useMemo(() => {
-    const isSmallGroup = (p: PersonSummary) => !p.name && p.face_count < MIN_PERSON_FACES;
-    const small = items.filter(isSmallGroup).length;
-    const shown = query
-      ? items.filter((p) => (p.name ?? 'Unnamed').toLowerCase().includes(query))
-      : showSmallGroups || mergeMode || small === 0
-        ? items
-        : items.filter((p) => !isSmallGroup(p));
-    return { visible: shown, smallGroupCount: small };
-  }, [items, query, showSmallGroups, mergeMode]);
-  const matchCount = useMemo(() => new Set(suggestions.map((s) => s.keep.id)).size, [suggestions]);
+  const handlePersonUpdated = useCallback((updated: PersonSummary) => {
+    setItems((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    setSelectedPersonSnapshot((prev) => (prev?.id === updated.id ? updated : prev));
+    useAppStore.getState().bumpLibraryRevision();
+  }, []);
 
   // Card handlers read the latest state through a ref, so cards keep the same handlers and
   // only redraw when their own person, selection or rename state changes.
@@ -1137,7 +1152,6 @@ export const PeopleView: React.FC = () => {
     }),
     [],
   );
-
   if (selectedPerson) {
     return (
       <PersonDetail
@@ -1163,12 +1177,16 @@ export const PeopleView: React.FC = () => {
 
   const handleToggleMergeMode = () => {
     if (!isAdmin) return;
+    selection.current.clear();
     setMergeMode((prev) => !prev);
     setMergeSelectedIds([]);
     setMergeTargetId('');
   };
 
   const toggleMergeSelect = (personId: string) => {
+    const person = items.find((p) => p.id === personId);
+    if (mergeSelectedSet.has(personId)) selection.current.delete(personId);
+    else if (person) selection.current.set(personId, person);
     const next = mergeSelectedSet.has(personId)
       ? mergeSelectedIds.filter((id) => id !== personId)
       : [...mergeSelectedIds, personId];
@@ -1194,6 +1212,9 @@ export const PeopleView: React.FC = () => {
       const res = await mergePeople({
         source_person_ids: sourceIds,
         target_person_id: targetId,
+        expected_versions: Object.fromEntries(
+          [...selection.current.values()].map((p) => [p.id, p.updated_at_ms]),
+        ),
       });
       notifySuccess(
         `Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`,
@@ -1203,7 +1224,7 @@ export const PeopleView: React.FC = () => {
       setMergeMode(false);
       setMergeSelectedIds([]);
       setMergeTargetId('');
-      await load(showHidden);
+      selection.current.clear();
     } catch (err) {
       notifyError(err, 'Could not merge people');
     } finally {
@@ -1221,7 +1242,7 @@ export const PeopleView: React.FC = () => {
         `Clustering complete: ${plural(res.clusters_created, 'cluster')}, ${plural(res.faces_assigned, 'face')} assigned${merged > 0 ? `, ${plural(merged, 'duplicate person', 'duplicate people')} merged` : ''}`,
       );
       void loadSuggestions();
-      await load(showHidden);
+      await load();
     } catch (err) {
       notifyError(err, 'Face clustering failed');
     } finally {
@@ -1232,11 +1253,13 @@ export const PeopleView: React.FC = () => {
   const handleInlineRenameSubmit = async (event: React.FormEvent, personId: string) => {
     event.preventDefault();
     event.stopPropagation();
-    if (!isAdmin) return;
+    const source = items.find((item) => item.id === personId);
+    if (!source || !isAdmin || savingRename) return;
     setSavingRename(true);
     try {
-      const merged = await mergeIfNameTaken(personId, renameText);
-      if (merged) {
+      const merged = await reviewName(source, renameText);
+      if (merged === 'cancel') return;
+      if (merged !== 'separate') {
         setItems((prev) =>
           prev.filter((p) => p.id !== personId).map((p) => (p.id === merged.id ? merged : p)),
         );
@@ -1264,6 +1287,23 @@ export const PeopleView: React.FC = () => {
     }
   };
 
+  // Unnamed groups with only a couple of faces are mostly the same people seen from another
+  // angle or in poor light; keep them out of the way unless asked for (or searched by name).
+  const isSmallGroup = (p: (typeof items)[number]) =>
+    !p.name && !p.is_pinned && p.face_count < MIN_PERSON_FACES;
+  const smallGroupCount =
+    info.small_count ?? items.filter((p) => !p.is_hidden && isSmallGroup(p)).length;
+  const visible = items.filter((p) => {
+    if (section === 'hidden' ? !p.is_hidden : p.is_hidden) return false;
+    if (query) return (p.name ?? 'Unnamed').toLowerCase().includes(query);
+    if (mergeMode || section === 'hidden') return true;
+    if (section === 'discover') {
+      // A single stack can have many faces. Only the server knows how
+      // many independent photos the profile spans in this user's folders.
+      return info.small_count != null || isSmallGroup(p);
+    }
+    return showSmallGroups || !isSmallGroup(p);
+  });
   cardHandlersRef.current = {
     open: openPerson,
     toggleMerge: toggleMergeSelect,
@@ -1294,21 +1334,29 @@ export const PeopleView: React.FC = () => {
     );
   };
 
+  const switchTo = (next: typeof section) => {
+    useAppStore.getState().setSearchQuery('');
+    setSection(next);
+    setShowHidden(next === 'hidden');
+    setShowSmallGroups(false);
+    setError(null);
+  };
   return (
     <div>
+      {nameDialog}
       <ViewHeader
         title="People"
         subtitle={
           loading && items.length === 0
             ? '\u00A0'
-            : `${plural(items.length - (query || showSmallGroups || mergeMode ? 0 : smallGroupCount), 'person', 'people')} visible in your allowed folders`
+            : `${plural(info.total_count ?? visible.length, 'person', 'people')} visible in your allowed folders`
         }
         actions={
           isAdmin ? (
             <>
               {/* In the header (not above the grid) so it can appear after the people load
                   without pushing the grid down. */}
-              {!mergeMode && !query && suggestions.length > 0 && (
+              {!mergeMode && !query && matchCount > 0 && (
                 <button
                   type="button"
                   className="button"
@@ -1365,18 +1413,18 @@ export const PeopleView: React.FC = () => {
                       aria-checked={showHidden}
                       onClick={() => {
                         setMenuOpen(false);
-                        setShowHidden((v) => !v);
+                        switchTo(showHidden ? 'people' : 'hidden');
                       }}
                     >
                       {showHidden ? <Check size={14} /> : <span className="people-menu-check" />}
                       <span>Show hidden people</span>
                     </button>
-                    {smallGroupCount > 0 && (
+                    {section === 'people' && smallGroupCount > 0 && (
                       <button
                         type="button"
                         role="menuitemcheckbox"
                         aria-checked={showSmallGroups}
-                        title="Unnamed groups with fewer than 3 faces, often the same person from another angle"
+                        title="Include groups from Discover in People"
                         onClick={() => {
                           setMenuOpen(false);
                           setShowSmallGroups((v) => !v);
@@ -1398,6 +1446,77 @@ export const PeopleView: React.FC = () => {
         }
       />
 
+      {!mergeMode && (
+        <>
+          <div
+            className="people-sections row"
+            style={{ gap: 6, flexWrap: 'wrap', marginBottom: 14 }}
+          >
+            <button
+              className="button"
+              aria-pressed={section === 'people'}
+              onClick={() => switchTo('people')}
+            >
+              People
+            </button>
+            <button
+              className="button"
+              aria-pressed={section === 'discover'}
+              onClick={() => switchTo('discover')}
+            >
+              Discover
+            </button>
+            {isAdmin && (
+              <>
+                <button
+                  className="button"
+                  onClick={() => {
+                    useCleanupTab.getState().setTab('people');
+                    setActiveNav('duplicates');
+                  }}
+                >
+                  Review
+                </button>
+                <button
+                  className="button"
+                  aria-pressed={section === 'hidden'}
+                  onClick={() => switchTo('hidden')}
+                >
+                  Hidden
+                </button>
+                <UndoPeople />
+              </>
+            )}
+          </div>
+          {isAdmin && section === 'people' && (
+            <>
+              <RebuildPeople key={libraryRevision} items={items} />
+              <RepeatedAssignments />
+            </>
+          )}
+        </>
+      )}
+      {!mergeMode && section === 'discover' && !query && (
+        <div className="discover-choices">
+          <p className="view-subtitle">
+            Name or pin a person to move them to People. A stack counts as one photo.
+          </p>
+          <label>
+            <input
+              type="checkbox"
+              checked={showSingleStack}
+              onChange={(e) => setShowSingleStack(e.target.checked)}
+            />
+            Include groups from just one photo
+            {!showSingleStack &&
+            !loading &&
+            info.total_count != null &&
+            smallGroupCount > info.total_count
+              ? ` (${(smallGroupCount - info.total_count).toLocaleString()})`
+              : ''}
+          </label>
+        </div>
+      )}
       {isAdmin && mergeMode && (
         <div className="person-merge-bar" role="region" aria-label="Merge people">
           <div className="row" style={{ flexWrap: 'wrap', gap: 10 }}>
@@ -1417,7 +1536,7 @@ export const PeopleView: React.FC = () => {
                   label="Target person"
                   value={mergeTargetId}
                   options={mergeSelectedIds.map((id) => {
-                    const p = items.find((item) => item.id === id);
+                    const p = items.find((item) => item.id === id) ?? selection.current.get(id);
                     return [
                       id,
                       `${p?.name || 'Unnamed'} (${plural(p?.face_count ?? 0, 'face')})`,
@@ -1448,7 +1567,7 @@ export const PeopleView: React.FC = () => {
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
           <span>{error}</span>
-          <button type="button" className="button" onClick={() => void load(showHidden)}>
+          <button type="button" className="button" onClick={() => void load()}>
             Retry
           </button>
         </div>
@@ -1459,11 +1578,47 @@ export const PeopleView: React.FC = () => {
           Loading people…
         </div>
       ) : visible.length > 0 ? (
-        <PeopleGrid people={visible} withActions={isAdmin && !mergeMode} renderCard={renderCard} />
-      ) : items.length > 0 && deferredSearch ? (
+        <div className="people-grid-page">
+          <PeopleGrid
+            people={visible}
+            withActions={isAdmin && !mergeMode}
+            renderCard={renderCard}
+          />
+          {info.next_cursor && (
+            <button
+              type="button"
+              className="button"
+              disabled={paging}
+              onClick={() => void load(info.next_cursor ?? undefined)}
+            >
+              {paging ? 'Loading…' : 'Show more people'}
+            </button>
+          )}
+        </div>
+      ) : !query && ((info.visible_count ?? items.length) > 0 || section !== 'people') ? (
+        <EmptyState
+          icon={<Users size={28} />}
+          title={
+            section === 'discover'
+              ? !showSingleStack && smallGroupCount > 0
+                ? 'Only single-photo groups remain'
+                : 'No new faces to review'
+              : section === 'hidden'
+                ? 'No hidden people'
+                : 'No established people yet'
+          }
+          description={
+            section === 'people'
+              ? 'Name someone in Discover to add them here. Groups from six or more photos also appear here.'
+              : section === 'discover' && !showSingleStack && smallGroupCount > 0
+                ? 'Include groups from just one photo above to review them.'
+                : 'New groups appear here when available.'
+          }
+        />
+      ) : searchQuery.trim() ? (
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}
-          title={`No people match "${deferredSearch}"`}
+          title={`No people match "${searchQuery.trim()}"`}
           description="Try another name."
         />
       ) : (

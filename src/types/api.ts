@@ -237,6 +237,7 @@ export interface AppSettings {
   backup_dir: string;
   backup_keep_count: number;
   backup_interval_hours?: number;
+  backup_vectors?: boolean;
   video_max_frames: number;
   ai_tier_vision: AiTier;
   ai_tier_chat: ChatTier;
@@ -249,6 +250,7 @@ export interface AppSettings {
 export type PartialAppSettings = Partial<AppSettings>;
 
 export interface BackupResult {
+  includes_vectors?: boolean;
   path: string;
   size_bytes: number;
   created_at_ms: number;
@@ -406,7 +408,7 @@ export interface TimelineLayoutResponse {
   /** Index into `kind_names`. */
   kinds: number[];
   kind_names: AssetKind[];
-  /** Bit flags: 1 favorite, 2 stack has edited, 4 stack has RAW. */
+  /** Bit flags: 1 favorite, 2 stack has edited, 4 stack has RAW, 8 ThumbHash ready. */
   flags: number[];
   stack_counts: number[];
   /** Sparse tile index -> video duration in ms. */
@@ -419,7 +421,7 @@ export interface TimelineLayoutResponse {
   placeholder_colors?: (number | null)[];
   /** Per-tile ThumbHash (base64, unpadded), null until computed. Loaded separately. */
   placeholder_hashes?: (string | null)[];
-  /** Fingerprint of `ids`; separately loaded placeholders apply only when it matches. */
+  /** Fingerprint of ordered IDs and thumbnail versions, shared with the placeholder response. */
   ids_fingerprint?: string;
 }
 
@@ -561,11 +563,21 @@ export interface AlbumListResponse {
 }
 
 export interface PersonListResponse {
+  next_cursor?: string | null;
+  total_count?: number;
+  visible_count?: number;
+  small_count?: number;
   items: PersonSummary[];
 }
 
+export type TrashPreview = Pick<AssetSummary, 'id' | 'folder_id' | 'title' | 'capture_at_ms'> & {
+  deleted_at_ms: number;
+  allow_disk_delete?: boolean;
+  purge_pending?: boolean;
+};
+
 export interface TrashListResponse {
-  items: AssetSummary[];
+  items: TrashPreview[];
   total_count: number;
 }
 
@@ -770,6 +782,7 @@ export interface AssetDetail {
 }
 
 export interface PurgeReport {
+  interrupted?: boolean;
   purged_count: number;
   disk_deleted_files: number;
   db_only_assets: number;
@@ -856,6 +869,7 @@ export type SearchMode = 'hybrid' | 'semantic' | 'ocr' | 'filters';
 export type PlannerMode = 'exact_simd' | 'hnsw' | 'sql_only';
 
 export interface SearchRequest {
+  cursor?: SearchCursor | null;
   query?: string | null;
   ocr_query?: string | null;
   mode?: SearchMode;
@@ -897,7 +911,11 @@ export interface SearchHit {
   ocr_snippet: string | null;
 }
 
+export type SearchCursor =
+  { kind: 'sql'; after: unknown } | { kind: 'ranked'; token: string; position: number };
 export interface SearchResponse {
+  next_cursor?: SearchCursor | null;
+  partial?: boolean;
   items: SearchHit[];
   total_count: number;
   planner_mode: PlannerMode;
@@ -941,9 +959,12 @@ export interface MergePeopleRequest {
   target_person_id: string;
   /** Skip anyone answered "not the same" as the target or another source ("Merge all"). */
   respect_not_same?: boolean;
+  dismiss_ids?: string[];
+  expected_versions?: Record<string, number>;
 }
 
 export interface MergePeopleResponse {
+  merged_ids?: string[];
   person: PersonSummary;
   merged_faces: number;
 }
@@ -1034,6 +1055,7 @@ export interface SetChatTierRequest {
 }
 
 export interface RouterPlan {
+  person_choices?: Record<string, string>;
   intent?: 'search' | 'answer' | string | null;
   semantic_query: string | null;
   ocr_terms: string | null;
@@ -1091,6 +1113,7 @@ export interface ChatSessionDetail {
 }
 
 export interface ChatMessageView {
+  has_more_hits?: boolean;
   id: string;
   session_id: string;
   role: ChatRole;
@@ -1104,6 +1127,8 @@ export interface ChatMessageView {
 }
 
 export interface ChatSessionWithMessagesResponse {
+  more_hits?: string[];
+  has_older?: boolean;
   session: ChatSessionDetail;
   messages: ChatMessageView[];
 }
@@ -1185,6 +1210,7 @@ export interface TailscaleStatus {
 }
 
 export interface BackupSnapshotView {
+  includes_vectors?: boolean;
   filename: string;
   path: string;
   size_bytes: number;

@@ -16,6 +16,11 @@ const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
   }
 };
 
+const hideWindow = async (w: AppWindow, minimize = false) => {
+  await (minimize ? w.minimize() : w.hide());
+  window.dispatchEvent(new Event('tp-window-hidden'));
+};
+
 const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> = ({ kind }) => (
   <svg
     width="10"
@@ -103,7 +108,7 @@ export const WindowsCaptionButtons: React.FC = () => {
         className="caption-button"
         aria-label="Minimize window"
         title="Minimize"
-        onClick={run((w) => w.minimize())}
+        onClick={run((w) => hideWindow(w, true))}
       >
         <Glyph kind="minimize" />
       </button>

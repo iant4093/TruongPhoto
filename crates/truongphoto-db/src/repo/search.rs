@@ -268,21 +268,21 @@ fn append_deterministic_filters(
         if has_people {
             if is_admin {
                 where_clauses.push(
-                    "EXISTS (SELECT 1 FROM faces f_hp WHERE f_hp.asset_id = v.id)".to_string(),
+                    "EXISTS (SELECT 1 FROM faces f_hp WHERE f_hp.ignored=0 AND f_hp.asset_id = v.id)".to_string(),
                 );
             } else {
                 where_clauses.push(
-                    "EXISTS (SELECT 1 FROM faces f_hp LEFT JOIN people p_hp ON p_hp.id = f_hp.person_id WHERE f_hp.asset_id = v.id AND (f_hp.person_id IS NULL OR p_hp.is_hidden = 0))"
+                    "EXISTS (SELECT 1 FROM faces f_hp LEFT JOIN people p_hp ON p_hp.id = f_hp.person_id WHERE f_hp.ignored=0 AND f_hp.asset_id = v.id AND (f_hp.person_id IS NULL OR p_hp.is_hidden = 0))"
                         .to_string(),
                 );
             }
         } else if is_admin {
             where_clauses.push(
-                "NOT EXISTS (SELECT 1 FROM faces f_np WHERE f_np.asset_id = v.id)".to_string(),
+                "NOT EXISTS (SELECT 1 FROM faces f_np WHERE f_np.ignored=0 AND f_np.asset_id = v.id)".to_string(),
             );
         } else {
             where_clauses.push(
-                "NOT EXISTS (SELECT 1 FROM faces f_np LEFT JOIN people p_np ON p_np.id = f_np.person_id WHERE f_np.asset_id = v.id AND (f_np.person_id IS NULL OR p_np.is_hidden = 0))"
+                "NOT EXISTS (SELECT 1 FROM faces f_np LEFT JOIN people p_np ON p_np.id = f_np.person_id WHERE f_np.ignored=0 AND f_np.asset_id = v.id AND (f_np.person_id IS NULL OR p_np.is_hidden = 0))"
                     .to_string(),
             );
         }
@@ -290,9 +290,9 @@ fn append_deterministic_filters(
 
     if req.min_faces.is_some() || req.max_faces.is_some() {
         let face_count_subquery = if is_admin {
-            "(SELECT COUNT(*) FROM faces f_cnt WHERE f_cnt.asset_id = v.id)"
+            "(SELECT COUNT(*) FROM faces f_cnt WHERE f_cnt.ignored=0 AND f_cnt.asset_id = v.id)"
         } else {
-            "(SELECT COUNT(*) FROM faces f_cnt LEFT JOIN people p_cnt ON p_cnt.id = f_cnt.person_id WHERE f_cnt.asset_id = v.id AND (f_cnt.person_id IS NULL OR p_cnt.is_hidden = 0))"
+            "(SELECT COUNT(*) FROM faces f_cnt LEFT JOIN people p_cnt ON p_cnt.id = f_cnt.person_id WHERE f_cnt.ignored=0 AND f_cnt.asset_id = v.id AND (f_cnt.person_id IS NULL OR p_cnt.is_hidden = 0))"
         };
         if let Some(min_f) = req.min_faces {
             let idx = params.len() + 1;
@@ -614,6 +614,30 @@ pub fn build_filtered_candidates(
     Ok(candidates)
 }
 
+/// Semantic retrieval only needs numeric slots. Avoid allocating a second
+/// library-sized collection of UUID strings for every query.
+pub fn filtered_vector_ids(
+    conn: &Connection,
+    scope: &RbacScope,
+    req: &SearchRequest,
+    tier: AiTier,
+) -> DbResult<RoaringBitmap> {
+    let mut args = vec![Value::Text(tier.as_str().into())];
+    let mut filters = Vec::new();
+    if !append_deterministic_filters(scope, req, &mut args, &mut filters) {
+        return Ok(RoaringBitmap::new());
+    }
+    let sql = format!(
+        "SELECT ve.vector_id FROM vision_embeddings ve
+        JOIN v_assets_effective v ON v.id=ve.asset_id
+        WHERE ve.model_tier=?1 AND {}",
+        filters.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| r.get::<_, u32>(0))?;
+    Ok(rows.collect::<Result<RoaringBitmap, _>>()?)
+}
+
 fn contains_cjk(s: &str) -> bool {
     s.chars().any(|c| {
         ('\u{3040}'..='\u{30FF}').contains(&c)
@@ -661,6 +685,29 @@ pub fn search_ocr_fts(
     allowed_asset_ids: Option<&HashSet<String>>,
     limit: usize,
 ) -> DbResult<Vec<(String, f32, String)>> {
+    search_ocr_inner(conn, scope, raw_query, allowed_asset_ids, None, limit)
+}
+
+/// Apply filters within SQLite, including in the CJK fallback. An OCR-only
+/// request does not need a list of every photo or any vision embeddings.
+pub fn filtered_ocr(
+    conn: &Connection,
+    scope: &RbacScope,
+    query: &str,
+    req: &SearchRequest,
+    limit: usize,
+) -> DbResult<Vec<(String, f32, String)>> {
+    search_ocr_inner(conn, scope, query, None, Some(req), limit)
+}
+
+fn search_ocr_inner(
+    conn: &Connection,
+    scope: &RbacScope,
+    raw_query: &str,
+    allowed_asset_ids: Option<&HashSet<String>>,
+    req: Option<&SearchRequest>,
+    limit: usize,
+) -> DbResult<Vec<(String, f32, String)>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -674,7 +721,23 @@ pub fn search_ocr_fts(
     };
 
     let mut params: Vec<Value> = vec![Value::Text(fts_query)];
-    let rbac_clause = rbac_sql::folder_clause("a", scope, &mut params);
+    let mut clauses = Vec::new();
+    let source = if let Some(req) = req {
+        if !append_deterministic_filters(scope, req, &mut params, &mut clauses) {
+            return Ok(Vec::new());
+        }
+        "v_assets_effective"
+    } else {
+        clauses.push("v.deleted_at_ms IS NULL AND v.is_hidden=0".into());
+        clauses.push(rbac_sql::folder_clause("v", scope, &mut params));
+        "assets"
+    };
+    let filters = clauses.join(" AND ");
+    let sql_limit = if allowed_asset_ids.is_some() {
+        -1
+    } else {
+        i64::try_from(limit).unwrap_or(i64::MAX)
+    };
 
     let sql = format!(
         "SELECT
@@ -683,16 +746,14 @@ pub fn search_ocr_fts(
             snippet(ocr_fts, 1, '', '', '...', 12) AS snip
          FROM ocr_fts
          JOIN ocr_documents d ON d.rowid = ocr_fts.rowid
-         JOIN assets a ON a.id = d.asset_id
+         JOIN {source} v ON v.id = d.asset_id
          WHERE ocr_fts MATCH ?1
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND {rbac_clause}
-         ORDER BY rank ASC, d.asset_id ASC"
+           AND {filters}
+         ORDER BY rank ASC, d.asset_id ASC LIMIT {sql_limit}"
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(params))?;
+    let mut rows = stmt.query(params_from_iter(params.iter()))?;
     let mut results = Vec::with_capacity(limit.min(64));
 
     while let Some(row) = rows.next()? {
@@ -717,18 +778,15 @@ pub fn search_ocr_fts(
     if results.is_empty() && contains_cjk(raw_query) {
         let trimmed = raw_query.trim();
         if !trimmed.is_empty() {
-            let mut like_params: Vec<Value> =
-                vec![Value::Text(format!("%{}%", escape_like_lower(trimmed)))];
-            let like_rbac = rbac_sql::folder_clause("a", scope, &mut like_params);
+            let mut like_params = params;
+            like_params[0] = Value::Text(format!("%{}%", escape_like_lower(trimmed)));
             let like_sql = format!(
                 "SELECT d.asset_id, substr(d.full_text, 1, 160)
                  FROM ocr_documents d
-                 JOIN assets a ON a.id = d.asset_id
+                 JOIN {source} v ON v.id = d.asset_id
                  WHERE LOWER(d.full_text) LIKE ?1 ESCAPE '\\'
-                   AND a.deleted_at_ms IS NULL
-                   AND a.is_hidden = 0
-                   AND {like_rbac}
-                 ORDER BY d.asset_id ASC"
+                   AND {filters}
+                 ORDER BY d.asset_id ASC LIMIT {sql_limit}"
             );
             let mut like_stmt = conn.prepare(&like_sql)?;
             let mut like_rows = like_stmt.query(params_from_iter(like_params))?;
@@ -976,7 +1034,7 @@ pub fn search_metadata_matches(
     }
 
     let limit_idx = params.len() + 1;
-    params.push(Value::Integer(limit.min(5_500) as i64));
+    params.push(Value::Integer(limit.min(12_001) as i64));
 
     let sql = format!(
         "SELECT v.id
@@ -1057,6 +1115,42 @@ pub struct LibraryChatSummary {
     pub top_places: Vec<(String, i64)>,
     pub year_counts: Vec<(String, i64)>,
     pub top_months: Vec<(String, i64)>,
+}
+
+/// The common search path reads one row per combination of folder, kind and
+/// equipment, regardless of how many photos in a burst share those values.
+pub fn quick_chat_summary(conn: &Connection, scope: &RbacScope) -> DbResult<LibraryChatSummary> {
+    let mut args = Vec::new();
+    let folders = rbac_sql::folder_clause("c", scope, &mut args);
+    let sql=format!("SELECT coalesce(nullif(trim(f.name),''),'Library'),c.kind,c.camera,c.lens,c.items,c.favorites
+        FROM chat_facets c JOIN folders f ON f.id=c.folder_id WHERE {folders} AND c.items>0");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(args))?;
+    let mut result = LibraryChatSummary::default();
+    let mut facets: [std::collections::HashMap<String, i64>; 4] = Default::default();
+    while let Some(row) = rows.next()? {
+        let count: i64 = row.get(4)?;
+        result.total_assets += count;
+        result.favorite_count += row.get::<_, i64>(5)?;
+        for (i, map) in facets.iter_mut().enumerate() {
+            let text: String = row.get(i)?;
+            if !text.is_empty() {
+                *map.entry(text).or_default() += count;
+            }
+        }
+    }
+    let [folders, kinds, cameras, lenses] = facets;
+    let top = |map: std::collections::HashMap<String, i64>, limit| {
+        let mut pairs = map.into_iter().collect::<Vec<_>>();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.truncate(limit);
+        pairs
+    };
+    result.folders = top(folders, 20);
+    result.kind_counts = top(kinds, 20);
+    result.camera_counts = top(cameras, 30);
+    result.lens_counts = top(lenses, 30);
+    Ok(result)
 }
 
 /// Computes an RBAC-scoped summary of the visible library (total count, favorites, media kinds,
@@ -1349,10 +1443,33 @@ pub fn list_sql_filtered_assets(
     scope: &RbacScope,
     req: &SearchRequest,
 ) -> DbResult<(Vec<AssetSummary>, i64)> {
+    let page = sql_search_page(conn, scope, req, None)?;
+    Ok((page.items, page.total))
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SearchAfter {
+    keys: [f64; 3],
+    capture: i64,
+    id: String,
+}
+#[derive(Default)]
+pub struct SqlSearchPage {
+    pub items: Vec<AssetSummary>,
+    pub total: i64,
+    pub after: Option<SearchAfter>,
+}
+
+pub fn sql_search_page(
+    conn: &Connection,
+    scope: &RbacScope,
+    req: &SearchRequest,
+    after: Option<&SearchAfter>,
+) -> DbResult<SqlSearchPage> {
     let mut params: Vec<Value> = Vec::new();
     let mut where_clauses = Vec::new();
     if !append_deterministic_filters(scope, req, &mut params, &mut where_clauses) {
-        return Ok((Vec::new(), 0));
+        return Ok(SqlSearchPage::default());
     }
 
     if let Some(query) = req.query.as_deref() {
@@ -1360,84 +1477,129 @@ pub fn list_sql_filtered_assets(
         if !trimmed.is_empty()
             && !append_free_text_metadata_clauses(trimmed, &mut params, &mut where_clauses)
         {
-            return Ok((Vec::new(), 0));
+            return Ok(SqlSearchPage::default());
         }
     }
 
-    let where_sql = where_clauses.join(" AND ");
+    let mut where_sql = where_clauses.join(" AND ");
     let count_sql = format!("SELECT COUNT(*) FROM v_assets_effective v WHERE {where_sql}");
     let total_count: i64 = conn.query_row(&count_sql, params_from_iter(params.clone()), |row| {
         row.get(0)
     })?;
 
     if total_count == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok(SqlSearchPage::default());
     }
 
     let limit = req
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
-    let offset = req.offset.unwrap_or(0);
-
-    let limit_idx = params.len() + 1;
-    params.push(Value::Integer(i64::from(limit)));
-    let offset_idx = params.len() + 1;
-    params.push(Value::Integer(i64::from(offset)));
-
-    let order_clause = match req
-        .sort_by
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("best") => {
-            "v.is_favorite DESC, COALESCE(v.effective_rating, 0) DESC, CASE WHEN dpm_s.aperture_f IS NULL OR dpm_s.aperture_f <= 0 THEN 99.0 ELSE dpm_s.aperture_f END ASC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("capture_asc") => "v.effective_capture_at_ms ASC, v.id ASC",
-        Some("focal_asc") => {
-            "CASE WHEN COALESCE(NULLIF(dpm_s.focal_length_mm, 0), NULLIF(dpm_s.focal_length_35mm, 0)) IS NULL OR COALESCE(NULLIF(dpm_s.focal_length_mm, 0), NULLIF(dpm_s.focal_length_35mm, 0)) <= 0 THEN 1 ELSE 0 END ASC, COALESCE(NULLIF(dpm_s.focal_length_mm, 0), NULLIF(dpm_s.focal_length_35mm, 0)) ASC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("focal_desc") => {
-            "CASE WHEN COALESCE(NULLIF(dpm_s.focal_length_mm, 0), NULLIF(dpm_s.focal_length_35mm, 0)) IS NULL OR COALESCE(NULLIF(dpm_s.focal_length_mm, 0), NULLIF(dpm_s.focal_length_35mm, 0)) <= 0 THEN 1 ELSE 0 END ASC, COALESCE(NULLIF(dpm_s.focal_length_mm, 0), NULLIF(dpm_s.focal_length_35mm, 0)) DESC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("iso_desc") => {
-            "CASE WHEN dpm_s.iso IS NULL OR dpm_s.iso <= 0 THEN 1 ELSE 0 END ASC, dpm_s.iso DESC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("iso_asc") => {
-            "CASE WHEN dpm_s.iso IS NULL OR dpm_s.iso <= 0 THEN 1 ELSE 0 END ASC, dpm_s.iso ASC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("aperture_asc") => {
-            "CASE WHEN dpm_s.aperture_f IS NULL OR dpm_s.aperture_f <= 0 THEN 1 ELSE 0 END ASC, dpm_s.aperture_f ASC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("shutter_asc") => {
-            "CASE WHEN dpm_s.shutter_speed_sec IS NULL OR dpm_s.shutter_speed_sec <= 0 THEN 1 ELSE 0 END ASC, dpm_s.shutter_speed_sec ASC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("shutter_desc") => {
-            "CASE WHEN dpm_s.shutter_speed_sec IS NULL OR dpm_s.shutter_speed_sec <= 0 THEN 1 ELSE 0 END ASC, dpm_s.shutter_speed_sec DESC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        Some("duration_desc") => {
-            "CASE WHEN v.effective_duration_ms IS NULL OR v.effective_duration_ms <= 0 THEN 1 ELSE 0 END ASC, v.effective_duration_ms DESC, v.effective_capture_at_ms DESC, v.id DESC"
-        }
-        _ => "v.effective_capture_at_ms DESC, v.id DESC",
+    let offset = if after.is_some() {
+        0
+    } else {
+        req.offset.unwrap_or(0)
     };
 
-    let list_sql = format!(
-        "SELECT {ASSET_SUMMARY_COLUMNS}
-         FROM v_assets_effective v
-         LEFT JOIN deterministic_photo_meta dpm_s ON dpm_s.asset_id = v.id
-         WHERE {where_sql}
-         ORDER BY {order_clause}
-         LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+    // Express the numeric keys in descending order so a single tuple
+    // comparison preserves the order at ties. Unknown EXIF sorts last.
+    let sort = req
+        .sort_by
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mut keys = ["0".to_string(), "0".to_string(), "0".to_string()];
+    let field = match sort.as_str() {
+        "focal_asc" | "focal_desc" => {
+            Some("COALESCE(NULLIF(dpm_s.focal_length_mm,0),NULLIF(dpm_s.focal_length_35mm,0))")
+        }
+        "iso_asc" | "iso_desc" => Some("dpm_s.iso"),
+        "aperture_asc" => Some("dpm_s.aperture_f"),
+        "shutter_asc" | "shutter_desc" => Some("dpm_s.shutter_speed_sec"),
+        "duration_desc" => Some("v.effective_duration_ms"),
+        _ => None,
+    };
+    let numeric = field.is_some() || sort == "best";
+    if let Some(col) = field {
+        let sign = if sort.ends_with("_asc") { "-" } else { "" };
+        keys[0] = format!("CASE WHEN {col}>0 THEN 1 ELSE 0 END");
+        keys[1] = format!("CASE WHEN {col}>0 THEN {sign}({col}) ELSE 0 END");
+    } else if sort == "best" {
+        keys = [
+            "v.is_favorite".into(),
+            "COALESCE(v.effective_rating,0)".into(),
+            "CASE WHEN dpm_s.aperture_f>0 THEN -dpm_s.aperture_f ELSE -99.0 END".into(),
+        ];
+    }
+    let (direction, cmp) = if sort == "capture_asc" {
+        ("ASC", ">")
+    } else {
+        ("DESC", "<")
+    };
+    let order = if numeric {
+        "k0 DESC,k1 DESC,k2 DESC,"
+    } else {
+        ""
+    };
+    if let Some(tail) = after {
+        let mut columns = Vec::new();
+        if numeric {
+            columns.extend(keys.iter().cloned());
+            params.extend(tail.keys.iter().map(|k| Value::Real(*k)));
+        }
+        columns.extend(["v.effective_capture_at_ms".to_string(), "v.id".to_string()]);
+        params.extend([Value::Integer(tail.capture), Value::Text(tail.id.clone())]);
+        let args = (params.len() - columns.len() + 1..=params.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        where_sql.push_str(&format!(" AND ({}) {cmp} ({args})", columns.join(",")));
+    }
+    let limit_idx = params.len() + 1;
+    params.push(Value::Integer(i64::from(limit) + 1));
+    let offset_idx = params.len() + 1;
+    params.push(Value::Integer(i64::from(offset)));
+    let [k0, k1, k2] = keys;
+    let join = if numeric {
+        "LEFT JOIN deterministic_photo_meta dpm_s ON dpm_s.asset_id=v.id"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT {ASSET_SUMMARY_COLUMNS},{k0} AS k0,{k1} AS k1,{k2} AS k2
+        FROM v_assets_effective v {join}
+        WHERE {where_sql} ORDER BY {order} v.effective_capture_at_ms {direction},v.id {direction}
+        LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
     );
-
-    let mut stmt = conn.prepare(&list_sql)?;
-    let items = stmt
-        .query_map(params_from_iter(params), row_to_asset_summary)?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok((items, total_count))
+    let mut stmt = conn.prepare(&sql)?;
+    let n = stmt.column_count() - 3;
+    let mut rows = stmt.query(params_from_iter(params))?;
+    let mut items = Vec::new();
+    let mut tail = None;
+    while let Some(row) = rows.next()? {
+        if items.len() >= limit as usize {
+            return Ok(SqlSearchPage {
+                items,
+                total: total_count,
+                after: tail,
+            });
+        }
+        let asset = row_to_asset_summary(row)?;
+        if items.len() + 1 == limit as usize {
+            tail = Some(SearchAfter {
+                keys: [row.get(n)?, row.get(n + 1)?, row.get(n + 2)?],
+                capture: asset.capture_at_ms,
+                id: asset.id.clone(),
+            });
+        }
+        items.push(asset);
+    }
+    Ok(SqlSearchPage {
+        items,
+        total: total_count,
+        after: None,
+    })
 }
 
 /// Loads RBAC-scoped `AssetSummary` records for a list of `asset_ids`.
@@ -1567,4 +1729,83 @@ pub fn load_asset_sort_keys(
     }
 
     Ok(map)
+}
+
+#[cfg(test)]
+mod facet_tests {
+    use super::*;
+    #[test]
+    fn keyset_passes_the_old_limit_and_breaks_ties_on_all_sorts() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms) VALUES('f','A','/a',1,1);
+        WITH RECURSIVE nums(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM nums WHERE x<5107)
+        INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms,is_favorite)
+        SELECT printf('id-%05d',x),'f','photo',x%89,1,1,x%2 FROM nums;
+        INSERT INTO deterministic_photo_meta(asset_id,iso,aperture_f,shutter_speed_sec,focal_length_mm)
+        SELECT id,capture_at_ms%4,2.8,0.015,55 FROM assets WHERE capture_at_ms%3!=0;")?;
+        for mode in [
+            "capture_desc",
+            "capture_asc",
+            "iso_desc",
+            "best",
+            "focal_asc",
+            "duration_desc",
+            "aperture_asc",
+            "shutter_desc",
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = None;
+            let req = SearchRequest {
+                sort_by: Some(mode.into()),
+                limit: Some(499),
+                ..Default::default()
+            };
+            loop {
+                let page = sql_search_page(&db, &RbacScope::AdminAll, &req, cursor.as_ref())?;
+                assert_eq!(page.total, 5107, "{mode}");
+                for item in page.items {
+                    assert!(seen.insert(item.id), "{mode}");
+                }
+                cursor = page.after;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), 5107, "{mode}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chat_facets_match_the_visible_library_across_edits() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+          VALUES ('f','Family','/f',1,1),('p','Personal','/p',1,1);
+          INSERT INTO assets(id,folder_id,kind,is_favorite,capture_at_ms,created_at_ms,updated_at_ms)
+          VALUES('a','f','photo',0,1,1,1),('b','p','photo',1,2,2,2),('c','p','video',0,3,3,3);")?;
+        for sql in ["SELECT 1",
+            "INSERT INTO deterministic_photo_meta(asset_id,camera_model,lens_model) VALUES('b','Sony','90mm'),('a','Canon',' Kit ')",
+            "UPDATE deterministic_photo_meta SET camera_model='Sony' WHERE asset_id='a'",
+            "UPDATE assets SET folder_id='p',is_favorite=1 WHERE id='a'",
+            "UPDATE assets SET is_hidden=1 WHERE id='a'",
+            "UPDATE assets SET deleted_at_ms=42 WHERE id='b'",
+            "UPDATE assets SET is_hidden=0,deleted_at_ms=NULL",
+            "DELETE FROM deterministic_photo_meta WHERE asset_id='a'",
+            "DELETE FROM assets WHERE id='b'",
+            "DELETE FROM folders WHERE id='p'"]{
+            db.execute_batch(sql)?;
+            for scope in [RbacScope::AdminAll,RbacScope::RestrictedFolders(vec!["f".into()]),RbacScope::RestrictedFolders(vec![])]{
+                let quick=quick_chat_summary(&db,&scope)?;
+                let full=load_library_chat_summary(&db,&scope)?;
+                assert_eq!((quick.total_assets,quick.favorite_count),(full.total_assets,full.favorite_count),"{sql}");
+                let names=|v:&[(String,i64)]|v.iter().map(|(s,_)|s.clone()).collect::<Vec<_>>();
+                assert_eq!((names(&quick.camera_counts),names(&quick.lens_counts)),list_distinct_gear(&db,&scope)?,"{sql}");
+                assert_eq!(quick.kind_counts,full.kind_counts,"{sql}");
+            }
+        }
+        Ok(())
+    }
 }

@@ -1,3 +1,4 @@
+import { FaceReview } from './FaceReview';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, Star, X } from 'lucide-react';
 import { addAssetTag, getAssetDetail, removeAssetTag, updateAssetOverrides } from '../lib/api';
@@ -374,6 +375,7 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
       aria-busy={stale ? true : undefined}
       inert={stale ? true : undefined}
     >
+      {!stale && <FaceReview key={assetId} assetId={assetId} admin={user?.role === 'admin'} />}
       <div className="stack" style={{ gap: 6 }}>
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <strong style={{ fontSize: 14, overflowWrap: 'anywhere' }}>

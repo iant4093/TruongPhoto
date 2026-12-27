@@ -600,10 +600,13 @@ pub async fn trigger_backup(
         .await?;
 
     let keep_count = usize::try_from(settings.backup_keep_count.max(1)).unwrap_or(7);
-    let result = state
-        .db
-        .backup_to_dir(&settings.backup_dir, keep_count)
-        .await?;
+    let result = crate::backup_scheduler::create_snapshot(
+        &state,
+        settings.backup_dir.into(),
+        keep_count,
+        settings.backup_vectors,
+    )
+    .await?;
 
     let actor_id = auth.user.id.clone();
     let ip_addr = Some(auth.peer.ip_string());
@@ -665,8 +668,13 @@ fn validate_settings_patch(patch: &PartialAppSettings) -> Result<(), AppError> {
             "backup_keep_count must be at least 1.",
         ));
     }
-    if patch.video_max_frames == Some(0) {
-        return Err(AppError::validation("video_max_frames must be at least 1."));
+    if patch
+        .video_max_frames
+        .is_some_and(|frames| !(1..=120).contains(&frames))
+    {
+        return Err(AppError::validation(
+            "video_max_frames must be between 1 and 120.",
+        ));
     }
     if let Some(ref host) = patch.mdns_hostname {
         if host.trim().is_empty() {

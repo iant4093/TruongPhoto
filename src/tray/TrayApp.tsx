@@ -1,3 +1,4 @@
+import { ResourcePanel } from '../components/ResourceControls';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { Check, Copy, ExternalLink, Pause, Play, Power, QrCode } from 'lucide-react';
@@ -66,6 +67,7 @@ function resolvePowerBadge(
 export const TrayApp: React.FC = () => {
   const [bootstrapInfo, setBootstrapInfo] = useState<DesktopBootstrapInfo | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfoResponse | null>(null);
+  const [focused, setFocused] = useState(true);
   const [aiDashboard, setAiDashboard] = useState<AiModelsDashboardResponse | null>(null);
   const [liveStats, setLiveStats] = useState<LiveTrayStats | null>(null);
   const [powerState, setPowerState] = useState<PowerState | null>(null);
@@ -169,9 +171,7 @@ export const TrayApp: React.FC = () => {
       setPowerState(sys.power);
       setThrottleState(sys.throttle ?? null);
       setTailscaleUrl(sys.tailscale_url ?? null);
-      if (ai) {
-        setAiDashboard(ai);
-      }
+      setAiDashboard(ai);
       setStatusLabel('Online');
       connectLiveSocket();
     } catch (err) {
@@ -217,9 +217,12 @@ export const TrayApp: React.FC = () => {
     let cancelled = false;
     void getCurrentWebviewWindow()
       .onFocusChanged(({ payload: focused }) => {
+        if (cancelled) return;
+        setFocused(focused);
         if (focused) {
           void loadTrayState();
         } else {
+          loadSeqRef.current++;
           disconnectLiveSocket();
         }
       })
@@ -473,6 +476,7 @@ export const TrayApp: React.FC = () => {
         </div>
 
         <div className="tray-actions" style={{ flexShrink: 0 }}>
+          {aiDashboard && focused && <ResourcePanel variant="tray" />}
           {aiDashboard && (
             <div className="tray-actions-row">
               <button
@@ -482,7 +486,7 @@ export const TrayApp: React.FC = () => {
                 onClick={() => void handleToggleAiPause()}
               >
                 {aiDashboard.state.paused ? <Play size={13} /> : <Pause size={13} />}
-                <span>{aiDashboard.state.paused ? 'Resume AI' : 'Pause AI'}</span>
+                <span>{aiDashboard.state.paused ? 'Resume indexing' : 'Pause indexing'}</span>
               </button>
             </div>
           )}

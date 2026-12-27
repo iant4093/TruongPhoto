@@ -250,7 +250,7 @@ async fn preview_prewarm_pass(
         .await?;
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let mut built = 0usize;
-    for id in ids {
+    for (id, revision) in ids {
         if state.shutdown_token.is_cancelled()
             || should_pause(state)
             || crate::ai::worker::is_analysing()
@@ -263,7 +263,7 @@ async fn preview_prewarm_pass(
         let preview = cache_dir
             .join("previews")
             .join(crate::routes::media::asset_prefix(&id))
-            .join(format!("{id}.webp"));
+            .join(crate::routes::media::preview_name(&id, revision));
         if preview.is_file() {
             continue;
         }
@@ -312,7 +312,7 @@ async fn face_cover_prewarm_pass(
         .filter(|p| p.name.is_some() || p.face_count >= AVATAR_PREWARM_MIN_FACES)
         .filter_map(|p| Some((p.face_count, p.cover_face_id?)))
         .collect();
-    covers.sort_by(|a, b| b.0.cmp(&a.0));
+    covers.sort_by_key(|row| std::cmp::Reverse(row.0));
     covers.truncate(AVATAR_PREWARM_COUNT);
     let mut built = 0usize;
     for (_, face_id) in covers {
@@ -425,15 +425,11 @@ async fn sweep_unused_thumbnails(state: &Arc<AppState>) -> anyhow::Result<usize>
 /// busy (high CPU, or a full-screen game or video).
 fn should_pause(state: &AppState) -> bool {
     let power = *state.power_rx.borrow();
-    if power.sleeping || power.on_battery {
-        return true;
-    }
-    let throttle = state.throttle_rx.borrow();
-    throttle.active
-        && matches!(
-            throttle.reason.as_deref(),
-            Some("high_cpu") | Some("fullscreen")
-        )
+    state.resources.constrained()
+        || state.resources.busy()
+        || state.throttle_rx.borrow().active
+        || power.sleeping
+        || power.on_battery
 }
 
 async fn backfill_pass(

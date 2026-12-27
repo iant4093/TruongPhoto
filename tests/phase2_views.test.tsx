@@ -339,7 +339,8 @@ describe('SearchResultsView & SearchFilterBar', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (url === '/api/people') return jsonResponse({ items: samplePeople });
+        if (url === '/api/people' || url.startsWith('/api/people?'))
+          return jsonResponse({ items: samplePeople });
         if (url === '/api/search') {
           searchCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
           return jsonResponse(sampleSearchResponse);
@@ -470,7 +471,8 @@ describe('SearchResultsView & SearchFilterBar', () => {
         if (url.startsWith('/api/assets')) {
           return jsonResponse({ items: [], next_cursor: null, total_count: 0 });
         }
-        if (url === '/api/people') return jsonResponse({ items: samplePeople });
+        if (url === '/api/people' || url.startsWith('/api/people?'))
+          return jsonResponse({ items: samplePeople });
         if (url === '/api/search') return jsonResponse(sampleSearchResponse);
         throw new Error(`Unexpected fetch: ${url}`);
       }),
@@ -521,7 +523,8 @@ describe('PeopleView RBAC & Interactions', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url === '/api/people') return jsonResponse({ items: samplePeople });
+        if (url === '/api/people' || url.startsWith('/api/people?'))
+          return jsonResponse({ items: samplePeople });
         throw new Error(`Unexpected fetch: ${url}`);
       }),
     );
@@ -530,14 +533,42 @@ describe('PeopleView RBAC & Interactions', () => {
       useAppStore.setState({ initialized: true, authenticated: true, user: nonAdmin });
       const view = render(<PeopleView />);
       await screen.findByText('Alice');
-      expect(screen.getByText('Unnamed')).toBeTruthy();
       expect(screen.getByText('14 faces')).toBeTruthy();
+      expect(screen.queryByText('Unnamed')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
+      expect(await screen.findByText('Unnamed')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Hidden' })).toBeNull();
       expect(screen.queryByRole('button', { name: /Rename/i })).toBeNull();
       expect(screen.queryByRole('button', { name: /Merge People/i })).toBeNull();
       expect(screen.queryByRole('button', { name: /Run Face Clustering/i })).toBeNull();
       expect(screen.queryByRole('button', { name: 'More people options' })).toBeNull();
       view.unmount();
     }
+  });
+
+  it('starts Discover with recurring people and reveals single-stack profiles on demand', async () => {
+    const one = { ...samplePeople[1], id: 'one', face_count: 6 };
+    const recurring = { ...samplePeople[1], id: 'multi', face_count: 4 };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const section = new URL(String(input), 'http://localhost').searchParams.get('section');
+        if (section === 'recurring')
+          return jsonResponse({ items: [recurring], small_count: 2, total_count: 1 });
+        if (section === 'discover')
+          return jsonResponse({ items: [recurring, one], small_count: 2, total_count: 2 });
+        return jsonResponse({ items: [samplePeople[0]], small_count: 2 });
+      }),
+    );
+    useAppStore.setState({ initialized: true, authenticated: true, user: sampleViewer });
+    const view = render(<PeopleView />);
+    await screen.findByText('Alice');
+    fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
+    expect(await screen.findByText('4 faces')).toBeTruthy();
+    expect(screen.queryByText('6 faces')).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Include groups from just one photo/ }));
+    expect(await screen.findByText('6 faces')).toBeTruthy();
+    view.unmount();
   });
 
   it('tucks unnamed two-face groups behind "Show small groups" for admin', async () => {
@@ -562,18 +593,29 @@ describe('PeopleView RBAC & Interactions', () => {
     useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
     const view = render(<PeopleView />);
     await screen.findByText('Alice');
-    expect(screen.getByText('3 faces')).toBeTruthy();
+    expect(screen.queryByText('3 faces')).toBeNull();
     expect(screen.queryByText('2 faces')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
+    expect(await screen.findByText('3 faces')).toBeTruthy();
+    expect(await screen.findByText('2 faces')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'People' }));
+    await screen.findByText('Alice');
 
     fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
     fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /small groups/i }));
-    expect(screen.getByText('2 faces')).toBeTruthy();
+    expect(await screen.findByText('2 faces')).toBeTruthy();
     view.unmount();
   });
 
   it('groups look-alike people into one card per person and answers a card in one click', async () => {
     const calls: Array<{ url: string; method: string; body?: unknown }> = [];
-    const twin: PersonSummary = { ...samplePeople[0], id: 'p-twin', name: null, face_count: 7 };
+    const twin: PersonSummary = {
+      ...samplePeople[0],
+      id: 'p-twin',
+      name: null,
+      is_pinned: false,
+      face_count: 7,
+    };
     const unsure: PersonSummary = { ...samplePeople[0], id: 'p-unsure', name: null, face_count: 3 };
     vi.stubGlobal(
       'fetch',
@@ -621,10 +663,13 @@ describe('PeopleView RBAC & Interactions', () => {
     expect(calls.find((c) => c.url === '/api/people/merge')?.body).toEqual({
       source_person_ids: ['p-twin'],
       target_person_id: samplePeople[0].id,
-    });
-    expect(calls.find((c) => c.url === '/api/people/merge-suggestions/dismiss')?.body).toEqual({
-      person_a: samplePeople[0].id,
-      person_b: 'p-unsure',
+      respect_not_same: true,
+      dismiss_ids: ['p-unsure'],
+      expected_versions: {
+        [samplePeople[0].id]: samplePeople[0].updated_at_ms,
+        'p-twin': twin.updated_at_ms,
+        'p-unsure': unsure.updated_at_ms,
+      },
     });
     view.unmount();
   });
@@ -639,8 +684,17 @@ describe('PeopleView RBAC & Interactions', () => {
         const body = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url, method, body });
 
-        if (url.startsWith('/api/people?include_hidden=true') || url === '/api/people') {
-          return jsonResponse({ items: samplePeople });
+        if (
+          url.startsWith('/api/people?include_hidden=true') ||
+          url === '/api/people' ||
+          url.startsWith('/api/people?')
+        ) {
+          const renamed = calls.some(
+            (c) => c.url === '/api/people/p-alice' && c.method === 'PATCH',
+          );
+          return jsonResponse({
+            items: renamed ? [{ ...samplePeople[0], name: 'Alice T.' }] : samplePeople,
+          });
         }
         if (url === '/api/people/p-alice' && method === 'GET') {
           return jsonResponse(samplePeople[0]);
@@ -686,7 +740,7 @@ describe('PeopleView RBAC & Interactions', () => {
     // Merge People multi-select
     fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
     fireEvent.click(screen.getByRole('menuitem', { name: /Merge people/i }));
-    fireEvent.click(screen.getByRole('button', { name: 'Alice' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Alice' }));
     fireEvent.click(screen.getByRole('button', { name: 'Unnamed' }));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /Merge Selected/i }));
@@ -695,7 +749,7 @@ describe('PeopleView RBAC & Interactions', () => {
 
     // Open Person Detail and inline rename
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Alice' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Alice' }));
     });
     await screen.findByRole('button', { name: /Back to People/i });
     const nameInput = screen.getByLabelText('Person name');
@@ -852,7 +906,7 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
 
     // Idle unload timeout selector
     await act(async () => {
-      fireEvent.click(screen.getByRole('combobox', { name: 'Free AI memory when idle' }));
+      fireEvent.click(screen.getByRole('combobox', { name: 'Free analysis memory when idle' }));
     });
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'After 15 minutes' }));

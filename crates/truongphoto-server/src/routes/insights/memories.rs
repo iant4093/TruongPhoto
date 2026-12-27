@@ -1,6 +1,5 @@
 //! Memories: On this day, trips and days out, year in review.
 
-use super::{memo_get, memo_put, MemoMap};
 use crate::error::AppError;
 use crate::extractors::RbacContext;
 use crate::state::AppState;
@@ -18,12 +17,6 @@ use truongphoto_core::{
 use truongphoto_db::repo;
 
 const MAX_ON_THIS_DAY_ITEMS_PER_YEAR: usize = 60;
-
-static TRIPS_MEMO: std::sync::LazyLock<MemoMap<TripsResponse>> =
-    std::sync::LazyLock::new(Default::default);
-
-static YEAR_MEMO: std::sync::LazyLock<MemoMap<YearInReviewResponse>> =
-    std::sync::LazyLock::new(Default::default);
 
 /// Query string for `GET /api/memories/on-this-day` (the viewer's local date).
 #[derive(Debug, Deserialize)]
@@ -78,7 +71,7 @@ pub async fn on_this_day(
             }
         }
     }
-    years.sort_by(|a, b| b.year.cmp(&a.year));
+    years.sort_by_key(|row| std::cmp::Reverse(row.year));
     // Rows are ordered by capture time, so a year could appear twice only if local and UTC
     // years disagree around midnight; merge such neighbours.
     years.dedup_by(|later, earlier| {
@@ -222,7 +215,7 @@ async fn finish_trips(
             })
         })
         .collect();
-    trips.sort_by(|a, b| b.start_ms.cmp(&a.start_ms));
+    trips.sort_by_key(|row| std::cmp::Reverse(row.start_ms));
     Ok(trips)
 }
 
@@ -232,11 +225,17 @@ pub async fn list_trips(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<TripsResponse>, AppError> {
     let scope = rbac.scope;
+    let memo = &state.resources.insights.trips;
+    let key = scope.clone();
+    let _building = memo.building.lock().await;
     let generation = state.db.write_generation();
-    let memo_key = format!("{scope:?}");
-    if let Some(hit) = memo_get(&TRIPS_MEMO, &memo_key, generation) {
+    if let Some(hit) = memo.get(&key, generation) {
         return Ok(Json(hit));
     }
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let scope_load = scope.clone();
     let moments = state
         .db
@@ -247,7 +246,17 @@ pub async fn list_trips(
         .map_err(|e| AppError::internal(format!("Trips worker panicked: {e}")))?;
     let trips = finish_trips(&state, scope_load, drafts).await?;
     let response = TripsResponse { trips };
-    memo_put(&TRIPS_MEMO, memo_key, generation, response.clone());
+    if response.trips.len() <= 1_000
+        && !state.resources.constrained()
+        && generation == state.db.write_generation()
+        && epoch
+            == state
+                .resources
+                .release_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+    {
+        memo.put(key, generation, &response);
+    }
     Ok(Json(response))
 }
 
@@ -300,11 +309,17 @@ pub async fn year_in_review(
 ) -> Result<Json<YearInReviewResponse>, AppError> {
     let scope = rbac.scope;
     // People and tags in the review come from AI results.
+    let memo = &state.resources.insights.year;
+    let key = (scope.clone(), q.year);
+    let _building = memo.building.lock().await;
     let generation = state.db.any_generation();
-    let memo_key = format!("{scope:?}|{:?}", q.year);
-    if let Some(hit) = memo_get(&YEAR_MEMO, &memo_key, generation) {
+    if let Some(hit) = memo.get(&key, generation) {
         return Ok(Json(hit));
     }
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let scope_moments = scope.clone();
     let moments = state
         .db
@@ -421,7 +436,7 @@ pub async fn year_in_review(
                 .iter()
                 .filter_map(|id| map.remove(id))
                 .collect();
-            highlights.sort_by(|a, b| a.capture_at_ms.cmp(&b.capture_at_ms));
+            highlights.sort_by_key(|row| row.capture_at_ms);
             Ok((top_people, highlights))
         })
         .await?;
@@ -445,6 +460,15 @@ pub async fn year_in_review(
         trips,
         highlights,
     };
-    memo_put(&YEAR_MEMO, memo_key, generation, response.clone());
+    if !state.resources.constrained()
+        && generation == state.db.any_generation()
+        && epoch
+            == state
+                .resources
+                .release_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+    {
+        memo.put(key, generation, &response);
+    }
     Ok(Json(response))
 }

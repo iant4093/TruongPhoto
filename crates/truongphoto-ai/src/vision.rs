@@ -27,6 +27,17 @@ pub trait VisionBackend: Send + Sync {
         tier: AiTier,
         img_vec: &[f32],
     ) -> Result<Vec<(String, f32)>, AiError>;
+    fn score_tags_cancellable(
+        &self,
+        tier: AiTier,
+        img_vec: &[f32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<(String, f32)>, AiError> {
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        self.score_zero_shot_tags(tier, img_vec)
+    }
     /// Clears in-memory tokenizer, tag-bank, and text-embedding caches (e.g. after model delete/install).
     fn clear_caches(&self) {}
     /// Returns `true` when the vision model files for `tier` are available to run.
@@ -48,7 +59,7 @@ pub struct OrtSiglip2Backend {
     models_dir: PathBuf,
     ort: Arc<OrtRuntimeManager>,
     tokenizers: RwLock<HashMap<AiTier, Arc<Tokenizer>>>,
-    tag_bank_cache: RwLock<HashMap<AiTier, TagEmbeddingBank>>,
+    tag_bank_cache: RwLock<HashMap<AiTier, Arc<TagEmbeddingBank>>>,
     text_embed_cache: RwLock<HashMap<(AiTier, String), Vec<f32>>>,
 }
 
@@ -93,6 +104,7 @@ impl OrtSiglip2Backend {
         &self,
         tier: AiTier,
         queries: &[String],
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Vec<f32>>, AiError> {
         if queries.is_empty() {
             return Ok(Vec::new());
@@ -106,6 +118,9 @@ impl OrtSiglip2Backend {
         let mut results = Vec::with_capacity(queries.len());
 
         for chunk in queries.chunks(BATCH_SIZE) {
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
             let b = chunk.len();
             let mut input_ids = vec![0i64; b * SIGLIP2_MAX_SEQ_LEN];
             for (row_idx, q) in chunk.iter().enumerate() {
@@ -169,7 +184,8 @@ impl OrtSiglip2Backend {
     fn get_or_build_tag_embeddings(
         &self,
         tier: AiTier,
-    ) -> Result<Vec<(String, Vec<f32>)>, AiError> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<TagEmbeddingBank>, AiError> {
         if let Some(cached) = self.tag_bank_cache.read().get(&tier) {
             return Ok(cached.clone());
         }
@@ -181,15 +197,22 @@ impl OrtSiglip2Backend {
 
         if let Ok(raw) = std::fs::read(&cache_path) {
             if raw.len() == expected_bytes {
-                let mut entries = Vec::with_capacity(PHOTOGRAPHY_TAGS.len());
-                let floats: Vec<f32> = raw
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                for (idx, &tag) in PHOTOGRAPHY_TAGS.iter().enumerate() {
-                    let start = idx * dim;
-                    entries.push((tag.to_string(), floats[start..start + dim].to_vec()));
-                }
+                let entries = Arc::new(
+                    PHOTOGRAPHY_TAGS
+                        .iter()
+                        .zip(raw.chunks_exact(dim * 4))
+                        .map(|(tag, row)| {
+                            let values = row
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(f32::from_le_bytes)
+                                .collect();
+                            (tag.to_string(), values)
+                        })
+                        .collect::<TagEmbeddingBank>(),
+                );
                 self.tag_bank_cache.write().insert(tier, entries.clone());
                 return Ok(entries);
             }
@@ -199,13 +222,13 @@ impl OrtSiglip2Backend {
             .iter()
             .map(|&tag| format!("a photo of {tag}."))
             .collect();
-        let vecs = self.embed_texts_batch(tier, &prompts)?;
+        let vecs = self.embed_texts_batch(tier, &prompts, cancelled)?;
         // Immediately release the large text encoder session so Stage 2 image indexing stays lean on RAM.
         self.ort.evict_session(SessionKey::VisionText(tier));
 
         let mut entries = Vec::with_capacity(PHOTOGRAPHY_TAGS.len());
         let mut flat = Vec::with_capacity(PHOTOGRAPHY_TAGS.len() * dim);
-        for (&tag, vec) in PHOTOGRAPHY_TAGS.iter().zip(vecs.into_iter()) {
+        for (&tag, vec) in PHOTOGRAPHY_TAGS.iter().zip(vecs) {
             flat.extend_from_slice(&vec);
             entries.push((tag.to_string(), vec));
         }
@@ -217,6 +240,8 @@ impl OrtSiglip2Backend {
             let _ = std::fs::remove_file(&tmp_path);
         }
 
+        // Share immutable tag vectors across all photos and video frames.
+        let entries = Arc::new(entries);
         self.tag_bank_cache.write().insert(tier, entries.clone());
         Ok(entries)
     }
@@ -272,7 +297,7 @@ impl VisionBackend for OrtSiglip2Backend {
         }
 
         // SigLIP2 text encoders expect raw lowercase query strings (matching training & ONNX export).
-        let single = self.embed_texts_batch(tier, &[normalized_query])?;
+        let single = self.embed_texts_batch(tier, &[normalized_query], &|| false)?;
         let vec_out = single.into_iter().next().unwrap_or_default();
 
         let mut cache = self.text_embed_cache.write();
@@ -288,8 +313,16 @@ impl VisionBackend for OrtSiglip2Backend {
         tier: AiTier,
         img_vec: &[f32],
     ) -> Result<Vec<(String, f32)>, AiError> {
+        self.score_tags_cancellable(tier, img_vec, &|| false)
+    }
+    fn score_tags_cancellable(
+        &self,
+        tier: AiTier,
+        img_vec: &[f32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<(String, f32)>, AiError> {
         let norm_img = l2_normalize(img_vec);
-        let bank = self.get_or_build_tag_embeddings(tier)?;
+        let bank = self.get_or_build_tag_embeddings(tier, cancelled)?;
         let threshold = tier_tag_threshold(tier);
         let mut hits: Vec<(String, f32)> = bank
             .iter()

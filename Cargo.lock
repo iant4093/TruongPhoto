@@ -7317,6 +7317,7 @@ dependencies = [
  "http-body-util",
  "http-range-header",
  "image",
+ "libloading 0.9.1",
  "local-ip-address",
  "mdns-sd",
  "mime_guess",

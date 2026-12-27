@@ -1,3 +1,6 @@
+import { observeVisibility, pageHidden } from '../lib/pageVisibility';
+import { profileGeneration } from '../lib/profileCache';
+import { notifyTrashed } from '../lib/trashFeedback';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
@@ -16,6 +19,7 @@ import {
   MoreHorizontal,
 } from 'lucide-react';
 import {
+  ApiClientError,
   getAssetDetail,
   mediaLiveVideoUrl,
   mediaOriginalUrl,
@@ -41,8 +45,8 @@ import {
   formatStackVersionLabel,
   getCachedDetail,
   preloadPreviewUrl,
-  releasePreloadedPreviews,
   previewUrlFor,
+  releasePreviewImages,
   readIsMobileViewport,
   setCachedDetail,
   sizedPreviewUrl,
@@ -195,12 +199,11 @@ export const Lightbox: React.FC = () => {
   // Stop a playing Live Photo clip when the window is closed to the tray or the tab is hidden.
   useEffect(() => {
     const onVisibilityChange = () => {
-      if (!document.hidden) return;
+      if (!pageHidden()) return;
       setLivePlaying(false);
       setLiveVideoReady(false);
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    return observeVisibility(onVisibilityChange);
   }, []);
 
   useEffect(() => {
@@ -271,11 +274,6 @@ export const Lightbox: React.FC = () => {
     dragging: false,
     didDrag: false,
   });
-
-  // Closing the viewer frees the neighbour previews it decoded ahead of time.
-  useEffect(() => {
-    if (!lightboxAssetId) releasePreloadedPreviews();
-  }, [lightboxAssetId]);
 
   // Clear caches when user signs out so another profile never sees stale details.
   useEffect(() => {
@@ -369,6 +367,7 @@ export const Lightbox: React.FC = () => {
     gestureRef.current.lastTapAt = 0;
     gestureRef.current.ignoreTouch = false;
     if (!displayedAssetId) {
+      releasePreviewImages();
       setDetail(null);
       setDetailLoading(false);
       setInfoOpen(false);
@@ -415,7 +414,8 @@ export const Lightbox: React.FC = () => {
       setDetailLoading(true);
     }
 
-    void getAssetDetail(displayedAssetId)
+    const controller = new AbortController();
+    void getAssetDetail(displayedAssetId, controller.signal)
       .then((res) => {
         if (!active) return;
         setCachedDetail(displayedAssetId, res);
@@ -427,9 +427,12 @@ export const Lightbox: React.FC = () => {
       })
       .catch((err) => {
         if (!active) return;
-        if (!cached) {
-          setError(errorMessage(err));
+        const revoked = err instanceof ApiClientError && [401, 403, 404].includes(err.status);
+        if (revoked) {
+          clearLightboxCaches();
+          setDetail(null);
         }
+        if (!cached || revoked) setError(errorMessage(err));
       })
       .finally(() => {
         if (active) setDetailLoading(false);
@@ -437,17 +440,19 @@ export const Lightbox: React.FC = () => {
 
     return () => {
       active = false;
+      controller.abort();
       clearLongPress();
     };
   }, [clearLongPress, displayedAssetId]);
 
   // Preload neighbouring previews AND AssetDetail metadata so photo switching is instant &
-  // flash-free: ±1 and ±2, plus two more in the direction the user is moving.
+  // fast while keeping only the closest neighbors in memory.
   useEffect(() => {
     if (!lightboxAssetId || currentIndex < 0) return;
     let cancelled = false;
     const ahead = navDir === 'prev' ? -1 : 1;
-    const offsets = [ahead, -ahead, 2 * ahead, -2 * ahead, 3 * ahead, 4 * ahead];
+    const controller = new AbortController();
+    const offsets = [ahead, -ahead, 2 * ahead];
     const neighbors = offsets
       .map((delta) => lightboxAssetIds[currentIndex + delta])
       .filter((id): id is string => Boolean(id) && id !== lightboxAssetId);
@@ -459,7 +464,7 @@ export const Lightbox: React.FC = () => {
         const cached = getCachedDetail(id);
         preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, id));
         if (!cached) {
-          void getAssetDetail(id)
+          void getAssetDetail(id, controller.signal)
             .then((res) => {
               if (cancelled) return;
               setCachedDetail(id, res);
@@ -474,6 +479,7 @@ export const Lightbox: React.FC = () => {
 
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [currentIndex, lightboxAssetId, lightboxAssetIds, navDir]);
@@ -492,12 +498,13 @@ export const Lightbox: React.FC = () => {
   useEffect(() => {
     if (!displayedAssetId || stackMembers.length <= 1) return;
     let cancelled = false;
-    for (const member of stackMembers) {
+    const controller = new AbortController();
+    for (const member of stackMembers.filter((m) => m.asset_id !== displayedAssetId).slice(0, 2)) {
       if (member.asset_id === displayedAssetId) continue;
       const cached = getCachedDetail(member.asset_id);
       preloadPreviewUrl(previewUrlFor(cached?.playback.preview_url, member.asset_id));
       if (!cached) {
-        void getAssetDetail(member.asset_id)
+        void getAssetDetail(member.asset_id, controller.signal)
           .then((res) => {
             if (cancelled) return;
             setCachedDetail(member.asset_id, res);
@@ -510,6 +517,7 @@ export const Lightbox: React.FC = () => {
     }
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [displayedAssetId, stackMembers]);
 
@@ -562,7 +570,7 @@ export const Lightbox: React.FC = () => {
       }
       const refreshed = await getAssetDetail(displayedAssetId);
       setCachedDetail(displayedAssetId, refreshed);
-      setDetail(refreshed);
+      setDetail((prev) => (prev?.summary.id === displayedAssetId ? refreshed : prev));
       bumpLibraryRevision();
       notifySuccess('Updated stack cover');
     } catch (err) {
@@ -579,7 +587,7 @@ export const Lightbox: React.FC = () => {
       }
       const refreshed = await getAssetDetail(displayedAssetId);
       setCachedDetail(displayedAssetId, refreshed);
-      setDetail(refreshed);
+      setDetail((prev) => (prev?.summary.id === displayedAssetId ? refreshed : prev));
       bumpLibraryRevision();
       notifySuccess('Removed photo from stack');
     } catch (err) {
@@ -612,6 +620,7 @@ export const Lightbox: React.FC = () => {
 
   const handleToggleFavorite = useCallback(async () => {
     if (!canMutate || !displayedAssetId || !activeDetail) return;
+    const generation = profileGeneration();
     const nextFav = !activeDetail.summary.is_favorite;
     const optimistic: AssetDetail = {
       ...activeDetail,
@@ -624,6 +633,7 @@ export const Lightbox: React.FC = () => {
       // Update the grid's tile in place: reloading the whole library for one star is slow.
       publishAssetPatch(displayedAssetId, { is_favorite: nextFav });
     } catch (err) {
+      if (generation !== profileGeneration()) return;
       setCachedDetail(displayedAssetId, activeDetail);
       setDetail((prev) => (prev && prev.summary.id === displayedAssetId ? activeDetail : prev));
       notifyError(err, 'Could not update favorite');
@@ -638,7 +648,12 @@ export const Lightbox: React.FC = () => {
     const ownStack = activeDetail.stack_members ?? [];
     setTrashing(true);
     try {
-      await trashAssets([trashedId]);
+      const res = await trashAssets([trashedId]);
+      notifyTrashed(res, 'Moved item to Trash');
+      if (!res.trashed_count) {
+        bumpLibraryRevision();
+        return;
+      }
       detailCache.delete(trashedId);
       for (const m of ownStack) {
         detailCache.delete(m.asset_id);
@@ -651,7 +666,6 @@ export const Lightbox: React.FC = () => {
       if (!handled || useAppStore.getState().searchActive) {
         bumpLibraryRevision();
       }
-      notifySuccess('Moved item to Trash');
       if (remainingSibling) {
         switchStackVersion(remainingSibling.asset_id);
       } else if (lightboxAssetId) {

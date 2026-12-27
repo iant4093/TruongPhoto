@@ -41,10 +41,12 @@ pub struct DbHandle {
     db_path: Arc<PathBuf>,
     writer: DbWriter,
     reader: ReadPool,
-    /// Incremented after every write; lets callers cache derived results until data changes.
+    /// Library content changes including those that affect the timeline.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Bumped by AI results ([`DbHandle::write_batched_ai`]) instead of `write_generation`.
     ai_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Private conversations change backup contents without changing photo lists.
+    chat_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DbHandle {
@@ -78,11 +80,11 @@ impl DbHandle {
             reader,
             write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ai_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            chat_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
-    /// A number that changes whenever any write has been made through this handle (all writes
-    /// go through it), so results computed at one generation stay valid until it moves.
+    /// Changes on library writes. AI results and conversations keep timeline caches valid.
     pub fn write_generation(&self) -> u64 {
         self.write_generation
             .load(std::sync::atomic::Ordering::Acquire)
@@ -103,7 +105,7 @@ impl DbHandle {
         main_len.saturating_add(wal_len)
     }
 
-    /// Changes whenever anything changes, AI results included: for results that depend on
+    /// Changes whenever library content changes, AI results included. Use for results that depend on
     /// faces, tags or embeddings (people, duplicates, year in review).
     pub fn any_generation(&self) -> u64 {
         self.write_generation().wrapping_add(
@@ -121,10 +123,9 @@ impl DbHandle {
     where
         F: FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()> + Send + 'static,
     {
-        let result = self.writer.write_batched(f).await;
-        self.ai_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        result
+        self.writer
+            .write_batched_tracked(f, Some(self.ai_generation.clone()))
+            .await
     }
 
     /// Executes an immediate isolated write closure on the single-writer thread.
@@ -133,17 +134,27 @@ impl DbHandle {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
     {
-        // Bumped on the writer thread right after the write runs, so a caller that stops
-        // waiting (for example a request cancelled when the browser tab closes) still
-        // invalidates results cached against the old data.
-        let generation = Arc::clone(&self.write_generation);
         self.writer
-            .write(move |conn| {
-                let result = f(conn);
-                generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                result
-            })
+            .write_tracked(f, Some(self.write_generation.clone()))
             .await
+    }
+
+    /// Conversation records are backed up but never used to build library caches.
+    pub async fn write_chat<T, F>(&self, f: F) -> DbResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
+    {
+        self.writer
+            .write_tracked(f, Some(self.chat_generation.clone()))
+            .await
+    }
+
+    pub fn backup_generation(&self) -> u64 {
+        self.any_generation().wrapping_add(
+            self.chat_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     /// Like [`DbHandle::write`] for bookkeeping that never changes library content (cache
@@ -164,12 +175,9 @@ impl DbHandle {
     where
         F: FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()> + Send + 'static,
     {
-        // Bumped after the shared batch transaction has committed: bumping inside the batch
-        // would let a reader cache pre-commit data under the new generation.
-        let result = self.writer.write_batched(f).await;
-        self.write_generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        result
+        self.writer
+            .write_batched_tracked(f, Some(self.write_generation.clone()))
+            .await
     }
 
     /// Executes a read-only closure on a pooled `PRAGMA query_only = ON` connection.

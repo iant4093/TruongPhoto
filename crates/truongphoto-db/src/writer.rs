@@ -1,7 +1,7 @@
 use crate::error::{DbError, DbResult};
 use parking_lot::Mutex;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,16 +19,14 @@ enum WriteCommand {
     /// Immediate isolated write transaction (e.g. login, folder CRUD, override edit).
     Immediate(ImmediateOp),
     /// Coalesced batch item executed inside a shared `BEGIN IMMEDIATE` transaction with `SAVEPOINT` isolation.
-    BatchItem {
-        op: BatchOp,
-        reply: oneshot::Sender<DbResult<()>>,
-    },
+    BatchItem(BatchEntry),
     /// Flushes WAL via `PRAGMA wal_checkpoint(TRUNCATE)` and exits the writer thread cleanly.
     Shutdown(oneshot::Sender<DbResult<()>>),
 }
 
 struct BatchEntry {
     op: BatchOp,
+    generation: Option<Arc<AtomicU64>>,
     reply: oneshot::Sender<DbResult<()>>,
 }
 
@@ -61,9 +59,22 @@ impl DbWriter {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
     {
+        self.write_tracked(f, None).await
+    }
+
+    pub(crate) async fn write_tracked<T, F>(
+        &self,
+        f: F,
+        generation: Option<Arc<AtomicU64>>,
+    ) -> DbResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
+    {
         let (reply_tx, reply_rx) = oneshot::channel();
         let cmd = WriteCommand::Immediate(Box::new(move |conn| {
-            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn))) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn)));
+            let mut outcome = match result {
                 Ok(res) => res,
                 Err(_) => {
                     error!("immediate db write closure panicked; isolating failure");
@@ -75,6 +86,14 @@ impl DbWriter {
             if !conn.is_autocommit() {
                 error!("db write left a transaction open; rolling it back");
                 let _ = conn.execute_batch("ROLLBACK");
+                if outcome.is_ok() {
+                    outcome = Err(DbError::Transaction("Uncommitted write rolled back".into()));
+                }
+            }
+            // Even a failed closure can have committed earlier statements.
+            // Publish the change before replying, including on client disconnect.
+            if let Some(counter) = generation {
+                counter.fetch_add(1, Ordering::AcqRel);
             }
             let _ = reply_tx.send(outcome);
         }));
@@ -92,11 +111,23 @@ impl DbWriter {
     where
         F: FnOnce(&Transaction<'_>) -> DbResult<()> + Send + 'static,
     {
+        self.write_batched_tracked(f, None).await
+    }
+
+    pub(crate) async fn write_batched_tracked<F>(
+        &self,
+        f: F,
+        generation: Option<Arc<AtomicU64>>,
+    ) -> DbResult<()>
+    where
+        F: FnOnce(&Transaction<'_>) -> DbResult<()> + Send + 'static,
+    {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let cmd = WriteCommand::BatchItem {
+        let cmd = WriteCommand::BatchItem(BatchEntry {
             op: Box::new(f),
+            generation,
             reply: reply_tx,
-        };
+        });
 
         self.tx
             .send(cmd)
@@ -141,17 +172,17 @@ fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCommand>) {
                 let _ = reply.send(res);
                 return;
             }
-            WriteCommand::BatchItem { op, reply } => {
+            WriteCommand::BatchItem(entry) => {
                 let mut batch = Vec::with_capacity(64);
-                batch.push(BatchEntry { op, reply });
+                batch.push(entry);
 
                 let mut deferred = None;
                 let deadline = Instant::now() + MICRO_BATCH_WINDOW;
 
                 while batch.len() < MAX_BATCH_SIZE {
                     match rx.try_recv() {
-                        Ok(WriteCommand::BatchItem { op, reply }) => {
-                            batch.push(BatchEntry { op, reply });
+                        Ok(WriteCommand::BatchItem(entry)) => {
+                            batch.push(entry);
                         }
                         Ok(other) => {
                             deferred = Some(other);
@@ -179,7 +210,7 @@ fn writer_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCommand>) {
                             let _ = reply.send(res);
                             return;
                         }
-                        WriteCommand::BatchItem { .. } => unreachable!(),
+                        WriteCommand::BatchItem(_) => unreachable!(),
                     }
                 }
             }
@@ -207,6 +238,7 @@ fn flush_batch(conn: &mut Connection, batch: Vec<BatchEntry>) {
     let mut outcomes: Vec<(oneshot::Sender<DbResult<()>>, DbResult<()>)> =
         Vec::with_capacity(batch.len());
 
+    let mut committed = Vec::with_capacity(batch.len());
     for entry in batch {
         if let Err(err) = tx.execute_batch("SAVEPOINT batch_item;") {
             let msg = format!("failed to create savepoint: {err}");
@@ -232,6 +264,9 @@ fn flush_batch(conn: &mut Connection, batch: Vec<BatchEntry>) {
                     );
                     outcomes.push((entry.reply, Err(DbError::Sqlite(err))));
                 } else {
+                    if let Some(counter) = entry.generation {
+                        committed.push(counter);
+                    }
                     outcomes.push((entry.reply, Ok(())));
                 }
             }
@@ -246,6 +281,11 @@ fn flush_batch(conn: &mut Connection, batch: Vec<BatchEntry>) {
 
     match tx.commit() {
         Ok(()) => {
+            // A reader must never cache the pre-commit snapshot under the
+            // next generation. Aborting an awaiting task cannot lose a bump.
+            for counter in committed {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
             for (reply, res) in outcomes {
                 let _ = reply.send(res);
             }

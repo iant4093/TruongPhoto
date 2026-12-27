@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { SlidersHorizontal, X } from 'lucide-react';
-import { listPeople } from '../lib/api';
+import { getPerson } from '../lib/api';
+import { usePeoplePage } from './usePeoplePage';
 import { notifyError } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AssetKind, PersonSummary, SearchMode, SearchRequest } from '../types/api';
@@ -95,7 +96,12 @@ export const SearchFilterBar: React.FC = () => {
   const [expanded, setExpanded] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
   );
-  const [people, setPeople] = useState<PersonSummary[]>([]);
+  const [personQuery, setPersonQuery] = useState('');
+  const picker = usePeoplePage(expanded, personQuery);
+  const selectedId = searchRequest.person_ids?.[0];
+  const [selected, setSelected] = useState<PersonSummary>();
+  const people = picker.people ?? [];
+  const needSelected = !!selectedId && !!picker.people && !people.some((p) => p.id === selectedId);
 
   const [cameraInput, setCameraInput] = useState(searchRequest.camera_model ?? '');
   const [lensInput, setLensInput] = useState(searchRequest.lens_model ?? '');
@@ -151,18 +157,19 @@ export const SearchFilterBar: React.FC = () => {
   ]);
 
   useEffect(() => {
+    if (!selectedId || !needSelected) return;
     let active = true;
-    void listPeople()
-      .then((res) => {
-        if (active) setPeople(res.items);
+    void getPerson(selectedId)
+      .then((p) => {
+        if (active) setSelected(p);
       })
       .catch(() => {
-        // Optional filter options; fail silently if unavailable
+        if (active) setSelected(undefined);
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [needSelected, selectedId]);
 
   const executeSearch = (patch: Partial<SearchRequest>) => {
     void runSearch({
@@ -349,12 +356,29 @@ export const SearchFilterBar: React.FC = () => {
 
           <div className="settings-field" style={{ marginBottom: 0 }}>
             <span className="workspace-label">Person</span>
+            {(personQuery || picker.more) && (
+              <input
+                type="search"
+                aria-label="Find a person"
+                className="text-input"
+                placeholder="Find a person"
+                value={personQuery}
+                onChange={(e) => setPersonQuery(e.currentTarget.value)}
+              />
+            )}
+            {picker.failed && (
+              <button type="button" className="button" onClick={picker.retry}>
+                Retry people
+              </button>
+            )}
             <Dropdown
               label="Person"
               value={searchRequest.person_ids?.[0] ?? ''}
               options={[
                 ['', 'Any person'] as const,
-                ...people.map((person) => [person.id, person.name || 'Unnamed'] as const),
+                ...(needSelected && selected && selected.id === selectedId ? [selected] : [])
+                  .concat(people)
+                  .map((person) => [person.id, person.name || 'Unnamed'] as const),
               ]}
               onChange={(val) =>
                 executeSearch({
@@ -362,6 +386,16 @@ export const SearchFilterBar: React.FC = () => {
                 })
               }
             />
+            {picker.more && (
+              <button
+                type="button"
+                className="button"
+                disabled={picker.busy}
+                onClick={picker.loadMore}
+              >
+                More people
+              </button>
+            )}
           </div>
 
           <label className="settings-field" style={{ marginBottom: 0 }}>

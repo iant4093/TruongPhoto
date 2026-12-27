@@ -12,20 +12,24 @@ pub static LAST_SCHEDULED_BACKUP_ERROR: parking_lot::Mutex<Option<String>> =
     parking_lot::Mutex::new(None);
 use tokio_util::sync::CancellationToken;
 use truongphoto_core::BackupSnapshotView;
-use truongphoto_db::repo;
+use truongphoto_db::{backup::snapshot_started_ms, repo};
 
 const BACKUP_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-/// Library database and the write generation at the start of this process's last scheduled
-/// backup (writes in this process may not show in file times yet on some systems).
-static LAST_BACKUP_GENERATION: parking_lot::Mutex<Option<(PathBuf, u64)>> =
-    parking_lot::Mutex::new(None);
+/// Only a successful snapshot of this library, still present under the
+/// same name, can cover previous writes. This record is scoped to the host.
+#[derive(Default)]
+pub(crate) struct SnapshotRecord {
+    latest: Option<(PathBuf, u64)>,
+}
 
-/// Start time of a `library-YYYYMMDD-HHMMSS-mmm.db` snapshot, from its name.
-fn snapshot_started_ms(filename: &str) -> Option<i64> {
-    let stamp = filename.strip_prefix("library-")?.strip_suffix(".db")?;
-    let started = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S-%3f").ok()?;
-    Some(started.and_utc().timestamp_millis())
+impl SnapshotRecord {
+    fn covers(&self, latest: &BackupSnapshotView, generation: u64) -> bool {
+        match &self.latest {
+            Some((path, recorded)) => path == Path::new(&latest.path) && generation == *recorded,
+            None => generation == 0,
+        }
+    }
 }
 
 fn modified_ms(path: &Path) -> Option<i64> {
@@ -41,12 +45,8 @@ fn modified_ms(path: &Path) -> Option<i64> {
 
 /// True when the library has not changed since `latest` was taken, so another copy would be
 /// identical. Any doubt (unreadable times, unknown snapshot name) counts as changed.
-fn library_unchanged_since(db_path: &Path, generation: u64, latest: &BackupSnapshotView) -> bool {
-    let recorded = match &*LAST_BACKUP_GENERATION.lock() {
-        Some((path, recorded)) if path == db_path => *recorded,
-        _ => 0,
-    };
-    if generation != recorded {
+fn library_unchanged_since(db_path: &Path, covered: bool, latest: &BackupSnapshotView) -> bool {
+    if !covered {
         return false;
     }
     let Some(started_ms) = snapshot_started_ms(&latest.filename) else {
@@ -83,7 +83,7 @@ pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
         else {
             continue;
         };
-        if !filename.starts_with("library-") || !filename.ends_with(".db") {
+        if snapshot_started_ms(&filename).is_none() {
             continue;
         }
 
@@ -97,10 +97,12 @@ pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
 
+        let companion = truongphoto_db::backup::companion_size(&path);
         snapshots.push(BackupSnapshotView {
+            includes_vectors: companion.is_some(),
             filename,
             path: path.to_string_lossy().into_owned(),
-            size_bytes: meta.len(),
+            size_bytes: meta.len().saturating_add(companion.unwrap_or_default()),
             created_at_ms,
         });
     }
@@ -140,26 +142,29 @@ pub async fn run_scheduled_backup_check(
     let now_ms = Utc::now().timestamp_millis();
 
     let db_path = state.db.db_path().to_path_buf();
-    let generation = state.db.any_generation();
-    if let Some(latest) = existing.first() {
+    if let Some(latest) = existing.iter().find(|b| b.created_at_ms <= now_ms) {
         if now_ms.saturating_sub(latest.created_at_ms) < interval_ms {
             return Ok(None);
         }
-        let check_path = db_path.clone();
-        let latest = latest.clone();
+        let Ok(record) = state.resources.backup_lock.try_lock() else {
+            return Ok(None);
+        };
+        let covered = record.covers(latest, state.db.backup_generation());
+        drop(record);
+        let check_path = db_path;
+        let check_latest = latest.clone();
         let unchanged = tokio::task::spawn_blocking(move || {
-            library_unchanged_since(&check_path, generation, &latest)
+            library_unchanged_since(&check_path, covered, &check_latest)
         })
         .await
         .unwrap_or(false);
-        if unchanged {
+        if unchanged && (!settings.backup_vectors || latest.includes_vectors) {
             return Ok(None);
         }
     }
 
     let keep_count = usize::try_from(settings.backup_keep_count.max(1)).unwrap_or(7);
-    let result = state.db.backup_to_dir(&backup_dir, keep_count).await?;
-    *LAST_BACKUP_GENERATION.lock() = Some((db_path, generation));
+    let result = create_snapshot(state, backup_dir, keep_count, settings.backup_vectors).await?;
 
     let filename = result
         .path
@@ -169,6 +174,7 @@ pub async fn run_scheduled_backup_check(
         .to_string();
 
     Ok(Some(BackupSnapshotView {
+        includes_vectors: result.includes_vectors,
         filename,
         path: result.path.to_string_lossy().into_owned(),
         size_bytes: result.size_bytes,
@@ -220,6 +226,35 @@ pub fn spawn_backup_scheduler(
     })
 }
 
+pub async fn create_snapshot(
+    state: &Arc<AppState>,
+    dir: PathBuf,
+    keep: usize,
+    include_vectors: bool,
+) -> Result<truongphoto_db::BackupResult, AppError> {
+    let mut serial = state.resources.backup_lock.clone().lock_owned().await;
+    let guard = if include_vectors {
+        Some(state.ai.lock_vector_snapshot().await)
+    } else {
+        None
+    };
+    let path = state.db.db_path().to_path_buf();
+    let generation = state.db.backup_generation();
+    let vectors = include_vectors.then(|| state.ai.vectors_dir().to_path_buf());
+    // Keep all guards alive if a browser disconnects during the file copy.
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let result = truongphoto_db::backup::backup_blocking(&path, &dir, keep, vectors.as_deref());
+        if let Ok(snapshot) = &result {
+            serial.latest = Some((snapshot.path.clone(), generation));
+        }
+        result
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Backup failed: {e}")))??;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,8 +265,23 @@ mod tests {
             filename: format!("library-{}.db", at.format("%Y%m%d-%H%M%S-%3f")),
             path: String::new(),
             size_bytes: 1,
+            includes_vectors: false,
             created_at_ms: ms,
         }
+    }
+
+    #[test]
+    fn a_removed_snapshot_cannot_cover_more_recent_changes() {
+        let mut latest = snapshot_named_at(1);
+        latest.path = "backup.db".into();
+        let mut record = SnapshotRecord::default();
+        assert!(record.covers(&latest, 0));
+        assert!(!record.covers(&latest, 4));
+        record.latest = Some((PathBuf::from("backup.db"), 4));
+        assert!(record.covers(&latest, 4));
+        assert!(!record.covers(&latest, 5));
+        latest.path = "previous.db".into();
+        assert!(!record.covers(&latest, 4));
     }
 
     #[test]
@@ -249,29 +299,29 @@ mod tests {
         // Taken after the last change: nothing new to copy.
         assert!(library_unchanged_since(
             &db_path,
-            0,
+            true,
             &snapshot_named_at(now_ms + 60_000)
         ));
         // Taken before the last change, or with writes in this process since: back up.
         assert!(!library_unchanged_since(
             &db_path,
-            0,
+            true,
             &snapshot_named_at(now_ms - 60_000)
         ));
         assert!(!library_unchanged_since(
             &db_path,
-            3,
+            false,
             &snapshot_named_at(now_ms + 60_000)
         ));
         std::fs::write(dir.join("library.db-wal"), b"wal").expect("wal file");
         assert!(library_unchanged_since(
             &db_path,
-            0,
+            true,
             &snapshot_named_at(now_ms + 60_000)
         ));
         let mut unknown = snapshot_named_at(now_ms + 60_000);
         unknown.filename = "library-renamed.db".to_string();
-        assert!(!library_unchanged_since(&db_path, 0, &unknown));
+        assert!(!library_unchanged_since(&db_path, true, &unknown));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

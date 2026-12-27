@@ -1,3 +1,4 @@
+import { observeVisibility, pageHidden } from '../lib/pageVisibility';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ChevronDown,
@@ -128,7 +129,19 @@ function aggregateBundleStatus(items: AiModelView[]): {
   return { status: 'not_installed', bytesTotal, bytesDownloaded, pct };
 }
 
-export const AiModelsPanel: React.FC = () => {
+export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeStatus }> = ({
+  runtime,
+}) => {
+  const pausedByHost =
+    runtime?.mode === 'gaming'
+      ? 'Gaming'
+      : runtime?.pressure
+        ? 'Memory pressure'
+        : runtime?.analysis_available === false
+          ? 'No analysis model'
+          : runtime?.throttle
+            ? 'System load'
+            : null;
   const aiDashboard = useAppStore((s) => s.aiDashboard);
   const refreshAiDashboard = useAppStore((s) => s.refreshAiDashboard);
 
@@ -178,24 +191,29 @@ export const AiModelsPanel: React.FC = () => {
   const activeIndexing = Boolean(
     aiDashboard &&
     !aiDashboard.state.paused &&
+    !pausedByHost &&
     (aiDashboard.queue.pending_assets > 0 || aiDashboard.state.staging_vision_tier !== null),
   );
   useEffect(() => {
     if (!anyDownloading && !activeIndexing) return;
-    const intervalMs = anyDownloading ? 2000 : 4000;
-    // Nobody sees the numbers while the window is hidden: skip those polls, and catch up once
-    // it is shown again.
+    const intervalMs = anyDownloading ? 3000 : 15000;
+    let pending = false;
     const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      void refreshAiDashboard().catch(() => {});
+      if (pageHidden() || pending) return;
+      pending = true;
+      void refreshAiDashboard()
+        .catch(() => {})
+        .finally(() => {
+          pending = false;
+        });
     }, intervalMs);
     const onVisibilityChange = () => {
-      if (!document.hidden) void refreshAiDashboard().catch(() => {});
+      if (!pageHidden()) void refreshAiDashboard().catch(() => {});
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    const stopObserving = observeVisibility(onVisibilityChange);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopObserving();
     };
   }, [activeIndexing, anyDownloading, refreshAiDashboard]);
 
@@ -439,7 +457,7 @@ export const AiModelsPanel: React.FC = () => {
               <strong style={{ fontSize: 14 }}>Smart Library Analysis</strong>
               <Badge
                 tone={
-                  state.paused
+                  state.paused || pausedByHost
                     ? 'warn'
                     : essentialStatus.status === 'installed'
                       ? 'ok'
@@ -448,15 +466,16 @@ export const AiModelsPanel: React.FC = () => {
                         : 'muted'
                 }
               >
-                {state.paused
-                  ? 'Paused'
-                  : essentialStatus.status === 'installed'
-                    ? queue.pending_assets === 0
-                      ? 'Up to Date ✓'
-                      : `Analyzing (${indexedPct}%)`
-                    : essentialStatus.status === 'downloading'
-                      ? `Downloading Models (${essentialStatus.pct}%)`
-                      : 'Setup Needed'}
+                {pausedByHost ??
+                  (state.paused
+                    ? 'Paused'
+                    : essentialStatus.status === 'installed'
+                      ? queue.pending_assets === 0
+                        ? 'Up to Date ✓'
+                        : `Analyzing (${indexedPct}%)`
+                      : essentialStatus.status === 'downloading'
+                        ? `Downloading Models (${essentialStatus.pct}%)`
+                        : 'Setup Needed')}
               </Badge>
             </div>
             <div className="view-subtitle" style={{ marginTop: 4 }}>
@@ -1073,9 +1092,9 @@ export const AiModelsPanel: React.FC = () => {
                 </div>
 
                 <div className="row" style={{ gap: 8, fontSize: 12 }}>
-                  <span className="workspace-label">Free AI memory when idle</span>
+                  <span className="workspace-label">Free analysis memory when idle</span>
                   <Dropdown
-                    label="Free AI memory when idle"
+                    label="Free analysis memory when idle"
                     value={state.idle_unload_secs}
                     disabled={busyControl === 'idle'}
                     options={IDLE_TIMEOUT_OPTIONS}

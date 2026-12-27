@@ -132,6 +132,9 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (16, "0016_ai_skipped_assets".to_string()),
             (17, "0017_drop_asset_histograms".to_string()),
             (18, "0018_vision_embeddings_asset_index".to_string()),
+            (19, "0019_runtime_compatibility".to_string()),
+            (20, "0020_people_review".to_string()),
+            (21, "0021_library_facets".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);
@@ -356,6 +359,17 @@ async fn vision_embeddings_dual_tier_isolation_and_cutover() {
             vec!["a-video".to_string(), "a-photo".to_string()]
         );
 
+        // Consecutive worker batches seek after the last selected asset.
+        // An unindexed or failed item on the first page cannot starve later ones.
+        let queue = repo::ai::AnalysisQueue::Staging(AiTier::Tier3);
+        let first = repo::ai::analysis_page(conn, queue, None, 1)?;
+        assert_eq!(first[0].id, "a-video");
+        let next = repo::ai::analysis_page(conn, queue, first.last(), 1)?;
+        assert_eq!(next[0].id, "a-photo");
+        assert!(repo::ai::analysis_page(conn, queue, next.last(), 1)?.is_empty());
+        let active = repo::ai::AnalysisQueue::Active;
+        assert!(repo::ai::analysis_page(conn, active, first.last(), 10)?.is_empty());
+
         // Populate Tier 3 partially; Tier 2 rows must remain untouched.
         let t3_v0 = repo::ai::allocate_next_vision_vector_id(conn, AiTier::Tier3)?;
         assert_eq!(t3_v0, 0);
@@ -559,6 +573,25 @@ async fn ocr_fts_and_search_candidates_enforce_strict_rbac_and_filters() {
                     date_to_ms: Some(1100),
                     ..Default::default()
                 };
+                assert_eq!(
+                    repo::search::filtered_vector_ids(conn, &scope, &req_all, AiTier::Tier2)?,
+                    vc.vector_ids
+                );
+                let visible = repo::insights::visible_photo_vectors(
+                    conn,
+                    &scope,
+                    AiTier::Tier2,
+                    "none",
+                    None,
+                )?;
+                let excluded =
+                    repo::insights::visible_photo_vectors(conn, &scope, AiTier::Tier2, "a1", None)?;
+                assert!(!visible.is_empty());
+                assert!(visible.is_subset(&vc.vector_ids));
+                assert!(excluded.len() < visible.len());
+                let text = repo::search::filtered_ocr(conn, &scope, "Receipt", &req_filtered, 20)?;
+                assert_eq!(text.len(), 1);
+                assert_eq!(text[0].0, "a1");
                 let (items, total) =
                     repo::search::list_sql_filtered_assets(conn, &scope, &req_filtered)?;
                 assert_eq!(total, 1);
@@ -576,6 +609,17 @@ async fn ocr_fts_and_search_candidates_enforce_strict_rbac_and_filters() {
                 )?;
                 assert!(forbidden_cands.asset_ids.is_empty());
                 assert!(forbidden_cands.vector_ids.is_empty());
+                assert!(
+                    repo::search::filtered_ocr(conn, &scope, "Receipt", &req_forbidden, 20)?
+                        .is_empty()
+                );
+                assert!(repo::search::filtered_vector_ids(
+                    conn,
+                    &scope,
+                    &req_forbidden,
+                    AiTier::Tier2
+                )?
+                .is_empty());
 
                 let loaded = repo::search::load_asset_summaries_by_ids(
                     conn,
@@ -816,17 +860,38 @@ async fn people_merge_reassignment_clustering_and_cover_invariant() {
         assert_eq!(f_a1.person_name.as_deref(), Some("Carol"));
         assert_eq!(f_a1.assigned_by, "manual");
 
-        // Create a cluster for f-unassigned + f-b1.
-        let cluster_id = repo::people::create_person_for_cluster(
+        // Never reclaim a manually rejected face, even if a grouping pass
+        // began before the edit. Roll back the entire stale cluster.
+        assert!(repo::people::create_person_for_cluster(
             conn,
             &["f-unassigned".to_string(), "f-b1".to_string()],
+            &[0; 512 * 4],
+            3150
+        )
+        .is_err());
+        assert_eq!(repo::ai::list_unassigned_faces_with_vectors(conn)?.len(), 1);
+        let next = repo::ai::allocate_next_face_vector_id(conn)?;
+        repo::ai::insert_face_with_embedding(
+            conn,
+            "f-b2",
+            "b1",
+            None,
+            (0.6, 0.3, 0.2, 0.2),
+            0.99,
+            next,
+            "unassigned",
+            3160,
+        )?;
+        let cluster_id = repo::people::create_person_for_cluster(
+            conn,
+            &["f-unassigned".to_string(), "f-b2".to_string()],
             &vec![0u8; 512 * 4],
             3200,
         )?;
         let vids = repo::people::list_face_vector_ids_for_person(conn, &cluster_id)?;
         assert_eq!(vids.len(), 2);
 
-        // Strict cover invariant for viewer [fA]: cluster's global cover is f-b1 (det 0.99 in fB),
+        // Strict cover invariant for viewer [fA]: cluster's global cover is f-b2 (det 0.99 in fB),
         // so viewer MUST fall back to f-unassigned (in fA)!
         let cluster_viewer = repo::people::get_person_by_id(conn, &viewer_scope, &cluster_id)?
             .expect("cluster visible in fA");
@@ -957,15 +1022,204 @@ async fn shared_photo_counts_between_people() {
     .await
     .expect("seed");
 
-    let shared = db
-        .read(repo::people::count_shared_photos_between_people)
+    let photos = db
+        .read(repo::people::profile_photos)
         .await
-        .expect("count shared");
-    // Hidden and trashed photos don't count; two faces of one person in a photo count once.
-    assert_eq!(shared.len(), 3);
-    assert_eq!(shared.get(&("p1".to_string(), "p2".to_string())), Some(&2));
-    assert_eq!(shared.get(&("p1".to_string(), "p3".to_string())), Some(&1));
-    assert_eq!(shared.get(&("p2".to_string(), "p3".to_string())), Some(&1));
+        .expect("read shared photos");
+    // Three distinct people and a single duplicated assignment. Hidden and
+    // trashed photos are excluded. The repeat cannot inflate other pairs.
+    assert_eq!(photos.len(), 3);
+    assert_eq!(photos["p1"].repeated.len(), 1);
+    assert!(photos["p2"].repeated.is_empty());
+    let shared = |a: &str, b: &str| photos[a].assets.intersection_len(&photos[b].assets);
+    assert_eq!(shared("p1", "p2"), 2);
+    assert_eq!(shared("p1", "p3"), 1);
+    assert_eq!(shared("p2", "p3"), 1);
 
     db.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn staging_defers_for_new_work_cancellation_and_pause_and_retains_offline_vectors() {
+    let mut db = Connection::open_in_memory().unwrap();
+    truongphoto_db::migrations::run_migrations(&mut db).unwrap();
+    seed_folder(&db, "online", "Photos", "/tmp/online");
+    let old = AiTier::Tier2;
+    let next = AiTier::Tier3;
+    repo::ai::commit_vision_tier_cutover(&db, old, 1).unwrap();
+    repo::ai::set_ai_paused(&db, false, 2).unwrap();
+    repo::ai::set_staging_vision_tier(&db, Some(next), 3).unwrap();
+    seed_asset_with_file(
+        &db,
+        "new",
+        "online",
+        AssetKind::Photo,
+        500,
+        false,
+        "new.jpg",
+    );
+    repo::ai::upsert_vision_embedding(&db, old, 0, "new", 0, 1).unwrap();
+    assert!(repo::ai::finish_staging(&mut db, next, 4)
+        .unwrap()
+        .is_none());
+    repo::ai::upsert_vision_embedding(&db, next, 0, "new", 0, 1).unwrap();
+    repo::ai::set_ai_paused(&db, true, 5).unwrap();
+    assert!(repo::ai::finish_staging(&mut db, next, 6)
+        .unwrap()
+        .is_none());
+    repo::ai::set_ai_paused(&db, false, 7).unwrap();
+    repo::ai::set_staging_vision_tier(&db, None, 8).unwrap();
+    assert!(repo::ai::finish_staging(&mut db, next, 9)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        repo::ai::get_ai_index_state(&db)
+            .unwrap()
+            .active_vision_tier,
+        old
+    );
+
+    seed_folder(&db, "offline", "Drive", "/tmp/offline");
+    seed_asset_with_file(
+        &db,
+        "away",
+        "offline",
+        AssetKind::Photo,
+        500,
+        false,
+        "away.jpg",
+    );
+    repo::ai::upsert_vision_embedding(&db, old, 1, "away", 0, 1).unwrap();
+    repo::folders::set_folder_offline(&db, "offline", true, 10).unwrap();
+    repo::ai::set_staging_vision_tier(&db, Some(next), 11).unwrap();
+    let (state, retired) = repo::ai::finish_staging(&mut db, next, 12)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.active_vision_tier, next);
+    assert!(retired.is_none());
+    assert!(repo::ai::tier_has_vision_embeddings(&db, old).unwrap());
+}
+
+#[test]
+fn optional_engine_installation_preserves_completed_results_and_decode_skips() {
+    use repo::analysis::{
+        record, requeue_missing, Engines,
+        OptionalEngine::{Faces, Text},
+    };
+    use truongphoto_core::OcrQuality::{Better, Standard};
+
+    let mut db = Connection::open_in_memory().unwrap();
+    truongphoto_db::migrations::run_migrations(&mut db).unwrap();
+    seed_folder(&db, "folder", "Photos", "/tmp/local");
+    for id in ["completed", "missing", "bad", "refresh", "hidden"] {
+        seed_asset_with_file(
+            &db,
+            id,
+            "folder",
+            AssetKind::Photo,
+            500,
+            false,
+            &format!("{id}.jpg"),
+        );
+        repo::ai::mark_asset_ai_stage(&db, id, 2, 1).unwrap();
+    }
+    db.execute("UPDATE assets SET is_hidden=1 WHERE id='hidden'", [])
+        .unwrap();
+    repo::ai::mark_asset_ai_skipped(&db, "bad", 1).unwrap();
+    let success = Engines {
+        faces: true,
+        ocr: true,
+        vision: false,
+    };
+    for id in ["completed", "refresh"] {
+        record(&db, id, Standard, success, success).unwrap();
+    }
+    db.execute(
+        "UPDATE analysis_status SET refresh=2 WHERE asset_id='refresh'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(requeue_missing(&db, Faces, 2).unwrap(), 2);
+    assert_eq!(requeue_missing(&db, Faces, 3).unwrap(), 0);
+    let stage = |id: &str| {
+        db.query_row("SELECT ai_stage FROM assets WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(stage("missing"), 1);
+    assert_eq!(stage("refresh"), 1);
+    assert_eq!(stage("completed"), 2);
+    assert_eq!(stage("bad"), 2);
+    assert_eq!(requeue_missing(&db, Text(Standard), 4).unwrap(), 0);
+    assert_eq!(requeue_missing(&db, Text(Better), 5).unwrap(), 1);
+    assert_eq!(stage("completed"), 1);
+    assert_eq!(stage("bad"), 2);
+    assert_eq!(stage("hidden"), 2);
+}
+
+#[test]
+fn grouping_rechecks_visibility_manual_choices_and_unique_photo_assignments() {
+    use repo::people::attach_automatic_match;
+    use repo::people_history::{record, revision, undo, Scope};
+
+    let mut db = Connection::open_in_memory().unwrap();
+    truongphoto_db::migrations::run_migrations(&mut db).unwrap();
+    seed_folder(&db, "f", "Photos", "/tmp/photos");
+    seed_asset_with_file(&db, "a", "f", AssetKind::Photo, 1, false, "a.jpg");
+    seed_asset_with_file(&db, "b", "f", AssetKind::Photo, 2, false, "b.jpg");
+    db.execute("INSERT INTO people(id,is_hidden,created_at_ms,updated_at_ms) VALUES ('p',0,1,1),('hidden',1,1,1)",[]).unwrap();
+    for (i, (id, photo, source)) in [
+        ("one", "a", "unassigned"),
+        ("two", "a", "unassigned"),
+        ("manual", "b", "manual"),
+        ("ignored", "b", "unassigned"),
+        ("later", "b", "unassigned"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        repo::ai::insert_face_with_embedding(
+            &db,
+            id,
+            photo,
+            None,
+            (0.1, 0.1, 0.1, 0.1),
+            0.97,
+            i as u32,
+            source,
+            1,
+        )
+        .unwrap();
+    }
+    db.execute("UPDATE faces SET ignored=1 WHERE id='ignored'", [])
+        .unwrap();
+    assert!(!attach_automatic_match(&db, "one", "hidden", 2).unwrap());
+    assert!(attach_automatic_match(&db, "one", "p", 2).unwrap());
+    assert!(!attach_automatic_match(&db, "two", "p", 2).unwrap());
+    assert!(!attach_automatic_match(&db, "manual", "p", 2).unwrap());
+    assert!(!attach_automatic_match(&db, "ignored", "p", 2).unwrap());
+
+    let before = revision(&db).unwrap();
+    record(
+        &db,
+        "Hide person",
+        Scope {
+            people: vec!["p".into()],
+            faces: vec![],
+        },
+        |tx, _| {
+            tx.execute("UPDATE people SET is_hidden=1 WHERE id='p'", [])?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    let during = revision(&db).unwrap();
+    assert_ne!(before, during);
+    assert!(!attach_automatic_match(&db, "later", "p", 3).unwrap());
+    undo(&db, during.1).unwrap();
+    let restored = revision(&db).unwrap();
+    assert_ne!(restored, during);
+    assert_ne!(restored, before);
+    assert!(attach_automatic_match(&db, "later", "p", 4).unwrap());
 }

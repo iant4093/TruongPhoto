@@ -1,3 +1,4 @@
+import { observeVisibility, pageHidden } from '../../lib/pageVisibility';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ASK_AI_CHOICES, askAiLabel } from '../../lib/aiCatalog';
 import {
@@ -15,19 +16,28 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { ResourceControls, useRuntime, runtimeLabel } from '../ResourceControls';
 import {
-  listPeople,
-  mediaThumbUrl,
+  faceThumbUrl,
   releaseChat,
+  getMessageHits,
+  resolveChatPlan,
+  mediaThumbUrl,
   triggerAssetDownload,
-  warmupChat,
 } from '../../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
-import { formatLocalDate } from '../../lib/format';
+import { formatLocalDate, plural } from '../../lib/format';
+import {
+  CHAT_PROMPT_LIMIT,
+  MAX_CHAT_DRAFTS,
+  clearChatDrafts,
+  setChatDraft,
+  useChatDrafts,
+} from '../../store/chatDrafts';
 import { isTauri } from '../../lib/tauri';
-import { notifyError, notifySuccess } from '../../store/feedback';
+import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
-import type { AssetKind, ChatTier, RouterPlan, SearchRequest } from '../../types/api';
+import type { AssetKind, ChatTier, RouterPlan, ChatMessageView, SearchHit } from '../../types/api';
 import { openContextMenu } from '../PhotoMenu';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../WindowControls';
 
@@ -78,6 +88,21 @@ const STARTER_PROMPTS: ReadonlyArray<{ title: string; subtitle: string; prompt: 
     title: 'Search text inside photos',
     subtitle: 'Offline OCR full-text recognition',
     prompt: 'Find photos with signs or text',
+  },
+];
+
+const BASIC_PROMPTS: typeof STARTER_PROMPTS = [
+  { title: 'My favorites', subtitle: 'Photos and videos you starred', prompt: 'Show my favorites' },
+  {
+    title: 'Last month',
+    subtitle: 'Browse by capture date',
+    prompt: 'Show photos from last month',
+  },
+  { title: 'Videos', subtitle: 'Find video clips in your library', prompt: 'Show me videos' },
+  {
+    title: 'Text in photos',
+    subtitle: 'Look for the word “invoice”',
+    prompt: 'Find photos with text "invoice"',
   },
 ];
 
@@ -316,8 +341,8 @@ const ThinkingIndicator: React.FC<{
     activeTier === 'tier0'
       ? 'Searching library…'
       : thinkingSecs >= 5
-        ? 'Thinking with Gemma 4 & searching library…'
-        : 'Thinking with Gemma 4…';
+        ? 'Searching the library…'
+        : 'Processing request…';
 
   return (
     <div className="chat-bubble-row is-assistant" role="status" aria-live="polite">
@@ -356,6 +381,7 @@ export const ChatView: React.FC = () => {
   const chatMessages = useAppStore((s) => s.chatMessages);
   const chatActiveFilters = useAppStore((s) => s.chatActiveFilters);
   const chatError = useAppStore((s) => s.chatError);
+  const chatChoice = useAppStore((s) => s.chatChoice);
   const chatFailedPrompt = useAppStore((s) => s.chatFailedPrompt);
   const user = useAppStore((s) => s.user);
   const chatSending = useAppStore((s) => s.chatSending);
@@ -363,26 +389,67 @@ export const ChatView: React.FC = () => {
   const aiDashboard = useAppStore((s) => s.aiDashboard);
 
   const loadChatSessions = useAppStore((s) => s.loadChatSessions);
-  const createNewChatSession = useAppStore((s) => s.createNewChatSession);
+  const olderSessionsBefore = useAppStore((s) => s.olderSessionsBefore);
+  const [pagingSessions, setPagingSessions] = useState(false);
+  const openingId = useAppStore((s) => s.chatOpeningId);
+  const [deleting, setDeleting] = useState(false);
+  const busy = chatSending || deleting;
+  const composerDisabled = busy || !!openingId;
   const selectChatSession = useAppStore((s) => s.selectChatSession);
   const removeChatSession = useAppStore((s) => s.removeChatSession);
   const sendChatPrompt = useAppStore((s) => s.sendChatPrompt);
   const abortChatPrompt = useAppStore((s) => s.abortChatPrompt);
   const clearChatError = useAppStore((s) => s.clearChatError);
-  const refreshAiDashboard = useAppStore((s) => s.refreshAiDashboard);
+  const loadOlderMessages = useAppStore((s) => s.loadOlderMessages);
+  const hasOlder = useAppStore((s) => s.chatHasOlder);
+  const [paging, setPaging] = useState(false);
+  const [expandedHits, setExpandedHits] = useState<{ id: string; hits: SearchHit[] } | null>(null);
+  const [loadingHits, setLoadingHits] = useState<string | null>(null);
+  const hitRequest = useRef<AbortController | null>(null);
+  const toggleHits = React.useCallback(
+    async (msg: ChatMessageView) => {
+      hitRequest.current?.abort();
+      setLoadingHits(null);
+      setExpandedHits(null);
+      if (expandedHits?.id === msg.id) return;
+      if (!msg.has_more_hits) {
+        setExpandedHits({ id: msg.id, hits: msg.hits });
+        return;
+      }
+      const request = new AbortController();
+      hitRequest.current = request;
+      setLoadingHits(msg.id);
+      try {
+        const hits = await getMessageHits(msg.session_id, msg.id, request.signal);
+        if (!request.signal.aborted) setExpandedHits({ id: msg.id, hits });
+      } catch (err) {
+        if (!request.signal.aborted) notifyError(err, 'Could not load all results');
+      } finally {
+        if (hitRequest.current === request) {
+          setLoadingHits(null);
+          hitRequest.current = null;
+        }
+      }
+    },
+    [expandedHits],
+  );
   const openLightbox = useAppStore((s) => s.openLightbox);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const runSearch = useAppStore((s) => s.runSearch);
 
-  const [promptInput, setPromptInput] = useState('');
+  const drafts = useChatDrafts((s) => s.drafts);
+  const promptInput = chatSending ? '' : (drafts.get(activeChatSessionId) ?? '');
+  const draftLimit = drafts.size >= MAX_CHAT_DRAFTS && !drafts.has(activeChatSessionId);
+  const promptTooLong =
+    promptInput.length > CHAT_PROMPT_LIMIT &&
+    Array.from(promptInput.trim()).length > CHAT_PROMPT_LIMIT;
   const [threadsOpen, setThreadsOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth > 960 : true,
   );
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 960 : false,
   );
-  const [warmingModel, setWarmingModel] = useState(false);
-  const [warmupTier, setWarmupTier] = useState<ChatTier | null>(null);
+  const runtime = useRuntime(chatSending);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -391,6 +458,7 @@ export const ChatView: React.FC = () => {
   const stickToBottomRef = useRef(true);
   const sessionEpochRef = useRef(0);
   const skipNextAutoScrollRef = useRef(false);
+  const lastScrollSession = useRef<string | null | undefined>(undefined);
 
   const focusComposerIfFinePointer = () => {
     if (
@@ -400,13 +468,16 @@ export const ChatView: React.FC = () => {
     ) {
       return;
     }
-    textareaRef.current?.focus();
+    textareaRef.current?.focus({ preventScroll: true });
   };
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 960px)');
-    const onChange = (e: MediaQueryListEvent) => setIsNarrowViewport(e.matches);
+    const onChange = (e: MediaQueryListEvent) => {
+      setIsNarrowViewport(e.matches);
+      if (e.matches) setThreadsOpen(false);
+    };
     setIsNarrowViewport(mq.matches);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
@@ -430,57 +501,90 @@ export const ChatView: React.FC = () => {
     };
   }, [isNarrowViewport, threadsOpen]);
 
-  const resolvedTier: ChatTier | null = aiDashboard?.state.active_chat_tier ?? warmupTier ?? null;
+  const basicOnly = !!(runtime?.mode === 'gaming' || runtime?.pressure || runtime?.memory_limited);
+  const resolvedTier: ChatTier | null = basicOnly
+    ? 'tier0'
+    : (runtime?.active_chat_tier ?? aiDashboard?.state.active_chat_tier ?? null);
   const activeTier: ChatTier = resolvedTier ?? 'tier0';
   const tierLabel = resolvedTier ? `Ask AI · ${askAiLabel(resolvedTier)}` : null;
   const tierTooltip = resolvedTier ? chatTierChoice(resolvedTier)?.summary : undefined;
   const activeSession = chatSessions.find((s) => s.id === activeChatSessionId) ?? null;
-  const activeFilterBarChips = buildFilterChips(chatActiveFilters, true);
+  const activeFilterBarChips = React.useMemo(
+    () => buildFilterChips(chatActiveFilters, true),
+    [chatActiveFilters],
+  );
 
-  // Load sessions, AI model state, and pre-warm Gemma 4 on GPU once when entering Ask AI.
   useEffect(() => {
-    let active = true;
-    let warmTimer: number | null = null;
-    void loadChatSessions().catch(() => {});
-    if (user?.role === 'admin' && !useAppStore.getState().aiDashboard) {
-      void refreshAiDashboard().catch(() => {});
-    }
-    void warmupChat()
-      .then((res) => {
-        if (!active) return;
-        if (res.active_chat_tier) {
-          setWarmupTier(res.active_chat_tier);
-        }
-        if (res.warming) {
-          setWarmingModel(true);
-          warmTimer = window.setTimeout(() => {
-            if (active) setWarmingModel(false);
-          }, 8000);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-      if (warmTimer !== null) window.clearTimeout(warmTimer);
+    let needsList = true;
+    let trimTimer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      if (!needsList || pageHidden()) return;
+      needsList = false;
+      void loadChatSessions().catch((err) => notifyError(err, 'Could not load conversations'));
     };
-  }, [loadChatSessions, refreshAiDashboard, user?.role]);
-
-  // The chat model can take several GB: let the server unload it soon after Ask AI is left or
-  // the window is hidden (closed to the tray, minimized), and load it again on return.
-  useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') void releaseChat().catch(() => {});
-      else void warmupChat().catch(() => {});
+      clearTimeout(trimTimer);
+      if (!pageHidden()) {
+        refresh();
+        return;
+      }
+      void releaseChat().catch(() => {});
+      // Keep the current scroll position through brief app switches.
+      trimTimer = setTimeout(() => {
+        if (!pageHidden()) return;
+        needsList = true;
+        hitRequest.current?.abort();
+        setExpandedHits(null);
+        setLoadingHits(null);
+        useAppStore.getState().releaseChatHistory();
+      }, 30_000);
     };
-    document.addEventListener('visibilitychange', onVisibility);
+    refresh();
+    const stopObserving = observeVisibility(onVisibility);
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      clearTimeout(trimTimer);
+      stopObserving();
+      useAppStore.getState().releaseChatHistory();
       void releaseChat().catch(() => {});
     };
-  }, []);
+  }, [loadChatSessions]);
+
+  const showOlder = async () => {
+    const el = scrollContainerRef.current;
+    const height = el?.scrollHeight ?? 0;
+    const epoch = sessionEpochRef.current;
+    skipNextAutoScrollRef.current = true;
+    setPaging(true);
+    try {
+      await loadOlderMessages();
+      if (el)
+        requestAnimationFrame(() => {
+          if (epoch === sessionEpochRef.current) el.scrollTop += el.scrollHeight - height;
+        });
+    } catch (err) {
+      skipNextAutoScrollRef.current = false;
+      notifyError(err, 'Could not load earlier messages');
+    } finally {
+      setPaging(false);
+    }
+  };
 
   // Smooth auto-scroll: follow thinking bubble to bottom, and frame new photo-heavy replies at their header.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // A new conversation starts with the resource status in view. Only scroll
+    // to the bottom when opening a conversation that already has messages.
+    if (
+      lastScrollSession.current !== activeChatSessionId ||
+      (!chatSending && !chatMessages.length)
+    ) {
+      lastScrollSession.current = activeChatSessionId;
+      skipNextAutoScrollRef.current = false;
+      stickToBottomRef.current = true;
+      const scroller = scrollContainerRef.current;
+      if (scroller)
+        scroller.scrollTop = chatMessages.length || chatSending ? scroller.scrollHeight : 0;
+      return;
+    }
     if (skipNextAutoScrollRef.current) {
       skipNextAutoScrollRef.current = false;
       return;
@@ -496,73 +600,19 @@ export const ChatView: React.FC = () => {
     } else {
       messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
     }
-  }, [chatMessages, chatSending]);
+  }, [activeChatSessionId, chatMessages, chatSending]);
 
-  const handleOpenInSearch = async (plan: RouterPlan | null) => {
-    if (!plan) return;
-    const sem = plan.semantic_query?.trim() || undefined;
-    const ocr = plan.ocr_terms?.trim() || undefined;
-    let personIds: string[] | undefined;
-    let excludePersonIds: string[] | undefined;
-    if (
-      (plan.person_names && plan.person_names.length > 0) ||
-      (plan.exclude_person_names && plan.exclude_person_names.length > 0)
-    ) {
+  const handleOpenInSearch = React.useCallback(
+    async (plan: RouterPlan | null) => {
+      if (!plan) return;
       try {
-        const res = await listPeople({ include_hidden: false });
-        const resolveNames = (names: string[] | undefined): string[] | undefined => {
-          if (!names || names.length === 0) return undefined;
-          const wanted = names.map((n) => n.trim().toLowerCase()).filter(Boolean);
-          const matched = res.items
-            .filter((p) => {
-              const name = (p.name ?? '').trim().toLowerCase();
-              if (!name) return false;
-              return wanted.some((w) => name === w || name.split(/\s+/)[0] === w);
-            })
-            .map((p) => p.id);
-          return matched.length > 0 ? matched : undefined;
-        };
-        personIds = resolveNames(plan.person_names);
-        excludePersonIds = resolveNames(plan.exclude_person_names);
-      } catch {
-        // Proceed without person_ids if people lookup fails.
+        await runSearch(await resolveChatPlan(plan));
+      } catch (err) {
+        notifyError(err, 'Could not open search results');
       }
-    }
-    const req: SearchRequest = {
-      query: sem ?? ocr ?? '',
-      ocr_query: sem && ocr ? ocr : undefined,
-      mode: sem ? 'hybrid' : ocr ? 'ocr' : 'filters',
-      folder_id: undefined,
-      person_ids: personIds,
-      exclude_person_ids: excludePersonIds,
-      has_people: plan.has_people ?? undefined,
-      min_faces: plan.min_faces ?? undefined,
-      max_faces: plan.max_faces ?? undefined,
-      tags: plan.tags && plan.tags.length > 0 ? plan.tags : undefined,
-      camera_model: plan.camera_model ?? undefined,
-      lens_model: plan.lens_model ?? undefined,
-      focal_length_min_mm: plan.focal_length_min_mm ?? undefined,
-      focal_length_max_mm: plan.focal_length_max_mm ?? undefined,
-      aperture_min_f: plan.aperture_min_f ?? undefined,
-      aperture_max_f: plan.aperture_max_f ?? undefined,
-      iso_min: plan.iso_min ?? undefined,
-      iso_max: plan.iso_max ?? undefined,
-      shutter_speed_min_sec: plan.shutter_speed_min_sec ?? undefined,
-      shutter_speed_max_sec: plan.shutter_speed_max_sec ?? undefined,
-      orientation: plan.orientation ?? undefined,
-      sort_by: plan.sort_by ?? undefined,
-      geo_query: plan.location_query ?? undefined,
-      exclude_geo_query: plan.exclude_location_query ?? undefined,
-      kind: plan.kind ?? undefined,
-      exclude_kind: plan.exclude_kind ?? undefined,
-      favorite: plan.favorite ?? undefined,
-      date_from_ms: plan.date_from_ms ?? undefined,
-      date_to_ms: plan.date_to_ms ?? undefined,
-      limit: 60,
-      offset: 0,
-    };
-    void runSearch(req).catch((err) => notifyError(err, 'Could not open search results'));
-  };
+    },
+    [runSearch],
+  );
 
   // Auto-resize composer textarea before paint to avoid 1-row collapse flashes.
   useLayoutEffect(() => {
@@ -574,33 +624,216 @@ export const ChatView: React.FC = () => {
 
   useEffect(() => {
     sessionEpochRef.current += 1;
-    stickToBottomRef.current = true;
-    skipNextAutoScrollRef.current = true;
-    const scroller = scrollContainerRef.current;
-    if (scroller) {
-      scroller.scrollTop = scroller.scrollHeight;
-    }
+    setExpandedHits(null);
+    setLoadingHits(null);
     focusComposerIfFinePointer();
+    return () => {
+      hitRequest.current?.abort();
+      hitRequest.current = null;
+    };
   }, [activeChatSessionId]);
 
-  const submitPrompt = async (text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed || chatSending) return;
-    const epoch = sessionEpochRef.current;
-    setPromptInput('');
-    try {
-      await sendChatPrompt(trimmed);
-    } catch {
-      // The failure shows inline with a Retry button; no extra toast.
-      if (epoch === sessionEpochRef.current) {
-        setPromptInput((cur) => (cur.trim().length === 0 ? trimmed : cur));
+  const submitPrompt = React.useCallback(
+    async (text: string, choices?: Record<string, string>) => {
+      const trimmed = text.trim();
+      if (!trimmed || composerDisabled || Array.from(trimmed).length > CHAT_PROMPT_LIMIT) return;
+      const epoch = sessionEpochRef.current;
+      try {
+        if (choices) await sendChatPrompt(trimmed, undefined, choices);
+        else await sendChatPrompt(trimmed);
+      } catch {
+        // The failure shows inline. Drafts are only cleared on a successful reply.
+      } finally {
+        if (epoch === sessionEpochRef.current) {
+          focusComposerIfFinePointer();
+        }
       }
-    } finally {
-      if (epoch === sessionEpochRef.current) {
-        focusComposerIfFinePointer();
-      }
-    }
-  };
+    },
+    [composerDisabled, sendChatPrompt],
+  );
+
+  // Keep the photo grids and formatted replies stable across keystrokes and
+  // status polls. The composer has its own, much cheaper render path.
+  const messageRows = React.useMemo(
+    () =>
+      chatMessages.map((msg, msgIndex) => {
+        const stableKey = (msg as { _clientKey?: string })._clientKey ?? msg.id;
+        if (msg.role === 'user') {
+          return (
+            <div key={stableKey} className="chat-bubble-row is-user">
+              <div className="chat-bubble is-user">{msg.content}</div>
+            </div>
+          );
+        }
+
+        const filterChips = buildFilterChips(msg.plan);
+        const expanded = expandedHits?.id === msg.id;
+        const hits = expanded ? expandedHits.hits : msg.hits;
+        const allHitIds = Array.from(new Set(hits.map((h) => h.asset.id)));
+        const suggestions = msg.plan?.follow_up_suggestions ?? [];
+        const isLastMessage = msgIndex === chatMessages.length - 1;
+
+        return (
+          <div
+            key={msg.id}
+            ref={isLastMessage ? lastAssistantRef : undefined}
+            className="chat-bubble-row is-assistant"
+          >
+            <div className="chat-assistant-avatar" aria-hidden="true">
+              <Sparkles size={13} />
+            </div>
+            <div className="chat-bubble is-assistant">
+              <div className="row" style={{ gap: 8, marginBottom: 4 }}>
+                <span className="chat-assistant-name">TruongPhoto AI</span>
+                {msg.elapsed_ms != null && (
+                  <span className="chat-elapsed-pill">{(msg.elapsed_ms / 1000).toFixed(1)}s</span>
+                )}
+                {msg.reranked && (
+                  <span className="chat-rerank-badge">
+                    <Sparkles size={10} aria-hidden="true" />
+                    <span>VLM Reranked</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="chat-assistant-text">{renderFormattedReply(msg.content)}</div>
+
+              {filterChips.length > 0 && (
+                <div className="chat-filter-chips" aria-label="Applied filters">
+                  {filterChips.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      className="chat-filter-chip is-removable"
+                      title={`Click to remove ${chip}`}
+                      disabled={composerDisabled}
+                      onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
+                    >
+                      <span>{chip}</span>
+                      <X size={10} aria-hidden="true" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {(hits.length > 0 || msg.has_more_hits) && (
+                <div className="chat-results-block">
+                  <div className="chat-results-header">
+                    <div className="chat-results-meta">
+                      {msg.has_more_hits && !expanded
+                        ? 'Matching photos and videos'
+                        : `${hits.length} matching ${hits.length === 1 ? 'item' : 'items'}`}
+                    </div>
+                    {msg.plan && msg.plan.intent !== 'answer' && (
+                      <button
+                        type="button"
+                        className="chat-open-search-btn"
+                        onClick={() => void handleOpenInSearch(msg.plan)}
+                      >
+                        <Search size={11} aria-hidden="true" />
+                        <span>Open in Search</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="chat-hit-grid-full">
+                    {hits.slice(0, expanded ? undefined : 8).map((hit) => {
+                      const title = hit.asset.title || hit.asset.camera_model || 'Media item';
+                      const hasTs = hit.timestamp_sec != null && hit.timestamp_sec > 0;
+                      return (
+                        <button
+                          key={`${msg.id}-${hit.asset.id}-${hit.timestamp_sec ?? 'photo'}`}
+                          type="button"
+                          className="chat-hit-thumb"
+                          aria-label={`Open ${title}`}
+                          onClick={() =>
+                            openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null)
+                          }
+                          onContextMenu={(e) =>
+                            openContextMenu(e, [
+                              {
+                                id: 'chat-hit-open',
+                                label: 'Open in Viewer',
+                                icon: <Eye size={14} />,
+                                onSelect: () =>
+                                  openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null),
+                              },
+                              {
+                                id: 'chat-hit-download',
+                                label: 'Download Original',
+                                icon: <Download size={14} />,
+                                onSelect: () => {
+                                  triggerAssetDownload(hit.asset.id);
+                                },
+                              },
+                            ])
+                          }
+                        >
+                          <img
+                            src={mediaThumbUrl(hit.asset.id)}
+                            alt={title}
+                            loading="lazy"
+                            decoding="async"
+                          />
+                          {hasTs && (
+                            <span className="search-ts-badge">
+                              <Play size={9} fill="currentColor" />
+                              <span>{formatTimestamp(hit.timestamp_sec!)}</span>
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {(msg.has_more_hits || msg.hits.length > 8) && (
+                    <button
+                      type="button"
+                      className="button button-quiet"
+                      aria-expanded={expanded}
+                      disabled={loadingHits === msg.id}
+                      onClick={() => void toggleHits(msg)}
+                    >
+                      {expanded
+                        ? 'Show fewer'
+                        : loadingHits === msg.id
+                          ? 'Loading…'
+                          : msg.has_more_hits
+                            ? 'Show all results'
+                            : `Show all ${msg.hits.length} results`}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {suggestions.length > 0 && (
+                <div className="chat-suggestions" style={{ padding: 0, marginTop: 4 }}>
+                  {suggestions.map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      className="chat-suggestion-pill"
+                      disabled={composerDisabled}
+                      onClick={() => void submitPrompt(suggestion)}
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      }),
+    [
+      chatMessages,
+      composerDisabled,
+      expandedHits,
+      handleOpenInSearch,
+      openLightbox,
+      submitPrompt,
+      loadingHits,
+      toggleHits,
+    ],
+  );
 
   const handleFormSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -617,20 +850,40 @@ export const ChatView: React.FC = () => {
   };
 
   const handleNewChat = async () => {
-    try {
-      await createNewChatSession();
-      focusComposerIfFinePointer();
-    } catch (err) {
-      notifyError(err, 'Could not create conversation');
-    }
+    await selectChatSession(null);
+    if (isNarrowViewport) setThreadsOpen(false);
+    focusComposerIfFinePointer();
+  };
+
+  const discardDrafts = async () => {
+    const ok = await confirmAction(
+      `Discard ${plural(drafts.size, 'draft')}?`,
+      'Discard drafts',
+      'This clears unsent prompts in all conversations on this device. Sent messages stay in your history.',
+    );
+    if (ok && useChatDrafts.getState().drafts === drafts) clearChatDrafts();
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    const title = chatSessions.find((session) => session.id === sessionId)?.title;
+    if (
+      !(await confirmAction(
+        'Delete conversation?',
+        'Delete',
+        `All messages and any unsent draft in “${title || 'New Conversation'}” will be permanently deleted. Your photos will stay in the library.`,
+      ))
+    )
+      return;
+    const current = useAppStore.getState();
+    if (current.chatSending || current.chatOpeningId) return;
+    setDeleting(true);
     try {
       await removeChatSession(sessionId);
       notifySuccess('Deleted conversation');
     } catch (err) {
       notifyError(err, 'Could not delete conversation');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -642,11 +895,13 @@ export const ChatView: React.FC = () => {
             <button
               type="button"
               className="button button-primary chat-new-btn"
-              disabled={chatSending}
+              disabled={busy}
               onClick={() => void handleNewChat()}
             >
               <Plus size={14} />
-              <span>New Chat</span>
+              <span>
+                New Chat{drafts.has(null) && activeChatSessionId !== null ? ' · Draft' : ''}
+              </span>
             </button>
             <button
               type="button"
@@ -676,7 +931,7 @@ export const ChatView: React.FC = () => {
                           id: 'thread-open',
                           label: 'Open Conversation',
                           icon: <MessageSquare size={14} />,
-                          disabled: chatSending,
+                          disabled: busy,
                           onSelect: () => {
                             void selectChatSession(session.id).catch((err) =>
                               notifyError(err, 'Could not load conversation'),
@@ -689,7 +944,7 @@ export const ChatView: React.FC = () => {
                           label: 'Delete Conversation',
                           icon: <Trash2 size={14} />,
                           danger: true,
-                          disabled: chatSending,
+                          disabled: composerDisabled,
                           onSelect: () => handleDeleteSession(session.id),
                         },
                       ])
@@ -698,7 +953,7 @@ export const ChatView: React.FC = () => {
                     <button
                       type="button"
                       className="chat-thread-btn"
-                      disabled={chatSending}
+                      disabled={busy}
                       onClick={() => {
                         void selectChatSession(session.id).catch((err) =>
                           notifyError(err, 'Could not load conversation'),
@@ -708,6 +963,7 @@ export const ChatView: React.FC = () => {
                     >
                       <span className="chat-thread-title">{session.title}</span>
                       <span className="chat-thread-time">
+                        {drafts.has(session.id) && !(isActive && chatSending) ? 'Draft · ' : ''}
                         {formatShortTime(session.updated_at_ms)}
                       </span>
                     </button>
@@ -716,7 +972,7 @@ export const ChatView: React.FC = () => {
                       className="icon-button chat-thread-delete"
                       aria-label={`Delete ${session.title}`}
                       title="Delete conversation"
-                      disabled={chatSending}
+                      disabled={composerDisabled}
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleDeleteSession(session.id);
@@ -728,9 +984,34 @@ export const ChatView: React.FC = () => {
                 );
               })
             )}
+            {olderSessionsBefore && (
+              <button
+                type="button"
+                className="button button-quiet"
+                disabled={busy || pagingSessions}
+                onClick={() => {
+                  setPagingSessions(true);
+                  void loadChatSessions(true)
+                    .catch((err) => notifyError(err, 'Could not load conversations'))
+                    .finally(() => setPagingSessions(false));
+                }}
+              >
+                {pagingSessions ? 'Loading…' : 'Earlier conversations'}
+              </button>
+            )}
           </div>
 
           <div className="chat-threads-footer">
+            {drafts.size > 0 && !chatSending && (
+              <button
+                type="button"
+                className="button button-quiet"
+                disabled={composerDisabled}
+                onClick={() => void discardDrafts()}
+              >
+                Discard drafts ({drafts.size})
+              </button>
+            )}
             <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
               <span
                 className="row"
@@ -738,24 +1019,19 @@ export const ChatView: React.FC = () => {
                 style={{ gap: 6, fontSize: 12, color: 'var(--text-secondary)' }}
               >
                 <Sparkles size={13} />
-                <span>{tierLabel ?? 'Loading AI…'}</span>
+                <span>{tierLabel ?? 'Checking status…'}</span>
               </span>
               {user?.role === 'admin' && (
                 <button
                   type="button"
                   className="button button-quiet"
                   style={{ minHeight: 24, padding: '2px 7px', fontSize: 11 }}
-                  onClick={() => setActiveNav('settings')}
+                  onClick={() => setActiveNav('settings', 'ai')}
                 >
                   Models
                 </button>
               )}
             </div>
-            {warmingModel && (
-              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
-                Warming up local model on GPU…
-              </div>
-            )}
           </div>
         </aside>
       )}
@@ -781,7 +1057,11 @@ export const ChatView: React.FC = () => {
               <PanelLeft size={16} />
             </button>
             <div className="chat-main-title" data-tauri-drag-region>
-              {activeSession?.title || 'New Conversation'}
+              {openingId ? (
+                <span role="status">Opening conversation…</span>
+              ) : (
+                activeSession?.title || 'New Conversation'
+              )}
             </div>
             {tierLabel && (
               <span className="badge badge-info" title={tierTooltip}>
@@ -791,15 +1071,20 @@ export const ChatView: React.FC = () => {
           </div>
 
           <div className="row chat-topbar-actions" style={{ gap: 6, marginLeft: 'auto' }}>
+            {user?.role === 'admin' && <ResourceControls variant="chat" status={runtime} />}
             {(!threadsOpen || isNarrowViewport) && (
               <button
                 type="button"
                 className="button"
-                disabled={chatSending}
+                disabled={busy}
+                aria-label="New Chat"
+                title="New Chat"
                 onClick={() => void handleNewChat()}
               >
                 <Plus size={14} />
-                <span>New Chat</span>
+                <span>
+                  New Chat{drafts.has(null) && activeChatSessionId !== null ? ' · Draft' : ''}
+                </span>
               </button>
             )}
           </div>
@@ -815,23 +1100,45 @@ export const ChatView: React.FC = () => {
           }}
         >
           <div className="chat-stream-inner">
-            {chatMessages.length === 0 && !chatSending ? (
+            {runtime && (
+              <div className="runtime-line" role="status">
+                {runtimeLabel(runtime)}
+                {runtime.chat_bytes
+                  ? ` · ${(runtime.chat_bytes / 1073741824).toFixed(1)} GiB RAM`
+                  : ''}
+              </div>
+            )}
+            {user?.role === 'admin' && !chatSending && (
+              <ResourceControls variant="hint" status={runtime} />
+            )}
+            {hasOlder && (
+              <button
+                className="button"
+                disabled={composerDisabled || paging}
+                onClick={() => void showOlder()}
+              >
+                {paging ? 'Loading…' : 'Earlier messages'}
+              </button>
+            )}
+            {chatMessages.length === 0 && !chatSending && !chatError ? (
               <div className="chat-welcome">
                 <div className="chat-welcome-icon" aria-hidden="true">
                   <Sparkles size={22} strokeWidth={1.6} />
                 </div>
                 <h1 className="chat-welcome-title">Ask anything about your photos</h1>
                 <p className="chat-welcome-subtitle">
-                  100% local &amp; private. Search by scene, people, camera, location, or text
-                  inside images—and refine across turns.
+                  {basicOnly
+                    ? 'Basic search uses dates, favorites, video types and saved text without loading a model.'
+                    : 'Search locally by scene, people, camera, location or text in images. Refine your search as you go.'}
                 </p>
 
                 <div className="chat-starter-grid">
-                  {STARTER_PROMPTS.map((item) => (
+                  {(basicOnly ? BASIC_PROMPTS : STARTER_PROMPTS).map((item) => (
                     <button
                       key={item.prompt}
                       type="button"
                       className="chat-starter-card"
+                      disabled={composerDisabled}
                       onClick={() => void submitPrompt(item.prompt)}
                     >
                       <span className="chat-starter-title">{item.title}</span>
@@ -842,172 +1149,63 @@ export const ChatView: React.FC = () => {
               </div>
             ) : (
               <div className="chat-thread-messages">
-                {chatMessages.map((msg, msgIndex) => {
-                  const stableKey = (msg as { _clientKey?: string })._clientKey ?? msg.id;
-                  if (msg.role === 'user') {
-                    return (
-                      <div key={stableKey} className="chat-bubble-row is-user">
-                        <div className="chat-bubble is-user">{msg.content}</div>
-                      </div>
-                    );
-                  }
-
-                  const filterChips = buildFilterChips(msg.plan);
-                  const allHitIds = Array.from(new Set(msg.hits.map((h) => h.asset.id)));
-                  const suggestions = msg.plan?.follow_up_suggestions ?? [];
-                  const isLastMessage = msgIndex === chatMessages.length - 1;
-
-                  return (
-                    <div
-                      key={msg.id}
-                      ref={isLastMessage ? lastAssistantRef : undefined}
-                      className="chat-bubble-row is-assistant"
-                    >
-                      <div className="chat-assistant-avatar" aria-hidden="true">
-                        <Sparkles size={13} />
-                      </div>
-                      <div className="chat-bubble is-assistant">
-                        <div className="row" style={{ gap: 8, marginBottom: 4 }}>
-                          <span className="chat-assistant-name">TruongPhoto AI</span>
-                          {msg.elapsed_ms != null && (
-                            <span className="chat-elapsed-pill">
-                              {(msg.elapsed_ms / 1000).toFixed(1)}s
-                            </span>
-                          )}
-                          {msg.reranked && (
-                            <span className="chat-rerank-badge">
-                              <Sparkles size={10} aria-hidden="true" />
-                              <span>VLM Reranked</span>
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="chat-assistant-text">
-                          {renderFormattedReply(msg.content)}
-                        </div>
-
-                        {filterChips.length > 0 && (
-                          <div className="chat-filter-chips" aria-label="Applied filters">
-                            {filterChips.map((chip) => (
-                              <button
-                                key={chip}
-                                type="button"
-                                className="chat-filter-chip is-removable"
-                                title={`Click to remove ${chip}`}
-                                disabled={chatSending}
-                                onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
-                              >
-                                <span>{chip}</span>
-                                <X size={10} aria-hidden="true" />
-                              </button>
-                            ))}
-                          </div>
-                        )}
-
-                        {msg.hits.length > 0 && (
-                          <div className="chat-results-block">
-                            <div className="chat-results-header">
-                              <div className="chat-results-meta">
-                                {msg.hits.length} matching{' '}
-                                {msg.hits.length === 1 ? 'item' : 'items'}
-                              </div>
-                              {msg.plan && msg.plan.intent !== 'answer' && (
-                                <button
-                                  type="button"
-                                  className="chat-open-search-btn"
-                                  onClick={() => void handleOpenInSearch(msg.plan)}
-                                >
-                                  <Search size={11} aria-hidden="true" />
-                                  <span>Open in Search</span>
-                                </button>
-                              )}
-                            </div>
-                            <div className="chat-hit-grid-full">
-                              {msg.hits.map((hit) => {
-                                const title =
-                                  hit.asset.title || hit.asset.camera_model || 'Media item';
-                                const hasTs = hit.timestamp_sec != null && hit.timestamp_sec > 0;
-                                return (
-                                  <button
-                                    key={`${msg.id}-${hit.asset.id}-${hit.timestamp_sec ?? 'photo'}`}
-                                    type="button"
-                                    className="chat-hit-thumb"
-                                    aria-label={`Open ${title}`}
-                                    onClick={() =>
-                                      openLightbox(
-                                        hit.asset.id,
-                                        allHitIds,
-                                        hit.timestamp_sec ?? null,
-                                      )
-                                    }
-                                    onContextMenu={(e) =>
-                                      openContextMenu(e, [
-                                        {
-                                          id: 'chat-hit-open',
-                                          label: 'Open in Viewer',
-                                          icon: <Eye size={14} />,
-                                          onSelect: () =>
-                                            openLightbox(
-                                              hit.asset.id,
-                                              allHitIds,
-                                              hit.timestamp_sec ?? null,
-                                            ),
-                                        },
-                                        {
-                                          id: 'chat-hit-download',
-                                          label: 'Download Original',
-                                          icon: <Download size={14} />,
-                                          onSelect: () => {
-                                            triggerAssetDownload(hit.asset.id);
-                                          },
-                                        },
-                                      ])
-                                    }
-                                  >
-                                    <img
-                                      src={mediaThumbUrl(hit.asset.id)}
-                                      alt={title}
-                                      loading="lazy"
-                                      decoding="async"
-                                    />
-                                    {hasTs && (
-                                      <span className="search-ts-badge">
-                                        <Play size={9} fill="currentColor" />
-                                        <span>{formatTimestamp(hit.timestamp_sec!)}</span>
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {suggestions.length > 0 && (
-                          <div className="chat-suggestions" style={{ padding: 0, marginTop: 4 }}>
-                            {suggestions.map((suggestion) => (
-                              <button
-                                key={suggestion}
-                                type="button"
-                                className="chat-suggestion-pill"
-                                disabled={chatSending}
-                                onClick={() => void submitPrompt(suggestion)}
-                              >
-                                {suggestion}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+                {messageRows}
 
                 {chatSending && (
                   <ThinkingIndicator activeTier={activeTier} startedAt={chatPendingStartedAt} />
                 )}
 
-                {chatError && !chatSending && (
+                {chatChoice && chatFailedPrompt && !chatSending && (
+                  <section className="chat-person-choice" aria-label="Choose a person">
+                    <div className="row">
+                      <strong role="status">{chatError}</strong>
+                      <button
+                        className="icon-button"
+                        type="button"
+                        aria-label="Cancel person selection"
+                        onClick={clearChatError}
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                    <div>
+                      {chatChoice.people.map((p, i) => (
+                        <button
+                          type="button"
+                          key={p.id}
+                          className="button"
+                          disabled={!!promptInput.trim() && promptInput.trim() !== chatFailedPrompt}
+                          onClick={() =>
+                            void submitPrompt(chatFailedPrompt, {
+                              ...chatChoice.selected,
+                              [chatChoice.key]: p.id,
+                            })
+                          }
+                        >
+                          {p.cover_face_id && (
+                            <img
+                              width={64}
+                              height={64}
+                              loading="lazy"
+                              alt=""
+                              src={faceThumbUrl(p.cover_face_id)}
+                            />
+                          )}
+                          <span>
+                            {p.name} · {i + 1}
+                          </span>
+                          <small>
+                            {p.face_count} {p.face_count === 1 ? 'face' : 'faces'}
+                          </small>
+                        </button>
+                      ))}
+                    </div>
+                    {promptInput.trim() && promptInput.trim() !== chatFailedPrompt && (
+                      <small>Send your edited prompt to update the choices.</small>
+                    )}
+                  </section>
+                )}
+                {chatError && !chatChoice && !chatSending && (
                   <div className="chat-inline-error" role="alert">
                     <span>{chatError}</span>
                     <div className="row" style={{ gap: 6, flexShrink: 0 }}>
@@ -1055,7 +1253,7 @@ export const ChatView: React.FC = () => {
                     type="button"
                     className="chat-filter-chip is-removable"
                     title={`Click to remove ${chip}`}
-                    disabled={chatSending}
+                    disabled={composerDisabled}
                     onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
                   >
                     <span>{chip}</span>
@@ -1066,11 +1264,18 @@ export const ChatView: React.FC = () => {
               <button
                 type="button"
                 className="chat-clear-filters-btn"
-                disabled={chatSending}
+                disabled={composerDisabled}
                 onClick={() => void submitPrompt('Clear filters')}
               >
                 Clear filters
               </button>
+            </div>
+          )}
+          {(promptTooLong || draftLimit) && (
+            <div role="alert" className="view-subtitle" id="chat-input-warning">
+              {draftLimit
+                ? `You have ${MAX_CHAT_DRAFTS} drafts. Send one or clear a draft in Conversations to continue typing.`
+                : `Shorten your question to ${CHAT_PROMPT_LIMIT.toLocaleString()} characters or fewer.`}
             </div>
           )}
           <form className="chat-composer-shell" onSubmit={handleFormSubmit}>
@@ -1079,10 +1284,22 @@ export const ChatView: React.FC = () => {
               rows={1}
               className="chat-composer-input"
               aria-label="Ask AI prompt"
-              placeholder="Ask about your photos, people, places, or text…"
+              placeholder={
+                isNarrowViewport
+                  ? 'Search your photos…'
+                  : 'Ask about your photos, people, places, or text…'
+              }
               value={promptInput}
-              disabled={chatSending}
-              onChange={(e) => setPromptInput(e.target.value)}
+              aria-invalid={promptTooLong}
+              aria-describedby={promptTooLong || draftLimit ? 'chat-input-warning' : undefined}
+              disabled={composerDisabled || draftLimit}
+              onChange={(e) => {
+                if (!setChatDraft(activeChatSessionId, e.target.value)) {
+                  notifyError(
+                    `Your draft was unchanged. Use at most ${CHAT_PROMPT_LIMIT.toLocaleString()} characters.`,
+                  );
+                }
+              }}
               onKeyDown={handleComposerKeyDown}
             />
             {chatSending ? (
@@ -1100,7 +1317,7 @@ export const ChatView: React.FC = () => {
                 type="submit"
                 className="chat-send-btn"
                 aria-label="Send"
-                disabled={!promptInput.trim()}
+                disabled={composerDisabled || promptTooLong || !promptInput.trim()}
                 title="Send (Enter)"
               >
                 <ArrowUp size={16} strokeWidth={2.2} />

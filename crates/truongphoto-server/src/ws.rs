@@ -306,18 +306,26 @@ pub fn spawn_background_broadcasters(state: Arc<AppState>) -> Vec<tokio::task::J
             tokio::select! {
                 _ = heartbeat_state.shutdown_token.cancelled() => break,
                 _ = interval.tick() => {
+                    if heartbeat_state.ws_tx.receiver_count() == 0 {
+                        continue;
+                    }
                     let active_jobs = heartbeat_state
                         .db
                         .read(repo::jobs::count_active_jobs)
                         .await
                         .unwrap_or(0);
-                    let usage = heartbeat_state.process_usage();
+                    let host = heartbeat_state.clone();
+                    let Ok((usage, db_size_bytes)) = tokio::task::spawn_blocking(move || {
+                        (host.process_usage(), host.db.db_size_bytes())
+                    }).await else {
+                        continue;
+                    };
                     let evt = WsServerEvent::Heartbeat {
                         uptime_secs: heartbeat_state.started_at.elapsed().as_secs(),
                         process_ram_bytes: usage.ram_bytes,
                         process_cpu_percent: usage.cpu_percent,
                         system_cpu_percent: usage.system_cpu_percent,
-                        db_size_bytes: heartbeat_state.db.db_size_bytes(),
+                        db_size_bytes,
                         active_jobs,
                     };
                     let _ = heartbeat_state.ws_tx.send(evt);

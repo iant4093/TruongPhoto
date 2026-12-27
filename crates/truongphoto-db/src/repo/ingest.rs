@@ -1049,49 +1049,57 @@ pub fn recorded_main_file(
     Ok(conn
         .query_row(
             "SELECT asset_id, partial_blake3 FROM asset_files
-             WHERE folder_id = ?1 AND rel_path = ?2 AND file_role IN ('primary', 'raw')",
+             WHERE folder_id = ?1 AND rel_path = ?2 AND file_role IN ('primary', 'raw', 'jpeg_companion')",
             params![folder_id, rel_path],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
 }
 
-/// Forgets what the AI worked out from a photo's old picture (its file was replaced or
-/// edited), so it is analysed again: search embeddings and recognised text. Faces and names
-/// are kept. Returns the removed `(model_tier, vector_id)`s, to drop from the search indexes.
-pub fn forget_vision_results(
+/// Called inside the file reconciliation savepoint. No stale thumbnail, face
+/// or search mapping should identify the replacement as the former photo.
+pub(crate) fn forget_vision_results(
     conn: &Connection,
     asset_id: &str,
     now_ms: i64,
-) -> DbResult<Vec<(String, u32)>> {
-    let mut stmt =
-        conn.prepare("SELECT model_tier, vector_id FROM vision_embeddings WHERE asset_id = ?1")?;
-    let removed = stmt
-        .query_map(params![asset_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter_map(|(tier, vid)| u32::try_from(vid).ok().map(|vid| (tier, vid)))
-        .collect();
+) -> DbResult<()> {
+    // Several saves may land before the next analysis pass. A second
+    // invalidation has no current detections to transfer and must not
+    // erase the only copy of a confirmed assignment or a false positive.
     conn.execute(
-        "DELETE FROM vision_embeddings WHERE asset_id = ?1",
-        params![asset_id],
+        "DELETE FROM previous_face_choices WHERE asset_id=?1
+         AND EXISTS(SELECT 1 FROM faces WHERE asset_id=?1 AND assigned_by='manual' AND vector_id IS NOT NULL)",
+        [asset_id],
     )?;
     conn.execute(
-        "DELETE FROM ocr_documents WHERE asset_id = ?1",
-        params![asset_id],
+        "INSERT INTO previous_face_choices
+        SELECT asset_id,person_id,vector_id,bbox_x,bbox_y,bbox_w,bbox_h,ignored FROM faces
+        WHERE asset_id=?1 AND assigned_by='manual' AND vector_id IS NOT NULL",
+        [asset_id],
+    )?;
+    conn.execute("INSERT OR IGNORE INTO pending_centroids SELECT person_id FROM faces WHERE asset_id=?1 AND person_id IS NOT NULL",[asset_id])?;
+    conn.execute("UPDATE people SET cover_face_id=NULL WHERE cover_face_id IN (SELECT id FROM faces WHERE asset_id=?1)",[asset_id])?;
+    conn.execute("DELETE FROM faces WHERE asset_id=?1", [asset_id])?;
+    conn.execute(
+        "DELETE FROM vision_embeddings WHERE asset_id=?1",
+        [asset_id],
+    )?;
+    conn.execute("DELETE FROM ocr_documents WHERE asset_id=?1", [asset_id])?;
+    conn.execute(
+        "DELETE FROM ai_skipped_assets WHERE asset_id=?1",
+        [asset_id],
+    )?;
+    conn.execute("DELETE FROM analysis_status WHERE asset_id=?1", [asset_id])?;
+    conn.execute(
+        "DELETE FROM media_tags WHERE asset_id=?1 AND source='ai' AND state='active'",
+        [asset_id],
     )?;
     conn.execute(
-        "UPDATE assets SET ai_stage = MIN(ai_stage, 1), updated_at_ms = ?2 WHERE id = ?1",
+        "UPDATE assets SET ai_stage=MIN(ai_stage,1),updated_at_ms=?2,media_revision=media_revision+1,
+            thumb_ready=0,thumb_rel_path=NULL WHERE id=?1",
         params![asset_id, now_ms],
     )?;
-    // A replaced file that failed to decode before gets another try.
-    conn.execute(
-        "DELETE FROM ai_skipped_assets WHERE asset_id = ?1",
-        params![asset_id],
-    )?;
-    Ok(removed)
+    Ok(())
 }
 
 fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> DbResult<String> {
@@ -1116,6 +1124,9 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
         // same name): bring the asset back rather than leave the new file hidden in Trash,
         // where emptying Trash would delete it.
         if old_hash.as_deref() != Some(data.partial_blake3.as_str()) {
+            if matches!(existing_role.as_str(), "primary" | "raw" | "jpeg_companion") {
+                forget_vision_results(conn, &existing_asset_id, now)?;
+            }
             conn.execute(
                 "UPDATE assets SET deleted_at_ms = NULL, deleted_by = NULL, updated_at_ms = ?1
                  WHERE id = ?2 AND deleted_at_ms IS NOT NULL AND purge_claim = 0",
@@ -1723,4 +1734,13 @@ pub fn cleanup_missing_files_matching(
 
         Ok(removed)
     })
+}
+
+pub fn media_revision(conn: &Connection, id: &str) -> DbResult<i64> {
+    Ok(conn
+        .query_row("SELECT media_revision FROM assets WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or(0))
 }

@@ -1,0 +1,61 @@
+# Desktop release checks
+
+Use this checklist when a build changes the library schema, People grouping or local AI. Test on a copy of the library. An installer can replace the existing application even when its version contains `rc`.
+
+## Build a local Windows candidate
+
+Use the Node version in `package.json` and the Rust toolchain in `rust-toolchain.toml`. Run from the project root in PowerShell. Install the Tauri prerequisites and make FFmpeg and FFprobe available on `PATH` for the media tests. Choose an unused prerelease version.
+
+```powershell
+npm ci
+npm run format:check
+npm run lint -- --max-warnings 0
+npm run typecheck
+npm test
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+New-Item -Path target -ItemType Directory -Force | Out-Null
+$localConfig = Join-Path (Resolve-Path target).Path 'candidate.json'
+$candidate = @{
+    version = '1.0.235-rc.1'
+    bundle = @{ createUpdaterArtifacts = $false }
+} | ConvertTo-Json
+[System.IO.File]::WriteAllText($localConfig, $candidate)
+npm run app:build -- --bundles nsis --ci --config $localConfig -- --locked
+```
+
+Check each command’s exit status. The local configuration skips updater signing and manifest generation. The build stages the chat runtime, FFmpeg tools and offline world map. It does not need model weights. With Cargo’s default output directory the installer is in `target/release/bundle/nsis`. A custom `CARGO_TARGET_DIR` changes that root.
+
+On the first build, allow network access for missing or unverified helpers. The build checks the pinned versions and every file against `runtime-info.json` in each runtime directory. A changed pin or an incomplete cache triggers fresh staging. An older cache without a manifest is refreshed once. Find the previous files under `target/stage-*/previous`. Check the FFmpeg manifest’s `source` field before distributing a build. The Windows fetcher can use a checksum-verified rolling build if the provider removes the dated archive.
+
+Keep the source and `dist` unchanged while Rust compiles the web interface into the desktop executable. If either changes during a build, rerun the release command. Extract the installer into an empty temporary directory with 7-Zip. Verify the runtime files against both manifests and the offline map against the checksum in `scripts/runtime-cache.mjs`. Tauri sets its bundle marker to `__TAURI_BUNDLE_TYPE_VAR_NSS` for NSIS, then restores `__TAURI_BUNDLE_TYPE_VAR_UNK` in the standalone executable. When comparing those executables, verify the exact marker difference and require all other bytes to match.
+
+For a release build, keep updater artifacts enabled. The local release wrapper expects a newly built archive and its matching signature. On Windows it selects the NSIS installer for the requested version. Test the signed update path in a separate profile before publishing through CI.
+
+## Hosted installer checks
+
+Desktop CI checks the installed runtime manifests and files, FFmpeg, FFprobe, llama-server version output and the pinned map. The Windows check also verifies the hashes of installed helper files. Signing can change the bytes of bundled macOS binaries. Both jobs start the packaged desktop app, check its setup response and fetch the embedded page and JavaScript from the local server.
+
+For pushes and manual runs in this repository, disposable GitHub-hosted desktops first verify the digest and updater signature of the 1.0.234 package. They use that app to create a temporary schema 18 library with a test account, a favorite photo, a saved Basic conversation and a pinned person. Both the first and second launch of the new app must preserve those records, accept the same login, leave the original photo unchanged, and pass SQLite integrity and foreign key checks. Pull requests use a fresh library. These checks use no personal media or AI model weights.
+
+## Check upgrade and recovery
+
+1. Quit from the tray. Keep a matching copy of the old database, WAL files if present, vectors and configuration. Keep originals backed up separately. See [Backups and updates](ai-resources.md#backups-and-updates).
+2. Install the previous version in a disposable account or VM. Use sample media and record counts for assets, faces, people and searchable images. Include one disconnected folder, a hidden profile, a manual assignment and a rejected merge.
+3. Upgrade that installation and check the version in About. Reopen the app twice. Verify the totals, saved decisions, stack covers and folder access. A failed schema upgrade should leave the old schema intact.
+4. Restore a paired snapshot in the disposable account. Check People and image search before resuming analysis. For a database-only restore, review Library health and verify queued repairs after the matching models are available.
+5. Rehearse rollback with the previous executable and its matching pre-upgrade data. Using an older executable by itself does not reverse database changes.
+
+## Check chat and People
+
+- Enter and leave Ask AI several times. A cold app should remain unloaded. On a narrow screen the resource status should be visible above the prompts. Verify that old messages and long result lists load on demand.
+- With spare GPU and memory capacity, send a local text query followed by an image query. Record process memory, committed memory and dedicated GPU usage before, during and after each turn. Check Stop during startup, Unload AI, the configured idle timer and closing to the tray.
+- Switch to Gaming during a turn and during background indexing. Check that Basic search still responds, the chat process exits and active analysis stops. Exit Gaming and verify that a separate indexing pause stays in effect.
+- Review two people with the same name, a photo with several faces and a stack with multiple versions. Confirm that Discover can include single-photo groups. Test an accepted match, a rejected match, a stale preview and Undo. Check a viewer with access to only one folder.
+- Change image search quality with an incomplete replacement index. The current search should remain available. Restore the missing media and check that switching completes only after the replacement vectors are readable.
+
+## Before publishing
+
+Verify that the packaged app launches and that the bundled helpers and map work on each supported operating system. Confirm installer checksums, signed updater artifacts and an update from the last public version. Keep the build logs, versions and rollback result with the release record. Leave private paths, photo names and embeddings out of shared logs.

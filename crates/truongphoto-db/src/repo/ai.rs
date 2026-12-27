@@ -157,6 +157,43 @@ pub fn tier_has_vision_embeddings(conn: &Connection, tier: AiTier) -> DbResult<b
     Ok(exists != 0)
 }
 
+/// Freeze the original tier until the proposed target still covers the live
+/// queue at commit. New imports and a changed selection defer the switch.
+pub fn finish_staging(
+    conn: &mut Connection,
+    target: AiTier,
+    now_ms: i64,
+) -> DbResult<Option<(AiIndexStateView, Option<AiTier>)>> {
+    let tx = conn.transaction()?;
+    let state = get_ai_index_state(&tx)?;
+    if state.paused
+        || state.staging_vision_tier != Some(target)
+        || !list_assets_needing_staging_tier(&tx, target, 1)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let old = state.active_vision_tier;
+    let updated = commit_vision_tier_cutover(&tx, target, now_ms)?;
+    // A disconnected drive, skipped asset or item in Trash may only be in
+    // the old tier. Keep those vectors until they have a replacement too.
+    let can_retire = old != target
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vision_embeddings v WHERE v.model_tier=?1
+         AND NOT EXISTS (SELECT 1 FROM vision_embeddings newer WHERE
+           newer.model_tier=?2 AND newer.asset_id=v.asset_id))",
+            params![old.as_str(), target.as_str()],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if can_retire {
+        delete_vision_embeddings_for_tier(&tx, old)?;
+        // This whole store retires after commit. Replaying individual tombstones
+        // would open it again and could mark slots from a later rebuild deleted.
+        tx.execute("DELETE FROM vector_log WHERE namespace=?1", [old.as_str()])?;
+    }
+    tx.commit()?;
+    Ok(Some((updated, can_retire.then_some(old))))
+}
+
 /// Atomically promotes `new_active` to `active_vision_tier` and clears `staging_vision_tier`.
 pub fn commit_vision_tier_cutover(
     conn: &Connection,
@@ -424,139 +461,128 @@ pub fn update_ai_model_download_progress(
     Ok(())
 }
 
-/// Computes Stage 2 AI queue counters for the active tier and optional staging tier
-/// (excluding assets on offline folders or with all files missing). `pending_assets` are the
-/// photos [`list_assets_needing_stage2`] will still pick; `indexed_assets` those analysed
-/// (photos missing the active tier's vision embedding are requeued, see
-/// [`requeue_assets_missing_vision`], so the counts no longer depend on the active tier).
+/// Counts searchable assets and remaining work for the active and optional staging tiers.
 pub fn count_ai_queue_stats(
     conn: &Connection,
-    _active_tier: AiTier,
+    active_tier: AiTier,
     staging_tier: Option<AiTier>,
 ) -> DbResult<AiQueueStats> {
-    let (pending_i64, indexed_i64): (i64, i64) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(a.ai_stage < 2), 0),
-            COALESCE(SUM(a.ai_stage >= 2), 0)
-         FROM assets a
-         JOIN folders f ON f.id = a.folder_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND f.is_offline = 0
+    queue_stats_for_engines(conn, Some(active_tier), staging_tier)
+}
+pub fn queue_stats_for_engines(
+    conn: &Connection,
+    active_tier: Option<AiTier>,
+    staging_tier: Option<AiTier>,
+) -> DbResult<AiQueueStats> {
+    // Count each online asset once, including videos with multiple vectors.
+    // A tier upgrade used to run a second scan of the entire library.
+    let (total, indexed_assets, staging_remaining): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*),
+            COUNT(*) FILTER (WHERE a.ai_stage>=2 AND (?1 IS NULL OR EXISTS (
+                SELECT 1 FROM vision_embeddings ve
+                WHERE ve.model_tier=?1 AND ve.asset_id=a.id
+            ))),
+            COUNT(*) FILTER (WHERE ?2 IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM vision_embeddings ve
+                WHERE ve.model_tier=?2 AND ve.asset_id=a.id
+            ))
+         FROM assets a JOIN folders f ON f.id=a.folder_id
+         WHERE a.deleted_at_ms IS NULL AND a.is_hidden=0 AND f.is_offline=0
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id=a.id)
            AND EXISTS (
-               SELECT 1 FROM asset_files af
-               WHERE af.asset_id = a.id AND af.is_missing = 0
-           )
-           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+                SELECT 1 FROM asset_files af
+                WHERE af.asset_id=a.id AND af.is_missing=0
+           )",
+        params![
+            active_tier.map(|t| t.as_str()),
+            staging_tier.map(|t| t.as_str())
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-
-    let staging_remaining = if let Some(st) = staging_tier {
-        let rem_i64: i64 = conn.query_row(
-            "SELECT COUNT(*)
-             FROM assets a
-             JOIN folders f ON f.id = a.folder_id
-             WHERE a.deleted_at_ms IS NULL
-               AND a.is_hidden = 0
-               AND f.is_offline = 0
-               AND EXISTS (
-                   SELECT 1 FROM asset_files af
-                   WHERE af.asset_id = a.id AND af.is_missing = 0
-               )
-               AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM vision_embeddings ve
-                   WHERE ve.model_tier = ?1 AND ve.asset_id = a.id
-               )",
-            params![st.as_str()],
-            |row| row.get(0),
-        )?;
-        u64::try_from(rem_i64).unwrap_or(0)
-    } else {
-        0
-    };
-
     Ok(AiQueueStats {
-        pending_assets: u64::try_from(pending_i64).unwrap_or(0),
-        indexed_assets: u64::try_from(indexed_i64).unwrap_or(0),
-        staging_remaining,
+        pending_assets: (total - indexed_assets) as u64,
+        indexed_assets: indexed_assets as u64,
+        staging_remaining: staging_remaining as u64,
     })
 }
 
-/// Lists active, non-deleted, online asset IDs that still need Stage 2 indexing (`ai_stage < 2`).
-/// Analysed photos that lack the active tier's vision embedding are brought back with
-/// [`requeue_assets_missing_vision`] when a vision model becomes usable.
-pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnalysisQueue {
+    Active,
+    Staging(AiTier),
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalysisPosition {
+    pub capture_at_ms: i64,
+    pub id: String,
+}
+
+/// Seek through the existing capture index. Once a worker reaches the end
+/// it starts again at the newest photo to catch imports and deferred work.
+pub fn analysis_page(
+    conn: &Connection,
+    queue: AnalysisQueue,
+    after: Option<&AnalysisPosition>,
+    limit: usize,
+) -> DbResult<Vec<AnalysisPosition>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    // The worker asks every few seconds even when everything is analysed. Walking the timeline
-    // newest-first to find the few waiting photos reads the whole library each time, so first
-    // count what is waiting (a short range of the `ai_stage` index) and, when that is little,
-    // start from those photos instead.
-    let waiting: i64 = conn
-        .prepare_cached(
-            "SELECT COUNT(*) FROM (
-                 SELECT 1
-                 FROM assets a INDEXED BY idx_assets_ai_stage
-                 WHERE a.deleted_at_ms IS NULL
-                   AND a.ai_stage < 2
-                   AND a.is_hidden = 0
-                   AND a.folder_id IN (SELECT id FROM folders WHERE is_offline = 0)
-                   AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
-                 LIMIT ?1
-             )",
-        )?
-        .query_row(params![FEW_WAITING_FOR_STAGE2 + 1], |row| row.get(0))?;
-    if waiting == 0 {
-        return Ok(Vec::new());
-    }
-    let sql = if waiting <= FEW_WAITING_FOR_STAGE2 {
-        "SELECT a.id
-         FROM assets a INDEXED BY idx_assets_ai_stage
-         WHERE a.deleted_at_ms IS NULL
-           AND a.ai_stage < 2
-           AND a.is_hidden = 0
-           AND a.folder_id IN (SELECT id FROM folders WHERE is_offline = 0)
-           AND EXISTS (
-               SELECT 1 FROM asset_files af
-               WHERE af.asset_id = a.id AND af.is_missing = 0
-           )
-           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
-         ORDER BY a.capture_at_ms DESC, a.id DESC
-         LIMIT ?1"
-    } else {
-        "SELECT a.id
-         FROM assets a
-         JOIN folders f ON f.id = a.folder_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.ai_stage < 2
-           AND a.is_hidden = 0
-           AND f.is_offline = 0
-           AND EXISTS (
-               SELECT 1 FROM asset_files af
-               WHERE af.asset_id = a.id AND af.is_missing = 0
-           )
-           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
-         ORDER BY a.capture_at_ms DESC, a.id DESC
-         LIMIT ?1"
+    let (tier, condition) = match queue {
+        AnalysisQueue::Active => (None, "a.ai_stage<2"),
+        AnalysisQueue::Staging(tier) => (
+            Some(tier),
+            "NOT EXISTS (
+            SELECT 1 FROM vision_embeddings ve WHERE ve.model_tier=?2 AND ve.asset_id=a.id)",
+        ),
     };
-    let mut stmt = conn.prepare_cached(sql)?;
-    let rows = stmt.query_map(params![limit_i64], |row| row.get::<_, String>(0))?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut values = vec![Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX))];
+    if let Some(tier) = tier {
+        values.push(Value::Text(tier.as_str().into()));
+    }
+    let seek = if let Some(pos) = after {
+        values.push(Value::Integer(pos.capture_at_ms));
+        values.push(Value::Text(pos.id.clone()));
+        // The cursor parameters follow the optional tier, regardless of the
+        // order SQLite encounters the fixed LIMIT and WHERE placeholders.
+        format!(
+            "AND (a.capture_at_ms,a.id) < (?{}, ?{})",
+            values.len() - 1,
+            values.len()
+        )
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT a.capture_at_ms,a.id
+         FROM assets a JOIN folders f ON f.id=a.folder_id
+         WHERE a.deleted_at_ms IS NULL AND a.is_hidden=0 AND f.is_offline=0
+           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id=a.id)
+           {seek} AND {condition}
+           AND EXISTS (SELECT 1 FROM asset_files af WHERE af.asset_id=a.id AND af.is_missing=0)
+         ORDER BY a.capture_at_ms DESC,a.id DESC LIMIT ?1"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values), |r| {
+        Ok(AnalysisPosition {
+            capture_at_ms: r.get(0)?,
+            id: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Up to this many photos waiting for Stage 2, the queue is read from the `ai_stage` index and
-/// sorted (a few milliseconds); beyond it, walking the timeline newest-first finds a batch sooner.
-const FEW_WAITING_FOR_STAGE2: i64 = 10_000;
+/// Lists online assets still needing analysis with the current selection.
+pub fn list_assets_needing_stage2(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
+    Ok(analysis_page(conn, AnalysisQueue::Active, None, limit)?
+        .into_iter()
+        .map(|p| p.id)
+        .collect())
+}
 
-/// Sends up to `limit` analysed photos (`ai_stage = 2`) that have no `tier` vision embedding,
-/// limited to the photos [`list_assets_needing_stage2`] would pick up (visible, online, not skipped),
-/// back through Stage 2 (`ai_stage = 1`), e.g. once a vision model is installed or the tier
-/// changed; faces and text already found are kept and not computed again. Returns how many were
-/// requeued.
+/// Queue a bounded batch of online photos missing the newly available vision model.
+/// Completed face and text results are reused when these photos are processed.
 pub fn requeue_assets_missing_vision(
     conn: &Connection,
     tier: AiTier,
@@ -589,41 +615,18 @@ pub fn requeue_assets_missing_vision(
     Ok(u64::try_from(updated).unwrap_or(0))
 }
 
-/// Lists active, non-deleted, online asset IDs missing a vision embedding in `staging_tier`.
+/// Lists online assets still missing a vision embedding in the staging tier.
 pub fn list_assets_needing_staging_tier(
     conn: &Connection,
     staging_tier: AiTier,
     limit: usize,
 ) -> DbResult<Vec<String>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare(
-        "SELECT a.id
-         FROM assets a
-         JOIN folders f ON f.id = a.folder_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND f.is_offline = 0
-           AND EXISTS (
-               SELECT 1 FROM asset_files af
-               WHERE af.asset_id = a.id AND af.is_missing = 0
-           )
-           AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id = a.id)
-           AND NOT EXISTS (
-               SELECT 1
-               FROM vision_embeddings ve
-               WHERE ve.model_tier = ?1
-                 AND ve.asset_id = a.id
-           )
-         ORDER BY a.capture_at_ms DESC, a.id DESC
-         LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![staging_tier.as_str(), limit_i64], |row| {
-        row.get::<_, String>(0)
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    Ok(
+        analysis_page(conn, AnalysisQueue::Staging(staging_tier), None, limit)?
+            .into_iter()
+            .map(|p| p.id)
+            .collect(),
+    )
 }
 
 /// Updates `assets.ai_stage` (`0`, `1`, or `2`) for `asset_id`.
@@ -807,29 +810,54 @@ pub fn set_face_quality(conn: &Connection, face_id: &str, quality: f32) -> DbRes
     Ok(())
 }
 
-/// An unassigned face: `(face_id, vector_id, quality, asset_id)`.
-pub type UnassignedFace = (String, u32, Option<f32>, String);
+#[derive(Debug)]
+pub struct PendingFace {
+    pub id: String,
+    pub vid: u32,
+    pub quality: f32,
+    pub asset: String,
+    pub sighting: String,
+    pub captured: i64,
+    pub camera: Option<String>,
+}
 
-/// Lists unassigned faces; `quality` is `None` for faces detected before quality scoring existed.
-pub fn list_unassigned_faces_with_quality(conn: &Connection) -> DbResult<Vec<UnassignedFace>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, COALESCE(fe.vector_id, f.vector_id) AS vid, f.quality, f.asset_id
-         FROM faces f
-         JOIN assets a ON a.id = f.asset_id
-         LEFT JOIN face_embeddings fe ON fe.face_id = f.id
-         WHERE f.person_id IS NULL
-           AND f.assigned_by != 'manual'
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
-         ORDER BY f.created_at_ms ASC, f.id ASC",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        let face_id: String = row.get(0)?;
-        let vid: i64 = row.get(1)?;
-        let vid_u32 = u32::try_from(vid).map_err(|e| to_sql_err(e, 1))?;
-        let quality: Option<f64> = row.get(2)?;
-        Ok((face_id, vid_u32, quality.map(|q| q as f32), row.get(3)?))
+/// Stacks count once. The camera/time guard also catches unstacked bursts.
+pub fn list_unassigned_faces_with_quality(conn: &Connection) -> DbResult<Vec<PendingFace>> {
+    unassigned_for_slots(conn, None)
+}
+/// The neighbor index only needs ids. Fetch photo, stack and camera details
+/// for the selected neighborhood after the search has narrowed the batch.
+pub fn unassigned_for_slots(
+    conn: &Connection,
+    slots: Option<&[u32]>,
+) -> DbResult<Vec<PendingFace>> {
+    let filter = if slots.is_some() {
+        "AND f.vector_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let args = slots.map(serde_json::to_string).transpose()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.id,COALESCE(fe.vector_id,f.vector_id),COALESCE(f.quality,0.3),
+         a.id,COALESCE(a.stack_group_id,a.id),a.capture_at_ms,pm.camera_model
+         FROM faces f JOIN assets a ON a.id=f.asset_id
+         LEFT JOIN face_embeddings fe ON fe.face_id=f.id
+         LEFT JOIN deterministic_photo_meta pm ON pm.asset_id=a.id
+         WHERE f.person_id IS NULL AND f.assigned_by!='manual' AND a.deleted_at_ms IS NULL
+         AND a.is_hidden=0 AND COALESCE(fe.vector_id,f.vector_id) IS NOT NULL
+         AND f.ignored=0 {filter}
+         ORDER BY f.quality DESC, f.det_score DESC, f.id ASC",
+    ))?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok(PendingFace {
+            id: r.get(0)?,
+            vid: r.get(1)?,
+            quality: r.get(2)?,
+            asset: r.get(3)?,
+            sighting: r.get(4)?,
+            captured: r.get(5)?,
+            camera: r.get(6)?,
+        })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
@@ -963,7 +991,7 @@ pub fn get_face_with_asset_for_thumb(
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
            AND fl.is_offline = 0
-           AND {hidden_person_clause}
+           AND f.ignored=0 AND {hidden_person_clause}
            AND {rbac_clause}
          LIMIT 1"
     );

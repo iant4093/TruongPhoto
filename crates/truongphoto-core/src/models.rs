@@ -358,7 +358,7 @@ pub struct TimelineLayoutResponse {
     /// Index into `kind_names` for each tile.
     pub kinds: Vec<u8>,
     pub kind_names: Vec<AssetKind>,
-    /// Bit flags per tile: `1` favorite, `2` stack has an edited version, `4` stack has a RAW.
+    /// Bit flags per tile: `1` favorite, `2` stack has an edited version, `4` stack has a RAW, `8` ThumbHash ready.
     pub flags: Vec<u8>,
     /// Number of RBAC-visible versions in each tile's stack (`1` when not stacked).
     pub stack_counts: Vec<u32>,
@@ -379,7 +379,7 @@ pub struct TimelineLayoutResponse {
     /// `GET /api/assets/layout/placeholders` (empty here) so the timeline can draw sooner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placeholder_hashes: Vec<Option<String>>,
-    /// Fingerprint of `ids` (in order); placeholders apply only to a layout with the same one.
+    /// Fingerprint of ordered IDs and thumbnail versions, shared with the placeholder response.
     #[serde(default)]
     pub ids_fingerprint: String,
 }
@@ -1020,8 +1020,11 @@ impl Histogram256 {
         }
         Some(
             bytes
-                .chunks_exact(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect(),
         )
     }
@@ -1097,6 +1100,9 @@ pub struct AssetDetail {
 /// Result summary returned by `POST /api/trash/purge` and background trash retention sweeps.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeReport {
+    /// The server stopped processing. Keep the counts but do not submit another batch.
+    #[serde(default)]
+    pub interrupted: bool,
     pub purged_count: u64,
     pub disk_deleted_files: u64,
     pub db_only_assets: u64,
@@ -1533,6 +1539,8 @@ pub struct PersonMergeSuggestionsResponse {
 pub struct DismissPersonMergeRequest {
     pub person_a: String,
     pub person_b: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_versions: Option<std::collections::BTreeMap<String, i64>>,
 }
 
 /// Request payload accepted by `POST /api/people/merge`.
@@ -1544,11 +1552,19 @@ pub struct MergePeopleRequest {
     /// ("Merge all" following chains of suggestions). An explicit merge leaves it off.
     #[serde(default)]
     pub respect_not_same: bool,
+    /// Unchecked suggestions saved with this edit and undone together.
+    #[serde(default)]
+    pub dismiss_ids: Vec<String>,
+    /// Reviewed profiles must still have these updated_at_ms values at commit time.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub expected_versions: std::collections::BTreeMap<String, i64>,
 }
 
 /// Response returned by `POST /api/people/merge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePeopleResponse {
+    #[serde(default)]
+    pub merged_ids: Vec<String>,
     pub person: PersonSummary,
     pub merged_faces: u64,
 }
@@ -1875,6 +1891,9 @@ pub struct SetChatTierRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RouterPlan {
+    /// Human selections for ambiguous names. Never inferred by the model.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub person_choices: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub intent: Option<String>,
     pub semantic_query: Option<String>,
@@ -2105,6 +2124,8 @@ pub struct TailscaleStatus {
 /// Persisted SQLite backup snapshot entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupSnapshotView {
+    #[serde(default)]
+    pub includes_vectors: bool,
     pub filename: String,
     pub path: String,
     pub size_bytes: u64,
@@ -2685,6 +2706,7 @@ mod tests {
         );
 
         let snapshot = BackupSnapshotView {
+            includes_vectors: false,
             filename: "library-20261120T100000Z.db".to_string(),
             path: "/data/backups/library-20261120T100000Z.db".to_string(),
             size_bytes: 1_048_576,

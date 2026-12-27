@@ -24,7 +24,21 @@ pub struct OcrResult {
 
 /// Trait abstracting local optical character recognition.
 pub trait OcrBackend: Send + Sync {
+    /// Cheap metadata check, without initializing a session or decoding an asset.
+    fn available(&self) -> bool {
+        true
+    }
     fn recognize(&self, img: &RgbImage) -> Result<OcrResult, AiError>;
+    fn recognize_cancellable(
+        &self,
+        img: &RgbImage,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<OcrResult, AiError> {
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        self.recognize(img)
+    }
     /// Clears in-memory OCR dictionary cache (e.g. after model delete/install).
     fn clear_caches(&self) {}
     /// Selects which detector/recognizer pair `recognize` uses.
@@ -32,10 +46,6 @@ pub trait OcrBackend: Send + Sync {
     /// Model pair currently used by `recognize`.
     fn quality(&self) -> OcrQuality {
         OcrQuality::Standard
-    }
-    /// Returns `true` when the selected text detection model files are installed.
-    fn is_available(&self) -> bool {
-        true
     }
 }
 
@@ -500,14 +510,26 @@ impl OrtOcrBackend {
 }
 
 impl OcrBackend for OrtOcrBackend {
-    fn is_available(&self) -> bool {
-        let quality = *self.quality.read();
-        model_dir(&self.models_dir, quality.det_model_id())
-            .join("inference.onnx")
-            .is_file()
+    fn available(&self) -> bool {
+        [self.quality().det_model_id(), self.quality().rec_model_id()]
+            .iter()
+            .all(|id| {
+                crate::models::find_model_spec(id)
+                    .is_some_and(|spec| crate::models::is_model_installed(&self.models_dir, spec))
+            })
     }
 
     fn recognize(&self, img: &RgbImage) -> Result<OcrResult, AiError> {
+        self.recognize_cancellable(img, &|| false)
+    }
+    fn recognize_cancellable(
+        &self,
+        img: &RgbImage,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<OcrResult, AiError> {
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
         // Read the choice once so one photo never mixes detector/recognizer/dict generations.
         let quality = *self.quality.read();
         let dict = self.get_or_load_dict(quality)?;
@@ -517,6 +539,9 @@ impl OcrBackend for OrtOcrBackend {
 
         let mut lines = Vec::new();
         for b in boxes {
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
             let ox0 = ((b.x0 as f32 / scale).floor() as u32).min(iw.saturating_sub(1));
             let oy0 = ((b.y0 as f32 / scale).floor() as u32).min(ih.saturating_sub(1));
             let ox1 = ((b.x1 as f32 / scale).ceil() as u32).min(iw);
@@ -537,6 +562,9 @@ impl OcrBackend for OrtOcrBackend {
                 if ok90 && c90 >= 0.80 {
                     (t90, c90)
                 } else {
+                    if cancelled() {
+                        return Err(AiError::Cancelled);
+                    }
                     let rot270 = image::imageops::rotate270(&raw_crop);
                     let (t270, c270) = self.recognize_crop(&rot270, &dict, quality)?;
                     let ok270 = is_meaningful_ocr_line(&t270, c270);

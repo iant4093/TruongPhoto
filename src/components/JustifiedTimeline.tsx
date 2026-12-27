@@ -31,6 +31,7 @@ import { thumbHashDataUrl } from '../lib/thumbhash';
 import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
 import { plural } from '../lib/format';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { notifyTrashed, trashedTiles } from '../lib/trashFeedback';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
@@ -846,11 +847,19 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     const ids = Array.from(selectedIds);
     try {
       const res = await trashAssets(ids, stacksCollapsed);
-      takeOutTrashed(ids);
-      notifySuccess(
+      const changed = trashedTiles(res, ids);
+      if (changed.length) takeOutTrashed(changed);
+      if (res.incomplete) bumpLibraryRevision();
+      notifyTrashed(
+        res,
         `Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`,
       );
-      clearSelection();
+      if (changed.length === ids.length) clearSelection();
+      else {
+        const remaining = new Set(ids);
+        for (const id of changed) remaining.delete(id);
+        setSelectedIds(remaining);
+      }
     } catch (err) {
       notifyError(err, 'Failed to move items to Trash');
     } finally {
@@ -1049,9 +1058,16 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                 danger: true,
                 onSelect: async () => {
                   try {
-                    await trashAssets([asset.id], stacksCollapsed);
-                    takeOutTrashed([asset.id]);
-                    notifySuccess('Moved item to Trash');
+                    const res = await trashAssets([asset.id], stacksCollapsed);
+                    const changed = trashedTiles(res, [asset.id]);
+                    if (changed.length) takeOutTrashed(changed);
+                    if (res.incomplete) bumpLibraryRevision();
+                    notifyTrashed(
+                      res,
+                      res.trashed_count === 1
+                        ? 'Moved item to Trash'
+                        : `Moved ${res.trashed_count} items to Trash`,
+                    );
                   } catch (err) {
                     notifyError(err, 'Could not move item to Trash');
                   }

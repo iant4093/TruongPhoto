@@ -9,6 +9,7 @@ pub mod folders;
 pub mod health;
 pub mod insights;
 pub mod library;
+pub mod library_health;
 pub mod map;
 pub mod media;
 pub mod people;
@@ -108,8 +109,22 @@ pub fn api_router() -> Router<Arc<AppState>> {
             get(chat::get_session).delete(chat::delete_session),
         )
         .route("/chat/sessions/{id}/messages", post(chat::send_message))
-        .route("/chat/warmup", post(chat::warmup_chat))
+        .route(
+            "/chat/sessions/{id}/messages/{message}/hits",
+            get(chat::message_hits),
+        )
         .route("/chat/release", post(chat::release_chat))
+        .route("/chat/warmup", post(chat::warmup_chat))
+        .route("/chat/resolve", post(chat::resolve_plan))
+        .route("/chat/runtime", get(chat::runtime))
+        .route("/chat/stop/{id}", post(chat::stop))
+        .route("/admin/ai/progress", get(ai_admin::analysis_progress))
+        .route(
+            "/admin/ai/health",
+            get(library_health::check).post(library_health::repair),
+        )
+        .route("/admin/ai/resources", post(chat::set_resources))
+        .route("/admin/ai/unload", post(chat::unload))
         // Hybrid offline-first map view
         .route("/map/config", get(map::get_map_config))
         .route("/map/clusters", get(map::list_map_clusters))
@@ -141,7 +156,21 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/admin/stacks/rebuild", post(library::rebuild_stacks))
         // Phase 2 People & Face Clustering
         .route("/people", get(people::list_people))
+        .route("/assets/{id}/faces", get(people::asset_faces))
+        .route("/people/{id}/samples", get(people::sample_faces))
+        .route(
+            "/people/rebuild",
+            get(insights::preview_rebuild).post(insights::apply_rebuild),
+        )
+        .route(
+            "/people/assignment-conflicts",
+            get(people::assignment_conflicts),
+        )
+        .route("/people/history", get(people::history))
+        .route("/people/history/{id}/skip", post(people::skip_stale))
+        .route("/people/undo/{id}", post(people::undo))
         .route("/people/merge", post(people::merge_people))
+        .route("/people/merge-batch", post(insights::merge_reviewed))
         .route(
             "/people/merge-suggestions",
             get(insights::list_merge_suggestions),

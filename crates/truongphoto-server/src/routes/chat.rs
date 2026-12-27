@@ -1,8 +1,11 @@
+use crate::ai::resources::{Policy, KEY};
 use crate::error::{ApiJson, AppError};
+use crate::extractors::RequireAdmin;
 use crate::extractors::{AuthSession, RbacContext};
 use crate::ingest::cache_mgr::safe_join_relative;
 use crate::routes::search::execute_hybrid_search;
 use crate::state::AppState;
+use axum::extract::Query;
 use axum::{
     extract::{Path as AxumPath, State},
     http::StatusCode,
@@ -10,6 +13,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,21 +21,25 @@ use std::time::Instant;
 use truongphoto_ai::{ChatTurnInput, LibraryChatContext, RerankCandidate};
 use truongphoto_core::{
     ChatHitRef, ChatMessageView, ChatRole, ChatSessionDetail, ChatSessionSummary, ChatTier,
-    CreateChatSessionRequest, PersonSummary, RouterPlan, SearchHit, SearchMode, SearchRequest,
+    CreateChatSessionRequest, RouterPlan, SearchHit, SearchMode, SearchRequest,
     SendChatMessageRequest, SendChatMessageResponse,
 };
-use truongphoto_db::{repo, DbError};
+use truongphoto_db::{repo, repo::people::NamedPerson, DbError};
 
-/// Camera/lens lists and library summary given to the chat, per access scope: rebuilt at most
-/// every few minutes instead of on every message.
-type ChatLibraryInfo = (
-    (Vec<String>, Vec<String>),
-    truongphoto_db::repo::search::LibraryChatSummary,
-);
-static CHAT_LIBRARY_MEMO: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, ChatLibraryInfo)>>,
-> = std::sync::LazyLock::new(Default::default);
-const CHAT_LIBRARY_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// One recent overview per host. A library change or a different folder
+/// scope invalidates it, while sending another chat message leaves it usable.
+pub(crate) struct CachedSummary {
+    at: Instant,
+    generation: u64,
+    scope: truongphoto_core::RbacScope,
+    value: repo::search::LibraryChatSummary,
+}
+
+impl CachedSummary {
+    pub(crate) fn expired(&self) -> bool {
+        self.at.elapsed().as_secs() >= 300
+    }
+}
 
 const DEFAULT_CHAT_LIMIT: usize = 60;
 const MAX_CHAT_LIMIT: usize = 500;
@@ -64,6 +72,13 @@ fn levenshtein_ascii_ci(a: &str, b: &str) -> usize {
 #[derive(Debug, Serialize)]
 pub struct ChatSessionListResponse {
     pub items: Vec<ChatSessionSummary>,
+    pub has_older: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SessionCursor {
+    before_ms: Option<i64>,
+    before_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +88,8 @@ pub struct CreateChatSessionResponse {
 
 #[derive(Debug, Serialize)]
 pub struct ChatSessionDetailResponse {
+    pub has_older: bool,
+    pub more_hits: Vec<String>,
     pub session: ChatSessionDetail,
     pub messages: Vec<ChatMessageView>,
 }
@@ -96,132 +113,111 @@ struct ResolvedPeopleOutcome {
     ambiguous: Vec<(String, Vec<String>)>,
 }
 
+type Choices = std::collections::BTreeMap<String, String>;
+
+fn candidates<'a>(query: &str, people: &'a [NamedPerson]) -> Vec<&'a NamedPerson> {
+    let query = query.trim().to_lowercase();
+    let exact = people
+        .iter()
+        .filter(|p| p.name.trim().to_lowercase() == query)
+        .collect::<Vec<_>>();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let tokens = people
+        .iter()
+        .filter(|p| p.name.split_whitespace().any(|w| w.to_lowercase() == query))
+        .collect::<Vec<_>>();
+    let len = query.chars().count();
+    if !tokens.is_empty() || len < 3 {
+        return tokens;
+    }
+    let max_distance = if len >= 6 {
+        2
+    } else if len >= 4 {
+        1
+    } else {
+        0
+    };
+    let mut best = Vec::new();
+    let mut lowest = max_distance;
+    for person in people {
+        let name = person.name.to_lowercase();
+        let distance = if name.split_whitespace().any(|word| word.starts_with(&query)) {
+            0
+        } else if max_distance == 0 {
+            continue;
+        } else {
+            std::iter::once(name.as_str())
+                .chain(name.split_whitespace())
+                .map(|word| levenshtein_ascii_ci(word, &query))
+                .min()
+                .unwrap_or(usize::MAX)
+        };
+        if distance < lowest {
+            best.clear();
+            lowest = distance;
+        }
+        if distance == lowest {
+            best.push(person);
+        }
+    }
+    best
+}
+
 fn resolve_rbac_people(
     requested_names: &[String],
-    visible_people: &[PersonSummary],
+    visible_people: &[NamedPerson],
+    choices: &Choices,
 ) -> ResolvedPeopleOutcome {
-    if requested_names.is_empty() {
-        return ResolvedPeopleOutcome {
-            person_ids: None,
-            unmatched: Vec::new(),
-            ambiguous: Vec::new(),
-        };
-    }
-
-    let mut resolved = Vec::with_capacity(requested_names.len());
+    let mut resolved = Vec::new();
     let mut seen = HashSet::new();
     let mut unmatched = Vec::new();
     let mut ambiguous = Vec::new();
-
-    for raw_name in requested_names {
-        let trimmed = raw_name.trim();
+    for raw in requested_names {
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let exact = visible_people.iter().find(|p| {
-            p.name
-                .as_deref()
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case(trimmed))
-        });
-
-        let matched_id = if let Some(person) = exact {
-            Some(person.id.clone())
-        } else {
-            // Fall back to first-name / word-token match (e.g. "Nate" -> "Nate Higgers").
-            let token_matches: Vec<&PersonSummary> = visible_people
-                .iter()
-                .filter(|p| {
-                    p.name.as_deref().is_some_and(|n| {
-                        n.split_whitespace()
-                            .any(|word| word.eq_ignore_ascii_case(trimmed))
-                    })
-                })
-                .collect();
-            if token_matches.len() == 1 {
-                Some(token_matches[0].id.clone())
-            } else if token_matches.len() > 1 {
-                let candidates: Vec<String> = token_matches
-                    .iter()
-                    .filter_map(|p| p.name.as_deref().map(str::trim).map(str::to_string))
-                    .collect();
-                ambiguous.push((trimmed.to_string(), candidates));
-                None
-            } else {
-                // Bounded prefix + Levenshtein typo fallback (e.g. "Sebastain" -> "Sebastian",
-                // "Seb" -> "Sebastian") with strict ambiguity guard.
-                let q_low = trimmed.to_ascii_lowercase();
-                let q_len = q_low.chars().count();
-                let max_dist = if q_len >= 6 {
-                    2
-                } else if q_len >= 4 {
-                    1
-                } else {
-                    0
-                };
-                let mut fuzzy_matches: Vec<(&PersonSummary, usize)> = Vec::new();
-                if q_len >= 3 {
-                    for p in visible_people {
-                        let Some(name) = p.name.as_deref().map(str::trim) else {
-                            continue;
-                        };
-                        let n_low = name.to_ascii_lowercase();
-                        let prefix_hit = n_low
-                            .split_whitespace()
-                            .any(|w| w.len() >= q_len && w.starts_with(&q_low));
-                        if prefix_hit {
-                            fuzzy_matches.push((p, 0));
-                            continue;
-                        }
-                        if max_dist > 0 {
-                            let best_d = std::iter::once(n_low.as_str())
-                                .chain(n_low.split_whitespace())
-                                .map(|w| levenshtein_ascii_ci(&q_low, w))
-                                .min()
-                                .unwrap_or(usize::MAX);
-                            if best_d <= max_dist {
-                                fuzzy_matches.push((p, best_d));
-                            }
-                        }
-                    }
-                }
-                if let Some(&min_d) = fuzzy_matches.iter().map(|(_, d)| d).min() {
-                    let best: Vec<&PersonSummary> = fuzzy_matches
-                        .into_iter()
-                        .filter(|(_, d)| *d == min_d)
-                        .map(|(p, _)| p)
-                        .collect();
-                    if best.len() == 1 {
-                        Some(best[0].id.clone())
-                    } else {
-                        let candidates: Vec<String> = best
-                            .iter()
-                            .filter_map(|p| p.name.as_deref().map(str::trim).map(str::to_string))
-                            .collect();
-                        ambiguous.push((trimmed.to_string(), candidates));
-                        None
-                    }
-                } else {
-                    unmatched.push(trimmed.to_string());
-                    None
-                }
-            }
+        let options = candidates(trimmed, visible_people);
+        let selected = choices.get(&trimmed.to_lowercase());
+        // An old choice never silently switches to another person when an
+        // ACL, a name or the merged profile changes.
+        let matched = match selected {
+            Some(id) => options.iter().find(|p| &p.id == id).copied(),
+            None if options.len() == 1 => options.first().copied(),
+            _ => None,
         };
-
-        let pid = matched_id.unwrap_or_else(|| UNMATCHED_PERSON_SENTINEL.to_string());
-        if seen.insert(pid.clone()) {
-            resolved.push(pid);
+        let id = if let Some(p) = matched {
+            p.id.clone()
+        } else {
+            if options.is_empty() {
+                unmatched.push(trimmed.to_string());
+            } else {
+                ambiguous.push((
+                    trimmed.to_owned(),
+                    options.iter().map(|p| p.name.clone()).collect(),
+                ));
+            }
+            UNMATCHED_PERSON_SENTINEL.to_string()
+        };
+        if seen.insert(id.clone()) {
+            resolved.push(id);
         }
     }
-
     ResolvedPeopleOutcome {
-        person_ids: if resolved.is_empty() {
-            None
-        } else {
-            Some(resolved)
-        },
+        person_ids: (!resolved.is_empty()).then_some(resolved),
         unmatched,
         ambiguous,
     }
+}
+
+#[derive(serde::Deserialize)]
+pub struct ChatPayload {
+    #[serde(flatten)]
+    request: SendChatMessageRequest,
+    #[serde(default)]
+    person_choices: Choices,
 }
 
 fn build_search_request_from_plan(
@@ -450,13 +446,27 @@ fn strip_third_party_lens_brand(lens: &str) -> Option<String> {
 pub async fn list_sessions(
     auth: AuthSession,
     State(state): State<Arc<AppState>>,
+    Query(cursor): Query<SessionCursor>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<ChatSessionListResponse>, AppError> {
     let user_id = auth.user.id;
-    let items = state
+    // Clients without paging support retain the existing list API.
+    let paged = headers.get("x-chat-preview").is_some_and(|h| h == "1");
+    let mut items = state
         .db
-        .read(move |conn| repo::chat::list_chat_sessions(conn, &user_id))
+        .read(move |conn| {
+            if !paged {
+                return repo::chat::list_chat_sessions(conn, &user_id);
+            }
+            let before = cursor.before_ms.zip(cursor.before_id.as_deref());
+            repo::chat::session_page(conn, &user_id, before, 51)
+        })
         .await?;
-    Ok(Json(ChatSessionListResponse { items }))
+    let has_older = paged && items.len() > 50;
+    if has_older {
+        items.truncate(50);
+    }
+    Ok(Json(ChatSessionListResponse { items, has_older }))
 }
 
 /// `POST /api/chat/sessions` (AuthSession -> `201 Created`).
@@ -476,7 +486,7 @@ pub async fn create_session(
 
     let session = state
         .db
-        .write(move |conn| repo::chat::create_chat_session(conn, &user_id, &title, now_ms))
+        .write_chat(move |conn| repo::chat::create_chat_session(conn, &user_id, &title, now_ms))
         .await?;
 
     Ok((
@@ -485,53 +495,58 @@ pub async fn create_session(
     ))
 }
 
+#[derive(Default, serde::Deserialize)]
+pub struct History {
+    pub offset: Option<u32>,
+    pub before_message_id: Option<String>,
+}
+
 /// `GET /api/chat/sessions/{id}` (AuthSession + RbacContext; `404` if missing or owned by another user).
 pub async fn get_session(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     AxumPath(session_id): AxumPath<String>,
+    Query(history): Query<History>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<ChatSessionDetailResponse>, AppError> {
     let user_id = rbac.auth.user.id;
     let scope = rbac.scope;
 
-    let (session, stored_messages, summaries) = state
+    let previews = headers.get("x-chat-preview").is_some_and(|h| h == "1");
+    let (session, stored_messages, summaries, has_older, more_hits) = state
         .db
         .read(move |conn| {
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &session_id)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
-            let stored = repo::chat::list_chat_messages(conn, &session_id)?;
-            let mut asset_ids = Vec::new();
-            for msg in &stored {
-                for href in &msg.hit_refs {
-                    asset_ids.push(href.asset_id.clone());
-                }
+            let mut stored = if let Some(anchor) = history.before_message_id {
+                repo::chat::chat_before(conn, &session_id, &anchor, 21)?
+            } else {
+                repo::chat::chat_page(conn, &session_id, 21, history.offset.unwrap_or(0).into())?
+            };
+            let has_older = stored.len() > 20;
+            if has_older {
+                stored.remove(0);
             }
+            let mut more_hits = Vec::new();
+            let mut ids = HashSet::new();
+            for msg in &mut stored {
+                if previews && msg.hit_refs.len() > 8 {
+                    msg.hit_refs.truncate(8);
+                    more_hits.push(msg.id.clone());
+                }
+                ids.extend(msg.hit_refs.iter().map(|h| h.asset_id.clone()));
+            }
+            let asset_ids: Vec<_> = ids.into_iter().collect();
             let summaries = repo::search::load_asset_summaries_by_ids(conn, &scope, &asset_ids)?;
-            Ok((session, stored, summaries))
+            Ok((session, stored, summaries, has_older, more_hits))
         })
         .await?;
 
     let messages = stored_messages
         .into_iter()
         .map(|msg| {
-            let hits = msg
-                .hit_refs
-                .into_iter()
-                .filter_map(|href| {
-                    summaries
-                        .get(&href.asset_id)
-                        .cloned()
-                        .map(|asset| SearchHit {
-                            asset,
-                            score: href.score,
-                            timestamp_sec: href.timestamp_sec,
-                            match_reasons: Vec::new(),
-                            ocr_snippet: None,
-                        })
-                })
-                .collect();
-
+            let hits = hydrate_hits(msg.hit_refs, &summaries);
             ChatMessageView {
                 id: msg.id,
                 session_id: msg.session_id,
@@ -547,7 +562,50 @@ pub async fn get_session(
         })
         .collect();
 
-    Ok(Json(ChatSessionDetailResponse { session, messages }))
+    Ok(Json(ChatSessionDetailResponse {
+        session,
+        messages,
+        has_older,
+        more_hits,
+    }))
+}
+
+pub async fn message_hits(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    AxumPath((session, message)): AxumPath<(String, String)>,
+) -> Result<Json<Vec<SearchHit>>, AppError> {
+    let items = state
+        .db
+        .read(move |conn| {
+            let refs = repo::chat::message_hits(conn, &rbac.auth.user.id, &session, &message)?
+                .ok_or_else(|| DbError::NotFound("Reply not found.".into()))?;
+            let ids = refs.iter().map(|h| h.asset_id.clone()).collect::<Vec<_>>();
+            let summaries = repo::search::load_asset_summaries_by_ids(conn, &rbac.scope, &ids)?;
+            Ok(hydrate_hits(refs, &summaries))
+        })
+        .await?;
+    Ok(Json(items))
+}
+
+fn hydrate_hits(
+    refs: Vec<ChatHitRef>,
+    summaries: &HashMap<String, truongphoto_core::AssetSummary>,
+) -> Vec<SearchHit> {
+    refs.into_iter()
+        .filter_map(|href| {
+            summaries
+                .get(&href.asset_id)
+                .cloned()
+                .map(|asset| SearchHit {
+                    asset,
+                    score: href.score,
+                    timestamp_sec: href.timestamp_sec,
+                    match_reasons: Vec::new(),
+                    ocr_snippet: None,
+                })
+        })
+        .collect()
 }
 
 /// `DELETE /api/chat/sessions/{id}` (AuthSession; `204 No Content`, `404` if missing or owned by another user).
@@ -557,9 +615,16 @@ pub async fn delete_session(
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<StatusCode, AppError> {
     let user_id = auth.user.id;
+    let host = Arc::clone(&state);
     let deleted = state
         .db
-        .write(move |conn| repo::chat::delete_chat_session(conn, &user_id, &session_id))
+        .write_chat(move |conn| {
+            let deleted = repo::chat::delete_chat_session(conn, &user_id, &session_id)?;
+            if deleted {
+                host.resources.stop_session(&user_id, &session_id);
+            }
+            Ok(deleted)
+        })
         .await?;
 
     if !deleted {
@@ -893,8 +958,18 @@ pub async fn send_message(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     AxumPath(session_id): AxumPath<String>,
-    ApiJson(req): ApiJson<SendChatMessageRequest>,
+    headers: axum::http::HeaderMap,
+    ApiJson(payload): ApiJson<ChatPayload>,
 ) -> Result<Json<SendChatMessageResponse>, AppError> {
+    let req = payload.request;
+    if payload.person_choices.len() > 32
+        || payload
+            .person_choices
+            .iter()
+            .any(|(k, v)| k.len() > 512 || v.len() > 128)
+    {
+        return Err(AppError::validation("Invalid person selection."));
+    }
     let content = req.content.trim().to_string();
     if content.is_empty() {
         return Err(AppError::validation(
@@ -910,10 +985,36 @@ pub async fn send_message(
     }
 
     let started = Instant::now();
+    let request_id = headers
+        .get("x-chat-request")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| s.len() <= 80)
+        .unwrap_or("")
+        .to_owned();
+    let mut turn = {
+        let _guard = state.resources.config_lock.lock().await;
+        state.resources.begin(
+            state.ai.pipeline(),
+            rbac.auth.user.id.clone(),
+            request_id,
+            session_id.clone(),
+        )?
+    };
     let user_ts_ms = Utc::now().timestamp_millis();
     let user_id = rbac.auth.user.id.clone();
     let scope = rbac.scope.clone();
     let sid_read = session_id.clone();
+    let lower = content.to_lowercase();
+    let detailed = (truongphoto_ai::chat::sidecar::is_meta_library_question(&lower)
+        && !matches!(
+            lower.trim_matches(|c: char| !c.is_alphanumeric()),
+            "hi" | "hello" | "hey" | "yo" | "sup" | "thanks" | "thank you" | "help"
+        ))
+        || ["folder", "trip", "places", "album"]
+            .iter()
+            .any(|s| lower.contains(s));
+    let host = state.clone();
+    let cancel = turn.lease.cancel.clone();
     let default_paths = state.default_paths.clone();
 
     let (
@@ -931,38 +1032,41 @@ pub async fn send_message(
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &sid_read)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
-            let stored = repo::chat::list_chat_messages(conn, &sid_read)?;
-            let recent: Vec<(ChatRole, String)> = stored
-                .iter()
-                .rev()
-                .take(RECENT_TURNS_WINDOW)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|m| (m.role, m.content.clone()))
-                .collect();
-            let people = repo::people::list_people(conn, &scope)?;
-            // Counting the whole library takes seconds on a big one: reuse a recent count.
-            let memo_key = format!("{scope:?}");
-            let cached = CHAT_LIBRARY_MEMO
-                .lock()
-                .get(&memo_key)
-                .filter(|(at, _)| at.elapsed() < CHAT_LIBRARY_MEMO_TTL)
-                .map(|(_, v)| v.clone());
-            let ((cameras, lenses), library_summary) = match cached {
-                Some(v) => v,
-                None => {
-                    let fresh = (
-                        repo::search::list_distinct_gear(conn, &scope)?,
-                        repo::search::load_library_chat_summary(conn, &scope)?,
-                    );
-                    let mut memo = CHAT_LIBRARY_MEMO.lock();
-                    if memo.len() > 32 {
-                        memo.clear();
+            let recent = repo::chat::recent_text(conn, &sid_read, RECENT_TURNS_WINDOW as i64)?;
+            let people = repo::people::named_people(conn, &scope)?;
+            let quick = repo::search::quick_chat_summary(conn, &scope)?;
+            let names =
+                |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
+            // The full place, date and tag breakdown is useful for overview
+            // questions only. Never make a basic search wait for those scans.
+            let cameras = names(&quick.camera_counts);
+            let lenses = names(&quick.lens_counts);
+            let library_summary = if detailed && !cancel.is_cancelled() {
+                let generation = host.db.any_generation();
+                let cached = host
+                    .resources
+                    .chat_summary
+                    .lock()
+                    .as_ref()
+                    .filter(|m| m.generation == generation && m.scope == scope && !m.expired())
+                    .map(|m| m.value.clone());
+                if let Some(info) = cached {
+                    info
+                } else {
+                    let fresh = repo::search::load_library_chat_summary(conn, &scope)?;
+                    let mut memo = host.resources.chat_summary.lock();
+                    if !cancel.is_cancelled() && generation == host.db.any_generation() {
+                        *memo = Some(CachedSummary {
+                            at: Instant::now(),
+                            generation,
+                            scope,
+                            value: fresh.clone(),
+                        });
                     }
-                    memo.insert(memo_key, (std::time::Instant::now(), fresh.clone()));
                     fresh
                 }
+            } else {
+                quick
             };
             let ai_state = repo::ai::get_ai_index_state(conn)?;
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
@@ -981,7 +1085,7 @@ pub async fn send_message(
 
     let known_person_names: Vec<String> = visible_people
         .iter()
-        .filter_map(|p| p.name.as_deref().map(str::trim))
+        .map(|p| p.name.trim())
         .filter(|n| !n.is_empty())
         .map(str::to_string)
         .collect();
@@ -1025,44 +1129,146 @@ pub async fn send_message(
         tz_offset_minutes: clamped_tz_offset_min,
     };
 
-    let active_chat_tier = ai_state.active_chat_tier;
-    let pipeline = Arc::clone(state.ai.pipeline());
-    let mut plan = tokio::task::spawn_blocking(move || {
-        pipeline.chat.route_turn(active_chat_tier, &turn_input)
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("Chat router worker panicked: {e}")))?
-    .map_err(|e| AppError::internal(format!("Chat query routing failed: {e}")))?;
-
-    let is_answer_only = plan.intent.as_deref() == Some("answer");
-    let resolved_people = if is_answer_only {
-        ResolvedPeopleOutcome {
-            person_ids: None,
-            unmatched: Vec::new(),
-            ambiguous: Vec::new(),
-        }
+    turn.check()?;
+    let policy = state.resources.policy.read().clone();
+    if policy.mode == crate::ai::resources::Mode::Balanced
+        && policy.gpu_layers > 0
+        && ai_state.active_chat_tier != ChatTier::Tier0
+        && !state.ai.pipeline().chat.is_loaded()
+        && !state.resources.constrained()
+    {
+        // The first prompt can arrive before the background monitor sees
+        // demand. Keep a slow or unavailable GPU driver off the hot path.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            state.resources.sample_gpu(true, 5),
+        )
+        .await;
+        turn.check()?;
+    }
+    let limited = state.resources.constrained()
+        || state.resources.cold_start_limited(
+            &state.hardware,
+            ai_state.active_chat_tier,
+            false,
+            state.ai.pipeline().chat.is_loaded(),
+        );
+    let active_chat_tier = if limited {
+        ChatTier::Tier0
     } else {
-        resolve_rbac_people(&plan.person_names, &visible_people)
+        ai_state.active_chat_tier
     };
-    let unmatched_people = resolved_people.unmatched;
-    let ambiguous_people = resolved_people.ambiguous;
-    let person_ids = resolved_people.person_ids;
-    let exclude_person_ids = if is_answer_only || plan.exclude_person_names.is_empty() {
+    let key = blake3::hash(
+        format!(
+            "{:?}:{:?}:{:?}:{}:{:?}:{:?}",
+            rbac.auth.user.id,
+            rbac.scope,
+            session.id,
+            session.updated_at_ms,
+            req.tz_offset_minutes,
+            content
+        )
+        .as_bytes(),
+    )
+    .to_hex()
+    .to_string();
+    let reuse = if payload.person_choices.is_empty() {
         None
     } else {
-        let excl = resolve_rbac_people(&plan.exclude_person_names, &visible_people);
-        let valid: Vec<String> = excl
-            .person_ids
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| id != UNMATCHED_PERSON_SENTINEL)
-            .collect();
-        if valid.is_empty() {
-            None
+        let mut pending = state.resources.pending_plan.lock();
+        if pending
+            .as_ref()
+            .is_some_and(|(at, k, _)| k == &key && at.elapsed().as_secs() < 180)
+        {
+            pending.take().map(|(_, _, p)| p)
         } else {
-            Some(valid)
+            None
         }
     };
+    let mut plan = if let Some(plan) = reuse {
+        plan
+    } else {
+        let lease = turn.lease.clone();
+        let pipeline = Arc::clone(state.ai.pipeline());
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            pipeline.chat.route_turn(active_chat_tier, &turn_input)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Chat router worker panicked: {e}")))?
+        .map_err(|e| match e {
+            truongphoto_ai::AiError::Cancelled => AppError::conflict("Request stopped."),
+            other => AppError::internal(format!("Chat query routing failed: {other}")),
+        })?
+    };
+
+    turn.check()?;
+    let is_answer_only = plan.intent.as_deref() == Some("answer");
+    plan.person_choices = if plan.clear_prior_filters {
+        Choices::new()
+    } else {
+        session.active_filters.person_choices.clone()
+    };
+    plan.person_choices.extend(payload.person_choices);
+    plan.person_choices.retain(|key, _| {
+        !is_answer_only
+            && plan
+                .person_names
+                .iter()
+                .chain(&plan.exclude_person_names)
+                .any(|n| n.trim().to_lowercase() == *key)
+    });
+    let resolve = |names: &[String]| {
+        resolve_rbac_people(
+            if is_answer_only { &[] } else { names },
+            &visible_people,
+            &plan.person_choices,
+        )
+    };
+    let includes = resolve(&plan.person_names);
+    let excludes = resolve(&plan.exclude_person_names);
+    if let Some((name, _)) = includes
+        .ambiguous
+        .first()
+        .or_else(|| excludes.ambiguous.first())
+    {
+        let ids = candidates(name, &visible_people)
+            .into_iter()
+            .take(100)
+            .map(|p| p.id.clone())
+            .collect::<Vec<_>>();
+        let scope = rbac.scope.clone();
+        let people = state
+            .db
+            .read(move |db| {
+                let mut people = Vec::new();
+                for id in ids {
+                    if let Some(p) =
+                        repo::people::get_person_by_id(db, &scope, &id)?.filter(|p| !p.is_hidden)
+                    {
+                        people.push(p);
+                    }
+                }
+                Ok(people)
+            })
+            .await?;
+        turn.check()?;
+        *state.resources.pending_plan.lock() = Some((Instant::now(), key, plan.clone()));
+        turn.finish();
+        return Err(AppError::validation_with_details(
+            format!("Which {name} do you mean?"),
+            json!({"choose_person":name.to_lowercase(),"people":people}),
+        ));
+    }
+    if let Some(name) = excludes.unmatched.first() {
+        return Err(AppError::validation(format!(
+            "I couldn’t identify “{name}” to exclude. Check their name in People."
+        )));
+    }
+    let unmatched_people = includes.unmatched;
+    let ambiguous_people = includes.ambiguous;
+    let person_ids = includes.person_ids;
+    let exclude_person_ids = excludes.person_ids;
     let search_limit = req
         .limit
         .unwrap_or(DEFAULT_CHAT_LIMIT)
@@ -1100,7 +1306,14 @@ pub async fn send_message(
             || search_req.date_to_ms.is_some());
 
     let mut search_resp = if has_any_search_criteria {
-        let primary = execute_hybrid_search(&state, &rbac, search_req.clone()).await?;
+        let primary = execute_hybrid_search(
+            &state,
+            &rbac,
+            search_req.clone(),
+            !limited,
+            Some(turn.lease.clone()),
+        )
+        .await?;
         // Zero-hit third-party lens brand-prefix fallback (e.g. user asks "Sigma 18-50mm" while
         // EXIF lens_model stores "18-50mm F2.8 DC DN | Contemporary 021").
         if primary.total_count == 0 {
@@ -1111,7 +1324,8 @@ pub async fn send_message(
             {
                 let mut retry_req = search_req;
                 retry_req.lens_model = Some(stripped_lens);
-                execute_hybrid_search(&state, &rbac, retry_req).await?
+                execute_hybrid_search(&state, &rbac, retry_req, !limited, Some(turn.lease.clone()))
+                    .await?
             } else {
                 primary
             }
@@ -1126,12 +1340,20 @@ pub async fn send_message(
             elapsed_ms: 0,
         }
     };
+    turn.check()?;
     let mut reranked = false;
 
     if active_chat_tier.supports_visual_rerank()
+        && !state.resources.constrained()
         && ai_state.vlm_rerank_enabled
         && search_resp.items.len() >= 2
         && should_trigger_vlm_rerank(&content, &plan)
+        && !state.ai.pipeline().chat.runtime_info().fallback
+        && !state.resources.visual_limited(
+            &state.hardware,
+            active_chat_tier,
+            state.ai.pipeline().chat.is_loaded(),
+        )
     {
         let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
         let candidate_meta: Vec<(String, f32, Option<String>, Option<String>)> = search_resp
@@ -1168,15 +1390,18 @@ pub async fn send_message(
             None => content.clone(),
         };
 
+        turn.check()?;
+        let lease = turn.lease.clone();
+        let host = Arc::clone(&state);
         let rerank_outcome = tokio::task::spawn_blocking(move || {
             let candidates: Vec<RerankCandidate> = candidate_meta
                 .into_iter()
+                .take_while(|_| !lease.cancel.is_cancelled())
                 .map(|(asset_id, score, thumb_rel, caption_hint)| {
                     let thumb_bytes = thumb_rel
                         .as_deref()
                         .and_then(|rel| safe_join_relative(&thumbs_dir, rel))
-                        .and_then(|p| std::fs::read(p).ok())
-                        .and_then(|raw| transcode_thumb_to_jpeg_for_vlm(&raw))
+                        .and_then(read_vlm_thumbnail)
                         .unwrap_or_default();
                     RerankCandidate {
                         asset_id,
@@ -1186,9 +1411,25 @@ pub async fn send_message(
                     }
                 })
                 .collect();
-            pipeline
-                .chat
-                .rerank_thumbnails(active_chat_tier, &query_for_vlm, &candidates)
+            if lease.cancel.is_cancelled()
+                || host.resources.visual_limited(
+                    &host.hardware,
+                    active_chat_tier,
+                    pipeline.chat.is_loaded(),
+                )
+            {
+                return Ok(None);
+            }
+            let result =
+                pipeline
+                    .chat
+                    .rerank_thumbnails(active_chat_tier, &query_for_vlm, &candidates);
+            if policy.mode == crate::ai::resources::Mode::Balanced
+                && pipeline.chat.runtime_info().visual
+            {
+                pipeline.chat.evict_idle(std::time::Duration::ZERO);
+            }
+            result
         })
         .await
         .map_err(|e| AppError::internal(format!("VLM reranker worker panicked: {e}")))?;
@@ -1219,7 +1460,7 @@ pub async fn send_message(
 
     let known_people_for_msg: Vec<String> = visible_people
         .iter()
-        .filter_map(|p| p.name.as_deref().map(str::trim))
+        .map(|p| p.name.trim())
         .filter(|n| !n.is_empty())
         .map(str::to_string)
         .collect();
@@ -1319,7 +1560,11 @@ pub async fn send_message(
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let asst_ts_ms = Utc::now().timestamp_millis().max(user_ts_ms + 1);
+    // Keep turns ordered through wall-clock corrections or a rapid follow-up.
+    let user_ts_ms = user_ts_ms.max(session.updated_at_ms.saturating_add(1));
+    let asst_ts_ms = Utc::now()
+        .timestamp_millis()
+        .max(user_ts_ms.saturating_add(1));
     let hit_refs: Vec<ChatHitRef> = search_resp
         .items
         .iter()
@@ -1374,6 +1619,9 @@ pub async fn send_message(
         persisted_filters
             .person_names
             .retain(|name| !bad_names.contains(&name.trim().to_ascii_lowercase()));
+        persisted_filters
+            .person_choices
+            .retain(|name, _| !bad_names.contains(&name.to_ascii_lowercase()));
     }
 
     let user_id_write = rbac.auth.user.id.clone();
@@ -1384,9 +1632,14 @@ pub async fn send_message(
     let persisted_filters_write = persisted_filters.clone();
     let planner_mode = search_resp.planner_mode;
 
+    turn.check()?;
+    let save_lease = turn.lease.clone();
     let (stored_user, stored_asst) = state
         .db
-        .write(move |conn| {
+        .write_chat(move |conn| {
+            if save_lease.cancel.is_cancelled() {
+                return Err(DbError::InvalidArgument("Request stopped.".into()));
+            }
             let tx = conn.transaction()?;
             let user_msg = repo::chat::append_chat_message(
                 &tx,
@@ -1420,10 +1673,14 @@ pub async fn send_message(
                 updated_title.as_deref(),
                 asst_ts_ms,
             )?;
+            if save_lease.cancel.is_cancelled() {
+                return Err(DbError::InvalidArgument("Request stopped.".into()));
+            }
             tx.commit()?;
             Ok((user_msg, asst_msg))
         })
-        .await?;
+        .await
+        .map_err(|err| turn.check().err().unwrap_or_else(|| AppError::from(err)))?;
 
     let user_message = ChatMessageView {
         id: stored_user.id,
@@ -1451,6 +1708,11 @@ pub async fn send_message(
         created_at_ms: stored_asst.created_at_ms,
     };
 
+    state
+        .resources
+        .last_reply_ms
+        .store(elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+    turn.finish();
     Ok(Json(SendChatMessageResponse {
         user_message,
         assistant_message,
@@ -1463,17 +1725,48 @@ pub async fn send_message(
     }))
 }
 
-/// Converts WebP/PNG thumbnails into JPEG bytes so `llama-server`'s `stb_image` multimodal decoder
-/// can reliably parse every Tier 3 VLM rerank candidate.
-fn transcode_thumb_to_jpeg_for_vlm(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some(raw.to_vec());
+// Library thumbnails are normally 400 px. A stale path or damaged cache entry
+// must not turn a ten-thumbnail comparison into a full-resolution import.
+const MAX_VLM_THUMB_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_vlm_thumbnail(path: PathBuf) -> Option<Vec<u8>> {
+    use std::io::{Cursor, Read};
+
+    let mut raw = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_VLM_THUMB_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_VLM_THUMB_BYTES {
+        return None;
     }
-    let img = image::load_from_memory(raw).ok()?;
-    let rgb = img.to_rgb8();
+
+    let format = image::guess_format(&raw).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(&raw), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(16 << 20);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let rgb = if img.width() > 512 || img.height() > 512 {
+        img.thumbnail(512, 512).into_rgb8()
+    } else if format == image::ImageFormat::Jpeg && raw.len() <= 512 * 1024 {
+        return Some(raw);
+    } else {
+        img.into_rgb8()
+    };
     let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
-    enc.encode_image(&rgb).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
+        .encode_image(&rgb)
+        .ok()?;
     Some(out)
 }
 
@@ -1484,68 +1777,362 @@ pub struct ChatWarmupResponse {
     pub warming: bool,
 }
 
-/// Bumped each time Ask AI is opened, so a release from an earlier visit doesn't unload the model
-/// someone has just opened Ask AI again for.
-static ASK_AI_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How long after Ask AI is closed (and the model last answered) its model is unloaded.
-const CHAT_RELEASE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-/// Checks after a release, [`CHAT_RELEASE_GRACE`] apart: the model may still be loading when
-/// Ask AI is closed, and can only be unloaded once it has started.
-const CHAT_RELEASE_CHECKS: u32 = 6;
-
-/// `POST /api/chat/release` — Ask AI was closed or hidden: unload the chat model (often several
-/// GB) once it has been idle for [`CHAT_RELEASE_GRACE`], instead of keeping it until the general
-/// "free AI memory when idle" time. Also frees other AI models idle that long (the text model
-/// Ask AI searches with); models busy with photo analysis stay.
+/// An idle hint cannot stop another client’s active reply. A new turn supersedes it.
 pub async fn release_chat(_auth: AuthSession, State(state): State<Arc<AppState>>) -> StatusCode {
-    let opened = ASK_AI_OPENED.load(std::sync::atomic::Ordering::Acquire);
-    let pipeline = Arc::clone(state.ai.pipeline());
-    let shutdown = state.shutdown_token.clone();
-    tokio::spawn(async move {
-        for _ in 0..CHAT_RELEASE_CHECKS {
-            tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(CHAT_RELEASE_GRACE) => {}
-            }
-            if ASK_AI_OPENED.load(std::sync::atomic::Ordering::Acquire) != opened {
-                return;
-            }
-            let pipe = Arc::clone(&pipeline);
-            // Checked again a few times: a model still starting up can't be unloaded yet.
-            let _ = tokio::task::spawn_blocking(move || {
-                if pipe.chat.evict_idle(CHAT_RELEASE_GRACE) > 0 {
-                    tracing::info!("unloaded the Ask AI model after Ask AI was closed");
-                }
-                pipe.ort.evict_idle_sessions(CHAT_RELEASE_GRACE);
-            })
-            .await;
-        }
-    });
+    state.resources.left_chat();
     StatusCode::NO_CONTENT
 }
 
-/// `POST /api/chat/warmup` — triggers non-blocking background warmup of the active local chat LLM.
+/// Legacy endpoint is read-only, including for clients that still call it on mount.
 pub async fn warmup_chat(
     _auth: AuthSession,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<ChatWarmupResponse>, AppError> {
-    ASK_AI_OPENED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    let ai_state = state.db.read(repo::ai::get_ai_index_state).await?;
-    let active_tier = ai_state.active_chat_tier;
-    let pipeline = Arc::clone(state.ai.pipeline());
-    let already_loaded = pipeline.chat.is_loaded_for_tier(active_tier);
-
-    if active_tier != ChatTier::Tier0 && !already_loaded {
-        let pipe_bg = Arc::clone(&pipeline);
-        tokio::task::spawn_blocking(move || {
-            let _ = pipe_bg.chat.warmup(active_tier);
-        });
-    }
-
+    let active_tier = state
+        .db
+        .read(repo::ai::get_ai_index_state)
+        .await?
+        .active_chat_tier;
+    let already_loaded = state.ai.pipeline().chat.is_loaded();
     Ok(Json(ChatWarmupResponse {
         active_chat_tier: active_tier,
         loaded: already_loaded,
-        warming: active_tier != ChatTier::Tier0 && !already_loaded,
+        warming: state.ai.pipeline().chat.runtime_info().loading,
     }))
+}
+
+#[derive(serde::Deserialize)]
+pub struct RuntimeQuery {
+    #[serde(default)]
+    pub details: bool,
+    #[serde(default)]
+    pub compact: bool,
+}
+pub async fn runtime(
+    auth: AuthSession,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RuntimeQuery>,
+) -> Result<Json<Value>, AppError> {
+    let st = state.db.read(repo::ai::get_ai_index_state).await?;
+    let policy = state.resources.policy.read().clone();
+    let runtime = state.ai.pipeline().chat.runtime_info();
+    let busy = state.resources.busy();
+    let limited = state.resources.cold_start_limited(
+        &state.hardware,
+        st.active_chat_tier,
+        false,
+        runtime.pid.is_some(),
+    );
+    let automatic = state
+        .resources
+        .automatic
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mode = if automatic {
+        crate::ai::resources::Mode::Gaming
+    } else {
+        policy.mode
+    };
+    let phase = if runtime.loading {
+        "loading"
+    } else if busy {
+        "working"
+    } else if limited || state.resources.constrained() || st.active_chat_tier == ChatTier::Tier0 {
+        "basic"
+    } else if runtime.fallback {
+        "fallback"
+    } else if runtime.pid.is_some() {
+        "ready"
+    } else {
+        "unloaded"
+    };
+    let mut result = json!({"active_chat_tier":st.active_chat_tier,"phase":phase,"mode":mode,"busy":busy,
+        "memory_limited":limited,"pressure":state.resources.constrained() && !state.resources.gaming()});
+    if auth.user.role.is_admin() {
+        if limited && !busy {
+            if let Some(layers) = state
+                .resources
+                .lighter_layers(&state.hardware, st.active_chat_tier)
+            {
+                result["lighter_layers"] = json!(layers);
+            }
+        }
+        result["policy"] = json!(policy);
+        result["automatic"] = json!(automatic);
+        result["cpu_only"] = json!(runtime.cpu_only);
+        // Chat and the tray don't need a filesystem inventory or a host
+        // CPU sample. A cold chat has no child process to measure either.
+        if q.compact && !q.details {
+            let bytes = if runtime.pid.is_some() {
+                tokio::task::spawn_blocking(move || state.process_usage().chat_bytes)
+                    .await
+                    .map_err(|e| AppError::internal(e.to_string()))?
+            } else {
+                0
+            };
+            result["chat_bytes"] = json!(bytes);
+            return Ok(Json(result));
+        }
+        if q.details && !state.resources.gaming() {
+            state
+                .resources
+                .gpu_requested
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let host = state.clone();
+        let (usage, analysis_available) = tokio::task::spawn_blocking(move || {
+            let pipe = host.ai.pipeline();
+            let available = if let Some(tier) = st.staging_vision_tier {
+                pipe.vision.is_tier_available(tier)
+            } else {
+                pipe.vision.is_tier_available(st.active_vision_tier)
+                    || pipe.faces.available()
+                    || pipe.ocr.available()
+            };
+            (host.process_usage(), available)
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?;
+        let available = state
+            .resources
+            .available
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if available > 0 {
+            result["available_bytes"] = json!(available);
+        }
+        if let Some(gpu) = *state.resources.gpu.read() {
+            result["gpu_bytes"] = json!(gpu.used);
+            result["gpu_free"] = json!(gpu.free);
+        }
+        result["recommended"] = json!(state.resources.suggested_tier(&state.hardware));
+        result["last_reply_ms"] = json!(state
+            .resources
+            .last_reply_ms
+            .load(std::sync::atomic::Ordering::Relaxed));
+        result["analysis_sessions"] = json!(state.ai.pipeline().ort.cached_session_count());
+        result["paused"] = json!(st.paused);
+        result["throttle"] = json!(state.throttle_rx.borrow().reason);
+        result["auto_supported"] = json!(cfg!(windows));
+        result["direct_load"] = json!(runtime.direct_load);
+        if q.details {
+            if let Some(free) = truongphoto_core::process::available_commit_bytes() {
+                result["commit_free"] = json!(free);
+            }
+        }
+        result["visual"] = json!(runtime.visual);
+        result["context"] = json!(runtime.context);
+        result["activity"] = state.resources.activity.snapshot();
+        result["analysis_available"] = json!(analysis_available);
+        result["cpu_percent"] = json!(usage.cpu_percent);
+        result["system_cpu_percent"] = json!(usage.system_cpu_percent);
+        result["chat_cpu_percent"] = json!(usage.chat_cpu_percent);
+        result["model"] = json!(runtime.model);
+        result["ram_bytes"] = json!(usage.ram_bytes);
+        result["chat_bytes"] = json!(usage.chat_bytes);
+        result["idle_secs"] = json!(runtime.idle_secs);
+    }
+    Ok(Json(result))
+}
+pub async fn stop(
+    auth: AuthSession,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> StatusCode {
+    state.resources.stop(Some((&auth.user.id, &id)));
+    StatusCode::NO_CONTENT
+}
+pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<(), AppError> {
+    if !idle_only {
+        state.resources.insights.expire(true);
+        state.resources.search_pages.lock().clear();
+        state.resources.pending_plan.lock().take();
+    }
+    if idle_only && state.resources.busy() {
+        state.resources.left_chat();
+        return Ok(());
+    }
+    if !idle_only {
+        state
+            .resources
+            .release_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        state.resources.interrupt_analysis();
+        state.resources.stop(None);
+        state.resources.chat_summary.lock().take();
+    }
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        st.ai.pipeline().chat.evict_idle(std::time::Duration::ZERO);
+        if idle_only {
+            // Do not tear down sessions being used by an indexing batch.
+            let Ok(_batch) = st.ai.worker_lock.try_lock() else {
+                return;
+            };
+            st.ai.release_idle_graphs();
+            st.ai
+                .pipeline()
+                .ort
+                .evict_idle_sessions(std::time::Duration::from_secs(5));
+        } else {
+            let _drained = st.resources.inference.write();
+            st.ai.clear_runtime_caches();
+        }
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?;
+    Ok(())
+}
+#[derive(serde::Deserialize)]
+pub struct Unload {
+    #[serde(default)]
+    pub hidden: bool,
+}
+pub async fn unload(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<Unload>,
+) -> Result<StatusCode, AppError> {
+    let host = state.clone();
+    state
+        .resources
+        .configure(async move {
+            if !q.hidden || host.resources.policy.read().release_on_hide {
+                release(&host, q.hidden).await?;
+            }
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+pub async fn set_resources(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    ApiJson(patch): ApiJson<serde_json::Map<String, Value>>,
+) -> Result<Json<Policy>, AppError> {
+    state
+        .resources
+        .configure(apply_resources(state.clone(), patch))
+        .await
+}
+
+async fn apply_resources(
+    state: Arc<AppState>,
+    patch: serde_json::Map<String, Value>,
+) -> Result<Json<Policy>, AppError> {
+    let old = state.resources.policy.read().clone();
+    let explicit = patch.contains_key("mode");
+    // Tray and Settings can be open at the same time. Apply just the
+    // changed fields under the lock so a stale window cannot reset limits.
+    let mut merged = json!(old);
+    for (field, value) in patch {
+        merged[field] = value;
+    }
+    let policy: Policy = serde_json::from_value(merged)
+        .map_err(|_| AppError::validation("Invalid resource settings."))?;
+    if !policy.valid() {
+        return Err(AppError::validation("Invalid resource settings."));
+    }
+    if policy == old && !explicit {
+        return Ok(Json(old));
+    }
+    // A settings change in another window must not silently cancel a turn.
+    // Explicit Gaming and Unload still interrupt work immediately.
+    if !policy.gaming() && old.options(false) != policy.options(false) && state.resources.busy() {
+        return Err(AppError::conflict(
+            "Wait for the current reply to finish or stop it before changing chat settings.",
+        ));
+    }
+    let stored = policy.clone();
+    state
+        .db
+        .write(move |conn| repo::settings::set_setting(conn, KEY, &stored))
+        .await?;
+    *state.resources.policy.write() = policy.clone();
+    if explicit || !policy.auto_gaming {
+        if state
+            .resources
+            .automatic
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+            && policy.auto_gaming
+        {
+            state.resources.game.lock().dismiss();
+        }
+        if !policy.auto_gaming {
+            *state.resources.game.lock() = Default::default();
+        }
+    }
+    if !policy.auto_merge {
+        state.ai.auto_merge.lock().1 = false;
+    }
+    if (!old.gaming() && policy.gaming()) || old.options(false) != policy.options(false) {
+        release(&state, false).await?;
+    }
+    state.ai.notify_work();
+    Ok(Json(policy))
+}
+
+pub async fn resolve_plan(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    ApiJson(plan): ApiJson<RouterPlan>,
+) -> Result<Json<SearchRequest>, AppError> {
+    let people = state
+        .db
+        .read(move |conn| repo::people::named_people(conn, &rbac.scope))
+        .await?;
+    let include = resolve_rbac_people(&plan.person_names, &people, &plan.person_choices);
+    let exclude = resolve_rbac_people(&plan.exclude_person_names, &people, &plan.person_choices);
+    for resolved in [&include, &exclude] {
+        if !resolved.unmatched.is_empty() || !resolved.ambiguous.is_empty() {
+            return Err(AppError::validation(
+                "Choose a unique person by full name before opening Search.",
+            ));
+        }
+    }
+    Ok(Json(build_search_request_from_plan(
+        &plan,
+        include.person_ids,
+        exclude.person_ids,
+        60,
+    )))
+}
+
+#[cfg(test)]
+mod visual_thumbnail_tests {
+    use super::{read_vlm_thumbnail, MAX_VLM_THUMB_BYTES};
+    use image::{ImageFormat, RgbImage};
+
+    #[test]
+    fn only_small_decodable_thumbnails_reach_the_visual_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("cached");
+        assert!(read_vlm_thumbnail(file.clone()).is_none());
+        std::fs::write(&file, [0xff, 0xd8, 0xff]).unwrap();
+        assert!(read_vlm_thumbnail(file.clone()).is_none());
+        for (width, height) in [(1025, 5), (5, 1025)] {
+            RgbImage::new(width, height)
+                .save_with_format(&file, ImageFormat::Png)
+                .unwrap();
+            assert!(read_vlm_thumbnail(file.clone()).is_none());
+        }
+        RgbImage::new(640, 320)
+            .save_with_format(&file, ImageFormat::Png)
+            .unwrap();
+        let jpeg = read_vlm_thumbnail(file.clone()).unwrap();
+        assert_eq!(image::guess_format(&jpeg).unwrap(), ImageFormat::Jpeg);
+        assert_eq!(
+            image::load_from_memory(&jpeg)
+                .unwrap()
+                .into_rgb8()
+                .dimensions(),
+            (512, 256)
+        );
+        std::fs::write(&file, &jpeg).unwrap();
+        assert_eq!(read_vlm_thumbnail(file.clone()).unwrap(), jpeg);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(MAX_VLM_THUMB_BYTES + 1)
+            .unwrap();
+        assert!(read_vlm_thumbnail(file).is_none());
+    }
 }

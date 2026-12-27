@@ -16,6 +16,8 @@ import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowCon
 import { PinGateView } from './components/views/PinGateView';
 import { TimelineView } from './components/views/TimelineView';
 import { lazyPage } from './lib/lazyPage';
+import { unloadAi } from './lib/api';
+import { observeVisibility, pageHidden, trackDesktopVisibility } from './lib/pageVisibility';
 import { UpdateNotice } from './components/UpdateNotice';
 import { checkNativeUpdater, isTauri } from './lib/tauri';
 import { notifyError, notifySuccess } from './store/feedback';
@@ -24,6 +26,8 @@ import type { NavTab } from './types/api';
 import { SkeletonList } from './components/Skeleton';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
 import { rememberPage } from './lib/lastPage';
+import { useAutoUpdateBusy } from './lib/autoUpdate';
+import { useChatDrafts } from './store/chatDrafts';
 
 // Views other than the timeline load the first time they are opened, keeping start-up small.
 const AlbumsView = lazyPage(() =>
@@ -165,6 +169,14 @@ export const App: React.FC = () => {
   const bootstrapError = useAppStore((s) => s.bootstrapError);
   const initialized = useAppStore((s) => s.initialized);
   const authenticated = useAppStore((s) => s.authenticated);
+  const hasDrafts = useChatDrafts((s) =>
+    Array.from(s.drafts.values()).some((text) => text.trim().length > 0),
+  );
+  useAutoUpdateBusy(hasDrafts ? 'Send or clear your unsent drafts in Ask AI' : null);
+
+  useEffect(() => {
+    if (isTauri()) return trackDesktopVisibility();
+  }, []);
 
   // Once signed in and idle, fetch the other pages' code one by one in the background.
   useEffect(() => {
@@ -176,7 +188,7 @@ export const App: React.FC = () => {
     let cancelled = false;
     const run = async () => {
       for (const page of PRELOADED_PAGES) {
-        if (cancelled) return;
+        if (cancelled || pageHidden()) return;
         await page.preload();
       }
     };
@@ -192,6 +204,12 @@ export const App: React.FC = () => {
     };
   }, [authenticated]);
   const user = useAppStore((s) => s.user);
+  useEffect(() => {
+    if (!isTauri() || user?.role !== 'admin') return;
+    return observeVisibility(() => {
+      if (pageHidden()) void unloadAi(true).catch(() => {});
+    });
+  }, [user?.role]);
   const activeNav = useAppStore((s) => s.activeNav);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
   const searchActive = useAppStore((s) => s.searchActive);
@@ -279,14 +297,6 @@ export const App: React.FC = () => {
       window.removeEventListener('blur', clearDrag);
     };
   }, []);
-
-  // Reset shared content-viewport scroll position when switching top-level views or search mode
-  const viewportRef = useRef<HTMLElement | null>(null);
-  useEffect(() => {
-    if (viewportRef.current) {
-      viewportRef.current.scrollTop = 0;
-    }
-  }, [activeNav, searchActive]);
 
   // Lightweight browser history integration so mobile Back closes Lightbox (or its Info sheet first)
   // instead of leaving the web app, guarded against async window.history.back() close->reopen races.
@@ -721,14 +731,14 @@ export const App: React.FC = () => {
         )}
 
         <div className="workspace-body">
-          <main ref={viewportRef} className="content-viewport">
+          {/* Each view starts at the top before its own scroll restoration or focus effects. */}
+          <main key={searchActive ? 'search' : activeNav} className="content-viewport">
             {searchActive ? (
-              <div key="search" className="view-content is-full-bleed">
+              <div className="view-content is-full-bleed">
                 <SearchResultsView />
               </div>
             ) : (
               <div
-                key={activeNav}
                 className={
                   activeNav === 'settings'
                     ? 'settings-enter'
@@ -769,7 +779,7 @@ export const App: React.FC = () => {
         enabled={isTauri() && user?.role === 'admin'}
         hidden={activeNav === 'settings'}
         check={async () => (await checkNativeUpdater())?.version ?? null}
-        onView={() => setActiveNav('settings')}
+        onView={() => setActiveNav('settings', 'updates')}
       />
     </div>
   );

@@ -3,7 +3,7 @@ import { MessageSquare, Play, Plus, Send, Sparkles, Trash2, X } from 'lucide-rea
 import { mediaThumbUrl } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { formatLocalDate } from '../lib/format';
-import { notifyError, notifySuccess } from '../store/feedback';
+import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AssetKind, ChatTier, RouterPlan } from '../types/api';
 import { askAiLabel } from '../lib/aiCatalog';
@@ -151,7 +151,10 @@ export const ChatDrawer: React.FC = () => {
 
   const setChatDrawerOpen = useAppStore((s) => s.setChatDrawerOpen);
   const loadChatSessions = useAppStore((s) => s.loadChatSessions);
-  const createNewChatSession = useAppStore((s) => s.createNewChatSession);
+  const earlierSessions = useAppStore((s) => s.olderSessionsBefore);
+  const hasOlder = useAppStore((s) => s.chatHasOlder);
+  const loadOlder = useAppStore((s) => s.loadOlderMessages);
+  const composerDisabled = useAppStore((s) => s.chatSending || !!s.chatOpeningId);
   const selectChatSession = useAppStore((s) => s.selectChatSession);
   const removeChatSession = useAppStore((s) => s.removeChatSession);
   const sendChatPrompt = useAppStore((s) => s.sendChatPrompt);
@@ -167,6 +170,7 @@ export const ChatDrawer: React.FC = () => {
   useEffect(() => {
     if (!chatDrawerOpen) return;
     void loadChatSessions().catch(() => {});
+    return () => useAppStore.getState().releaseChatHistory();
   }, [chatDrawerOpen, loadChatSessions]);
 
   useEffect(() => {
@@ -202,7 +206,7 @@ export const ChatDrawer: React.FC = () => {
 
   const submitPrompt = async (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || chatSending) return;
+    if (!trimmed || composerDisabled) return;
     try {
       await sendChatPrompt(trimmed);
     } catch (err) {
@@ -213,14 +217,14 @@ export const ChatDrawer: React.FC = () => {
   const handleFormSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     const text = promptInput.trim();
-    if (!text || chatSending) return;
+    if (!text || composerDisabled) return;
     setPromptInput('');
     void submitPrompt(text);
   };
 
   const handleNewChat = async () => {
     try {
-      await createNewChatSession();
+      await selectChatSession(null);
       inputRef.current?.focus();
     } catch (err) {
       notifyError(err, 'Could not create chat session');
@@ -229,6 +233,8 @@ export const ChatDrawer: React.FC = () => {
 
   const handleDeleteSession = async () => {
     if (!activeChatSessionId) return;
+    if (!(await confirmAction('Delete conversation?', 'Delete', 'All messages will be deleted.')))
+      return;
     try {
       await removeChatSession(activeChatSessionId);
       notifySuccess('Deleted chat session');
@@ -263,7 +269,7 @@ export const ChatDrawer: React.FC = () => {
               <Dropdown
                 label="Chat session"
                 value={activeChatSessionId ?? ''}
-                disabled={chatSending}
+                disabled={composerDisabled}
                 placeholder={
                   chatSessions.length === 0 ? 'New conversation' : 'Select conversation…'
                 }
@@ -281,7 +287,7 @@ export const ChatDrawer: React.FC = () => {
               type="button"
               className="button"
               style={{ minHeight: 30, padding: '4px 9px' }}
-              disabled={chatSending}
+              disabled={composerDisabled}
               onClick={() => void handleNewChat()}
             >
               <Plus size={13} />
@@ -293,15 +299,41 @@ export const ChatDrawer: React.FC = () => {
               className="icon-button"
               aria-label="Delete chat session"
               title="Delete chat session"
-              disabled={!activeChatSessionId || chatSending}
+              disabled={!activeChatSessionId || composerDisabled}
               onClick={() => void handleDeleteSession()}
             >
               <Trash2 size={14} />
             </button>
           </div>
+          {earlierSessions && (
+            <button
+              className="button button-quiet"
+              type="button"
+              disabled={composerDisabled}
+              onClick={() =>
+                void loadChatSessions(true).catch((err) =>
+                  notifyError(err, 'Could not load conversations'),
+                )
+              }
+            >
+              Earlier conversations
+            </button>
+          )}
         </header>
 
         <div className="chat-messages">
+          {hasOlder && (
+            <button
+              className="button button-quiet"
+              type="button"
+              disabled={composerDisabled}
+              onClick={() =>
+                void loadOlder().catch((err) => notifyError(err, 'Could not load earlier messages'))
+              }
+            >
+              Earlier messages
+            </button>
+          )}
           {chatMessages.length === 0 ? (
             <div className="empty-state" style={{ marginTop: 12 }}>
               <MessageSquare size={24} strokeWidth={1.3} />
@@ -343,6 +375,15 @@ export const ChatDrawer: React.FC = () => {
                     </div>
                   )}
 
+                  {msg.has_more_hits && (
+                    <button
+                      type="button"
+                      className="button button-quiet"
+                      onClick={() => useAppStore.getState().setActiveNav('chat')}
+                    >
+                      See all results in Ask AI
+                    </button>
+                  )}
                   {msg.hits.length > 0 && (
                     <div className="chat-hit-grid">
                       {msg.hits.map((hit) => {
@@ -378,7 +419,7 @@ export const ChatDrawer: React.FC = () => {
                           key={suggestion}
                           type="button"
                           className="chat-suggestion-pill"
-                          disabled={chatSending}
+                          disabled={composerDisabled}
                           onClick={() => void submitPrompt(suggestion)}
                         >
                           {suggestion}
@@ -413,14 +454,14 @@ export const ChatDrawer: React.FC = () => {
             aria-label="Ask AI prompt"
             placeholder="Ask about photos or videos…"
             value={promptInput}
-            disabled={chatSending}
+            disabled={composerDisabled}
             onChange={(e) => setPromptInput(e.target.value)}
           />
           <button
             type="submit"
             className="button button-primary"
             aria-label="Send"
-            disabled={chatSending || !promptInput.trim()}
+            disabled={composerDisabled || !promptInput.trim()}
           >
             <Send size={13} />
             <span>{chatSending ? 'Thinking…' : 'Send'}</span>

@@ -57,10 +57,20 @@ impl DetectedFace {
 
 /// Trait abstracting face detection, landmark alignment, and embedding extraction.
 pub trait FaceBackend: Send + Sync {
-    fn detect_and_embed(&self, img: &RgbImage) -> Result<Vec<DetectedFace>, AiError>;
-    /// Returns `true` when the face detection model files are installed.
-    fn is_available(&self) -> bool {
+    /// Cheap metadata check, without initializing a session or decoding an asset.
+    fn available(&self) -> bool {
         true
+    }
+    fn detect_and_embed(&self, img: &RgbImage) -> Result<Vec<DetectedFace>, AiError>;
+    fn detect_and_embed_cancellable(
+        &self,
+        img: &RgbImage,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<DetectedFace>, AiError> {
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
+        self.detect_and_embed(img)
     }
 }
 
@@ -287,14 +297,41 @@ impl OrtFaceBackend {
     }
 }
 
+fn face_detail(img: &RgbImage) -> f32 {
+    let mut sum = 0f32;
+    for y in (18..96).step_by(2) {
+        for x in (18..96).step_by(2) {
+            let gray = |x, y| img.get_pixel(x, y)[1] as f32;
+            sum += (4.0 * gray(x, y)
+                - gray(x - 1, y)
+                - gray(x + 1, y)
+                - gray(x, y - 1)
+                - gray(x, y + 1))
+            .abs();
+        }
+    }
+    sum / (39.0 * 39.0)
+}
+
 impl FaceBackend for OrtFaceBackend {
-    fn is_available(&self) -> bool {
-        model_dir(&self.models_dir, "yunet")
-            .join("face_detection_yunet_2023mar.onnx")
-            .is_file()
+    fn available(&self) -> bool {
+        ["yunet", "auraface-v1"].iter().all(|id| {
+            crate::models::find_model_spec(id)
+                .is_some_and(|spec| crate::models::is_model_installed(&self.models_dir, spec))
+        })
     }
 
     fn detect_and_embed(&self, img: &RgbImage) -> Result<Vec<DetectedFace>, AiError> {
+        self.detect_and_embed_cancellable(img, &|| false)
+    }
+    fn detect_and_embed_cancellable(
+        &self,
+        img: &RgbImage,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<DetectedFace>, AiError> {
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
         let orig_w = img.width() as f64;
         let orig_h = img.height() as f64;
         if orig_w <= 0.0 || orig_h <= 0.0 {
@@ -304,7 +341,30 @@ impl FaceBackend for OrtFaceBackend {
         let dets = self.detect_faces(img)?;
         let mut faces = Vec::with_capacity(dets.len());
         for cand in dets {
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            // Do not encode tiny specks or degenerate landmark predictions.
+            let width = cand.x2 - cand.x1;
+            let height = cand.y2 - cand.y1;
+            let eyes = (cand.landmarks[0].0 - cand.landmarks[1].0)
+                .hypot(cand.landmarks[0].1 - cand.landmarks[1].1);
+            if width.min(height) < 24.0
+                || eyes < 5.0
+                || !eyes.is_finite()
+                || !cand.score.is_finite()
+            {
+                continue;
+            }
             let aligned = align_face_112(img, &cand.landmarks);
+            // Discount genuinely blurry crops, independently of pose and box size.
+            let sharpness = face_detail(&aligned);
+            if sharpness < 1.0 {
+                continue;
+            }
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
             let embedding = self.embed_aligned_face(&aligned)?;
             faces.push(DetectedFace {
                 bbox_x: (cand.x1 as f64 / orig_w).clamp(0.0, 1.0),

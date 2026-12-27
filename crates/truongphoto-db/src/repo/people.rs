@@ -18,6 +18,12 @@ fn person_summary_select_sql(
     cover_fallback_clause: &str,
     count_clause: &str,
 ) -> String {
+    let count=format!("(SELECT COUNT(*) FROM faces fc JOIN assets fca ON fca.id=fc.asset_id
+        WHERE fc.person_id=p.id AND fca.deleted_at_ms IS NULL AND fca.is_hidden=0 AND {count_clause})");
+    summary_select(cover_pin_clause, cover_fallback_clause, &count)
+}
+
+fn summary_select(cover_pin_clause: &str, cover_fallback_clause: &str, count: &str) -> String {
     format!(
         "SELECT
             p.id,
@@ -48,15 +54,7 @@ fn person_summary_select_sql(
                     LIMIT 1
                 )
             ) AS effective_cover_face_id,
-            (
-                SELECT COUNT(*)
-                FROM faces fc
-                JOIN assets fca ON fca.id = fc.asset_id
-                WHERE fc.person_id = p.id
-                  AND fca.deleted_at_ms IS NULL
-                  AND fca.is_hidden = 0
-                  AND {count_clause}
-            ) AS face_count,
+            {count} AS face_count,
             p.created_at_ms,
             p.updated_at_ms"
     )
@@ -76,6 +74,36 @@ fn row_to_person_summary(row: &Row<'_>) -> rusqlite::Result<PersonSummary> {
     })
 }
 
+/// Recheck the exact profiles shown on a review card inside the writer.
+pub fn check_versions<'a>(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = &'a String>,
+    versions: &std::collections::BTreeMap<String, i64>,
+) -> DbResult<()> {
+    let mut check = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM people WHERE id=?1 AND updated_at_ms=?2)")?;
+    for id in ids {
+        let version = versions.get(id).ok_or_else(|| {
+            DbError::InvalidArgument(
+                "Missing profile revision. Refresh People and try again.".into(),
+            )
+        })?;
+        if !check.query_row(params![id, version], |r| r.get::<_, bool>(0))? {
+            return Err(DbError::Conflict(
+                "A selected profile changed. Review the matches again.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The review token must advance even for two edits in one clock tick.
+pub fn touch_profile(db: &Connection, id: &str, now: i64) -> DbResult<()> {
+    db.prepare_cached("UPDATE people SET updated_at_ms=MAX(updated_at_ms+1,?1) WHERE id=?2")?
+        .execute(params![now, id])?;
+    Ok(())
+}
+
 pub fn get_person_admin_unfiltered(
     conn: &Connection,
     person_id: &str,
@@ -86,6 +114,34 @@ pub fn get_person_admin_unfiltered(
         .query_row(&sql, params![person_id], row_to_person_summary)
         .optional()?;
     Ok(row)
+}
+
+/// Only the columns chat uses, with the same visibility rule as People.
+/// Avoid fetching a cover and counting every face on each message.
+pub struct NamedPerson {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn named_people(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<NamedPerson>> {
+    let mut args = Vec::new();
+    let allowed = rbac_sql::folder_clause("a", scope, &mut args);
+    let sql = format!(
+        "SELECT p.id, trim(p.name) FROM people p
+         WHERE p.is_hidden = 0 AND trim(p.name) != ''
+           AND EXISTS (SELECT 1 FROM faces f JOIN assets a ON a.id = f.asset_id
+                       WHERE f.person_id = p.id AND a.deleted_at_ms IS NULL
+                         AND a.is_hidden = 0 AND {allowed})
+         ORDER BY p.is_pinned DESC, p.name COLLATE NOCASE, p.id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+        Ok(NamedPerson {
+            id: row.get(0)?,
+            name: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Lists non-hidden people visible under `scope` with strict allowed-folder invariant enforcement:
@@ -136,6 +192,197 @@ pub fn list_people_filtered(
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params), row_to_person_summary)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+#[derive(serde::Serialize, Default)]
+pub struct PeoplePage {
+    pub items: Vec<PersonSummary>,
+    pub next_cursor: Option<String>,
+    pub total_count: usize,
+    pub small_count: usize,
+    pub visible_count: usize,
+}
+
+pub type PeopleAfter = (i64, i64, i64, String);
+
+/// Hydrate only the requested profiles. Used for paged grids and the
+/// review preview where groups can span several pages or sections.
+pub fn summaries_by_id(
+    db: &Connection,
+    scope: &RbacScope,
+    ids: &[String],
+    hidden: bool,
+) -> DbResult<Vec<PersonSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        Value::Text(serde_json::json!(ids).to_string()),
+        Value::Integer(i64::from(hidden)),
+    ];
+    let pin = rbac_sql::folder_clause("ca", scope, &mut args);
+    let fallback = rbac_sql::folder_clause("fa", scope, &mut args);
+    let count = rbac_sql::folder_clause("fca", scope, &mut args);
+    let select = person_summary_select_sql(&pin, &fallback, &count);
+    let sql = format!(
+        "{select} FROM json_each(?1) ids JOIN people p ON p.id=ids.value
+        WHERE (?2 OR p.is_hidden=0) ORDER BY ids.key"
+    );
+    let mut stmt = db.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), row_to_person_summary)?;
+    Ok(rows
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|p| p.face_count > 0)
+        .collect())
+}
+
+/// Count only allowed sightings. Do not sort or decode all cover faces to
+/// discard most of them while paging. The cursor includes every tie-breaker.
+pub fn people_page(
+    db: &Connection,
+    scope: &RbacScope,
+    section: &str,
+    query: &str,
+    limit: usize,
+    after: Option<PeopleAfter>,
+) -> DbResult<PeoplePage> {
+    // Normal paging uses 100. A refresh of an already expanded grid can
+    // fetch up to five pages from one scoped count and sort.
+    let limit = limit.clamp(1, 500);
+    let q = query.trim().to_lowercase();
+    let visibility = match section {
+        "hidden" => 1,
+        "exact_all" if matches!(scope, RbacScope::AdminAll) && !q.is_empty() => 2,
+        "exact_all" => {
+            return Err(DbError::InvalidArgument(
+                "An admin and a profile name are required.".into(),
+            ))
+        }
+        _ => 0,
+    };
+    // SQLite's default lower() only folds ASCII. Match international
+    // names consistently with the chat resolver before counting faces.
+    let selected = if q.is_empty() {
+        Value::Null
+    } else {
+        let mut stmt =
+            db.prepare_cached("SELECT id,name FROM people WHERE is_hidden=?1 OR ?1=2")?;
+        let mut rows = stmt.query([visibility])?;
+        let mut matched = Vec::new();
+        while let Some(r) = rows.next()? {
+            let name = r.get::<_, Option<String>>(1)?;
+            let yes = if matches!(section, "exact" | "exact_all") {
+                name.is_some_and(|n| n.trim().to_lowercase() == q)
+            } else {
+                name.as_deref()
+                    .unwrap_or("Unnamed")
+                    .to_lowercase()
+                    .contains(&q)
+            };
+            if yes {
+                matched.push(r.get::<_, String>(0)?);
+            }
+        }
+        if matched.is_empty() {
+            return Ok(PeoplePage::default());
+        }
+        Value::Text(serde_json::json!(matched).to_string())
+    };
+    let mut args = vec![
+        selected,
+        Value::Integer((limit + 1) as i64),
+        Value::Integer(visibility),
+    ];
+    let allowed = rbac_sql::folder_clause("a", scope, &mut args);
+    // A stack or a photo with repeated detections counts once when
+    // deciding where to show a group. Keep the raw face count on its card.
+    // Stop at six distinct sources and avoid the second lookup entirely
+    // for named, pinned and already-small groups on the main page.
+    let check_from = if section == "recurring" { 2 } else { 6 };
+    let condition = match section {
+        "people" => "small=0",
+        "discover" => "small=1",
+        "recurring" => "recurring=1",
+        "named" | "exact" | "exact_all" => "named=1",
+        "hidden" | "all" => "1",
+        _ => return Err(DbError::InvalidArgument("Unknown People section.".into())),
+    };
+    let cursor = if let Some((pinned, count, created, id)) = after {
+        let i = args.len() + 1;
+        args.extend([
+            Value::Integer(pinned),
+            Value::Integer(count),
+            Value::Integer(created),
+            Value::Text(id),
+        ]);
+        format!(
+            "AND (pin,weight,created,id)>(?{},?{},?{},?{})",
+            i,
+            i + 1,
+            i + 2,
+            i + 3
+        )
+    } else {
+        String::new()
+    };
+    let pin = rbac_sql::folder_clause("ca", scope, &mut args);
+    let fallback = rbac_sql::folder_clause("fa", scope, &mut args);
+    let summary = summary_select(&pin, &fallback, "-page.weight");
+    let sql=format!("WITH visible AS MATERIALIZED (
+      SELECT p.id,-p.is_pinned AS pin,p.created_at_ms AS created,(COALESCE(trim(p.name),'')!='') AS named,
+        (SELECT COUNT(*) FROM faces f JOIN assets a ON a.id=f.asset_id
+           WHERE f.person_id=p.id AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND {allowed}) AS sightings
+      FROM people p WHERE (p.is_hidden=?3 OR ?3=2) AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
+    ), sources AS MATERIALIZED (
+      SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
+        SELECT COUNT(*) FROM (
+          SELECT DISTINCT COALESCE(a.stack_group_id,a.id) FROM faces f JOIN assets a ON a.id=f.asset_id
+          WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
+            AND a.deleted_at_ms IS NULL AND {allowed} LIMIT 6
+        )
+      ) ELSE sightings END AS photos
+      FROM visible WHERE sightings>0
+    ), groups AS MATERIALIZED (
+      SELECT id,pin,-sightings AS weight,created,named,(named=0 AND pin=0 AND photos<6) AS small,
+        (named=0 AND pin=0 AND photos BETWEEN 2 AND 5) AS recurring
+      FROM sources
+    ), stats AS (
+      SELECT COUNT(*) FILTER (WHERE {condition}) AS n,COUNT(*) FILTER(WHERE small=1) AS small_count,COUNT(*) AS visible FROM groups
+    ), page AS MATERIALIZED (
+      SELECT * FROM groups WHERE {condition} {cursor} ORDER BY pin,weight,created,id LIMIT ?2
+    )
+    {summary},stats.n,stats.small_count,stats.visible
+      FROM stats LEFT JOIN page ON 1 LEFT JOIN people p ON p.id=page.id
+      ORDER BY page.pin,page.weight,page.created,page.id");
+    let mut stmt = db.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(args))?;
+    let mut page = PeoplePage::default();
+    let mut tail = None;
+    while let Some(row) = rows.next()? {
+        page.total_count = row.get::<_, i64>(8)? as usize;
+        page.small_count = row.get::<_, i64>(9)? as usize;
+        page.visible_count = row.get::<_, i64>(10)? as usize;
+        if matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) {
+            break;
+        }
+        if page.items.len() == limit {
+            page.next_cursor = tail;
+            break;
+        }
+        let person = row_to_person_summary(row)?;
+        if page.items.len() + 1 == limit {
+            let key: PeopleAfter = (
+                -i64::from(person.is_pinned),
+                -(person.face_count as i64),
+                person.created_at_ms,
+                person.id.clone(),
+            );
+            tail = Some(serde_json::json!(key).to_string());
+        }
+        page.items.push(person);
+    }
+    Ok(page)
 }
 
 /// Fetches a single person by ID strictly under `scope`.
@@ -309,7 +556,7 @@ pub fn update_person(
 
     conn.execute(
         "UPDATE people
-         SET name = ?1, is_hidden = ?2, is_pinned = ?3, cover_face_id = ?4, updated_at_ms = ?5
+         SET name = ?1, is_hidden = ?2, is_pinned = ?3, cover_face_id = ?4, updated_at_ms = MAX(updated_at_ms+1, ?5)
          WHERE id = ?6",
         params![
             next_name,
@@ -322,6 +569,13 @@ pub fn update_person(
     )?;
 
     get_person_admin_unfiltered(conn, person_id)
+}
+
+/// Normalize names exactly as in review and chat, including non-ASCII
+/// letters that SQLite's built-in lower() would leave unchanged.
+pub fn name_key(name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    (!name.is_empty()).then(|| name.to_lowercase())
 }
 
 /// Merges `source_ids` into `target_id`, reassigning all faces and deleting source people & centroids.
@@ -345,6 +599,22 @@ pub fn merge_people(
         return Ok(None);
     }
 
+    // Load identity details once. Rechecking through SQLite's binary
+    // string comparison would silently skip a reviewed case-only match.
+    let mut visible = std::collections::HashMap::new();
+    if respect_not_same {
+        let ids = serde_json::to_string(source_ids)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name FROM people WHERE is_hidden=0
+             AND (id=?1 OR id IN (SELECT value FROM json_each(?2)))",
+        )?;
+        let mut rows = stmt.query(params![target_id, ids])?;
+        while let Some(row) = rows.next()? {
+            let name = row.get::<_, Option<String>>(1)?;
+            visible.insert(row.get::<_, String>(0)?, name_key(name.as_deref()));
+        }
+    }
+
     // With `respect_not_same`, never merge people the user said are different ("not the
     // same"), with the target or with each other: following chains of suggestions ("Merge
     // all") could otherwise join them, and the merge would drop that answer.
@@ -352,10 +622,22 @@ pub fn merge_people(
         if !respect_not_same {
             return Ok(false);
         }
+        let (Some(left), Some(right)) = (visible.get(a), visible.get(b)) else {
+            return Ok(true);
+        };
+        if left.is_some() && right.is_some() && left != right {
+            return Ok(true);
+        }
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         Ok(conn
             .query_row(
-                "SELECT 1 FROM person_merge_dismissals WHERE person_a = ?1 AND person_b = ?2",
+                "SELECT 1 FROM person_merge_dismissals WHERE person_a = ?1 AND person_b = ?2
+                 UNION ALL
+                 SELECT 1 FROM people_auto_exclusions WHERE person_a = ?1 AND person_b = ?2
+                 UNION ALL
+                 SELECT 1 FROM faces a JOIN faces b ON a.asset_id=b.asset_id
+                    WHERE a.person_id=?1 AND b.person_id=?2
+                 LIMIT 1",
                 params![lo, hi],
                 |_| Ok(()),
             )
@@ -424,10 +706,9 @@ pub fn merge_people(
             }
         }
 
-        conn.execute(
-            "UPDATE people SET updated_at_ms = ?1 WHERE id = ?2",
-            params![now_ms, target_id],
-        )?;
+        if !clean_sources.is_empty() {
+            touch_profile(conn, target_id, now_ms)?;
+        }
         Ok(total_moved)
     })?;
 
@@ -553,6 +834,21 @@ fn rekey_merge_dismissals(conn: &Connection, source_id: &str, target_id: &str) -
         "DELETE FROM person_merge_dismissals WHERE person_a = ?1 OR person_b = ?1",
         params![source_id],
     )?;
+    // An undone merge is a request to keep the two identities separate even
+    // if one is later folded into a third profile. The old rows cascade.
+    conn.execute(
+        "INSERT OR IGNORE INTO people_auto_exclusions(person_a,person_b)
+         SELECT min(other, ?2), max(other, ?2)
+         FROM (SELECT CASE WHEN person_a=?1 THEN person_b ELSE person_a END AS other
+               FROM people_auto_exclusions WHERE person_a=?1 OR person_b=?1)
+         WHERE other != ?2",
+        params![source_id, target_id],
+    )?;
+    // File replacements can still be waiting for a new detection pass.
+    conn.execute(
+        "UPDATE previous_face_choices SET person_id=?2 WHERE person_id=?1",
+        params![source_id, target_id],
+    )?;
     Ok(())
 }
 
@@ -598,8 +894,9 @@ pub fn reassign_face_returning_old(
         if let Some(old_pid) = old_person_id.as_deref() {
             conn.execute(
                 "UPDATE people
-                 SET cover_face_id = NULL, updated_at_ms = ?1
-                 WHERE id = ?2 AND cover_face_id = ?3",
+                 SET cover_face_id = CASE WHEN cover_face_id = ?3 THEN NULL ELSE cover_face_id END,
+                     updated_at_ms = MAX(updated_at_ms+1, ?1)
+                 WHERE id = ?2",
                 params![now_ms, old_pid, face_id],
             )?;
         }
@@ -623,6 +920,9 @@ pub fn reassign_face_returning_old(
                  WHERE id = ?3",
                 params![target_pid, now_ms, face_id],
             )?;
+            if old_person_id.as_deref() != Some(target_pid) {
+                touch_profile(conn, target_pid, now_ms)?;
+            }
             return Ok(Some(target_pid.to_string()));
         }
 
@@ -697,7 +997,7 @@ pub fn list_asset_faces(
          LEFT JOIN people p ON p.id = f.person_id
          WHERE f.asset_id = ?1
            AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
+           AND a.is_hidden = 0 AND f.ignored=0
            {hidden_clause}
            AND {rbac_clause}
          ORDER BY f.det_score DESC, f.created_at_ms ASC, f.id ASC"
@@ -738,7 +1038,7 @@ pub fn create_person_for_cluster(
 
     let person_id = Uuid::new_v4().to_string();
     with_savepoint(conn, "create_person_for_cluster", || {
-        // Pick the highest-det_score face in the cluster as the default cover face.
+        // Pick the highest-quality face in the cluster as the default cover face.
         let mut best_face: Option<(String, f64)> = None;
         for chunk in face_ids.chunks(400) {
             let mut q_params: Vec<Value> = Vec::with_capacity(chunk.len());
@@ -748,7 +1048,7 @@ pub fn create_person_for_cluster(
                 ph.push(format!("?{}", idx + 1));
             }
             let q_sql = format!(
-                "SELECT id, det_score FROM faces WHERE id IN ({}) ORDER BY det_score DESC, id ASC LIMIT 1",
+                "SELECT id, COALESCE(quality,0.3)*det_score AS rank FROM faces WHERE id IN ({}) ORDER BY rank DESC, id ASC LIMIT 1",
                 ph.join(", ")
             );
             if let Some((fid, score)) = conn
@@ -789,14 +1089,18 @@ pub fn create_person_for_cluster(
             let u_sql = format!(
                 "UPDATE faces
                  SET person_id = ?1, assigned_by = 'auto', updated_at_ms = ?2
-                 WHERE id IN ({}) AND person_id IS NULL",
+                 WHERE id IN ({}) AND person_id IS NULL AND ignored=0 AND assigned_by != 'manual'",
                 ph.join(", ")
             );
             claimed_faces += conn.execute(&u_sql, params_from_iter(u_params))?;
         }
 
-        if claimed_faces == 0 {
-            conn.execute("DELETE FROM people WHERE id = ?1", params![person_id])?;
+        if claimed_faces != face_ids.len() {
+            // A partial claim would include someone else's face in the center
+            // and could point the new person's cover at a rejected face.
+            return Err(DbError::InvalidArgument(
+                "Faces changed while grouping. Please refresh.".into(),
+            ));
         } else {
             ai::upsert_person_centroid(
                 conn,
@@ -812,104 +1116,210 @@ pub fn create_person_for_cluster(
     Ok(person_id)
 }
 
+/// Input is ordered by preference (manual choices, then quality). Keep the
+/// best row for each stack and each continuous burst from the same camera.
+/// Group chronologically before picking winners so that a long burst cannot
+/// collect extra votes just because the strongest shots are far apart.
+pub fn independent_sightings<'a>(
+    ranked: impl Iterator<Item = (&'a str, Option<&'a str>, i64)>,
+) -> Vec<usize> {
+    let mut stacks = HashSet::new();
+    let mut bursts = Vec::new();
+    let mut selected = Vec::new();
+    for (rank, (stack, camera, captured)) in ranked.enumerate() {
+        if !stacks.insert(stack) {
+            continue;
+        }
+        if let Some(model) = camera.map(str::trim).filter(|s| !s.is_empty()) {
+            bursts.push((model, captured, rank));
+        } else {
+            selected.push(rank);
+        }
+    }
+    bursts.sort_unstable();
+    let mut previous = None;
+    for (camera, time, rank) in bursts {
+        if let Some((model, last, position)) = previous {
+            if camera == model && time.abs_diff(last) < 3000 {
+                selected[position] = rank.min(selected[position]);
+                previous = Some((camera, time, position));
+                continue;
+            }
+        }
+        previous = Some((camera, time, selected.len()));
+        selected.push(rank);
+    }
+    selected.sort_unstable();
+    selected
+}
+
+#[test]
+fn continuous_camera_bursts_vote_once_even_when_the_middle_shots_rank_last() {
+    let ranked = [
+        ("raw", Some("Phone"), 0),
+        ("end", Some("Phone"), 6000),
+        ("raw", Some("Phone"), 10000),
+        ("alt", Some("Other"), 1),
+        ("later", Some("Phone"), 9000),
+        ("mid2", Some("Phone"), 4000),
+        ("mid1", Some("Phone"), 2000),
+        ("unknown", None, 2000),
+    ];
+    assert_eq!(independent_sightings(ranked.into_iter()), [0, 3, 4, 7]);
+}
+
+/// One profile at a time. We keep only small row descriptors while grouping
+/// bursts, never the decoded 512-dimensional vectors.
+#[derive(Default)]
+struct RankedFaces<T> {
+    rows: Vec<(T, String, Option<String>, i64)>,
+}
+
+impl<T: Clone> RankedFaces<T> {
+    fn best(&self, limit: usize) -> Vec<T> {
+        independent_sightings(
+            self.rows
+                .iter()
+                .map(|(_, stack, camera, time)| (stack.as_str(), camera.as_deref(), *time)),
+        )
+        .into_iter()
+        .take(limit)
+        .map(|rank| self.rows[rank].0.clone())
+        .collect()
+    }
+}
+
+/// Choose examples using the same independent sources as merge voting.
+pub fn review_examples(conn: &Connection, person_id: &str) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.id, COALESCE(a.stack_group_id,a.id), meta.camera_model, a.capture_at_ms
+         FROM faces f JOIN assets a ON a.id=f.asset_id
+         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         WHERE f.person_id=?1 AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL
+         ORDER BY (f.assigned_by='manual') DESC, COALESCE(f.quality,0.3)*f.det_score DESC, f.id",
+    )?;
+    let mut samples = RankedFaces::<String>::default();
+    let mut rows = stmt.query([person_id])?;
+    while let Some(row) = rows.next()? {
+        samples
+            .rows
+            .push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+    }
+    Ok(samples.best(5))
+}
+
 /// Up to `per_person` face vector ids for every person (visible photos only), best-quality
 /// faces first, keyed by person id.
 pub fn sample_face_vector_ids_by_person(
     conn: &Connection,
     per_person: usize,
 ) -> DbResult<std::collections::HashMap<String, Vec<u32>>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.person_id, COALESCE(fe.vector_id, f.vector_id) AS vid
-         FROM faces f
-         JOIN assets a ON a.id = f.asset_id
-         LEFT JOIN face_embeddings fe ON fe.face_id = f.id
-         WHERE f.person_id IS NOT NULL
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
-         ORDER BY f.person_id, COALESCE(f.quality, 0.3) DESC, f.det_score DESC, vid ASC",
-    )?;
-    let mut out: std::collections::HashMap<String, Vec<u32>> = std::collections::HashMap::new();
-    let mut rows = stmt.query([])?;
+    sample_face_vector_ids_for(conn, per_person, None)
+}
+
+pub fn sample_face_vector_ids_for(
+    conn: &Connection,
+    per_person: usize,
+    people: Option<&[String]>,
+) -> DbResult<std::collections::HashMap<String, Vec<u32>>> {
+    if people.is_some_and(<[String]>::is_empty) {
+        return Ok(Default::default());
+    }
+    let filter = if people.is_some() {
+        "AND f.person_id IN (SELECT value FROM json_each(?1))"
+    } else {
+        ""
+    };
+    let args = people.map(serde_json::to_string).transpose()?;
+    let mut stmt=conn.prepare(&format!(
+        "SELECT f.person_id,COALESCE(fe.vector_id,f.vector_id) AS vid,COALESCE(a.stack_group_id,a.id),
+                a.capture_at_ms,meta.camera_model
+         FROM faces f JOIN assets a ON a.id=f.asset_id
+         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         LEFT JOIN face_embeddings fe ON fe.face_id=f.id
+         WHERE f.person_id IS NOT NULL AND f.ignored=0 {filter}
+           AND (f.assigned_by='manual' OR COALESCE(f.quality,0.3)>=0.3)
+           AND a.deleted_at_ms IS NULL AND a.is_hidden=0
+           AND COALESCE(fe.vector_id,f.vector_id) IS NOT NULL
+         ORDER BY f.person_id,(f.assigned_by='manual') DESC,COALESCE(f.quality,0.3) DESC, f.det_score DESC, vid ASC"))?;
+    let mut out = std::collections::HashMap::new();
+    let mut last_person: Option<String> = None;
+    let mut samples = RankedFaces::<u32>::default();
+    let mut rows = stmt.query(params_from_iter(args))?;
     while let Some(row) = rows.next()? {
-        let person: String = row.get(0)?;
+        let person = row.get_ref(0)?.as_str().map_err(|e| to_sql_err(e, 0))?;
         let vid: i64 = row.get(1)?;
         let Ok(vid) = u32::try_from(vid) else {
             continue;
         };
-        let list = out.entry(person).or_default();
-        if list.len() < per_person {
-            list.push(vid);
+        if last_person.as_deref() != Some(person) {
+            if let Some(id) = last_person.replace(person.to_owned()) {
+                out.insert(id, samples.best(per_person));
+                samples.rows.clear();
+            }
         }
+        samples
+            .rows
+            .push((vid, row.get(2)?, row.get(4)?, row.get(3)?));
+    }
+    if let Some(id) = last_person {
+        out.insert(id, samples.best(per_person));
     }
     Ok(out)
 }
 
-/// How many photos each pair of people appear in together, keyed `(lower id, higher id)`.
-/// Two people in the same photo are different people.
-pub fn count_shared_photos_between_people(
+/// Snapshot-local photo ordinals. A group portrait needs one entry per
+/// participant, without enumerating or cloning every pair of profile IDs.
+#[derive(Clone, Default)]
+pub struct ProfilePhotos {
+    pub assets: roaring::RoaringBitmap,
+    pub repeated: roaring::RoaringBitmap,
+}
+
+impl ProfilePhotos {
+    fn record(&mut self, photo: u32) {
+        if !self.assets.insert(photo) {
+            self.repeated.insert(photo);
+        }
+    }
+}
+
+/// Only compare ordinals produced by the same call. Repeated assignments
+/// flag a possibly mixed identity without inflating its shared-photo count.
+pub fn profile_photos(
     conn: &Connection,
-) -> DbResult<std::collections::HashMap<(String, String), u32>> {
-    use std::collections::HashMap;
-    // Grouped here rather than with a self-join in SQL: one pass over the faces in photo order
-    // is several times faster on a large library (a self-join pairs every face with every other
-    // face of the same photo before grouping).
+) -> DbResult<std::collections::HashMap<String, ProfilePhotos>> {
     let mut stmt = conn.prepare(
         "SELECT f.asset_id, f.person_id
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
-         WHERE f.person_id IS NOT NULL
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
+         WHERE f.person_id IS NOT NULL AND f.ignored = 0
+           AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
          ORDER BY f.asset_id",
     )?;
     let mut rows = stmt.query([])?;
-    let mut person_ids: Vec<String> = Vec::new();
-    let mut index_of: HashMap<String, u32> = HashMap::new();
-    let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut current_asset: Option<String> = None;
-    let mut in_photo: Vec<u32> = Vec::new();
-    let mut count_photo = |in_photo: &mut Vec<u32>| {
-        in_photo.sort_unstable();
-        in_photo.dedup();
-        for (i, &a) in in_photo.iter().enumerate() {
-            for &b in &in_photo[i + 1..] {
-                *pairs.entry((a, b)).or_default() += 1;
-            }
-        }
-        in_photo.clear();
-    };
+    let mut profiles = std::collections::HashMap::<String, ProfilePhotos>::new();
+    let mut current_asset = String::new();
+    let mut photo = 0u32;
     while let Some(row) = rows.next()? {
         let asset_id = row.get_ref(0)?.as_str().map_err(|e| to_sql_err(e, 0))?;
-        if current_asset.as_deref() != Some(asset_id) {
-            count_photo(&mut in_photo);
-            current_asset = Some(asset_id.to_string());
+        if current_asset != asset_id {
+            photo = photo.checked_add(1).ok_or_else(|| {
+                DbError::InvalidArgument("Too many photos for one face review.".into())
+            })?;
+            current_asset.clear();
+            current_asset.push_str(asset_id);
         }
         let person_id = row.get_ref(1)?.as_str().map_err(|e| to_sql_err(e, 1))?;
-        let index = match index_of.get(person_id) {
-            Some(&index) => index,
-            None => {
-                let index = u32::try_from(person_ids.len()).unwrap_or(u32::MAX);
-                person_ids.push(person_id.to_string());
-                index_of.insert(person_id.to_string(), index);
-                index
-            }
-        };
-        in_photo.push(index);
+        if let Some(profile) = profiles.get_mut(person_id) {
+            profile.record(photo);
+        } else {
+            let mut profile = ProfilePhotos::default();
+            profile.record(photo);
+            profiles.insert(person_id.to_owned(), profile);
+        }
     }
-    count_photo(&mut in_photo);
-    Ok(pairs
-        .into_iter()
-        .map(|((a, b), n)| {
-            let (a, b) = (&person_ids[a as usize], &person_ids[b as usize]);
-            let key = if a < b {
-                (a.clone(), b.clone())
-            } else {
-                (b.clone(), a.clone())
-            };
-            (key, n)
-        })
-        .collect())
+    Ok(profiles)
 }
 
 /// Like [`list_face_vector_ids_for_person`], with each face's quality (`None` for faces from
@@ -923,7 +1333,7 @@ pub fn list_face_vector_ids_with_quality_for_person(
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id = f.id
-         WHERE f.person_id = ?1
+         WHERE f.person_id = ?1 AND f.ignored = 0
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
            AND COALESCE(fe.vector_id, f.vector_id) IS NOT NULL
@@ -958,4 +1368,22 @@ pub fn list_face_vector_ids_for_person(conn: &Connection, person_id: &str) -> Db
         u32::try_from(vid).map_err(|e| to_sql_err(e, 0))
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Only an unreviewed, visible face may be attached automatically. A close
+/// match to a hidden profile neither creates a duplicate nor edits that profile.
+pub fn attach_automatic_match(
+    db: &Connection,
+    face_id: &str,
+    person_id: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let mut statement = db.prepare_cached(
+        "UPDATE faces SET person_id=?1,assigned_by='auto',updated_at_ms=?3
+         WHERE id=?2 AND person_id IS NULL AND assigned_by!='manual' AND ignored=0
+           AND EXISTS (SELECT 1 FROM people WHERE id=?1 AND is_hidden=0)
+           AND EXISTS (SELECT 1 FROM assets a WHERE a.id=faces.asset_id AND a.deleted_at_ms IS NULL AND a.is_hidden=0)
+           AND NOT EXISTS (SELECT 1 FROM faces same WHERE same.asset_id=faces.asset_id AND same.person_id=?1)"
+    )?;
+    Ok(statement.execute(params![person_id, face_id, now])? == 1)
 }

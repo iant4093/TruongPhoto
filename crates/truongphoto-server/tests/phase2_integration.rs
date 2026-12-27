@@ -920,6 +920,33 @@ async fn zero_downtime_vision_tier_swap() {
         .join("data/vectors/vision_tier3.f16")
         .is_file());
 
+    // No obsolete index or replayed deletes after a complete, validated cutover.
+    assert!(!app
+        ._tmp
+        .path()
+        .join("data/vectors/vision_tier2.f16")
+        .exists());
+    let (old_vectors, old_entries) = app
+        .state
+        .db
+        .read(|db| {
+            Ok((
+                truongphoto_db::repo::ai::tier_has_vision_embeddings(
+                    db,
+                    truongphoto_core::AiTier::Tier2,
+                )?,
+                db.query_row(
+                    "SELECT COUNT(*) FROM vector_log WHERE namespace='tier2'",
+                    [],
+                    |r| r.get::<_, u32>(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(!old_vectors);
+    assert_eq!(old_entries, 0);
+
     // Live search now serves from tier3
     let (status, _, post_search) = app
         .send(TestHarness::req_json(
@@ -1374,4 +1401,446 @@ async fn ai_admin_endpoints_rbac_and_pause_resume_settings() {
         ))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn desktop_restart_checks_cover_non_job_activity_without_blocking_idle_models() {
+    let app = TestHarness::new_deterministic();
+    let state = &app.state;
+    assert!(state.restart_blocker().is_none());
+    {
+        let _guard = state.resources.health_lock.lock().await;
+        assert!(state.restart_blocker().unwrap().contains("health"));
+    }
+    {
+        let _guard = state.resources.config_lock.lock().await;
+        assert!(state.restart_blocker().unwrap().contains("settings"));
+    }
+    let chat = state
+        .resources
+        .begin(
+            state.ai.pipeline(),
+            "user".into(),
+            "message".into(),
+            "session".into(),
+        )
+        .unwrap();
+    assert!(state.restart_blocker().unwrap().contains("Ask AI"));
+    drop(chat);
+    assert!(state.restart_blocker().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gaming_defers_vector_cleanup_and_multi_page_person_repairs_without_warming_search() {
+    let app = TestHarness::new_deterministic();
+    let (_, _admin) = app.initialize_admin().await;
+    let tier=app.db.write(|db| {
+        let tier = truongphoto_db::repo::ai::get_ai_index_state(db)?.active_vision_tier;
+        db.execute_batch(
+            "WITH RECURSIVE series(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM series WHERE n<67)
+             INSERT INTO people(id,created_at_ms,updated_at_ms) SELECT 'repair-' || n,1,1 FROM series;
+             INSERT INTO pending_centroids(person_id) SELECT id FROM people;"
+        )?;
+        db.execute("INSERT INTO vector_log(namespace,slot) VALUES(?1,4)", [tier.as_str()])?;
+        Ok(tier)
+    }).await.unwrap();
+    let outstanding = || {
+        app.db.read(|db| {
+            Ok(db.query_row(
+        "SELECT (SELECT COUNT(*) FROM pending_centroids), (SELECT COUNT(*) FROM vector_log)",
+        [], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?)
+        })
+    };
+    app.state
+        .resources
+        .automatic
+        .store(true, std::sync::atomic::Ordering::Release);
+    app.drain_stage2().await;
+    assert_eq!(outstanding().await.unwrap(), (67, 1));
+    app.state
+        .resources
+        .automatic
+        .store(false, std::sync::atomic::Ordering::Release);
+    app.drain_stage2().await;
+    assert_eq!(outstanding().await.unwrap(), (0, 0));
+    let idx = app.state.ai.vision_index(tier).unwrap();
+    assert_eq!(idx.tombstone_len(), 1);
+    assert!(!idx.graph_loaded());
+    assert!(!app.state.ai.faces_index().graph_loaded());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_repairs_missing_vectors_in_place_without_losing_review_decisions() {
+    let app = TestHarness::new_deterministic();
+    let (_, admin) = app.initialize_admin().await;
+    let root = app._tmp.path().join("health");
+    let folder = app.create_folder(&admin, "Repair", &root).await;
+    let viewer = app
+        .create_user_and_login(&admin, "reader_h", "viewer", &[&folder])
+        .await;
+    write_solid_png(&root.join("a.png"), 96, 96, [230, 80, 40]);
+    app.scan_folder_and_wait(&admin, &folder).await;
+    app.drain_stage2().await;
+    let (fid, tier) = app
+        .db
+        .write(|db| {
+            db.execute_batch(
+                "INSERT INTO people(id,name,created_at_ms,updated_at_ms) VALUES('p','Alex',1,1);
+             UPDATE faces SET assigned_by='manual',person_id='p',vector_id=7;
+             UPDATE face_embeddings SET vector_id=7;
+             UPDATE vision_embeddings SET vector_id=9;
+             UPDATE assets SET thumb_rel_path='missing.webp',thumb_ready=1;",
+            )?;
+            Ok((
+                db.query_row("SELECT id FROM faces", [], |r| r.get::<_, String>(0))?,
+                truongphoto_db::repo::ai::get_ai_index_state(db)?.active_vision_tier,
+            ))
+        })
+        .await
+        .unwrap();
+    for method in [Method::GET, Method::POST] {
+        let path = "/api/admin/ai/health";
+        let (status, _, _) = app
+            .send(TestHarness::req_json(
+                method.clone(),
+                path,
+                &[&viewer],
+                None,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, body) = app
+            .send(TestHarness::req_json(method.clone(), path, &[&admin], None))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for key in [
+            "missing_vision_vectors",
+            "missing_face_vectors",
+            "missing_thumbnails",
+            "affected_assets",
+        ] {
+            assert_eq!(body[key], 1, "{body}");
+        }
+        assert_eq!(body["queued"], if method == Method::POST { 1 } else { 0 });
+    }
+    app.drain_stage2().await;
+    let (id,face,photo)=app.db.read(|db|Ok(db.query_row(
+        "SELECT f.id,f.vector_id,v.vector_id FROM faces f JOIN face_embeddings e ON e.face_id=f.id
+          JOIN vision_embeddings v ON v.asset_id=f.asset_id WHERE f.person_id='p' AND f.assigned_by='manual'
+          AND f.vector_id=e.vector_id AND (SELECT COUNT(*) FROM faces)=1",[],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?)))?)).await.unwrap();
+    assert_eq!(id, fid);
+    assert!(app.state.ai.faces_index().has_embedding(face));
+    assert!(app
+        .state
+        .ai
+        .vision_index(tier)
+        .unwrap()
+        .has_embedding(photo));
+    let (_, _, body) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/admin/ai/health",
+            &[&admin],
+            None,
+        ))
+        .await;
+    assert_eq!(body["affected_assets"], 0, "{body}");
+}
+
+#[tokio::test]
+async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
+    let app = TestHarness::new_deterministic();
+    let (_, admin) = app.initialize_admin().await;
+    let root = app._tmp.path().join("pages");
+    let folder = app.create_folder(&admin, "Pages", &root).await;
+    let viewer = app
+        .create_user_and_login(&admin, "pages_reader", "viewer", &[&folder])
+        .await;
+    app.db.write(move|db|{
+        let tx=db.transaction()?;
+        tx.execute("WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<561)
+           INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+           SELECT printf('a%04d',i),?1,'photo',i%9,1,1 FROM n",[folder])?;
+        tx.execute_batch("INSERT INTO people(id,name,is_hidden,is_pinned,created_at_ms,updated_at_ms)
+           SELECT id,CASE id WHEN 'a0001' THEN NULL WHEN 'a0002' THEN 'ĐỨC' ELSE 'Alex' END,id='a0003',id='a0004',1,1 FROM assets;
+           INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,created_at_ms,updated_at_ms)
+           SELECT id,id,id,0,0,0.5,0.5,0.9,1,1 FROM assets;
+           INSERT INTO ocr_documents(asset_id,full_text,model_id,updated_at_ms) SELECT id,'invoice','fixture',1 FROM assets;")?;
+        tx.commit()?;
+        Ok(())
+    }).await.unwrap();
+    let people = |url: &str| TestHarness::req_json(Method::GET, url, &[&viewer], None);
+    let (status, _, first) = app.send(people("/api/people?section=people&limit=7")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["total_count"], 559);
+    assert_eq!(first["small_count"], 1);
+    assert_eq!(first["items"][0]["id"], "a0004");
+    let tail = first["next_cursor"]
+        .as_str()
+        .unwrap()
+        .replace('"', "%22")
+        .replace('[', "%5B")
+        .replace(']', "%5D");
+    let (_, _, next) = app
+        .send(people(&format!(
+            "/api/people?section=people&limit=7&cursor={tail}"
+        )))
+        .await;
+    assert_eq!(next["items"].as_array().unwrap().len(), 7);
+    for item in next["items"].as_array().unwrap() {
+        assert!(!first["items"].as_array().unwrap().contains(item));
+    }
+    let (_, _, exact) = app
+        .send(people("/api/people?section=exact&q=%C4%91%E1%BB%A9c"))
+        .await;
+    assert_eq!(exact["items"][0]["name"], "ĐỨC");
+    let exact_path = "/api/people?section=exact&include_hidden=true&q=Alex&limit=5";
+    let (_, _, visible) = app.send(people(exact_path)).await;
+    assert_eq!(visible["total_count"], 558);
+    assert!(visible["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["is_hidden"] == false));
+    let (_, _, all) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            exact_path,
+            &[&admin],
+            None,
+        ))
+        .await;
+    assert_eq!(all["total_count"], 559);
+    assert!(all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["is_hidden"] == true));
+    let (status, _, _) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/people/merge",
+            &[&admin],
+            Some(json!({
+                "source_person_ids":["a0005"],
+                "target_person_id":"a0004",
+                "expected_versions":{"a0005":1, "a0004":0}
+            })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // Neither a stale profile on a later card nor an outdated keep-apart
+    // vote may apply any part of a reviewed selection.
+    for (path, body) in [
+        (
+            "/api/people/merge-batch",
+            json!({
+                "groups": [["a0004", ["a0005"]], ["a0006", ["a0007"]]],
+                "expected_versions": {"a0004":1, "a0005":1, "a0006":1, "a0007":0}
+            }),
+        ),
+        (
+            "/api/people/merge-suggestions/dismiss",
+            json!({
+                "person_a": "a0004", "person_b":"a0005",
+                "expected_versions": {"a0004":1, "a0005":0}
+            }),
+        ),
+    ] {
+        let (status, _, response) = app
+            .send(TestHarness::req_json(
+                Method::POST,
+                path,
+                &[&admin],
+                Some(body),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    }
+    let (status, _, saved) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/people/merge-batch",
+            &[&admin],
+            Some(json!({
+                "groups": [["a0004", ["a0005"]]],
+                "expected_versions": {"a0004":1, "a0005":1}
+            })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["merged"], 1);
+    assert_eq!(saved["people"][0]["id"], "a0004");
+    assert!(saved["people"][0]["updated_at_ms"].as_i64().unwrap() > 1);
+    let (_, _, entry) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/people/history",
+            &[&admin],
+            None,
+        ))
+        .await;
+    let path = format!("/api/people/undo/{}", entry[0]);
+    let status = app
+        .send(TestHarness::req_json(Method::POST, &path, &[&admin], None))
+        .await
+        .0;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, unchanged) = app.send(people("/api/people?ids=a0004,a0005")).await;
+    assert_eq!(unchanged["items"].as_array().unwrap().len(), 2);
+    let (_, _, discover) = app.send(people("/api/people?section=discover")).await;
+    assert_eq!(discover["items"][0]["id"], "a0001");
+    assert_eq!(
+        app.send(people("/api/people?section=hidden")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, _, subset) = app.send(people("/api/people?ids=a0003,a0005")).await;
+    assert_eq!(subset["items"].as_array().unwrap().len(), 1);
+    app.db.write(|db|{
+        db.execute_batch("INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,created_at_ms,updated_at_ms)
+            SELECT 'other-'||id,id,id,0.5,0.5,0.4,0.4,0.85,1,1 FROM assets WHERE id<='a0102';")?;
+        let photos=truongphoto_db::repo::people::profile_photos(db)?;
+        assert_eq!(photos["a0002"].repeated.len(),1);
+        Ok(())
+    }).await.unwrap();
+    let conflicts = "/api/people/assignment-conflicts";
+    assert_eq!(app.send(people(conflicts)).await.0, StatusCode::FORBIDDEN);
+    let admin_req = |method, path: &str, body| TestHarness::req_json(method, path, &[&admin], body);
+    let (status, _, last) = app
+        .send(admin_req(
+            Method::GET,
+            &format!("{conflicts}?offset=100"),
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(last.as_array().unwrap().len(), 1);
+    assert_eq!(last[0]["total"], 101);
+    assert_eq!(last[0]["face_ids"], json!(["a0001", "other-a0001"]));
+    let (status, _, result) = app
+        .send(admin_req(
+            Method::POST,
+            "/api/people/a0001/faces/other-a0001/reassign",
+            Some(json!({})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        app.send(admin_req(Method::GET, conflicts, None)).await.2[0]["total"],
+        100
+    );
+    let entry = app
+        .send(admin_req(Method::GET, "/api/people/history", None))
+        .await
+        .2;
+    assert_eq!(
+        app.send(admin_req(
+            Method::POST,
+            &format!("/api/people/undo/{}", entry[0]),
+            None
+        ))
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.send(admin_req(Method::GET, conflicts, None)).await.2[0]["total"],
+        101
+    );
+    for mode in ["filters", "ocr"] {
+        let mut cursor = Value::Null;
+        let mut seen = std::collections::HashSet::new();
+        let mut pages = 0;
+        loop {
+            let req = json!({"mode":mode,"query":if mode=="ocr"{"invoice"}else{""},"limit":100,"cursor":cursor});
+            let (code, _, reply) = app
+                .send(TestHarness::req_json(
+                    Method::POST,
+                    "/api/search",
+                    &[&viewer],
+                    Some(req),
+                ))
+                .await;
+            assert_eq!(code, StatusCode::OK, "{reply}");
+            for item in reply["items"].as_array().unwrap() {
+                assert!(seen.insert(item["asset"]["id"].as_str().unwrap().to_owned()));
+            }
+            cursor = reply["next_cursor"].clone();
+            pages += 1;
+            assert!(pages < 10);
+            if cursor.is_null() {
+                assert_eq!(reply["partial"], false);
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 561, "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn recurring_people_use_distinct_stacks_in_visible_folders() {
+    let app = TestHarness::new_deterministic();
+    let (_, admin) = app.initialize_admin().await;
+    let allow = app
+        .create_folder(&admin, "Public", &app._tmp.path().join("visible"))
+        .await;
+    let other = app
+        .create_folder(&admin, "Other", &app._tmp.path().join("other"))
+        .await;
+    let viewer = app
+        .create_user_and_login(&admin, "stack_reader", "viewer", &[&allow])
+        .await;
+    app.db.write(move |db| {
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO assets(id,folder_id,kind,stack_group_id,capture_at_ms,created_at_ms,updated_at_ms)
+             VALUES ('raw',?1,'photo','one',10,1,1),('jpg',?1,'photo','one',11,1,1),
+                    ('v1',?1,'photo','one',12,1,1),('v2',?1,'photo','one',13,1,1),
+                    ('v3',?1,'photo','one',14,1,1),('v4',?1,'photo','one',15,1,1),
+                    ('next',?1,'photo',NULL,40,1,1),('restricted',?2,'photo',NULL,55,1,1)",
+            truongphoto_db::rusqlite::params![allow,other],
+        )?;
+        tx.execute_batch(
+            "INSERT INTO people(id,created_at_ms,updated_at_ms) VALUES ('once',1,1),('multi',1,1);
+             INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,created_at_ms,updated_at_ms)
+             SELECT id,id,'once',0,0,0.2,0.2,0.9,1,1 FROM assets WHERE id!='next'
+             UNION ALL SELECT 'm-'||id,id,'multi',0.4,0.4,0.2,0.2,0.9,1,1 FROM assets WHERE id IN ('next','raw');",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }).await.unwrap();
+    let recurring = "/api/people?section=recurring";
+    let (status, _, page) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            recurring,
+            &[&viewer],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total_count"], 1);
+    assert_eq!(page["small_count"], 2);
+    assert_eq!(page["items"][0]["id"], "multi");
+    let (_, _, all) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/people?section=discover",
+            &[&viewer],
+            None,
+        ))
+        .await;
+    assert_eq!(all["total_count"], 2);
+    assert_eq!(all["items"][0]["id"], "once");
+    assert_eq!(all["items"][0]["face_count"], 6);
+    let (_, _, admin_page) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            recurring,
+            &[&admin],
+            None,
+        ))
+        .await;
+    assert_eq!(admin_page["total_count"], 2);
 }

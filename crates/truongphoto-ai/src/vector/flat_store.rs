@@ -21,41 +21,44 @@ pub const CHUNK_VECTORS: usize = 4096;
 
 /// L2-normalizes a float32 slice into a new `Vec<f32>`.
 pub fn l2_normalize(vec: &[f32]) -> Vec<f32> {
+    let mut normalized = vec.to_vec();
+    normalize_in_place(&mut normalized);
+    normalized
+}
+
+/// L2-normalize in the original allocation. Invalid or zero inputs yield zeros.
+pub fn normalize_in_place(vec: &mut [f32]) {
     let mut norm_sq: f64 = 0.0;
-    for &x in vec {
+    for &x in vec.iter() {
         let xf = x as f64;
         norm_sq += xf * xf;
     }
     let norm = norm_sq.sqrt();
     if norm <= 1e-12 || !norm.is_finite() {
-        return vec![0.0; vec.len()];
+        vec.fill(0.0);
+        return;
     }
     let inv = (1.0 / norm) as f32;
-    vec.iter().map(|&x| x * inv).collect()
+    for x in vec {
+        *x *= inv;
+    }
 }
 
+/// Inner product of matching coordinates. Independent partial sums let the
+/// compiler use vector instructions in both face comparisons and flat searches.
 #[inline]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum0 = 0.0f32;
-    let mut sum1 = 0.0f32;
-    let mut sum2 = 0.0f32;
-    let mut sum3 = 0.0f32;
-
-    let mut i = 0;
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    const LANES: usize = 16;
     let len = a.len().min(b.len());
-    while i + 4 <= len {
-        sum0 += a[i] * b[i];
-        sum1 += a[i + 1] * b[i + 1];
-        sum2 += a[i + 2] * b[i + 2];
-        sum3 += a[i + 3] * b[i + 3];
-        i += 4;
+    let (a, tail_a) = a[..len].as_chunks::<LANES>();
+    let (b, tail_b) = b[..len].as_chunks::<LANES>();
+    let mut lanes = [0.0f32; LANES];
+    for (x, y) in a.iter().zip(b) {
+        for i in 0..LANES {
+            lanes[i] += x[i] * y[i];
+        }
     }
-    let mut tail = 0.0f32;
-    while i < len {
-        tail += a[i] * b[i];
-        i += 1;
-    }
-    (sum0 + sum1) + (sum2 + sum3) + tail
+    lanes.iter().sum::<f32>() + tail_a.iter().zip(tail_b).map(|(x, y)| x * y).sum::<f32>()
 }
 
 struct FlatMmapInner {
@@ -93,14 +96,12 @@ impl FlatVectorStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
-
         let existing_len = file.metadata()?.len();
         let row_bytes = (dim as u64) * 2;
         let chunk_bytes = (CHUNK_VECTORS as u64) * row_bytes;
@@ -112,29 +113,8 @@ impl FlatVectorStore {
             file.flush()?;
             (0, initial_bytes)
         } else {
-            if existing_len < FLAT_HEADER_BYTES as u64 {
-                return Err(AiError::VectorIndex(format!(
-                    "corrupt flat vector header in {} ({existing_len} bytes)",
-                    path.display()
-                )));
-            }
-            let (file_dim, file_count) = read_header(&mut file)?;
-            if file_dim as usize != dim {
-                return Err(AiError::VectorIndex(format!(
-                    "dimension mismatch in {}: expected {dim}, found {file_dim}",
-                    path.display()
-                )));
-            }
-            let min_needed = (FLAT_HEADER_BYTES as u64) + file_count * row_bytes;
-            let allocated = if existing_len < min_needed {
-                let chunks = file_count.max(1).div_ceil(CHUNK_VECTORS as u64);
-                let target = (FLAT_HEADER_BYTES as u64) + chunks * chunk_bytes;
-                file.set_len(target)?;
-                target
-            } else {
-                existing_len
-            };
-            (file_count, allocated)
+            let file_count = checked_count(path, &mut file, existing_len, dim)?;
+            (file_count, existing_len)
         };
 
         let mmap = unsafe { Mmap::map(&file)? };
@@ -193,8 +173,14 @@ impl FlatVectorStore {
             let new_len = (FLAT_HEADER_BYTES as u64) + chunks * (CHUNK_VECTORS as u64) * row_bytes;
             // Drop mmap before resizing so Windows and POSIX remaps remain clean.
             guard.mmap = None;
-            guard.file.set_len(new_len)?;
-            guard.allocated_bytes = new_len;
+            let growth = guard.file.set_len(new_len);
+            if growth.is_ok() {
+                guard.allocated_bytes = new_len;
+            }
+            // Even a failed extension (e.g. a full disk) must restore access
+            // to earlier rows. No reader runs while the write guard is held.
+            guard.mmap = Some(unsafe { Mmap::map(&guard.file)? });
+            growth?;
         }
 
         guard.file.seek(SeekFrom::Start(offset))?;
@@ -202,8 +188,9 @@ impl FlatVectorStore {
 
         let new_count = guard.count.max(slot + 1);
         if new_count != guard.count {
-            guard.count = new_count;
+            // Leave the old count in memory until a retry can publish the new header.
             write_header_count(&mut guard.file, new_count)?;
+            guard.count = new_count;
         }
         guard.file.flush()?;
 
@@ -212,6 +199,31 @@ impl FlatVectorStore {
         }
 
         Ok(())
+    }
+
+    /// Batch durability barrier before acknowledging the SQLite vector journal.
+    pub(crate) fn sync_data(&self) -> Result<(), AiError> {
+        self.inner.read().file.sync_data()?;
+        Ok(())
+    }
+
+    /// Missing backup files can leave holes below the highest mapped slot.
+    /// Check the mmap directly so a health scan does not allocate per face.
+    pub fn has_embedding(&self, id: u32) -> bool {
+        let guard = self.inner.read();
+        if u64::from(id) >= guard.count {
+            return false;
+        }
+        let Some(mmap) = guard.mmap.as_ref() else {
+            return false;
+        };
+        let width = self.dim * 2;
+        let start = FLAT_HEADER_BYTES + id as usize * width;
+        let Some(bytes) = mmap.get(start..start + width) else {
+            return false;
+        };
+        let values = bytes_to_f16_slice(bytes);
+        valid_row(values)
     }
 
     /// Reads and decodes slot `vector_id` as `Vec<f32>`, returning `None` if `vector_id >= count`.
@@ -229,7 +241,7 @@ impl FlatVectorStore {
             return None;
         }
         let slice_f16 = bytes_to_f16_slice(&mmap[start..end]);
-        Some(slice_f16.to_f32_vec())
+        valid_row(slice_f16).then(|| slice_f16.to_f32_vec())
     }
 
     /// Parallel SIMD exact cosine dot-product scan over `allowed` vector IDs.
@@ -241,54 +253,80 @@ impl FlatVectorStore {
         allowed: &RoaringBitmap,
         k: usize,
     ) -> Vec<(u32, f32)> {
+        // The non-cancellable entry point can never return Cancelled.
+        self.exact_top_k_until(query_f32, allowed, k, &|| false)
+            .expect("uncancellable flat search")
+    }
+
+    pub(super) fn exact_top_k_until(
+        &self,
+        query_f32: &[f32],
+        allowed: &RoaringBitmap,
+        k: usize,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<Vec<(u32, f32)>, AiError> {
         if k == 0 || query_f32.len() != self.dim || allowed.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let norm_query = l2_normalize(query_f32);
         let guard = self.inner.read();
-        let count = guard.count;
-        if count == 0 {
-            return Vec::new();
-        }
         let Some(mmap) = guard.mmap.as_ref() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-
-        let ids: Vec<u32> = allowed
-            .iter()
-            .take_while(|&id| (id as u64) < count)
-            .collect();
-        if ids.is_empty() {
-            return Vec::new();
-        }
-
         let dim = self.dim;
         let row_bytes = dim * 2;
         let mmap_bytes: &[u8] = mmap;
-
-        let mut scored: Vec<(u32, f32)> = ids
-            .par_chunks(512)
-            .flat_map_iter(|chunk| {
-                let mut scratch = vec![0.0f32; dim];
-                let mut local = Vec::with_capacity(chunk.len());
-                for &id in chunk {
-                    let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
-                    let end = start + row_bytes;
-                    if end <= mmap_bytes.len() {
-                        let row_bytes_slice = &mmap_bytes[start..end];
-                        let f16_slice = bytes_to_f16_slice(row_bytes_slice);
-                        f16_slice.convert_to_f32_slice(&mut scratch);
-                        let score = dot_f32(&norm_query, &scratch);
-                        local.push((id, score));
-                    }
-                }
-                local
-            })
-            .collect();
-
-        top_k_sort(&mut scored, k);
-        scored
+        let mut rows = allowed.iter().take_while(|&id| u64::from(id) < guard.count);
+        let mut best = Vec::new();
+        // Keep a fixed amount of scratch space even for an unindexed restore
+        // containing millions of keyframes. Each block contributes at most k.
+        let mut ids = Vec::with_capacity(32_768.min(allowed.len() as usize));
+        loop {
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            ids.clear();
+            ids.extend(rows.by_ref().take(32_768));
+            if ids.is_empty() {
+                return Ok(best);
+            }
+            let blocks = crate::bounded_compute(|| {
+                ids.par_chunks(512)
+                    .map(|chunk| {
+                        if cancelled() {
+                            return Err(AiError::Cancelled);
+                        }
+                        let mut scratch = vec![0.0f32; dim];
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &id in chunk {
+                            let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
+                            if let Some(bytes) = mmap_bytes.get(start..start + row_bytes) {
+                                bytes_to_f16_slice(bytes).convert_to_f32_slice(&mut scratch);
+                                let score = dot_f32(&norm_query, &scratch);
+                                // A gap left by an incomplete restore is not a zero-score match.
+                                if score.is_finite()
+                                    && (score != 0.0 || scratch.iter().any(|x| *x != 0.0))
+                                {
+                                    local.push((id, score));
+                                }
+                            }
+                        }
+                        if local.len() > k {
+                            top_k_sort(&mut local, k);
+                        }
+                        Ok(local)
+                    })
+                    .collect::<Result<Vec<_>, AiError>>()
+            })?;
+            best.extend(blocks.into_iter().flatten());
+            top_k_sort(&mut best, k);
+        }
     }
+}
+
+#[inline]
+fn valid_row(values: &[f16]) -> bool {
+    values.iter().any(|x| *x != f16::ZERO) && values.iter().all(|x| x.is_finite())
 }
 
 #[inline]
@@ -329,6 +367,89 @@ fn write_header_count(file: &mut File, count: u64) -> Result<(), AiError> {
     Ok(())
 }
 
+fn checked_count(
+    path: &Path,
+    file: &mut File,
+    existing_len: u64,
+    dim: usize,
+) -> Result<u64, AiError> {
+    let row_bytes = (dim as u64) * 2;
+    if existing_len < FLAT_HEADER_BYTES as u64 {
+        return Err(AiError::VectorIndex(format!(
+            "corrupt flat vector header in {} ({existing_len} bytes)",
+            path.display()
+        )));
+    }
+    let (file_dim, file_count) = read_header(file)?;
+    if file_dim as usize != dim {
+        return Err(AiError::VectorIndex(format!(
+            "dimension mismatch in {}: expected {dim}, found {file_dim}",
+            path.display()
+        )));
+    }
+    // Never extend a truncated store with silent zero embeddings.
+    // Spare preallocated space is optional in portable backups.
+    if file_count > (existing_len - FLAT_HEADER_BYTES as u64) / row_bytes
+        || file_count > u64::from(u32::MAX) + 1
+    {
+        return Err(AiError::VectorIndex(format!(
+                    "truncated vector data in {}. Restore the matching analysis backup before opening this library.",path.display()
+                )));
+    }
+    Ok(file_count)
+}
+
+/// A diagnostics or duplicate scan must not create an index, pin a full mmap,
+/// or prevent the live writer from extending the file on Windows.
+pub(super) struct FlatReader {
+    file: std::io::BufReader<File>,
+    next: u64,
+    count: u64,
+    row: Vec<f16>,
+}
+
+impl FlatReader {
+    pub(super) fn open(path: &Path, dim: usize) -> Result<Self, AiError> {
+        if dim == 0 {
+            return Err(AiError::InvalidInput("vector dimension must be > 0".into()));
+        }
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let count = checked_count(path, &mut file, len, dim)?;
+        Ok(Self {
+            file: std::io::BufReader::new(file),
+            next: 0,
+            count,
+            row: vec![f16::ZERO; dim],
+        })
+    }
+
+    // The validated slot count is frozen when the reader opens. Reuse one
+    // row buffer and stream sequential health checks without extra seeks.
+    pub(super) fn read<T>(
+        &mut self,
+        id: u32,
+        extract: impl FnOnce(&[f16]) -> T,
+    ) -> std::io::Result<Option<T>> {
+        let slot = u64::from(id);
+        if slot >= self.count {
+            return Ok(None);
+        }
+        if self.next != slot {
+            let offset = FLAT_HEADER_BYTES as u64 + slot * self.row.len() as u64 * 2;
+            self.file.seek(SeekFrom::Start(offset))?;
+        }
+        self.next = u64::MAX;
+        self.file
+            .read_exact(bytemuck::cast_slice_mut(&mut self.row))?;
+        self.next = slot + 1;
+        if !valid_row(&self.row) {
+            return Ok(None);
+        }
+        Ok(Some(extract(&self.row)))
+    }
+}
+
 fn read_header(file: &mut File) -> Result<(u32, u64), AiError> {
     let mut header = [0u8; FLAT_HEADER_BYTES];
     file.seek(SeekFrom::Start(0))?;
@@ -341,4 +462,48 @@ fn read_header(file: &mut File) -> Result<(u32, u64), AiError> {
     let dim = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
     let count = u64::from_le_bytes(header[16..24].try_into().expect("8 bytes"));
     Ok((dim, count))
+}
+
+#[cfg(test)]
+mod dot_tests {
+    use super::dot_f32;
+
+    #[test]
+    fn failed_growth_restores_mapping_and_sparse_search_skips_empty_slots() {
+        use super::{File, FlatVectorStore, CHUNK_VECTORS};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.f16");
+        let store = FlatVectorStore::open(&path, 4).unwrap();
+        store.write_vector(3, &[1., 0., 0., 0.]).unwrap();
+        // A read-only handle deterministically rejects set_len on both desktop OSes.
+        store.inner.write().file = File::open(path).unwrap();
+        assert!(store
+            .write_vector(CHUNK_VECTORS as u32, &[0., 1., 0., 0.])
+            .is_err());
+        assert_eq!(store.count(), 4);
+        assert_eq!(store.get_f32(3).unwrap(), [1., 0., 0., 0.]);
+        assert!(store.get_f32(1).is_none());
+        let allowed = (0..5).collect();
+        assert_eq!(
+            store.exact_top_k(&[0., 1., 0., 0.], &allowed, 5),
+            vec![(3, 0.)]
+        );
+    }
+
+    #[test]
+    fn dot_matches_scalar_for_face_and_unaligned_vectors() {
+        for n in [0, 1, 7, 15, 16, 17, 127, 512, 768, 1152] {
+            let x = (0..n).map(|i| (i as f32).sin()).collect::<Vec<_>>();
+            let y = (0..n + 3)
+                .map(|i| (0.31 * i as f32).cos())
+                .collect::<Vec<_>>();
+            let accurate = x
+                .iter()
+                .zip(&y)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>();
+            assert!((f64::from(dot_f32(&x, &y)) - accurate).abs() < 1e-4);
+            assert_eq!(dot_f32(&y, &x), dot_f32(&x, &y));
+        }
+    }
 }

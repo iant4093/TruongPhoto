@@ -1,6 +1,5 @@
 //! Clean up: duplicate photos and possibly blurry photos.
 
-use super::{memo_get, memo_put, MemoMap};
 use crate::error::{ApiJson, AppError};
 use crate::extractors::RbacContext;
 use crate::state::AppState;
@@ -18,9 +17,6 @@ use truongphoto_db::repo;
 
 const MAX_DUPLICATE_GROUPS: usize = 1_000;
 
-static DUPLICATES_MEMO: std::sync::LazyLock<MemoMap<DuplicatesResponse>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// A duplicate group as `(asset ids, identical fingerprints, sharpness per asset)`.
 type DuplicateGroupIds = (Vec<String>, bool, Vec<Option<f32>>);
 
@@ -30,44 +26,72 @@ pub async fn list_duplicates(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<DuplicatesResponse>, AppError> {
     let scope = rbac.scope;
+    let memo = &state.resources.insights.duplicates;
+    let key = scope.clone();
+    let _building = memo.building.lock().await;
     let generation = state.db.any_generation();
-    let memo_key = format!("{scope:?}");
-    if let Some(hit) = memo_get(&DUPLICATES_MEMO, &memo_key, generation) {
+    if let Some(hit) = memo.get(&key, generation) {
         return Ok(Json(hit));
     }
+    let epoch = state
+        .resources
+        .release_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let scope_for_load = scope.clone();
-    let (candidates, dismissed, tier, vids) = state
+    let (candidates, dismissed, tier) = state
         .db
         .read(move |conn| {
-            let candidates = repo::insights::list_duplicate_candidates(conn, &scope)?;
-            let dismissed = repo::insights::list_duplicate_dismissals(conn)?;
-            let tier = repo::ai::get_ai_index_state(conn)?.active_vision_tier;
-            let vids = repo::insights::list_photo_vision_vector_ids(conn, tier)?;
-            Ok((candidates, dismissed, tier, vids))
+            let tx = conn.unchecked_transaction()?;
+            let candidates = repo::insights::list_duplicate_candidates(&tx, &scope)?;
+            let dismissed = repo::insights::list_duplicate_dismissals(&tx)?;
+            let tier = repo::ai::get_ai_index_state(&tx)?.active_vision_tier;
+            Ok((candidates, dismissed, tier))
         })
         .await?;
     // AI image embeddings confirm fingerprint matches and catch crops/edits; without an index
     // (AI analysis not run yet) grouping falls back to fingerprints alone.
-    let index = state.ai.vision_index(tier).ok();
-
+    let ai = state.ai.clone();
     let (groups, ids, total_groups) = tokio::task::spawn_blocking(move || {
-        let cache: Vec<std::sync::OnceLock<Option<Vec<f32>>>> = (0..candidates.len())
-            .map(|_| std::sync::OnceLock::new())
-            .collect();
-        let vector = |i: usize| -> Option<&Vec<f32>> {
-            cache[i]
-                .get_or_init(|| {
-                    let index = index.as_ref()?;
-                    let vid = *vids.get(&candidates[i].id)?;
-                    index.flat().get_f32(vid).map(|v| l2_normalize(&v))
-                })
-                .as_ref()
+        let index = if candidates.iter().any(|c| c.vector_id.is_some()) {
+            truongphoto_ai::VectorCoverage::open(
+                ai.vectors_dir(),
+                &format!("vision_{}", tier.as_str()),
+                tier.dim(),
+            )?
+        } else {
+            None
         };
-        let similarity = |a: usize, b: usize| -> Option<f32> {
-            let (va, vb) = (vector(a)?, vector(b)?);
-            Some(va.iter().zip(vb).map(|(x, y)| x * y).sum())
+        // A fixed number of slots bounds memory independently of library size.
+        // A collision replaces only that slot. Arc keeps the other side alive.
+        const SLOTS: usize = 1024;
+        let mut cache = vec![None::<(u32, Arc<Vec<f32>>)>; SLOTS];
+        let mut vector = |vid: u32| -> std::io::Result<Option<Arc<Vec<f32>>>> {
+            let Some(index) = index.as_ref() else {
+                return Ok(None);
+            };
+            let slot = &mut cache[vid as usize % SLOTS];
+            if let Some((key, v)) = slot {
+                if *key == vid {
+                    return Ok(Some(v.clone()));
+                }
+            }
+            let Some(row) = index.get_f32(vid)? else {
+                return Ok(None);
+            };
+            let vec = Arc::new(l2_normalize(&row));
+            *slot = Some((vid, vec.clone()));
+            Ok(Some(vec))
         };
-        let mut groups = repo::insights::group_duplicates(&candidates, &dismissed, &similarity);
+        let similarity = |a: usize, b: usize| -> std::io::Result<Option<f32>> {
+            let (Some(a), Some(b)) = (candidates[a].vector_id, candidates[b].vector_id) else {
+                return Ok(None);
+            };
+            let (Some(va), Some(vb)) = (vector(a)?, vector(b)?) else {
+                return Ok(None);
+            };
+            Ok(Some(truongphoto_ai::vector::flat_store::dot_f32(&va, &vb)))
+        };
+        let mut groups = repo::insights::try_group_duplicates(&candidates, &dismissed, similarity)?;
         let total_groups = groups.len() as u64;
         groups.truncate(MAX_DUPLICATE_GROUPS);
         let out: Vec<DuplicateGroupIds> = groups
@@ -81,11 +105,12 @@ pub async fn list_duplicates(
                 (ids, identical, sharpness)
             })
             .collect();
-        let ids: Vec<String> = out.iter().flat_map(|(m, _, _)| m.clone()).collect();
-        (out, ids, total_groups)
+        let ids: Vec<String> = out.iter().flat_map(|(m, _, _)| m.iter().cloned()).collect();
+        Ok::<_, truongphoto_ai::AiError>((out, ids, total_groups))
     })
     .await
-    .map_err(|e| AppError::internal(format!("Duplicate finder worker panicked: {e}")))?;
+    .map_err(|e| AppError::internal(format!("Duplicate finder worker panicked: {e}")))?
+    .map_err(|e| AppError::internal(format!("Could not read duplicate comparison data: {e}")))?;
 
     let summaries = state
         .db
@@ -123,7 +148,17 @@ pub async fn list_duplicates(
         total_assets,
         total_groups,
     };
-    memo_put(&DUPLICATES_MEMO, memo_key, generation, response.clone());
+    if response.total_assets <= 4_000
+        && !state.resources.constrained()
+        && generation == state.db.any_generation()
+        && epoch
+            == state
+                .resources
+                .release_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+    {
+        memo.put(key, generation, &response);
+    }
     Ok(Json(response))
 }
 
@@ -145,7 +180,12 @@ pub async fn dismiss_duplicates(
     let now_ms = Utc::now().timestamp_millis();
     state
         .db
-        .write(move |conn| repo::insights::dismiss_duplicates(conn, &req.asset_ids, now_ms))
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            repo::insights::dismiss_duplicates(&tx, &req.asset_ids, now_ms)?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

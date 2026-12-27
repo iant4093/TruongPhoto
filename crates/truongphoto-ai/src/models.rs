@@ -540,14 +540,13 @@ impl ModelDownloader {
                     let existing_len = meta.len();
                     // Verify existing file length against remote Content-Length when reachable so
                     // truncated/corrupt files are re-downloaded instead of permanently stuck.
-                    let remote_len = self
-                        .client
-                        .head(url)
-                        .send()
-                        .await
-                        .ok()
-                        .filter(|r| r.status().is_success())
-                        .and_then(|r| r.content_length());
+                    let remote_len = tokio::select! {
+                        _ = cancel.cancelled() => return Err(AiError::Cancelled),
+                        result = self.client.head(url).send() => result,
+                    }
+                    .ok()
+                    .filter(|r| r.status().is_success())
+                    .and_then(|r| r.content_length());
                     if remote_len.is_none_or(|len| len == existing_len) {
                         let effective_total =
                             total_hint.max(prior_bytes.saturating_add(existing_len));
@@ -655,6 +654,9 @@ impl ModelDownloader {
             let mut reader = tokio::fs::File::open(&part_path).await?;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
+                if cancel.is_cancelled() {
+                    return Err(AiError::Cancelled);
+                }
                 let n = reader.read(&mut buf).await?;
                 if n == 0 {
                     break;
@@ -754,6 +756,9 @@ impl ModelDownloader {
             }
         }
 
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
         let part_for_rename = part_path.clone();
         let final_for_rename = final_path.clone();
         let rename_res = tokio::task::spawn_blocking(move || {

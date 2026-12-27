@@ -9,6 +9,7 @@ import { Lightbox } from '../src/components/Lightbox';
 import { TimelineScrubber } from '../src/components/TimelineScrubber';
 import { AlbumsView } from '../src/components/views/AlbumsView';
 import { TrashView } from '../src/components/views/TrashView';
+import { purgeTrashAssets, restoreTrashAssets } from '../src/lib/api';
 import { GB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
@@ -417,8 +418,159 @@ describe('App Upload button RBAC', () => {
   });
 });
 
+describe('Trash cleanup', () => {
+  it('explains mixed cleanup by folder before acting and leaves both items alone on cancel', async () => {
+    const items = [
+      { ...rawLiveAssetSummary, id: 'a', deleted_at_ms: 100, allow_disk_delete: true },
+      {
+        ...rawLiveAssetSummary,
+        id: 'b',
+        deleted_at_ms: 101,
+        folder_id: 'card',
+        allow_disk_delete: false,
+      },
+    ];
+    const fetch = vi.fn(async () => jsonResponse({ items, total_count: items.length }));
+    vi.stubGlobal('fetch', fetch);
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      folders: [
+        { ...sampleFolder, name: 'Imports' },
+        { ...sampleFolder, id: 'card', name: 'Camera' },
+      ],
+    });
+    render(<TrashView />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Select All' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove from Trash' }));
+    const prompt = useFeedback.getState().confirm;
+    expect(prompt?.title).toBe('Remove 2 items from Trash?');
+    expect(prompt?.message).toContain('for 1 item in Imports will move');
+    expect(prompt?.message).toContain('for 1 item in Camera will stay on disk');
+    await act(async () => useFeedback.getState().answer(false));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Restore (2)' })).toBeTruthy();
+  });
+
+  it('uses the reviewed disk policy, warns about skipped items and keeps the warning on refresh', async () => {
+    const items = [
+      { ...rawLiveAssetSummary, id: 'a', deleted_at_ms: 100, allow_disk_delete: true },
+      {
+        ...rawLiveAssetSummary,
+        id: 'b',
+        deleted_at_ms: 101,
+        allow_disk_delete: true,
+        purge_pending: true,
+      },
+    ];
+    let posted: unknown;
+    let loads = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/trash/purge') {
+          posted = JSON.parse(String(init?.body));
+          return jsonResponse({
+            purged_count: 1,
+            disk_deleted_files: 1,
+            db_only_assets: 0,
+            partial_errors: ['The second photo is offline.'],
+          });
+        }
+        if (url === '/api/trash?preview=true') {
+          loads++;
+          const current = posted ? items.slice(1) : items;
+          return jsonResponse({ items: current, total_count: current.length });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      folders: [sampleFolder],
+    });
+    render(<TrashView />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Select All' }));
+    expect(screen.getByRole('button', { name: 'Restore (1)' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Empty Trash' }));
+    expect(useFeedback.getState().confirm?.message).toMatch(/for 2 items .*will move/i);
+    expect(useFeedback.getState().confirm?.message).toContain('can’t restore');
+    act(() => useFeedback.getState().answer(true));
+    await waitFor(() => expect(loads).toBeGreaterThan(1));
+    expect(posted).toEqual({
+      asset_ids: ['a', 'b'],
+      expected: {
+        a: { folder_id: sampleFolder.id, deleted_at_ms: 100, allow_disk_delete: true },
+        b: { folder_id: sampleFolder.id, deleted_at_ms: 101, allow_disk_delete: true },
+      },
+    });
+    const warning = await screen.findByRole('alert');
+    expect(warning.textContent).toContain('Removed 1 of 2 items');
+    expect(warning.textContent).toContain('The second photo is offline.');
+    expect(useFeedback.getState().toasts).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Restore (0)' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('stops before the next batch when the server reports interrupted cleanup', async () => {
+    const items = Array.from({ length: 2001 }, (_, i) => ({
+      id: String(i),
+      deleted_at_ms: i,
+      folder_id: 'f',
+      allow_disk_delete: true,
+    }));
+    const partial = {
+      purged_count: 7,
+      disk_deleted_files: 9,
+      db_only_assets: 0,
+      interrupted: true,
+      partial_errors: ['Cleanup stopped before it could finish.'],
+    };
+    const fetch = vi.fn(async () => jsonResponse(partial));
+    vi.stubGlobal('fetch', fetch);
+    expect(await purgeTrashAssets(items)).toEqual(partial);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains confirmed counts when a later request fails and does not retry', async () => {
+    const items = Array.from({ length: 2001 }, (_, i) => ({
+      id: String(i),
+      deleted_at_ms: i,
+      folder_id: 'f',
+      allow_disk_delete: false,
+    }));
+    const calls: number[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        calls.push(body.asset_ids.length);
+        if (body.asset_ids.length === 1) return jsonResponse({ message: 'Trash changed' }, 409);
+        return String(input).endsWith('restore')
+          ? jsonResponse({ restored_count: 2000 })
+          : jsonResponse({
+              purged_count: 2000,
+              disk_deleted_files: 0,
+              db_only_assets: 2000,
+              partial_errors: [],
+            });
+      }),
+    );
+    const removed = await purgeTrashAssets(items);
+    expect(removed.purged_count).toBe(2000);
+    expect(removed.partial_errors[0]).toMatch(/could not be confirmed/);
+    const restored = await restoreTrashAssets(items.map((item) => item.id));
+    expect(restored.restored_count).toBe(2000);
+    expect(restored.failure).toMatch(/could not be confirmed/);
+    expect(calls).toEqual([2000, 1, 2000, 1]);
+  });
+});
+
 describe('TrashView RBAC', () => {
-  it('hides Permanently Purge and Empty Trash for contributor and displays them for admin', async () => {
+  it('hides Remove from Trash and Empty Trash for contributor and displays them for admin', async () => {
     const trashedAsset: AssetSummary = {
       ...rawLiveAssetSummary,
       id: 'asset-trashed-1',
@@ -436,7 +588,7 @@ describe('TrashView RBAC', () => {
       }),
     );
 
-    // Contributor: sees Restore + countdown, NEVER Permanently Purge / Empty Trash
+    // Contributor: sees Restore + countdown, NEVER Remove from Trash / Empty Trash
     useAppStore.setState({
       initialized: true,
       authenticated: true,
@@ -446,11 +598,11 @@ describe('TrashView RBAC', () => {
     const contribView = render(<TrashView />);
     await screen.findByText(/days left/i);
     expect(screen.getByRole('button', { name: /Restore/i })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /Permanently Purge/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Remove from Trash/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /Empty Trash/i })).toBeNull();
     contribView.unmount();
 
-    // Admin: sees Permanently Purge + Empty Trash
+    // Admin: sees Remove from Trash + Empty Trash
     useAppStore.setState({
       initialized: true,
       authenticated: true,
@@ -464,7 +616,7 @@ describe('TrashView RBAC', () => {
       </>,
     );
     await screen.findByText(/days left/i);
-    expect(screen.getByRole('button', { name: /Permanently Purge/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Remove from Trash/i })).toBeTruthy();
     expect(screen.getByRole('button', { name: /Empty Trash/i })).toBeTruthy();
   });
 });

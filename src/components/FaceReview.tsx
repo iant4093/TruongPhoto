@@ -1,0 +1,658 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  ApiClientError,
+  getAssignmentConflicts,
+  type AssignmentConflict,
+  skipPeopleUndo,
+  dismissMergeSuggestion,
+  faceThumbUrl,
+  getFaces,
+  getPeopleHistory,
+  getSampleFaces,
+  listPeople,
+  reassignFace,
+  undoPeople,
+  updatePerson,
+  previewPeople,
+  rebuildPeople,
+  type DetectedFace,
+} from '../lib/api';
+import { usePeoplePage } from './usePeoplePage';
+import { notifyError, notifySuccess } from '../store/feedback';
+import { useAppStore } from '../store/useAppStore';
+import type { PersonSummary } from '../types/api';
+
+function changed() {
+  useAppStore.getState().bumpLibraryRevision();
+}
+export function UndoPeople({ onUndo, disabled }: { onUndo?: () => void; disabled?: boolean } = {}) {
+  const [stale, setStale] = useState<number>();
+  const [last, setLast] = useState<[number, string] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const revision = useAppStore((s) => s.libraryRevision);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    void getPeopleHistory()
+      .then((res) => {
+        if (alive) setLast(Array.isArray(res) ? res : null);
+      })
+      .catch(() => {
+        if (alive) setLast(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [revision, retry]);
+  if (!last) return null;
+  if (stale === last[0]) {
+    return (
+      <div className="row" role="status">
+        <small>
+          Later changes prevent undoing “{last[1]}”. Skipping removes only this undo entry.
+        </small>
+        <button
+          className="button"
+          type="button"
+          disabled={busy || disabled}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              await skipPeopleUndo(last[0]);
+              setLast(null);
+              setStale(undefined);
+              changed();
+            } catch (err) {
+              notifyError(err, 'Could not skip this edit');
+            } finally {
+              setBusy(false);
+              setRetry((n) => n + 1);
+            }
+          }}
+        >
+          Skip stale edit
+        </button>
+        <button
+          className="button"
+          type="button"
+          disabled={busy}
+          onClick={() => setStale(undefined)}
+        >
+          Cancel
+        </button>
+      </div>
+    );
+  }
+  const undo = async () => {
+    setBusy(true);
+    try {
+      await undoPeople(last[0]);
+      setLast(null);
+      changed();
+      onUndo?.();
+      notifySuccess('Restored previous People edit');
+    } catch (err) {
+      if (
+        err instanceof ApiClientError &&
+        (err.details as { stale_entry?: number } | null)?.stale_entry === last[0]
+      )
+        setStale(last[0]);
+      else {
+        setRetry((n) => n + 1);
+        notifyError(err, 'Could not undo edit');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      className="button"
+      disabled={disabled || busy}
+      title="Undo the most recent People edit on this server"
+      onClick={() => void undo()}
+    >
+      {busy ? 'Restoring…' : `Undo · ${last[1]}`}
+    </button>
+  );
+}
+
+function MoveFace({ faces, save }: { faces: DetectedFace[]; save: (id: string) => void }) {
+  const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(12);
+  const [open, setOpen] = useState(false);
+  const page = usePeoplePage(open, query);
+  const key = query.trim().toLocaleLowerCase();
+  const assigned = new Set(faces.map((f) => f.person_id));
+  const matches = (page.people ?? []).filter(
+    (p) => !assigned.has(p.id) && (p.name || 'Unnamed').toLocaleLowerCase().includes(key),
+  );
+  return (
+    <details className="move-face" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>Move to person</summary>
+      <input
+        type="search"
+        className="text-input"
+        aria-label="Find person"
+        placeholder="Search by name"
+        value={query}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setLimit(12);
+        }}
+      />
+      <div className="move-face-list">
+        {matches.slice(0, limit).map((p) => (
+          <button
+            type="button"
+            className="button button-quiet"
+            key={p.id}
+            onClick={() => save(p.id)}
+          >
+            {p.cover_face_id && (
+              <img
+                loading="lazy"
+                decoding="async"
+                src={faceThumbUrl(p.cover_face_id)}
+                width={38}
+                height={38}
+                alt=""
+              />
+            )}
+            <span>
+              {p.name || 'Unnamed'} · {p.face_count} {p.face_count === 1 ? 'face' : 'faces'}
+            </span>
+          </button>
+        ))}
+      </div>
+      {page.failed ? (
+        <button type="button" className="button" onClick={page.retry}>
+          Could not load people · Retry
+        </button>
+      ) : !page.people ? (
+        <small>Loading people…</small>
+      ) : (
+        !matches.length && !page.more && <small>No matching people available for this photo.</small>
+      )}
+      {(matches.length > limit || page.more) && (
+        <button
+          type="button"
+          className="button"
+          disabled={page.busy}
+          onClick={() => {
+            if (limit >= matches.length) page.loadMore();
+            setLimit(limit + 24);
+          }}
+        >
+          Show more
+        </button>
+      )}
+    </details>
+  );
+}
+
+export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean }) {
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [faces, setFaces] = useState<DetectedFace[]>([]);
+  const [edit, setEdit] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [name, setName] = useState('');
+  const revision = useAppStore((s) => s.libraryRevision);
+  useEffect(() => {
+    let alive = true;
+    setFailed(false);
+    void getFaces(assetId)
+      .then((rows) => {
+        if (alive && Array.isArray(rows)) setFaces(rows);
+      })
+      .catch(() => {
+        if (alive) {
+          setFaces([]);
+          setFailed(true);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [assetId, revision, retry]);
+  const {
+    people,
+    failed: peopleError,
+    retry: retryNames,
+  } = usePeoplePage(!!edit && !!name.trim(), name, true);
+  const [edited, setEdited] = useState(false);
+  if (failed && admin)
+    return (
+      <button className="button button-quiet" type="button" onClick={() => setRetry((n) => n + 1)}>
+        Could not load faces · Retry
+      </button>
+    );
+  if (!faces.length) return admin && edited ? <UndoPeople /> : null;
+  const sameName = name.trim()
+    ? (people ?? []).filter(
+        (p) => p.name?.trim().toLocaleLowerCase() === name.trim().toLocaleLowerCase(),
+      )
+    : [];
+  const save = async (
+    f: DetectedFace,
+    kind: 'cover' | 'name' | 'move' | 'remove' | 'ignore',
+    id?: string,
+  ) => {
+    setBusy(true);
+    try {
+      if (kind === 'cover' && f.person_id) await updatePerson(f.person_id, { cover_face_id: f.id });
+      else
+        await reassignFace(
+          f.person_id ?? 'unassigned',
+          f.id,
+          kind === 'move'
+            ? { target_person_id: id }
+            : kind === 'name'
+              ? { new_person_name: name.trim() }
+              : {},
+          kind === 'ignore',
+        );
+      setEdit(undefined);
+      setEdited(true);
+      changed();
+      notifySuccess('Face corrected');
+    } catch (err) {
+      notifyError(err, 'Could not update this face');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="stack face-review">
+      <div className="workspace-label">People in this photo</div>
+      {faces.map((f) => (
+        <div key={f.id} className="stack">
+          <button
+            type="button"
+            className="button button-quiet"
+            disabled={!admin || busy}
+            aria-expanded={edit === f.id}
+            onClick={() => {
+              setName('');
+              setEdit(edit === f.id ? undefined : f.id);
+            }}
+          >
+            <img src={faceThumbUrl(f.id)} width="42" height="42" alt="" />
+            {f.person_name || (f.person_id ? 'Unnamed' : 'Unassigned')}
+            {admin && <small> · Edit</small>}
+          </button>
+          {admin && edit === f.id && (
+            <fieldset disabled={busy} className="stack">
+              <MoveFace faces={faces} save={(id) => void save(f, 'move', id)} />
+              {peopleError && (
+                <button type="button" className="button" onClick={retryNames}>
+                  Could not check this name · Retry
+                </button>
+              )}
+              <input
+                className="text-input"
+                placeholder="New person’s name"
+                aria-label="New person’s name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                maxLength={100}
+              />
+              {sameName.length > 0 && (
+                <>
+                  <small role="status">
+                    That name is already in People. Choose an existing person or create a separate
+                    profile.
+                  </small>
+                  {sameName.map((p) => {
+                    const present = faces.some((face) => face.person_id === p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        disabled={present}
+                        className="button"
+                        onClick={() => void save(f, 'move', p.id)}
+                      >
+                        {p.cover_face_id && (
+                          <img width={36} height={36} src={faceThumbUrl(p.cover_face_id)} alt="" />
+                        )}
+                        {present ? 'Already in this photo' : 'Move to'} {p.name} · {p.face_count}{' '}
+                        faces
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+              <button
+                type="button"
+                className="button"
+                disabled={!name.trim() || !people}
+                onClick={() => void save(f, 'name')}
+              >
+                {sameName.length ? 'Create a different person with this name' : 'Create new person'}
+              </button>
+              {f.person_id && (
+                <>
+                  <button type="button" className="button" onClick={() => void save(f, 'cover')}>
+                    Set as cover
+                  </button>
+                  <button type="button" className="button" onClick={() => void save(f, 'remove')}>
+                    Not this person
+                  </button>
+                </>
+              )}
+              <button type="button" className="button" onClick={() => void save(f, 'ignore')}>
+                Not a face · Ignore
+              </button>
+            </fieldset>
+          )}
+        </div>
+      ))}
+      {admin && <UndoPeople disabled={busy} />}
+    </section>
+  );
+}
+
+export function FaceSamples({ person }: { person: PersonSummary }) {
+  const [open, setOpen] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [samples, setSamples] = useState<{ id: string; rows: string[] }>();
+  const ids = samples?.id === person.id ? samples.rows : undefined;
+  useEffect(() => {
+    if (!open || ids) return;
+    const request = new AbortController();
+    setFailed(false);
+    void getSampleFaces(person.id, request.signal)
+      .then((rows) => {
+        if (!request.signal.aborted) setSamples({ id: person.id, rows });
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setFailed(true);
+      });
+    return () => request.abort();
+  }, [person.id, open, ids, retry]);
+  return (
+    <details onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        {person.name || 'Unnamed'} · {person.face_count} faces
+      </summary>
+      {failed && (
+        <button type="button" className="button" onClick={() => setRetry((n) => n + 1)}>
+          Retry samples
+        </button>
+      )}
+      {ids?.map((id) => (
+        <img
+          key={id}
+          src={faceThumbUrl(id)}
+          width="68"
+          height="68"
+          alt="Face sample"
+          loading="lazy"
+        />
+      ))}
+    </details>
+  );
+}
+
+export function RebuildPeople({ items }: { items: PersonSummary[] }) {
+  const [plan, setPlan] = useState<[string, string[]][]>();
+  const [busy, setBusy] = useState(false);
+  const [extra, setExtra] = useState<PersonSummary[]>([]);
+  const preview = useRef<AbortController | null>(null);
+  useEffect(() => () => preview.current?.abort(), []);
+  const names = new Map(plan ? [...items, ...extra].map((p) => [p.id, p] as const) : []);
+  const missing = plan?.some(([id, sources]) =>
+    [id, ...sources].some((person) => !names.has(person)),
+  );
+  const run = async () => {
+    setBusy(true);
+    const pending = plan ? null : new AbortController();
+    preview.current = pending;
+    try {
+      if (!plan) {
+        const res = await previewPeople(pending?.signal);
+        if (pending?.signal.aborted) return;
+        const loaded = new Set(items.map((p) => p.id));
+        const missing = Array.from(
+          new Set(res.flatMap(([id, sources]) => [id, ...sources])),
+        ).filter((id) => !loaded.has(id));
+        const rest: PersonSummary[] = [];
+        for (let i = 0; i < missing.length; i += 100) {
+          const page = await listPeople({
+            ids: missing.slice(i, i + 100),
+            signal: pending?.signal,
+          });
+          if (pending?.signal.aborted) return;
+          rest.push(...page.items);
+        }
+        setExtra(rest);
+        setPlan(res);
+      } else {
+        const n = await rebuildPeople(plan);
+        setPlan(undefined);
+        changed();
+        notifySuccess(`Merged ${n} duplicate ${n === 1 ? 'group' : 'groups'}`);
+      }
+    } catch (err) {
+      if (!pending?.signal.aborted) {
+        setPlan(undefined);
+        notifyError(err, 'Could not rebuild people');
+      }
+    } finally {
+      preview.current = null;
+      setBusy(false);
+    }
+  };
+  return (
+    <details
+      className="rebuild-people"
+      onToggle={(e) => {
+        if (!e.currentTarget.open) preview.current?.abort();
+      }}
+    >
+      <summary>Repair existing groups</summary>
+      <p>
+        Compare saved faces without running a model. Expand a person to check sample photos. The
+        first person in each group will be kept. You can undo the batch in People.
+      </p>
+      {!!plan?.length && (
+        <p>
+          Skip leaves a group out of this repair. Different people keeps that profile apart from the
+          first person in the group in future reviews and automatic merges.
+        </p>
+      )}
+      {missing && (
+        <p role="alert">Some people have changed. Refresh People before applying these merges.</p>
+      )}
+      {plan?.length === 0 && <p>No high-confidence duplicates found.</p>}
+      {plan?.map(([target, sources]) => (
+        <div className="row repair-group" key={target}>
+          {[target, ...sources].map((id) => {
+            const p = names.get(id);
+            return p ? (
+              <div key={id}>
+                <FaceSamples person={p} />
+                {id !== target && (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const keep = names.get(target);
+                        if (!keep) throw new Error('Refresh the review to see both profiles.');
+                        await dismissMergeSuggestion(target, id, {
+                          [target]: keep.updated_at_ms,
+                          [id]: p.updated_at_ms,
+                        });
+                        setPlan(plan.filter(([keep]) => keep !== target));
+                        notifySuccess('Kept these people apart. Undo is available in People.');
+                        changed();
+                      } catch (err) {
+                        notifyError(err, 'Could not keep people apart');
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    Different people
+                  </button>
+                )}
+              </div>
+            ) : null;
+          })}
+          <button
+            type="button"
+            className="button"
+            disabled={busy}
+            onClick={() => setPlan(plan.filter(([id]) => id !== target))}
+          >
+            Skip
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        disabled={busy || missing || plan?.length === 0}
+        className="button"
+        onClick={() => void run()}
+      >
+        {busy
+          ? 'Working…'
+          : plan
+            ? `Apply ${plan.length} ${plan.length === 1 ? 'group' : 'groups'}`
+            : 'Preview changes'}
+      </button>
+      {plan && (
+        <button type="button" className="button" disabled={busy} onClick={() => setPlan(undefined)}>
+          Cancel
+        </button>
+      )}
+    </details>
+  );
+}
+
+export function RepeatedAssignments() {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState<AssignmentConflict[]>();
+  const [error, setError] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [skip, setSkip] = useState(0);
+  const offset = Math.floor(skip / 100) * 100;
+  const [retry, setRetry] = useState(0);
+  const revision = useAppStore((s) => s.libraryRevision);
+  const openPhoto = useAppStore((s) => s.openLightbox);
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setData(undefined);
+    setError(false);
+    void getAssignmentConflicts(offset)
+      .then((res) => {
+        if (!alive) return;
+        if (!res.length && offset > 0) {
+          setSkip(offset - 1);
+          return;
+        }
+        setData(res);
+        setSkip((index) => Math.min(offset + Math.max(0, res.length - 1), index));
+      })
+      .catch(() => {
+        if (alive) setError(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, retry, revision, offset]);
+  const row = data?.[skip - offset];
+  const unassign = async (face: string) => {
+    if (!row) return;
+    setBusy(true);
+    try {
+      await reassignFace(row.person_id, face, {});
+      changed();
+      notifySuccess('Face unassigned. Undo is available in People.');
+    } catch (err) {
+      notifyError(err, 'Could not unassign this face');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <details className="rebuild-people" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>Check repeated assignments in one photo</summary>
+      {open &&
+        (error ? (
+          <button className="button" type="button" onClick={() => setRetry((n) => n + 1)}>
+            Could not check assignments · Retry
+          </button>
+        ) : !data ? (
+          <small>Checking assignments…</small>
+        ) : !row ? (
+          <p>No repeated assignments found.</p>
+        ) : (
+          <>
+            <p>
+              {row.name || 'One profile'} appears {row.face_ids.length} times in this photo.
+              Reflections and collages can be correct. Unassign only a face that belongs to someone
+              else.
+            </p>
+            <div className="row" style={{ gap: 12, flexWrap: 'wrap' }}>
+              {row.face_ids.map((id, i) => (
+                <div key={id} className="stack">
+                  <img
+                    width={96}
+                    height={96}
+                    src={faceThumbUrl(id)}
+                    alt={`Assigned face ${i + 1}`}
+                  />
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busy}
+                    aria-label={`Unassign face ${i + 1}`}
+                    onClick={() => void unassign(id)}
+                  >
+                    Unassign
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="button"
+                onClick={() => openPhoto(row.asset_id, [row.asset_id])}
+              >
+                Inspect photo
+              </button>
+              <button
+                type="button"
+                className="button"
+                disabled={busy || skip === 0}
+                onClick={() => setSkip(skip - 1)}
+              >
+                Previous
+              </button>
+              <span>
+                {skip + 1} of {row.total}
+              </span>
+              <button
+                type="button"
+                className="button"
+                disabled={busy || skip + 1 >= row.total}
+                onClick={() => setSkip(skip + 1)}
+              >
+                Next
+              </button>
+            </div>
+          </>
+        ))}
+    </details>
+  );
+}

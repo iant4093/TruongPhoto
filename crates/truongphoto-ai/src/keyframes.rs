@@ -205,7 +205,8 @@ fn sample_long_video_keyframes(
     video_path: &Path,
     duration_ms: i64,
     max_frames: u32,
-) -> Result<Vec<SampledKeyframe>, AiError> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FrameStream, AiError> {
     let wanted = u32::try_from(duration_ms / LONG_VIDEO_SPACING_MS)
         .unwrap_or(u32::MAX)
         .clamp(1, max_frames);
@@ -220,6 +221,7 @@ fn sample_long_video_keyframes(
         let mut cmd = Command::new(ffmpeg);
         hide_console_window(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error"])
+            .args(["-threads", "2", "-filter_threads", "1"])
             .args(truongphoto_core::process::ffmpeg_hw_decode_args())
             .arg("-ss")
             .arg(format!("{:.3}", timestamp_ms as f64 / 1000.0))
@@ -227,18 +229,13 @@ fn sample_long_video_keyframes(
             .arg(video_path)
             .args(["-vf", KEYFRAME_SCALE_FILTER, "-frames:v", "1"])
             .arg(&out);
-        match truongphoto_core::process::run_command_with_timeout(
+        match truongphoto_core::process::run_command_cancellable(
             &mut cmd,
             std::time::Duration::from_secs(60),
+            cancelled,
         ) {
             Ok(res) if res.status.success() && out.is_file() => {
-                let img = image::open(&out)
-                    .map_err(|e| AiError::Image(format!("open keyframe {}: {e}", out.display())))?
-                    .to_rgb8();
-                keyframes.push(SampledKeyframe {
-                    timestamp_ms,
-                    image: img,
-                });
+                keyframes.push((out, timestamp_ms));
             }
             Ok(res) => {
                 last_err = Some(AiError::ExternalTool(format!(
@@ -247,26 +244,39 @@ fn sample_long_video_keyframes(
                     String::from_utf8_lossy(&res.stderr).trim()
                 )));
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(AiError::Io(e))
+            }
             Err(e) => last_err = Some(AiError::Io(e)),
         }
     }
     match (keyframes.is_empty(), last_err) {
         (true, Some(err)) => Err(err),
-        _ => Ok(keyframes),
+        _ => Ok(decode_frames(tmp_dir, keyframes.into_iter())),
     }
 }
 
 /// Samples scene-change + interval-capped keyframes from `video_path` using `ffmpeg`.
-///
-/// Every frame is decoded (`-skip_frame nokey` would miss scene changes between a video's
-/// keyframes, which can be many seconds apart), but frames are written at the working size.
-/// Videos longer than 10 minutes are sampled at evenly spaced points instead.
-pub fn sample_video_keyframes(
+pub type FrameStream = Box<dyn Iterator<Item = Result<SampledKeyframe, AiError>> + Send>;
+
+/// Keep the temporary directory alive only while frames are being consumed.
+/// Video analysis needs just the primary frame and one working frame in memory.
+pub fn stream_video_keyframes(video_path: &Path, max_frames: u32) -> Result<FrameStream, AiError> {
+    stream_video_keyframes_cancellable(video_path, max_frames, &|| false)
+}
+
+pub fn stream_video_keyframes_cancellable(
     video_path: &Path,
     max_frames: u32,
-) -> Result<Vec<SampledKeyframe>, AiError> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FrameStream, AiError> {
     if max_frames == 0 {
-        return Ok(Vec::new());
+        return Ok(Box::new(std::iter::empty()));
     }
     let ffmpeg = resolve_binary("TP_FFMPEG_PATH", "ffmpeg").ok_or_else(|| {
         AiError::ExternalTool("ffmpeg binary not found on system or TP_FFMPEG_PATH".to_string())
@@ -274,7 +284,13 @@ pub fn sample_video_keyframes(
     let probed_duration_ms = resolve_binary("TP_FFPROBE_PATH", "ffprobe")
         .and_then(|ffprobe| probe_duration_ms(&ffprobe, video_path));
     if let Some(duration_ms) = probed_duration_ms.filter(|&ms| ms > LONG_VIDEO_MS) {
-        return sample_long_video_keyframes(&ffmpeg, video_path, duration_ms, max_frames);
+        return sample_long_video_keyframes(
+            &ffmpeg,
+            video_path,
+            duration_ms,
+            max_frames,
+            cancelled,
+        );
     }
 
     let tmp_dir = TempDirGuard::new()?;
@@ -286,15 +302,17 @@ pub fn sample_video_keyframes(
         "select='eq(n,0)+gt(scene,0.3)*gte(t-prev_selected_t,5)+gte(t-prev_selected_t,30)',{KEYFRAME_SCALE_FILTER},showinfo"
     );
     cmd.args(["-hide_banner", "-loglevel", "info"])
+        .args(["-threads", "2", "-filter_threads", "1"])
         .args(truongphoto_core::process::ffmpeg_hw_decode_args())
         .arg("-i")
         .arg(video_path)
         .args(["-vf", filter.as_str(), "-fps_mode", "vfr", "-frames:v"])
         .arg(max_frames.to_string())
         .arg(&pattern);
-    let output = truongphoto_core::process::run_command_with_timeout(
+    let output = truongphoto_core::process::run_command_cancellable(
         &mut cmd,
         std::time::Duration::from_secs(300),
+        cancelled,
     )?;
 
     if !output.status.success() {
@@ -319,13 +337,23 @@ pub fn sample_video_keyframes(
         let mut fb_cmd = Command::new(&ffmpeg);
         hide_console_window(&mut fb_cmd);
         fb_cmd
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "2",
+                "-filter_threads",
+                "1",
+                "-i",
+            ])
             .arg(video_path)
             .args(["-vf", KEYFRAME_SCALE_FILTER, "-frames:v", "1"])
             .arg(&fallback_out);
-        let fb_out = truongphoto_core::process::run_command_with_timeout(
+        let fb_out = truongphoto_core::process::run_command_cancellable(
             &mut fb_cmd,
             std::time::Duration::from_secs(60),
+            cancelled,
         )?;
         if fb_out.status.success() && fallback_out.is_file() {
             frame_paths.push(fallback_out);
@@ -333,7 +361,7 @@ pub fn sample_video_keyframes(
     }
 
     if frame_paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Box::new(std::iter::empty()));
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -355,18 +383,31 @@ pub fn sample_video_keyframes(
             .collect();
     }
 
-    let mut keyframes = Vec::with_capacity(frame_paths.len());
-    for (path, timestamp_ms) in frame_paths.into_iter().zip(pts_ms.into_iter()) {
-        let img = image::open(&path)
-            .map_err(|e| AiError::Image(format!("open keyframe {}: {e}", path.display())))?
-            .to_rgb8();
-        keyframes.push(SampledKeyframe {
-            timestamp_ms,
-            image: img,
-        });
-    }
+    Ok(decode_frames(tmp_dir, frame_paths.into_iter().zip(pts_ms)))
+}
 
-    Ok(keyframes)
+fn decode_frames(
+    tmp_dir: TempDirGuard,
+    frames: impl Iterator<Item = (PathBuf, i64)> + Send + 'static,
+) -> FrameStream {
+    Box::new(frames.map(move |(path, timestamp_ms)| {
+        let _guard = &tmp_dir;
+        let image = image::open(&path)
+            .map_err(|e| AiError::Image(format!("open keyframe {}: {e}", path.display())))?
+            .into_rgb8();
+        Ok(SampledKeyframe {
+            timestamp_ms,
+            image,
+        })
+    }))
+}
+
+/// Convenience for callers that explicitly need all frames at once.
+pub fn sample_video_keyframes(
+    video_path: &Path,
+    max_frames: u32,
+) -> Result<Vec<SampledKeyframe>, AiError> {
+    stream_video_keyframes(video_path, max_frames)?.collect()
 }
 
 #[cfg(test)]

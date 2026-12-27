@@ -2,6 +2,7 @@
  * Keeps the last timeline layout index in IndexedDB so the timeline can draw immediately on
  * the next app start, while the fresh index loads in the background (stale-while-revalidate).
  */
+import { profileGeneration } from './profileCache';
 import type { TimelineLayoutResponse } from '../types/api';
 
 const DB_NAME = 'truongphoto-cache';
@@ -13,16 +14,19 @@ const VERSION = 1;
  * The tiles last drawn from or written to the cache, and under which key, so a refresh that
  * changed nothing (including coming back to the view) writes nothing.
  */
-let lastStored: { key: string; shown: unknown } | null = null;
+let lastStored: { key: string; shown: WeakRef<object> } | null = null;
 
 /** Records that the layout cached under `key` is exactly what `shown` holds. */
 export function noteCachedLayout(key: string, shown: unknown): void {
-  lastStored = { key, shown };
+  lastStored =
+    typeof WeakRef !== 'undefined' && typeof shown === 'object' && shown !== null
+      ? { key, shown: new WeakRef(shown) }
+      : null;
 }
 
 /** Whether the layout cached under `key` is already exactly what `shown` holds. */
 export function cachedLayoutHolds(key: string, shown: unknown): boolean {
-  return lastStored !== null && lastStored.key === key && lastStored.shown === shown;
+  return lastStored !== null && lastStored.key === key && lastStored.shown.deref() === shown;
 }
 
 /** One shared connection (opening a new one per call left them all open). */
@@ -118,9 +122,10 @@ export async function writeCachedLayout(
   layout: TimelineLayoutResponse,
   shown?: unknown,
 ): Promise<void> {
-  lastStored = shown === undefined ? null : { key, shown };
+  noteCachedLayout(key, shown);
+  const generation = profileGeneration();
   const db = await openDb();
-  if (!db) return;
+  if (!db || generation !== profileGeneration()) return;
   try {
     const store = db.transaction(STORE, 'readwrite').objectStore(STORE);
     store.put(layout, key);
