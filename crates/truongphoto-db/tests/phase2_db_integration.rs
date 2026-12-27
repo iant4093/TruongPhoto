@@ -1022,17 +1022,19 @@ async fn shared_photo_counts_between_people() {
     .await
     .expect("seed");
 
-    let shared = db
-        .read(repo::people::count_shared_photos_between_people)
+    let photos = db
+        .read(repo::people::profile_photos)
         .await
-        .expect("count shared");
-    // Three distinct pairs, plus a single self-pair flag for the repeated assignment.
-    // Hidden and trashed photos are excluded. The repeat cannot inflate other pairs.
-    assert_eq!(shared.len(), 4);
-    assert_eq!(shared.get(&("p1".to_string(), "p1".to_string())), Some(&1));
-    assert_eq!(shared.get(&("p1".to_string(), "p2".to_string())), Some(&2));
-    assert_eq!(shared.get(&("p1".to_string(), "p3".to_string())), Some(&1));
-    assert_eq!(shared.get(&("p2".to_string(), "p3".to_string())), Some(&1));
+        .expect("read shared photos");
+    // Three distinct people and a single duplicated assignment. Hidden and
+    // trashed photos are excluded. The repeat cannot inflate other pairs.
+    assert_eq!(photos.len(), 3);
+    assert_eq!(photos["p1"].repeated.len(), 1);
+    assert!(photos["p2"].repeated.is_empty());
+    let shared = |a: &str, b: &str| photos[a].assets.intersection_len(&photos[b].assets);
+    assert_eq!(shared("p1", "p2"), 2);
+    assert_eq!(shared("p1", "p3"), 1);
+    assert_eq!(shared("p2", "p3"), 1);
 
     db.shutdown().await.expect("shutdown");
 }

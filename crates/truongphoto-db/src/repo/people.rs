@@ -1268,80 +1268,58 @@ pub fn sample_face_vector_ids_for(
     Ok(out)
 }
 
-/// How many photos each pair of people appear in together, keyed `(lower id, higher id)`.
-/// Equal ids flag a profile already assigned to several faces in one photo.
-/// Do not propagate these potential mixed identities through automatic merges.
-pub fn count_shared_photos_between_people(
+/// Snapshot-local photo ordinals. A group portrait needs one entry per
+/// participant, without enumerating or cloning every pair of profile IDs.
+#[derive(Clone, Default)]
+pub struct ProfilePhotos {
+    pub assets: roaring::RoaringBitmap,
+    pub repeated: roaring::RoaringBitmap,
+}
+
+impl ProfilePhotos {
+    fn record(&mut self, photo: u32) {
+        if !self.assets.insert(photo) {
+            self.repeated.insert(photo);
+        }
+    }
+}
+
+/// Only compare ordinals produced by the same call. Repeated assignments
+/// flag a possibly mixed identity without inflating its shared-photo count.
+pub fn profile_photos(
     conn: &Connection,
-) -> DbResult<std::collections::HashMap<(String, String), u32>> {
-    use std::collections::HashMap;
-    // Grouped here rather than with a self-join in SQL: one pass over the faces in photo order
-    // is several times faster on a large library (a self-join pairs every face with every other
-    // face of the same photo before grouping).
+) -> DbResult<std::collections::HashMap<String, ProfilePhotos>> {
     let mut stmt = conn.prepare(
         "SELECT f.asset_id, f.person_id
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          WHERE f.person_id IS NOT NULL AND f.ignored = 0
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
+           AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
          ORDER BY f.asset_id",
     )?;
     let mut rows = stmt.query([])?;
-    let mut person_ids: Vec<String> = Vec::new();
-    let mut index_of: HashMap<String, u32> = HashMap::new();
-    let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut current_asset: Option<String> = None;
-    let mut in_photo: Vec<u32> = Vec::new();
-    let mut count_photo = |in_photo: &mut Vec<u32>| {
-        in_photo.sort_unstable();
-        // Record each mixed identity once per photo, even with three or more assignments.
-        let mut last_duplicate = None;
-        for pair in in_photo.windows(2) {
-            if pair[0] == pair[1] && Some(pair[0]) != last_duplicate {
-                *pairs.entry((pair[0], pair[0])).or_default() += 1;
-                last_duplicate = Some(pair[0]);
-            }
-        }
-        in_photo.dedup();
-        for (i, &a) in in_photo.iter().enumerate() {
-            for &b in &in_photo[i + 1..] {
-                *pairs.entry((a, b)).or_default() += 1;
-            }
-        }
-        in_photo.clear();
-    };
+    let mut profiles = std::collections::HashMap::<String, ProfilePhotos>::new();
+    let mut current_asset = String::new();
+    let mut photo = 0u32;
     while let Some(row) = rows.next()? {
         let asset_id = row.get_ref(0)?.as_str().map_err(|e| to_sql_err(e, 0))?;
-        if current_asset.as_deref() != Some(asset_id) {
-            count_photo(&mut in_photo);
-            current_asset = Some(asset_id.to_string());
+        if current_asset != asset_id {
+            photo = photo.checked_add(1).ok_or_else(|| {
+                DbError::InvalidArgument("Too many photos for one face review.".into())
+            })?;
+            current_asset.clear();
+            current_asset.push_str(asset_id);
         }
         let person_id = row.get_ref(1)?.as_str().map_err(|e| to_sql_err(e, 1))?;
-        let index = match index_of.get(person_id) {
-            Some(&index) => index,
-            None => {
-                let index = u32::try_from(person_ids.len()).unwrap_or(u32::MAX);
-                person_ids.push(person_id.to_string());
-                index_of.insert(person_id.to_string(), index);
-                index
-            }
-        };
-        in_photo.push(index);
+        if let Some(profile) = profiles.get_mut(person_id) {
+            profile.record(photo);
+        } else {
+            let mut profile = ProfilePhotos::default();
+            profile.record(photo);
+            profiles.insert(person_id.to_owned(), profile);
+        }
     }
-    count_photo(&mut in_photo);
-    Ok(pairs
-        .into_iter()
-        .map(|((a, b), n)| {
-            let (a, b) = (&person_ids[a as usize], &person_ids[b as usize]);
-            let key = if a < b {
-                (a.clone(), b.clone())
-            } else {
-                (b.clone(), a.clone())
-            };
-            (key, n)
-        })
-        .collect())
+    Ok(profiles)
 }
 
 /// Like [`list_face_vector_ids_for_person`], with each face's quality (`None` for faces from

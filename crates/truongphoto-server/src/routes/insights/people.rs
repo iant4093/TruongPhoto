@@ -81,8 +81,7 @@ struct PeopleGraph {
     centroids: Vec<Vec<f32>>,
     /// Sampled face vector ids per person, aligned with `people`.
     samples: Vec<Vec<u32>>,
-    /// Photos shared by two people, keyed `(lower index, higher index)`.
-    shared: HashMap<(usize, usize), u32>,
+    photos: Vec<repo::people::ProfilePhotos>,
     dismissed: HashSet<(String, String)>,
 }
 
@@ -125,7 +124,7 @@ impl PeopleGraph {
         let centroids = repo::ai::list_person_centroids(conn)?;
         let samples = repo::people::sample_face_vector_ids_by_person(conn, AGREEMENT_SAMPLE_FACES)?;
         let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
-        let shared = repo::people::count_shared_photos_between_people(conn)?;
+        let mut photos = repo::people::profile_photos(conn)?;
         let mut by_id: HashMap<String, PersonSummary> =
             people.into_iter().map(|p| (p.id.clone(), p)).collect();
         let mut graph = PeopleGraph {
@@ -133,7 +132,7 @@ impl PeopleGraph {
             people: Vec::new(),
             centroids: Vec::new(),
             samples: Vec::new(),
-            shared: HashMap::new(),
+            photos: Vec::new(),
             dismissed,
         };
         let mut samples = samples;
@@ -144,20 +143,10 @@ impl PeopleGraph {
             let Some(person) = by_id.remove(&pid) else {
                 continue;
             };
+            graph.photos.push(photos.remove(&pid).unwrap_or_default());
             graph.samples.push(samples.remove(&pid).unwrap_or_default());
             graph.centroids.push(l2_normalize(&vec));
             graph.people.push(person);
-        }
-        let index: HashMap<&str, usize> = graph
-            .people
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.id.as_str(), i))
-            .collect();
-        for ((a, b), n) in shared {
-            if let (Some(&i), Some(&j)) = (index.get(a.as_str()), index.get(b.as_str())) {
-                graph.shared.insert((i.min(j), i.max(j)), n);
-            }
         }
         Ok(graph)
     }
@@ -166,8 +155,8 @@ impl PeopleGraph {
         dot(&self.centroids[a], &self.centroids[b])
     }
 
-    fn shared_photos(&self, a: usize, b: usize) -> u32 {
-        self.shared.get(&(a.min(b), a.max(b))).copied().unwrap_or(0)
+    fn seen_together(&self, a: usize, b: usize) -> bool {
+        !self.photos[a].assets.is_disjoint(&self.photos[b].assets)
     }
 
     /// Two people the user named differently, or said are different, are never the same.
@@ -208,7 +197,7 @@ impl PeopleGraph {
                         let score = self.sim(a, b);
                         (i != j
                             && score >= min
-                            && self.shared_photos(a, b) == 0
+                            && !self.seen_together(a, b)
                             && self.may_be_same(a, b))
                         .then_some((a, b, score))
                     };
@@ -710,9 +699,9 @@ fn plan_auto_merges(
     let compatible = |a: usize, b: usize, min_sim: f32| {
         graph.may_be_same(a, b)
             && !(curated(&graph.people[a]) && curated(&graph.people[b]))
-            && graph.shared_photos(a, b) == 0
-            && graph.shared_photos(a, a) == 0
-            && graph.shared_photos(b, b) == 0
+            && !graph.seen_together(a, b)
+            && graph.photos[a].repeated.is_empty()
+            && graph.photos[b].repeated.is_empty()
             && graph.sim(a, b) >= min_sim
     };
     let (min_sim, min_agreement, _) = thresholds(sensitivity);
@@ -851,7 +840,7 @@ pub async fn person_lookalikes(
                 let name = name_key(graph.people[i].name.as_deref());
                 name.is_none() || name == target_name
             })
-            .filter(|&i| graph.may_be_same(t, i) && graph.shared_photos(t, i) == 0)
+            .filter(|&i| graph.may_be_same(t, i) && !graph.seen_together(t, i))
             .filter_map(|i| {
                 let similarity = graph.sim(t, i);
                 (similarity >= LOOKALIKE_MIN_SIMILARITY).then_some((i, similarity))
@@ -903,9 +892,9 @@ mod auto_merge_tests {
         PeopleGraph {
             neighbors: Default::default(),
             samples: vec![Vec::new(); people.len()],
+            photos: vec![Default::default(); people.len()],
             people,
             centroids,
-            shared: HashMap::new(),
             dismissed: HashSet::new(),
         }
     }
@@ -1043,8 +1032,8 @@ mod auto_merge_tests {
             1
         );
         for index in [0, 1] {
-            g.shared.clear();
-            g.shared.insert((index, index), 1);
+            g.photos.fill(Default::default());
+            g.photos[index].repeated.insert(1);
             assert!(plan_auto_merges(&g, Sensitivity::Aggressive, &mut |_, _| 1.0).is_empty());
         }
     }
@@ -1140,7 +1129,8 @@ mod auto_merge_tests {
             (person("c", None, 40), at(0.0)),
             (person("d", None, 30), at(3.0)),
         ]);
-        g.shared.insert((0, 1), 1);
+        g.photos[0].assets.insert(1);
+        g.photos[1].assets.insert(1);
         assert!(plan_auto_merges(&g, Sensitivity::Balanced, &mut |_, _| 1.0).is_empty());
     }
 }

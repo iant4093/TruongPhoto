@@ -1634,8 +1634,8 @@ async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
     app.db.write(|db|{
         db.execute_batch("INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,created_at_ms,updated_at_ms)
             SELECT 'other-'||id,id,id,0.5,0.5,0.4,0.4,0.85,1,1 FROM assets WHERE id<='a0102';")?;
-        let pairs=truongphoto_db::repo::people::count_shared_photos_between_people(db)?;
-        assert_eq!(pairs.get(&("a0002".into(),"a0002".into())),Some(&1));
+        let photos=truongphoto_db::repo::people::profile_photos(db)?;
+        assert_eq!(photos["a0002"].repeated.len(),1);
         Ok(())
     }).await.unwrap();
     let conflicts = "/api/people/assignment-conflicts";
