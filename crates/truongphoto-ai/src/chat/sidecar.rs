@@ -68,6 +68,48 @@ fn allow_cpu_retry(tier: ChatTier, options: ChatOptions) -> bool {
     options.gpu_layers > 0 && !(options.balanced && tier.is_large_model())
 }
 
+// llama.cpp synchronizes its inference workers frequently. Even one more
+// busy worker than logical CPUs can stall an entire batch on a small host.
+// Leave room for the webview, the server and OS work in Balanced mode.
+fn inference_threads(options: ChatOptions, available: usize) -> usize {
+    let requested = usize::from(options.cpu_threads).max(1);
+    if options.balanced {
+        requested.min(available.saturating_sub(1).max(1))
+    } else {
+        requested
+    }
+}
+
+fn tune_inference(cmd: &mut Command, options: ChatOptions, direct_load: bool, packaged: bool) {
+    if direct_load {
+        cmd.args(["--load-mode", "dio"]);
+    }
+    if !options.balanced {
+        return;
+    }
+    // Only one slot is live. Avoid the runtime's large default prompt cache
+    // even when this build of llama.cpp doesn't read the environment option.
+    if std::env::var_os("LLAMA_ARG_CACHE_RAM").is_none() {
+        if packaged {
+            cmd.args(["--cache-ram", "128"]);
+        } else {
+            cmd.env("LLAMA_ARG_CACHE_RAM", "128");
+        }
+    }
+    if std::env::var_os("LLAMA_ARG_THREADS_HTTP").is_none() {
+        cmd.env("LLAMA_ARG_THREADS_HTTP", "2");
+    }
+    if !options.visual {
+        cmd.args(["-b", "512", "-ub", "256"]);
+    }
+    // A real prompt is already waiting. Skip the dummy run and sleep
+    // between batches instead of spinning on otherwise idle CPU cores.
+    // Direct load on external builds can retry without these newer flags.
+    if packaged || direct_load {
+        cmd.args(["--no-warmup", "--poll", "0", "--poll-batch", "0"]);
+    }
+}
+
 fn gpu_resource_error(text: &str) -> bool {
     [
         "out of device memory",
@@ -388,6 +430,10 @@ impl SidecarLlamaRouter {
             return Err((AiError::Cancelled, String::new()));
         }
         let ctx_size = options.context;
+        let threads = std::thread::available_parallelism()
+            .map(|n| inference_threads(options, n.get()))
+            .unwrap_or(usize::from(options.cpu_threads))
+            .to_string();
         let mut cmd = Command::new(bin_path);
         #[cfg(windows)]
         {
@@ -412,9 +458,9 @@ impl SidecarLlamaRouter {
             .arg("-c")
             .arg(ctx_size.to_string())
             .arg("-t")
-            .arg(options.cpu_threads.to_string())
+            .arg(&threads)
             .arg("-tb")
-            .arg(options.cpu_threads.to_string())
+            .arg(&threads)
             .arg("-np")
             .arg("1")
             .arg("--cache-reuse")
@@ -427,30 +473,11 @@ impl SidecarLlamaRouter {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        if options.balanced {
-            // One active chat slot needs only a short prompt cache. Older
-            // binaries ignore unrecognized environment options.
-            if std::env::var_os("LLAMA_ARG_CACHE_RAM").is_none() {
-                cmd.env("LLAMA_ARG_CACHE_RAM", "128");
-            }
-            if std::env::var_os("LLAMA_ARG_THREADS_HTTP").is_none() {
-                cmd.env("LLAMA_ARG_THREADS_HTTP", "2");
-            }
-            if !options.visual {
-                cmd.args(["-b", "512", "-ub", "256"]);
-            }
-        }
-        if direct_load {
-            cmd.args([
-                "--load-mode",
-                "dio",
-                "--no-warmup",
-                "--poll",
-                "0",
-                "--poll-batch",
-                "0",
-            ]);
-        }
+        // Only the packaged runtime has the option set verified in CI.
+        let packaged = bin_path
+            .parent()
+            .is_some_and(|dir| dir.join("runtime-info.json").is_file());
+        tune_inference(&mut cmd, options, direct_load, packaged);
         // On a Mac the GPU shares the computer's memory, so the attention cache for the long
         // contexts above comes out of RAM: keep it 8-bit (about half the default, with no visible
         // change in answers; needs flash attention, which GPU runs use). On Windows it lives in
@@ -3740,6 +3767,56 @@ mod tests {
         });
         router.defer_failed_start(tier);
         assert!(!router.retry_deferred(tier));
+    }
+
+    #[test]
+    fn only_the_managed_balanced_runtime_requires_new_cpu_flags() {
+        let args = |balanced, packaged, direct| {
+            let mut cmd = Command::new("llama-server");
+            let options = ChatOptions {
+                balanced,
+                ..Default::default()
+            };
+            tune_inference(&mut cmd, options, direct, packaged);
+            cmd.get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let managed = args(true, true, false);
+        assert!(managed.iter().any(|a| a == "--no-warmup"));
+        assert!(!managed.iter().any(|a| a == "--load-mode"));
+        for flag in ["--poll", "--poll-batch"] {
+            assert!(managed.windows(2).any(|pair| pair == [flag, "0"]));
+        }
+        if std::env::var_os("LLAMA_ARG_CACHE_RAM").is_none() {
+            assert!(managed
+                .windows(2)
+                .any(|pair| pair == ["--cache-ram", "128"]));
+        }
+        assert!(args(false, true, false).is_empty());
+        assert!(!args(true, false, false).iter().any(|a| a.starts_with("--")));
+        assert!(args(true, false, true)
+            .windows(2)
+            .any(|pair| pair == ["--load-mode", "dio"]));
+    }
+
+    #[test]
+    fn balanced_avoids_oversubscribing_small_machines() {
+        let defaults = ChatOptions::default();
+        assert_eq!(inference_threads(defaults, 1), 1);
+        assert_eq!(inference_threads(defaults, 3), 2);
+        assert_eq!(inference_threads(defaults, 4), 3);
+        assert_eq!(inference_threads(defaults, 12), 4);
+        let one = ChatOptions {
+            cpu_threads: 1,
+            ..defaults
+        };
+        assert_eq!(inference_threads(one, 16), 1);
+        let maximum = ChatOptions {
+            balanced: false,
+            ..defaults
+        };
+        assert_eq!(inference_threads(maximum, 3), 4);
     }
 
     #[test]

@@ -157,6 +157,23 @@ describe('Installed application', () => {
       })),
     ).toThrow(/failed to start/);
   });
+  it('checks Balanced runtime arguments without opening a model', () => {
+    for (const tool of ['llama-server', 'llama-server.exe']) {
+      verifyToolVersion('llama', tool, '--version', (_exe, flags) => {
+        expect(flags).toEqual([
+          '--cache-ram',
+          '128',
+          '--no-warmup',
+          '--poll',
+          '0',
+          '--poll-batch',
+          '0',
+          '--version',
+        ]);
+        return { status: 0, stdout: 'version 1', stderr: '' };
+      });
+    }
+  });
   it('rejects a missing or modified helper even if the directory and manifest are present', async () => {
     const root = temporaryRoot();
     const cache = runtimeCache(root, 'llama', 'pin', ['tool']);

@@ -260,7 +260,7 @@ export function ResourceControls({
             {gaming
               ? 'Chat uses Basic. Semantic inference, photo analysis and automatic merging are suspended. Browsing and metadata search stay available.'
               : p.mode === 'balanced'
-                ? 'Background analysis yields to chat and memory pressure. Chat loads only when you send a message.'
+                ? 'Chat loads when you send a message. Balanced limits chat threads to leave room for other apps. Background analysis yields to chat and memory pressure.'
                 : 'Allows background analysis under memory pressure. Chat still loads on demand.'}
           </p>
           <div className="resource-fields">

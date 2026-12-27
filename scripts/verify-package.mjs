@@ -31,7 +31,13 @@ export function verifyToolVersion(installed, tool, flag, run = spawnSync) {
   // The workflow passes a relative macOS bundle path. Resolve it before
   // switching to the helper directory for its adjacent dynamic libraries.
   const cwd = resolve(installed);
-  const probe = run(join(cwd, tool), [flag], {
+  // Place the current Balanced arguments before --version so an incompatible
+  // bundled CLI can reject unknown options before we ship a new runtime.
+  const flags =
+    tool === 'llama-server' || tool === 'llama-server.exe'
+      ? ['--cache-ram', '128', '--no-warmup', '--poll', '0', '--poll-batch', '0', flag]
+      : [flag];
+  const probe = run(join(cwd, tool), flags, {
     cwd,
     timeout: 30_000,
     encoding: 'utf8',
