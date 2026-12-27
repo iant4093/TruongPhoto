@@ -158,9 +158,9 @@ pub struct AiCoordinator {
 impl AiCoordinator {
     /// Constructs an `AiCoordinator` backed by the production ONNX Runtime pipeline.
     pub fn production(paths: &StoragePaths) -> Result<Self, AiError> {
-        let models_dir = paths.data_dir.join("models");
+        let models_dir = paths.models_dir.clone();
         let coreml_cache_dir = paths.cache_dir.join("coreml");
-        let vectors_dir = paths.data_dir.join("vectors");
+        let vectors_dir = paths.vectors_dir.clone();
         let pipeline = Arc::new(AiPipeline::production(&models_dir, &coreml_cache_dir));
         Self::try_new(vectors_dir, models_dir, pipeline)
     }
@@ -222,7 +222,7 @@ impl AiCoordinator {
         &self.models_dir
     }
 
-    /// Returns the hybrid vector storage root directory (`<data_dir>/vectors`).
+    /// Returns the vector directory for the active library layout.
     pub fn vectors_dir(&self) -> &Path {
         &self.vectors_dir
     }
@@ -457,6 +457,37 @@ impl AiCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_uses_the_same_ai_files_as_the_library_layout() {
+        let root = tempfile::tempdir().unwrap();
+        for paths in [
+            StoragePaths::shared(root.path().join("shared")),
+            StoragePaths::legacy(root.path().join("legacy")),
+        ] {
+            let mut vector = vec![0.; FACE_VECTOR_DIM];
+            vector[0] = 1.;
+            {
+                let existing =
+                    HybridVectorIndex::open(&paths.vectors_dir, "faces", FACE_VECTOR_DIM).unwrap();
+                existing.add(0, &vector).unwrap();
+                existing.sync_data().unwrap();
+            }
+            let ai = AiCoordinator::production(&paths).unwrap();
+            assert_eq!(ai.models_dir(), paths.models_dir.as_path());
+            assert_eq!(ai.vectors_dir(), paths.vectors_dir.as_path());
+            assert!(ai.faces_index().has_embedding(0));
+            assert!(!ai.faces_index().graph_loaded());
+            assert_eq!(
+                ai.vision_index(AiTier::Tier1)
+                    .unwrap()
+                    .flat()
+                    .path()
+                    .parent(),
+                Some(paths.vectors_dir.as_path())
+            );
+        }
+    }
 
     #[test]
     fn decode_failures_escalate_after_backoff_ends() {

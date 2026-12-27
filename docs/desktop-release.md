@@ -38,7 +38,7 @@ For a release build, keep updater artifacts enabled. The local release wrapper e
 
 Desktop CI checks the installed runtime manifests and files, FFmpeg, FFprobe, llama-server version output and the pinned map. The Windows check also verifies the hashes of installed helper files. Signing can change the bytes of bundled macOS binaries. Both jobs start the packaged desktop app, check its setup response and fetch the embedded page and JavaScript from the local server.
 
-For pushes and manual runs in this repository, disposable GitHub-hosted desktops first verify the digest and updater signature of the 1.0.234 package. They use that app to create a temporary schema 18 library with a test account, a favorite photo, a saved Basic conversation and a pinned person. Both the first and second launch of the new app must preserve those records, accept the same login, leave the original photo unchanged, and pass SQLite integrity and foreign key checks. Pull requests use a fresh library. These checks use no personal media or AI model weights.
+For pushes and manual runs in this repository, disposable GitHub-hosted desktops first verify the digest and updater signature of the 1.0.234 package. They use that app to create a temporary schema 18 library with a test account, a favorite photo, a saved Basic conversation and a pinned person with one synthetic face embedding. Library health must find this embedding in the original vector store on each launch. Both the first and second launch of the new app must preserve those records, accept the same login, leave the original photo unchanged, and pass SQLite integrity and foreign key checks. Pull requests use a fresh library. These checks use no personal media or AI model weights.
 
 ## Check upgrade and recovery
 

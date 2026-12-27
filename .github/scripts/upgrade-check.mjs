@@ -13,6 +13,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -227,6 +228,15 @@ function upgradeLibrary(root) {
       const runtime = await request('/api/chat/runtime?compact=true');
       assert.equal(runtime.active_chat_tier, 'tier0');
       assert.equal(runtime.chat_bytes, 0);
+      const health = await request('/api/admin/ai/health');
+      assert.equal(health.missing_face_vectors, 0, 'The saved face vector is missing');
+      assert.equal(health.empty_people, 0, 'The saved face assignment is missing');
+      assert.equal(
+        existsSync(join(root, 'profile', 'vectors')),
+        false,
+        'A second vector store was created outside the library',
+      );
+      console.log('Verified the saved face assignment and embedding in the original vector store');
     }
     const favorites = await request('/api/assets?favorite=true');
     assert.equal(favorites.total_count, 1);
@@ -252,9 +262,25 @@ async function checkProfile(root, seed) {
       .get().current;
     if (seed) {
       assert.equal(version, 18);
-      db.exec(
-        "INSERT INTO people(id,name,is_pinned,created_at_ms,updated_at_ms) VALUES ('upgrade-fixture','Test profile',1,1,1)",
-      );
+      // The previous app created an empty preallocated face store. Give
+      // the placeholder face a synthetic 512-dimensional unit vector.
+      const faceStore = join(root, 'profile', 'data', 'vectors', 'faces.f16');
+      const buffer = readFileSync(faceStore);
+      assert.equal(buffer.toString('ascii', 0, 8), 'TPVEC16\0');
+      assert.equal(buffer.readUInt32LE(8), 512);
+      assert.equal(buffer.readBigUInt64LE(16), 0n);
+      buffer.writeBigUInt64LE(1n, 16);
+      buffer.writeUInt16LE(0x3c00, 32); // 1.0 in half precision
+      writeFileSync(faceStore, buffer);
+      db.exec(`
+        INSERT INTO people(id,name,is_pinned,created_at_ms,updated_at_ms)
+          VALUES ('upgrade-fixture','Test profile',1,1,1);
+        INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,
+                          vector_id,assigned_by,created_at_ms,updated_at_ms)
+          VALUES ('upgrade-face',(SELECT id FROM assets LIMIT 1),'upgrade-fixture',
+                  0.1,0.1,0.4,0.4,0.99,0,'manual',1,1);
+        INSERT INTO face_embeddings(vector_id,face_id,created_at_ms) VALUES (0,'upgrade-face',1);
+      `);
     } else {
       assert.ok(version >= 21, `The new desktop app left the library at schema ${version}`);
       const person = db
@@ -262,6 +288,11 @@ async function checkProfile(root, seed) {
         .get();
       assert.equal(person?.name, 'Test profile');
       assert.equal(person?.is_pinned, 1);
+      const face = db
+        .prepare("SELECT person_id, vector_id FROM faces WHERE id='upgrade-face'")
+        .get();
+      assert.equal(face?.person_id, 'upgrade-fixture');
+      assert.equal(face?.vector_id, 0);
     }
     assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok');
     assert.equal(db.prepare('PRAGMA foreign_key_check').all().length, 0);
