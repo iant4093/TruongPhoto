@@ -495,6 +495,91 @@ describe('AI resources and browser memory', () => {
     expect(store().chatHasOlder).toBe(true);
   });
 
+  it('aborts superseded chat pages and never sends to the previous conversation during a switch', async () => {
+    const requests: { signal: AbortSignal; send: (res: Response) => void }[] = [];
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) =>
+      new Promise<Response>((send) => requests.push({ signal: init.signal!, send })),
+    );
+    useAppStore.setState({ activeChatSessionId: 'old', chatMessages: [message('saved')] });
+    const early = store().selectChatSession('early');
+    const late = store().selectChatSession('late');
+    expect(requests[0].signal.aborted).toBe(true);
+    expect(store().chatOpeningId).toBe('late');
+    await expect(store().sendChatPrompt('wrong destination')).rejects.toThrow(/open/);
+    expect(requests).toHaveLength(2);
+    requests[0].send(json({ session: { id: 'early' }, messages: [] }));
+    await early;
+    expect(store().chatOpeningId).toBe('late');
+    store().releaseChatHistory();
+    expect(requests[1].signal.aborted).toBe(true);
+    requests[1].send(json({ session: { id: 'late' }, messages: [] }));
+    await late;
+    expect(store().chatOpeningId).toBeNull();
+    expect(store().activeChatSessionId).toBe('old');
+    expect(store().chatMessages[0].id).toBe('saved');
+  });
+
+  it('leaves New Chat unsaved and protects conversations from accidental deletion', async () => {
+    const session = { id: 's', title: 'Saved chat', created_at_ms: 1, updated_at_ms: 1 };
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url === '/api/chat/runtime?compact=true') return json(status);
+      if (init.method !== 'GET') writes.push(url);
+      if (url === '/api/chat/sessions') return json({ items: [session] });
+      return new Response(null, { status: 204 });
+    });
+    useAppStore.setState({ activeChatSessionId: 's', chatMessages: [message('saved')] });
+    render(<ChatView />);
+    if (screen.queryByLabelText('Show conversations'))
+      fireEvent.click(screen.getByLabelText('Show conversations'));
+    fireEvent.click(await screen.findByLabelText('Delete Saved chat'));
+    expect(useFeedback.getState().confirm?.message).toContain('Saved chat');
+    await act(async () => useFeedback.getState().answer(false));
+    expect(store().activeChatSessionId).toBe('s');
+    fireEvent.click(screen.getAllByRole('button', { name: 'New Chat' })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'New Chat' })[0]);
+    expect(store().activeChatSessionId).toBeNull();
+    expect(store().chatMessages).toEqual([]);
+    expect(writes).toEqual([]);
+    expect(store().chatSessions).toEqual([session]);
+  });
+
+  it('retains a compact preview when a reply arrives after leaving Chat', async () => {
+    const recent = Array.from({ length: 40 }, (_, i) => message(String(i)));
+    useAppStore.setState({ activeChatSessionId: 's', chatMessages: recent });
+    const hits = Array.from({ length: 100 }, (_, i) => ({ asset: { id: String(i) } }));
+    vi.stubGlobal('fetch', async () =>
+      json({
+        user_message: message('question'),
+        assistant_message: { ...message('answer'), role: 'assistant', hits },
+      }),
+    );
+    const sent = store().sendChatPrompt('after leaving');
+    store().releaseChatHistory();
+    await sent;
+    expect(store().chatMessages).toHaveLength(20);
+    expect(store().chatMessages.at(-1)?.hits).toHaveLength(8);
+    expect(store().chatMessages.at(-1)?.has_more_hits).toBe(true);
+    expect(store().chatHasOlder).toBe(true);
+  });
+
+  it('preserves an immediately created chat when an older list arrives later', async () => {
+    let finish!: (res: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) =>
+      init.method === 'POST'
+        ? Promise.resolve(json({ session: { id: 'new', title: 'Now' } }))
+        : pending,
+    );
+    const list = store().loadChatSessions();
+    await store().createNewChatSession('Now');
+    finish(json({ items: [{ id: 'old' }] }));
+    await list;
+    expect(store().chatSessions.map((item) => item.id)).toEqual(['new', 'old']);
+  });
+
   it('uses a stable conversation cursor and releases extra pages on exit', async () => {
     const sessions = Array.from({ length: 50 }, (_, i) => ({
       id: `s-${i}`,

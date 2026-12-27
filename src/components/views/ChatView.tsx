@@ -28,7 +28,7 @@ import {
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatLocalDate } from '../../lib/format';
 import { isTauri } from '../../lib/tauri';
-import { notifyError, notifySuccess } from '../../store/feedback';
+import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
 import type { AssetKind, ChatTier, RouterPlan, ChatMessageView, SearchHit } from '../../types/api';
 import { openContextMenu } from '../PhotoMenu';
@@ -384,7 +384,10 @@ export const ChatView: React.FC = () => {
   const loadChatSessions = useAppStore((s) => s.loadChatSessions);
   const olderSessionsBefore = useAppStore((s) => s.olderSessionsBefore);
   const [pagingSessions, setPagingSessions] = useState(false);
-  const createNewChatSession = useAppStore((s) => s.createNewChatSession);
+  const openingId = useAppStore((s) => s.chatOpeningId);
+  const [deleting, setDeleting] = useState(false);
+  const busy = chatSending || deleting;
+  const composerDisabled = busy || !!openingId;
   const selectChatSession = useAppStore((s) => s.selectChatSession);
   const removeChatSession = useAppStore((s) => s.removeChatSession);
   const sendChatPrompt = useAppStore((s) => s.sendChatPrompt);
@@ -500,12 +503,34 @@ export const ChatView: React.FC = () => {
   );
 
   useEffect(() => {
-    void loadChatSessions().catch((err) => notifyError(err, 'Could not load conversations'));
-    const onVisibility = () => {
-      if (pageHidden()) void releaseChat().catch(() => {});
+    let needsList = true;
+    let trimTimer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      if (!needsList || pageHidden()) return;
+      needsList = false;
+      void loadChatSessions().catch((err) => notifyError(err, 'Could not load conversations'));
     };
+    const onVisibility = () => {
+      clearTimeout(trimTimer);
+      if (!pageHidden()) {
+        refresh();
+        return;
+      }
+      void releaseChat().catch(() => {});
+      // Keep the current scroll position through brief app switches.
+      trimTimer = setTimeout(() => {
+        if (!pageHidden()) return;
+        needsList = true;
+        hitRequest.current?.abort();
+        setExpandedHits(null);
+        setLoadingHits(null);
+        useAppStore.getState().releaseChatHistory();
+      }, 30_000);
+    };
+    refresh();
     const stopObserving = observeVisibility(onVisibility);
     return () => {
+      clearTimeout(trimTimer);
       stopObserving();
       useAppStore.getState().releaseChatHistory();
       void releaseChat().catch(() => {});
@@ -599,7 +624,7 @@ export const ChatView: React.FC = () => {
   const submitPrompt = React.useCallback(
     async (text: string, choices?: Record<string, string>) => {
       const trimmed = text.trim();
-      if (!trimmed || chatSending) return;
+      if (!trimmed || composerDisabled) return;
       const epoch = sessionEpochRef.current;
       setPromptInput('');
       try {
@@ -616,7 +641,7 @@ export const ChatView: React.FC = () => {
         }
       }
     },
-    [chatSending, sendChatPrompt],
+    [composerDisabled, sendChatPrompt],
   );
 
   // Keep the photo grids and formatted replies stable across keystrokes and
@@ -673,7 +698,7 @@ export const ChatView: React.FC = () => {
                       type="button"
                       className="chat-filter-chip is-removable"
                       title={`Click to remove ${chip}`}
-                      disabled={chatSending}
+                      disabled={composerDisabled}
                       onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
                     >
                       <span>{chip}</span>
@@ -778,7 +803,7 @@ export const ChatView: React.FC = () => {
                       key={suggestion}
                       type="button"
                       className="chat-suggestion-pill"
-                      disabled={chatSending}
+                      disabled={composerDisabled}
                       onClick={() => void submitPrompt(suggestion)}
                     >
                       {suggestion}
@@ -792,7 +817,7 @@ export const ChatView: React.FC = () => {
       }),
     [
       chatMessages,
-      chatSending,
+      composerDisabled,
       expandedHits,
       handleOpenInSearch,
       openLightbox,
@@ -817,20 +842,31 @@ export const ChatView: React.FC = () => {
   };
 
   const handleNewChat = async () => {
-    try {
-      await createNewChatSession();
-      focusComposerIfFinePointer();
-    } catch (err) {
-      notifyError(err, 'Could not create conversation');
-    }
+    await selectChatSession(null);
+    if (isNarrowViewport) setThreadsOpen(false);
+    focusComposerIfFinePointer();
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    const title = chatSessions.find((session) => session.id === sessionId)?.title;
+    if (
+      !(await confirmAction(
+        'Delete conversation?',
+        'Delete',
+        `All messages in “${title || 'New Conversation'}” will be permanently deleted. Your photos will stay in the library.`,
+      ))
+    )
+      return;
+    const current = useAppStore.getState();
+    if (current.chatSending || current.chatOpeningId) return;
+    setDeleting(true);
     try {
       await removeChatSession(sessionId);
       notifySuccess('Deleted conversation');
     } catch (err) {
       notifyError(err, 'Could not delete conversation');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -842,7 +878,7 @@ export const ChatView: React.FC = () => {
             <button
               type="button"
               className="button button-primary chat-new-btn"
-              disabled={chatSending}
+              disabled={busy}
               onClick={() => void handleNewChat()}
             >
               <Plus size={14} />
@@ -876,7 +912,7 @@ export const ChatView: React.FC = () => {
                           id: 'thread-open',
                           label: 'Open Conversation',
                           icon: <MessageSquare size={14} />,
-                          disabled: chatSending,
+                          disabled: busy,
                           onSelect: () => {
                             void selectChatSession(session.id).catch((err) =>
                               notifyError(err, 'Could not load conversation'),
@@ -889,7 +925,7 @@ export const ChatView: React.FC = () => {
                           label: 'Delete Conversation',
                           icon: <Trash2 size={14} />,
                           danger: true,
-                          disabled: chatSending,
+                          disabled: composerDisabled,
                           onSelect: () => handleDeleteSession(session.id),
                         },
                       ])
@@ -898,7 +934,7 @@ export const ChatView: React.FC = () => {
                     <button
                       type="button"
                       className="chat-thread-btn"
-                      disabled={chatSending}
+                      disabled={busy}
                       onClick={() => {
                         void selectChatSession(session.id).catch((err) =>
                           notifyError(err, 'Could not load conversation'),
@@ -916,7 +952,7 @@ export const ChatView: React.FC = () => {
                       className="icon-button chat-thread-delete"
                       aria-label={`Delete ${session.title}`}
                       title="Delete conversation"
-                      disabled={chatSending}
+                      disabled={composerDisabled}
                       onClick={(e) => {
                         e.stopPropagation();
                         void handleDeleteSession(session.id);
@@ -932,7 +968,7 @@ export const ChatView: React.FC = () => {
               <button
                 type="button"
                 className="button button-quiet"
-                disabled={chatSending || pagingSessions}
+                disabled={busy || pagingSessions}
                 onClick={() => {
                   setPagingSessions(true);
                   void loadChatSessions(true)
@@ -991,7 +1027,11 @@ export const ChatView: React.FC = () => {
               <PanelLeft size={16} />
             </button>
             <div className="chat-main-title" data-tauri-drag-region>
-              {activeSession?.title || 'New Conversation'}
+              {openingId ? (
+                <span role="status">Opening conversation…</span>
+              ) : (
+                activeSession?.title || 'New Conversation'
+              )}
             </div>
             {tierLabel && (
               <span className="badge badge-info" title={tierTooltip}>
@@ -1006,7 +1046,7 @@ export const ChatView: React.FC = () => {
               <button
                 type="button"
                 className="button"
-                disabled={chatSending}
+                disabled={busy}
                 aria-label="New Chat"
                 title="New Chat"
                 onClick={() => void handleNewChat()}
@@ -1042,7 +1082,7 @@ export const ChatView: React.FC = () => {
             {hasOlder && (
               <button
                 className="button"
-                disabled={chatSending || paging}
+                disabled={composerDisabled || paging}
                 onClick={() => void showOlder()}
               >
                 {paging ? 'Loading…' : 'Earlier messages'}
@@ -1066,6 +1106,7 @@ export const ChatView: React.FC = () => {
                       key={item.prompt}
                       type="button"
                       className="chat-starter-card"
+                      disabled={composerDisabled}
                       onClick={() => void submitPrompt(item.prompt)}
                     >
                       <span className="chat-starter-title">{item.title}</span>
@@ -1180,7 +1221,7 @@ export const ChatView: React.FC = () => {
                     type="button"
                     className="chat-filter-chip is-removable"
                     title={`Click to remove ${chip}`}
-                    disabled={chatSending}
+                    disabled={composerDisabled}
                     onClick={() => void submitPrompt(`Remove the ${chip} filter`)}
                   >
                     <span>{chip}</span>
@@ -1191,7 +1232,7 @@ export const ChatView: React.FC = () => {
               <button
                 type="button"
                 className="chat-clear-filters-btn"
-                disabled={chatSending}
+                disabled={composerDisabled}
                 onClick={() => void submitPrompt('Clear filters')}
               >
                 Clear filters
@@ -1210,7 +1251,7 @@ export const ChatView: React.FC = () => {
                   : 'Ask about your photos, people, places, or text…'
               }
               value={promptInput}
-              disabled={chatSending}
+              disabled={composerDisabled}
               onChange={(e) => setPromptInput(e.target.value)}
               onKeyDown={handleComposerKeyDown}
             />
@@ -1229,7 +1270,7 @@ export const ChatView: React.FC = () => {
                 type="submit"
                 className="chat-send-btn"
                 aria-label="Send"
-                disabled={!promptInput.trim()}
+                disabled={composerDisabled || !promptInput.trim()}
                 title="Send (Enter)"
               >
                 <ArrowUp size={16} strokeWidth={2.2} />

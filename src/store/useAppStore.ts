@@ -131,6 +131,7 @@ export interface AppState {
   loadOlderMessages: () => Promise<void>;
   chatActiveFilters: RouterPlan | null;
   chatSending: boolean;
+  chatOpeningId: string | null;
   chatPendingStartedAt: number | null;
   chatLastReranked: boolean;
   chatError: string | null;
@@ -167,7 +168,7 @@ export interface AppState {
   toggleChatDrawer: () => void;
   loadChatSessions: (older?: boolean) => Promise<void>;
   createNewChatSession: (title?: string) => Promise<ChatSessionSummary>;
-  selectChatSession: (sessionId: string) => Promise<void>;
+  selectChatSession: (sessionId: string | null) => Promise<void>;
   removeChatSession: (sessionId: string) => Promise<void>;
   sendChatPrompt: (
     content: string,
@@ -253,6 +254,7 @@ const initialDataState = {
   chatHasOlder: false,
   chatActiveFilters: null as RouterPlan | null,
   chatSending: false,
+  chatOpeningId: null,
   chatPendingStartedAt: null as number | null,
   chatLastReranked: false,
   chatError: null as string | null,
@@ -275,7 +277,9 @@ const FOLDER_CHANGED_DELAY_MS = 1500;
 const FOLDER_CHANGED_MIN_INTERVAL_MS = 8000;
 let searchSeq = 0;
 let chatSeq = 0;
-let chatListSeq = 0;
+let chatListRequest: AbortController | null = null;
+let chatPageRequest: AbortController | null = null;
+let previewPendingReply = false;
 let chatRequestId: string | null = null;
 let chatAbortController: AbortController | null = null;
 let desktopReloginInFlight = false;
@@ -353,6 +357,27 @@ export function watchAiDashboard(): () => void {
   };
 }
 
+function cancelChatHistory(): void {
+  chatListRequest?.abort();
+  chatListRequest = null;
+  chatPageRequest?.abort();
+  chatPageRequest = null;
+}
+
+async function readChatPage(id: string, offset = 0) {
+  chatPageRequest?.abort();
+  const request = new AbortController();
+  chatPageRequest = request;
+  try {
+    const page = await getChatSession(id, offset, request.signal);
+    if (!request.signal.aborted) return page;
+  } catch (err) {
+    if (!request.signal.aborted) throw err;
+  } finally {
+    if (chatPageRequest === request) chatPageRequest = null;
+  }
+}
+
 function abortActiveChatRequest(): void {
   if (chatAbortController) {
     if (chatRequestId) void stopChat(chatRequestId).catch(() => {});
@@ -407,6 +432,7 @@ const signedOutState = () => ({
   chatHasOlder: false,
   chatActiveFilters: null as RouterPlan | null,
   chatSending: false,
+  chatOpeningId: null,
   chatPendingStartedAt: null as number | null,
   chatLastReranked: false,
   chatError: null as string | null,
@@ -474,6 +500,7 @@ export const useAppStore = create<AppState>((set, get) => {
         previous.user.role !== me.user.role ||
         JSON.stringify(previous.allowedFolderIds) !== JSON.stringify(me.allowed_folder_ids))
     ) {
+      cancelChatHistory();
       clearProfileMemory();
       void clearCachedLayouts();
       abortActiveChatRequest();
@@ -741,41 +768,49 @@ export const useAppStore = create<AppState>((set, get) => {
       })),
 
     loadChatSessions: async (older = false) => {
-      const seq = chatSeq;
+      const before = new Set(get().chatSessions);
       const cursor = older ? get().olderSessionsBefore : null;
       if (older && !cursor) return;
-      const listSeq = ++chatListSeq;
-      const page = await listChatSessions(cursor);
-      if (
-        listSeq !== chatListSeq ||
-        seq !== chatSeq ||
-        (older && cursor !== get().olderSessionsBefore)
-      )
-        return;
-      const sessions = older ? [...get().chatSessions] : [];
-      const known = new Set(sessions.map((s) => s.id));
-      for (const item of page.items) if (!known.has(item.id)) sessions.push(item);
-      // Preserve the title of a selected conversation outside the newest page.
-      const active = get().chatSessions.find((s) => s.id === get().activeChatSessionId);
-      if (!older && active && page.has_older && !sessions.some((s) => s.id === active.id))
-        sessions.unshift(active);
-      set({
-        chatSessions: sessions,
-        olderSessionsBefore: page.has_older ? (page.items.at(-1) ?? null) : null,
-      });
+      chatListRequest?.abort();
+      const request = new AbortController();
+      chatListRequest = request;
+      try {
+        const page = await listChatSessions(cursor, request.signal);
+        if (request.signal.aborted || (older && cursor !== get().olderSessionsBefore)) return;
+        // A first question can create a thread while the initial list is in flight.
+        // Keep new or updated items ahead of the older server snapshot.
+        const current = get();
+        const sessions = older
+          ? [...current.chatSessions]
+          : current.chatSessions.filter((item) => !before.has(item));
+        const known = new Set(sessions.map((item) => item.id));
+        for (const item of page.items) if (!known.has(item.id)) sessions.push(item);
+        const active = current.chatSessions.find((item) => item.id === current.activeChatSessionId);
+        if (!older && active && page.has_older && !sessions.some((item) => item.id === active.id))
+          sessions.unshift(active);
+        set({
+          chatSessions: sessions,
+          olderSessionsBefore: page.has_older ? (page.items.at(-1) ?? null) : null,
+        });
+      } catch (err) {
+        if (!request.signal.aborted) throw err;
+      } finally {
+        if (chatListRequest === request) chatListRequest = null;
+      }
     },
 
     releaseChatHistory: () =>
       set((state) => {
-        ++chatListSeq;
-        // Drop extra pages when leaving the view. A fresh array also invalidates
-        // a pending loadOlderMessages without interrupting an answer in progress.
+        cancelChatHistory();
+        // A reply may still finish in the background after this trim.
+        previewPendingReply = state.chatSending;
         const keep = state.chatSending ? 21 : 20;
         const sessions = state.chatSessions.slice(0, 50);
         const last = sessions.at(-1);
         const active = state.chatSessions.find((s) => s.id === state.activeChatSessionId);
         if (active && !sessions.includes(active)) sessions.unshift(active);
         return {
+          chatOpeningId: null,
           chatSessions: sessions,
           olderSessionsBefore:
             state.chatSessions.length > 50 ? (last ?? null) : state.olderSessionsBefore,
@@ -785,9 +820,11 @@ export const useAppStore = create<AppState>((set, get) => {
       }),
 
     createNewChatSession: async (title) => {
+      chatPageRequest?.abort();
       abortActiveChatRequest();
       const seq = ++chatSeq;
       set({
+        chatOpeningId: null,
         chatSending: false,
         chatPendingStartedAt: null,
         chatError: null,
@@ -815,37 +852,50 @@ export const useAppStore = create<AppState>((set, get) => {
 
     selectChatSession: async (sessionId) => {
       abortActiveChatRequest();
+      chatPageRequest?.abort();
       const seq = ++chatSeq;
       set({
+        chatOpeningId: sessionId,
         chatSending: false,
         chatPendingStartedAt: null,
         chatError: null,
         chatFailedPrompt: null,
         chatChoice: null,
       });
-      const detail = await getChatSession(sessionId);
-      if (seq !== chatSeq) return;
-      const lastAssistant = [...detail.messages].reverse().find((m) => m.role === 'assistant');
-      set({
-        activeChatSessionId: detail.session.id,
-        chatMessages: detail.messages,
-        chatHasOlder: !!detail.has_older,
-        chatActiveFilters: detail.session.active_filters,
-        chatLastReranked: Boolean(lastAssistant?.reranked),
-        chatSending: false,
-        chatPendingStartedAt: null,
-        chatError: null,
-        chatFailedPrompt: null,
-        chatChoice: null,
-      });
+      if (sessionId === null) {
+        // Save a new conversation only when its first prompt supplies a title.
+        set({
+          activeChatSessionId: null,
+          chatMessages: [],
+          chatHasOlder: false,
+          chatActiveFilters: null,
+          chatLastReranked: false,
+        });
+        return;
+      }
+      try {
+        const detail = await readChatPage(sessionId);
+        if (!detail || seq !== chatSeq || get().chatOpeningId !== sessionId) return;
+        const lastAssistant = [...detail.messages].reverse().find((m) => m.role === 'assistant');
+        set({
+          activeChatSessionId: detail.session.id,
+          chatOpeningId: null,
+          chatMessages: detail.messages,
+          chatHasOlder: !!detail.has_older,
+          chatActiveFilters: detail.session.active_filters,
+          chatLastReranked: Boolean(lastAssistant?.reranked),
+        });
+      } finally {
+        if (seq === chatSeq && get().chatOpeningId === sessionId) set({ chatOpeningId: null });
+      }
     },
 
     loadOlderMessages: async () => {
       const { activeChatSessionId: id, chatMessages, chatSending, chatHasOlder } = get();
-      if (!id || chatSending || !chatHasOlder) return;
+      if (!id || chatSending || !chatHasOlder || get().chatOpeningId) return;
       const seq = chatSeq;
-      const page = await getChatSession(id, chatMessages.length);
-      if (seq !== chatSeq || get().chatMessages !== chatMessages) return;
+      const page = await readChatPage(id, chatMessages.length);
+      if (!page || seq !== chatSeq || get().chatMessages !== chatMessages) return;
       const seen = new Set(chatMessages.map((m) => m.id));
       set({
         chatMessages: [...page.messages.filter((m) => !seen.has(m.id)), ...chatMessages],
@@ -860,7 +910,7 @@ export const useAppStore = create<AppState>((set, get) => {
         chatSeq += 1;
       }
       await deleteChatSession(sessionId);
-      ++chatListSeq;
+      chatListRequest?.abort();
       set((state) => {
         const remaining = state.chatSessions.filter((s) => s.id !== sessionId);
         const isActive = state.activeChatSessionId === sessionId;
@@ -900,6 +950,9 @@ export const useAppStore = create<AppState>((set, get) => {
     clearChatError: () => set({ chatError: null, chatFailedPrompt: null, chatChoice: null }),
 
     sendChatPrompt: async (content, limit, choices) => {
+      if (get().chatOpeningId) throw new Error('Wait for the conversation to open');
+      chatPageRequest?.abort();
+      previewPendingReply = false;
       abortActiveChatRequest();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       chatAbortController = controller;
@@ -969,13 +1022,17 @@ export const useAppStore = create<AppState>((set, get) => {
           const confirmedUserMsg = Object.assign({}, res.user_message, {
             _clientKey: optimisticId,
           }) as ChatMessageView;
+          const keep = previewPendingReply ? 20 : 40;
           set((state) => ({
             chatMessages: [
-              ...state.chatMessages.filter((m) => m.id !== optimisticId).map(chatPreview),
+              ...state.chatMessages
+                .filter((m) => m.id !== optimisticId)
+                .slice(-(keep - 2))
+                .map(chatPreview),
               confirmedUserMsg,
-              res.assistant_message,
-            ].slice(-40),
-            chatHasOlder: state.chatHasOlder || state.chatMessages.length + 1 > 40,
+              previewPendingReply ? chatPreview(res.assistant_message) : res.assistant_message,
+            ],
+            chatHasOlder: state.chatHasOlder || state.chatMessages.length + 1 > keep,
             chatActiveFilters: res.active_filters,
             chatLastReranked: res.reranked,
             chatSending: false,
@@ -1132,6 +1189,7 @@ export const useAppStore = create<AppState>((set, get) => {
       liveAiQueue.cancel();
       abortActiveChatRequest();
       get().disconnectWs();
+      cancelChatHistory();
       clearProfileMemory();
       void clearCachedLayouts();
       useSlideshow.getState().stop();
@@ -1420,6 +1478,7 @@ export const useAppStore = create<AppState>((set, get) => {
       get().disconnectWs();
       // An expired session is a sign-out too: don't leave this user's timeline cached on the
       // device or a slideshow waiting to resume for whoever signs in next.
+      cancelChatHistory();
       clearProfileMemory();
       void clearCachedLayouts();
       useSlideshow.getState().stop();
@@ -1438,6 +1497,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     resetForTest: () => {
+      cancelChatHistory();
       clearProfileMemory();
       clearAiBusy();
       liveLibraryCounts.cancel();

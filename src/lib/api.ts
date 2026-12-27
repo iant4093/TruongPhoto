@@ -1276,13 +1276,13 @@ export const updateAiSettings = (req: UpdateAiSettingsRequest): Promise<AiIndexS
   });
 
 // Phase 3 Conversational Search & Offline-First Map
-export const listChatSessions = (before?: ChatSessionSummary | null) =>
+export const listChatSessions = (before?: ChatSessionSummary | null, signal?: AbortSignal) =>
   request<{ items: ChatSessionSummary[]; has_older?: boolean }>(
     '/api/chat/sessions' +
       (before
         ? `?before_ms=${before.updated_at_ms}&before_id=${encodeURIComponent(before.id)}`
         : ''),
-    { method: 'GET', headers: { 'X-Chat-Preview': '1' } },
+    { method: 'GET', headers: { 'X-Chat-Preview': '1' }, signal },
   );
 
 export const createChatSession = async (
@@ -1300,12 +1300,14 @@ export const createChatSession = async (
 export const getChatSession = async (
   id: string,
   offset = 0,
+  signal?: AbortSignal,
 ): Promise<ChatSessionWithMessagesResponse> => {
   const page = await request<ChatSessionWithMessagesResponse>(
     `/api/chat/sessions/${encodeURIComponent(id)}${offset ? `?offset=${offset}` : ''}`,
     {
       method: 'GET',
       headers: { 'X-Chat-Preview': '1' },
+      signal,
     },
   );
   const more = new Set(page.more_hits);
