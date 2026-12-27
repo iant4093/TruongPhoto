@@ -1838,7 +1838,7 @@ pub async fn runtime(
         "working"
     } else if limited || state.resources.constrained() || st.active_chat_tier == ChatTier::Tier0 {
         "basic"
-    } else if runtime.fallback {
+    } else if runtime.fallback && runtime.retry_after_secs != Some(0) {
         "fallback"
     } else if runtime.pid.is_some() {
         "ready"
@@ -1847,6 +1847,11 @@ pub async fn runtime(
     };
     let mut result = json!({"active_chat_tier":st.active_chat_tier,"phase":phase,"mode":mode,"busy":busy,
         "memory_limited":limited,"pressure":state.resources.constrained() && !state.resources.gaming()});
+    if phase == "fallback" {
+        if let Some(seconds) = runtime.retry_after_secs {
+            result["retry_after_secs"] = json!(seconds);
+        }
+    }
     if auth.user.role.is_admin() {
         if limited && !busy {
             if let Some(layers) = state

@@ -1733,6 +1733,7 @@ export interface RuntimeStatus {
   >;
   active_chat_tier: AiIndexStateView['active_chat_tier'];
   mode: ResourcePolicy['mode'];
+  retry_after_secs?: number;
   phase: 'basic' | 'loading' | 'working' | 'ready' | 'unloaded' | 'fallback';
   policy?: ResourcePolicy;
   idle_secs?: number;

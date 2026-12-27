@@ -716,6 +716,45 @@ impl SidecarLlamaRouter {
         true
     }
 
+    /// A timed-out POST can leave llama-server computing a response no one
+    /// can use. Stop it before returning Basic results, even in Maximum mode.
+    /// In Balanced, avoid another multi-GiB load on the next follow-up.
+    fn release_failed_inference(&self, tier: ChatTier) {
+        self.evict_idle(Duration::ZERO);
+        self.defer_failed_start(tier);
+    }
+
+    fn complete_route(
+        &self,
+        tier: ChatTier,
+        port: u16,
+        payload: &Value,
+        timeout: Duration,
+    ) -> Result<String, AiError> {
+        post_chat_completion(port, payload, timeout)
+            .or_else(|err| {
+                if self.stopped() {
+                    return Err(AiError::Cancelled);
+                }
+                // Retry only a real GPU/driver failure, never a slow reply.
+                let gpu_failure = self.clear_if_dead()
+                    || gpu_resource_error(&err.to_string().to_ascii_lowercase());
+                let options = *self.options.lock();
+                if !gpu_failure
+                    || !allow_cpu_retry(tier, options)
+                    || !self.latch_cpu_fallback_and_restart(tier)
+                {
+                    return Err(err);
+                }
+                tracing::warn!(tier = %tier, error = %err, "llama-server inference failed on GPU; retrying on CPU");
+                let Some(cpu_port) = self.ensure_server_port(tier)? else {
+                    return Err(err);
+                };
+                post_chat_completion(cpu_port, payload, Duration::from_secs(90))
+            })
+            .inspect_err(|_| self.release_failed_inference(tier))
+    }
+
     fn classic_fallback(
         &self,
         tier: ChatTier,
@@ -804,42 +843,10 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             }
         });
 
-        let content = match post_chat_completion(port, &payload, Duration::from_secs(60)) {
+        let content = match self.complete_route(tier, port, &payload, Duration::from_secs(60)) {
             Ok(c) => c,
+            Err(_) if self.stopped() => return Err(AiError::Cancelled),
             Err(err) => {
-                if self.stopped() {
-                    return Err(AiError::Cancelled);
-                }
-                let died = self.clear_if_dead();
-                let err_low = err.to_string().to_ascii_lowercase();
-                let is_gpu_or_oom = died || gpu_resource_error(&err_low);
-                // A bad request or a slow reply does not indicate a GPU failure.
-                let options = *self.options.lock();
-                if is_gpu_or_oom && !allow_cpu_retry(tier, options) {
-                    self.evict_idle(Duration::ZERO);
-                    self.defer_failed_start(tier);
-                } else if is_gpu_or_oom && self.latch_cpu_fallback_and_restart(tier) {
-                    tracing::warn!(tier = %tier, error = %err, "llama-server inference failed on GPU; retrying on CPU");
-                    if let Ok(Some(cpu_port)) = self.ensure_server_port(tier) {
-                        if let Ok(c) =
-                            post_chat_completion(cpu_port, &payload, Duration::from_secs(90))
-                        {
-                            self.touch_last_used();
-                            if let Ok(mut parsed) = parse_and_validate_router_plan(&c) {
-                                sanitize_sidecar_plan_with_tz(
-                                    &input.user_message,
-                                    &input.prior_filters,
-                                    &input.library.known_folders,
-                                    &input.known_person_names,
-                                    input.current_date_utc,
-                                    input.tz_offset_minutes,
-                                    &mut parsed,
-                                );
-                                return Ok(merge_router_plan(&input.prior_filters, &parsed));
-                            }
-                        }
-                    }
-                }
                 tracing::warn!(tier = %tier, error = %err, "llama-server completion failed; falling back to ClassicChatRouter");
                 return self.classic_fallback(tier, input);
             }
@@ -1003,8 +1010,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         let content = match post_chat_completion(port, payload, Duration::from_secs(150)) {
             Ok(c) => c,
             Err(e) => {
-                self.clear_if_dead();
-                self.defer_failed_start(tier);
+                self.release_failed_inference(tier);
                 return Err(e);
             }
         };
@@ -1094,6 +1100,9 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         }
         self.cancelled.store(false, Ordering::Release);
         self.fallback.store(false, Ordering::Release);
+        self.retry_after
+            .lock()
+            .take_if(|(_, _, until)| Instant::now() >= *until);
     }
 
     fn interrupt(&self) {
@@ -1118,6 +1127,16 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             fallback: self.fallback.load(Ordering::Acquire),
             ..Default::default()
         };
+        if info.fallback {
+            let options = *self.options.lock();
+            if let Some((_, failed, until)) = *self.retry_after.lock() {
+                if failed == options && !options.visual {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    info.retry_after_secs =
+                        Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0));
+                }
+            }
+        }
         if let Some(mut slot) = self.process.try_lock() {
             if let Some(proc) = slot.as_mut() {
                 if matches!(proc.child.try_wait(), Ok(None)) {
@@ -3504,7 +3523,15 @@ fn post_chat_completion(
                 .body(body)
                 .send()
                 .await
-                .map_err(|e| AiError::ExternalTool(format!("POST {url}: {e}")))?;
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        AiError::ExternalTool(format!(
+                            "llama-server completion timed out after {timeout:?}"
+                        ))
+                    } else {
+                        AiError::ExternalTool(format!("POST {url}: {e}"))
+                    }
+                })?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
@@ -3572,6 +3599,69 @@ mod tests {
         assert!(path.exists());
         forget_sidecar_pid(&path, 222);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn stalled_completion_releases_live_process_and_defers_reload() {
+        // Reuse the test executable as a portable long-lived child. The
+        // listening socket accepts TCP connections but never sends a reply.
+        const CHILD: &str = "TP_TEST_WAIT_FOR_CHAT_TIMEOUT";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let router = SidecarLlamaRouter::new(dir.path());
+        let tier = ChatTier::Tier1;
+        let options = ChatOptions {
+            gpu_layers: 0,
+            ..Default::default()
+        };
+        router.prepare(options);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("stalled_completion_releases_live_process_and_defers_reload")
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        router
+            .install(SidecarProcess {
+                tier,
+                port,
+                cpu_only: true,
+                has_mmproj: false,
+                direct_load: false,
+                model_path: dir.path().join("test.gguf"),
+                options,
+                child,
+                last_used: Instant::now(),
+                pid_file: dir.path().join(SIDECAR_PID_FILE),
+            })
+            .unwrap();
+        assert!(router.runtime_info().pid.is_some());
+        let err = router
+            .complete_route(tier, port, &json!({}), Duration::from_millis(200))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(!router.is_loaded());
+        assert!(router.process.lock().is_none());
+        assert!(router.retry_deferred(tier));
+        assert!(!router.stopped());
+        assert!(router.cpu_fallback_tiers.lock().is_empty());
+        router.fallback.store(true, Ordering::Release);
+        assert!(matches!(
+            router.runtime_info().retry_after_secs,
+            Some(1..=60)
+        ));
+        *router.retry_after.lock() = Some((tier, options, Instant::now()));
+        assert_eq!(router.runtime_info().retry_after_secs, Some(0));
+        router.prepare(options);
+        assert_eq!(router.runtime_info().retry_after_secs, None);
+        assert!(router.retry_after.lock().is_none());
+        router.clear_cpu_fallback();
+        assert!(!router.retry_deferred(tier));
     }
 
     #[test]

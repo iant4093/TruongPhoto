@@ -100,6 +100,8 @@ pub struct RuntimeInfo {
     pub model: Option<String>,
     pub idle_secs: u64,
     pub fallback: bool,
+    /// A recent load or request failed. Zero means a new question can retry.
+    pub retry_after_secs: Option<u64>,
     pub visual: bool,
     pub context: Option<u32>,
     pub direct_load: bool,

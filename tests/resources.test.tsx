@@ -70,6 +70,16 @@ describe('AI resources and browser memory', () => {
     vi.restoreAllMocks();
   });
 
+  it('explains a paused model and returns to on-demand loading when it can retry', () => {
+    const controls = render(
+      <ResourceControls status={{ ...status, phase: 'fallback', retry_after_secs: 42 }} />,
+    );
+    expect(screen.getByText('Basic · model paused for 42s')).toBeTruthy();
+    controls.rerender(<ResourceControls status={status} />);
+    expect(screen.getByText('Loads on first message')).toBeTruthy();
+    expect(screen.queryByText(/model paused/)).toBeNull();
+  });
+
   it('offers a smaller chat configuration without changing tiers or reserves', async () => {
     const patches: unknown[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {

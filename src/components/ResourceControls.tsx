@@ -62,6 +62,8 @@ export function runtimeLabel(status: RuntimeStatus) {
   if (status.memory_limited && !status.busy)
     return 'Basic search · Too little free memory for this model';
   if (status.phase === 'ready') return status.cpu_only ? 'Ready · CPU' : 'Ready · GPU requested';
+  if (status.phase === 'fallback' && status.retry_after_secs)
+    return `Basic · model paused for ${status.retry_after_secs}s`;
   if (status.phase === 'fallback') return 'Using Basic · model fallback';
   if (status.phase === 'basic') return 'Basic · no chat model';
   if (status.phase === 'unloaded') return 'Loads on first message';
