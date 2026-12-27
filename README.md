@@ -14,9 +14,9 @@ A private photo and video library for your own disks, with offline AI search, pe
 
 </div>
 
-TruongPhoto indexes the folders you already have, leaves the files where they are, and serves the library to the desktop app and to phones on your Wi-Fi or Tailscale. Search, faces, text in photos and Ask AI all run on your computer; there are no accounts, cloud services or telemetry. Each family member sees only the folders they are given.
+TruongPhoto indexes the folders you already have, leaves the files where they are, and serves the library to the desktop app and to phones on your Wi-Fi or Tailscale. Search, faces, text in photos and Ask AI run on your computer. They require no cloud account. Each family member sees only the folders they are given.
 
-[Managing local AI and People](docs/ai-resources.md) covers the memory controls, game detection, reviewing duplicate groups, undoing merges and backing up analysis data.
+[Managing local AI and People](docs/ai-resources.md) covers the memory controls, game detection, reviewing duplicate groups, undoing merges, emptying Trash and backing up analysis data.
 
 ## Screenshots
 
@@ -37,7 +37,7 @@ TruongPhoto indexes the folders you already have, leaves the files where they ar
 
 ## Features
 
-- **Library:** watches your folders (`notify`), stacks RAW+JPEG, bursts and Live Photos, finds duplicates (`BLAKE3`, dHash), and keeps a 60 fps timeline for hundreds of thousands of photos.
+- **Library:** watches your folders (`notify`), stacks RAW+JPEG, bursts and Live Photos, finds duplicates (`BLAKE3`, dHash), and draws the visible portion of the timeline as you scroll.
 - **RAW and video:** embedded previews, ImageIO / WIC and `LibRaw` for camera RAW, JPEG XL, color management, and HLS video with hardware encoding (`ffmpeg`).
 - **Offline AI:** search by what's in a photo (`SigLIP2`), people (`YuNet` + `AuraFace`), text in photos (`PP-OCRv6`), all through ONNX Runtime on CoreML or DirectML. Models download only when you turn them on.
 - **Ask AI:** ask in your own words and refine the results, with a local `Gemma 4` / `Qwen` model through `llama.cpp`, or a built-in rule parser with no download.

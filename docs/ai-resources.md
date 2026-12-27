@@ -12,7 +12,7 @@ Open **Settings → Local AI & Models → AI resources** as an admin. These sett
 | Stop your current question | Use **Stop** while waiting for an answer. | The stop request targets your current turn. A response already committed to history can still appear when you reopen the conversation. |
 | Resume after playing | Choose **Exit gaming** or **Balanced**. | Regular chat and analysis become available. A separate manual pause on indexing stays in effect. |
 
-Gaming keeps ordinary browsing, metadata filters and searches of previously indexed text available. Scanning folders, generating thumbnails, backups and manual cleanup can still use CPU or disk. Quit from the tray to stop the desktop server entirely.
+Gaming keeps ordinary browsing, metadata filters and searches of previously indexed text available. Visual similarity searches and automatic update restarts wait until Gaming ends. Scanning folders, generating thumbnails, backups and manual cleanup can still use CPU or disk. Quit from the tray to stop the desktop server entirely.
 
 ## What loads and when
 
@@ -20,7 +20,7 @@ Closing to the tray stops AI status polling, preview preloading and slideshow pl
 
 On Windows, **Switch to Gaming automatically** is optional. It checks for full-screen Direct3D games every five seconds. Add executable names such as `game.exe` for borderless games or other foreground apps. Automatic resume waits for three consecutive checks outside the game. A manual Gaming selection stays in effect until you change it.
 
-Balanced is the default. Local chat starts on the first question that needs it and normally unloads after one idle minute. Hiding the desktop window releases idle models by default. Leaving Ask AI or hiding its browser tab shortens the chat timeout to at most 30 seconds. Sending another message restores your configured timeout. An active answer keeps its slot. In Balanced mode, the text encoder used to find matching photos follows the same timeout when Ask AI was the last feature to use it. A newer search keeps its session. **Free analysis memory when idle** controls the separate photo-analysis sessions.
+Balanced is the default. Local chat starts on the first question that needs it and normally unloads after one idle minute. Hiding the desktop window releases idle models by default. Leaving Ask AI or hiding its browser tab shortens the chat timeout to at most 30 seconds. Sending another message restores your configured timeout. An active answer keeps its slot. In Balanced mode, the text encoder and image search index follow the same timeout if Ask AI used them last. A more recent search keeps its resources. **Free analysis memory when idle** controls separate photo analysis sessions and search indexes.
 
 People can show saved profile photos and match suggestions without opening the full face search index. Grouping loads that index when it needs to look for similar unassigned faces. Gaming, Unload AI and the desktop hide setting can release idle search indexes without deleting saved results.
 
@@ -39,7 +39,7 @@ People can show saved profile photos and match suggestions without opening the f
 
 A new automatic profile needs three independent sightings by default. A stack counts once, and consecutive shots less than three seconds apart on the same camera count together. The same rule applies to examples and votes in duplicate review. The strongest face from each stack or burst contributes to the initial profile average. Other matched photos still appear under that person. Raise **Sightings to create a person** to require more evidence. This changes future grouping. It leaves existing profiles intact.
 
-**Face matching** defaults to Conservative. Balanced and Aggressive allow closer calls when adding a face or suggesting a repair. Automatic high-confidence merges are **off by default**. Enabling them allows the server to merge eligible groups in the background. A pair that appears together in one photo, has conflicting names, or was marked different stays separate. Automatic merging also skips profiles assigned more than once in a single visible photo. If both profiles have been named or pinned, they need a manual decision even when their names match. Named and pinned suggestions start unticked.
+**Face matching** defaults to Conservative. Balanced and Aggressive allow closer calls when adding a face or suggesting a repair. Automatic high-confidence merges are **off by default**. Enabling them allows the server to merge eligible groups in the background. Profiles that appear together in one photo, have conflicting names or were marked different stay separate during automatic merging. Automatic merging also skips profiles assigned more than once in a single visible photo. If both profiles have been named or pinned, they need a manual decision even when their names match. Named and pinned suggestions start unticked.
 
 1. In **People → Check repeated assignments in one photo**, compare the faces and inspect the photo. Unassign only a face that belongs to someone else. Mirrors, screens and collages can show the same person more than once.
 2. Use **People → Review → Compare one pair at a time**. Compare example faces. **Same person** merges the profiles. **Different people** saves a lasting decision. **Skip for now** leaves them undecided. For larger batches, saving an individual card treats unticked people as different. **Merge all ticked** leaves unticked groups for later.
@@ -50,11 +50,21 @@ A new automatic profile needs three independent sightings by default. A stack co
 
 Use **More people options → Run face clustering** to reconsider unassigned detections after changing the sightings threshold. It uses existing data. Gaming mode and active chat take priority. If someone edits People during grouping, the app discards stale proposals. Background grouping can retry later.
 
+## Emptying Trash
+
+Recently deleted items normally stay in Trash for 30 days. Restore an item there before cleanup to bring it back into the library. If you choose **Remove from Trash** or **Empty Trash**, read the confirmation first. It groups items by what will happen to the originals.
+
+- In folders where disk deletion is off, cleanup leaves the originals on disk and hides the items from the library.
+- With disk deletion enabled, cleanup moves originals to the system Trash or Recycle Bin. It can skip changed files and offline folders. Check the result before retrying.
+- **Cleanup pending** means some files may already have moved. Check the system Trash or Recycle Bin and the original folder. TruongPhoto can’t restore these items from its own Trash.
+
 ## Backups and updates
+
+Automatic update restarts wait while Gaming is on or the server is busy with work such as an active answer, a model download, a backup or Trash cleanup.
 
 Keep a backup of your current library before upgrading. Pending database migrations commit together. If a step fails, the app rolls back the upgrade. If the database came from an unfamiliar version, use the version that last updated it or a compatible newer release. Database migrations 19–21 handle existing installations, including the earlier version 18 schema, then add review history, analysis tracking and fast library counts. The application leaves original media in its watched folders.
 
-Under **Settings → Show Advanced Storage, Backups & Performance Settings → Storage & Backups**, enable **Include face and image-search data** to include analysis in manual and scheduled snapshots. It defaults to off. Each paired snapshot can require several extra GB. Protect the database and the analysis files as private data, and keep a separate backup of original photos and videos.
+Under **Settings → Show Advanced Storage, Backups & Performance Settings → Storage & Backups**, enable **Include face and image-search data** to include analysis in manual and scheduled snapshots. It defaults to off. A paired backup waits for analysis and vector cleanup so the database and analysis files can be copied together. Each paired snapshot can require several extra GB. Protect the database and the analysis files as private data, and keep a separate backup of original photos and videos.
 
 Rolling backups use names such as `library-20261201-120000-000.db`. Store archival copies outside the rolling backup directory. When listing a new paired backup, the app checks that the expected analysis files are present and match the sizes recorded at backup time. A missing or shortened file causes that snapshot to appear as database-only. Size checks cannot detect every kind of corruption.
 

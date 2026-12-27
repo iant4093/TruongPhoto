@@ -30,9 +30,15 @@ Check each command’s exit status. The local configuration skips updater signin
 
 On the first build, allow network access for missing or unverified helpers. The build checks the pinned versions and every file against `runtime-info.json` in each runtime directory. A changed pin or an incomplete cache triggers fresh staging. An older cache without a manifest is refreshed once. Find the previous files under `target/stage-*/previous`. Check the FFmpeg manifest’s `source` field before distributing a build. The Windows fetcher can use a checksum-verified rolling build if the provider removes the dated archive.
 
-Keep the source and `dist` unchanged while Rust compiles the web interface into the desktop executable. If either changes during a build, rerun the release command. Extract the installer into an empty temporary directory with 7-Zip. Verify the runtime files against both manifests and the offline map against the checksum in `scripts/fetch-basemap.mjs`. Tauri sets its bundle marker to `__TAURI_BUNDLE_TYPE_VAR_NSS` for NSIS, then restores `__TAURI_BUNDLE_TYPE_VAR_UNK` in the standalone executable. When comparing those executables, verify the exact marker difference and require all other bytes to match.
+Keep the source and `dist` unchanged while Rust compiles the web interface into the desktop executable. If either changes during a build, rerun the release command. Extract the installer into an empty temporary directory with 7-Zip. Verify the runtime files against both manifests and the offline map against the checksum in `scripts/runtime-cache.mjs`. Tauri sets its bundle marker to `__TAURI_BUNDLE_TYPE_VAR_NSS` for NSIS, then restores `__TAURI_BUNDLE_TYPE_VAR_UNK` in the standalone executable. When comparing those executables, verify the exact marker difference and require all other bytes to match.
 
 For a release build, keep updater artifacts enabled. The local release wrapper expects a newly built archive and its matching signature. On Windows it selects the NSIS installer for the requested version. Test the signed update path in a separate profile before publishing through CI.
+
+## Hosted installer checks
+
+Desktop CI checks the installed runtime manifests and files, FFmpeg, FFprobe, llama-server version output and the pinned map. The Windows check also verifies the hashes of installed helper files. Signing can change the bytes of bundled macOS binaries. Both jobs start the packaged desktop app, check its setup response and fetch the embedded page and JavaScript from the local server.
+
+For pushes and manual runs in this repository, disposable GitHub-hosted desktops first verify the digest and updater signature of the 1.0.234 package. They use that app to create a temporary schema 18 library and add a pinned test profile. Both the first and second launch of the new app must preserve its name and pin, migrate the library and pass SQLite integrity and foreign key checks. Pull requests use a fresh library. These checks use no personal media or AI model weights.
 
 ## Check upgrade and recovery
 
