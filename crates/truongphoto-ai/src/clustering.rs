@@ -420,15 +420,42 @@ pub fn chinese_whispers_cluster_until(
     seed: u64,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<Vec<u32>>> {
-    let mut norm_vecs = Vec::with_capacity(nodes.len());
-    for (i, (_, v)) in nodes.iter().enumerate() {
+    let mut owned = Vec::with_capacity(nodes.len());
+    for (i, (id, v)) in nodes.iter().enumerate() {
         if i % 256 == 0 && cancelled() {
             return None;
         }
-        norm_vecs.push(l2_normalize(v));
+        owned.push((*id, v.clone()));
+    }
+    cluster_faces_in_place_until(
+        &mut owned,
+        photos,
+        sim_threshold,
+        min_cluster_size,
+        seed,
+        cancelled,
+    )
+}
+
+/// As `chinese_whispers_cluster_until`, for a caller that owns its scratch vectors.
+/// Normalizes vectors in place. Cancellation may leave some buffers normalized,
+/// but never returns a partial assignment.
+pub fn cluster_faces_in_place_until(
+    nodes: &mut [(u32, Vec<f32>)],
+    photos: Option<&[String]>,
+    sim_threshold: f32,
+    min_cluster_size: usize,
+    seed: u64,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<Vec<u32>>> {
+    for (i, (_, v)) in nodes.iter_mut().enumerate() {
+        if i % 256 == 0 && cancelled() {
+            return None;
+        }
+        crate::vector::flat_store::normalize_in_place(v);
     }
     // Index only larger sets. Re-score candidates with the original normalized vectors.
-    let graph = FaceNeighbors::new_until(norm_vecs.iter().map(Vec::as_slice), cancelled)?;
+    let graph = FaceNeighbors::new_until(nodes.iter().map(|(_, v)| v.as_slice()), cancelled)?;
     cluster_with_until(
         nodes,
         photos,
@@ -436,9 +463,9 @@ pub fn chinese_whispers_cluster_until(
         min_cluster_size,
         seed,
         |i| {
-            let vi = &norm_vecs[i];
+            let vi = &nodes[i].1;
             let score = |j: usize| {
-                let vj = &norm_vecs[j];
+                let vj = &nodes[j].1;
                 if i == j || vi.len() != vj.len() {
                     return None;
                 }
@@ -563,16 +590,25 @@ fn cluster_with_until(
                 .collect::<Option<Vec<_>>>()
         })?;
 
-    let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
-    for (i, candidates) in per_node_neighbors.into_iter().enumerate() {
-        for (j, sim) in candidates {
-            adj[i].push((j, sim));
+    // Reuse the forward rows. Only reverse original edges, never ones we just
+    // appended. This avoids a second set of per-face adjacency allocations.
+    let mut adj = per_node_neighbors;
+    let degrees: Vec<_> = adj.iter().map(Vec::len).collect();
+    for (i, degree) in degrees.into_iter().enumerate() {
+        if i % 1024 == 0 && cancelled() {
+            return None;
+        }
+        for edge in 0..degree {
+            let (j, sim) = adj[i][edge];
             adj[j].push((i, sim));
         }
     }
     for row in &mut adj {
         row.sort_unstable_by_key(|e| e.0);
         row.dedup_by_key(|e| e.0);
+        if row.capacity() > 2 * row.len() {
+            row.shrink_to_fit();
+        }
     }
 
     // Labels start unique in every photo. Keep one entry per face, so a
@@ -587,6 +623,7 @@ fn cluster_with_until(
     let mut order: Vec<usize> = (0..n).collect();
     let mut rng = SplitMix64(seed);
 
+    let mut weights: HashMap<usize, f32> = HashMap::new();
     for _iter in 0..20 {
         // Fisher-Yates shuffle
         for i in (1..n).rev() {
@@ -602,13 +639,12 @@ fn cluster_with_until(
             if adj[u].is_empty() {
                 continue;
             }
-            let mut weights: HashMap<usize, f32> = HashMap::new();
             for &(v, w) in &adj[u] {
                 *weights.entry(labels[v]).or_insert(0.0) += w;
             }
             let mut best_label = labels[u];
             let mut best_weight = f32::NEG_INFINITY;
-            for (lbl, w) in weights {
+            for (lbl, w) in weights.drain() {
                 if lbl != labels[u]
                     && photos.is_some_and(|p| occupied.contains(&(p[u].as_str(), lbl)))
                 {
@@ -618,6 +654,11 @@ fn cluster_with_until(
                     best_weight = w;
                     best_label = lbl;
                 }
+            }
+            // An unusually popular face can have thousands of incoming edges.
+            // Do not scan a table sized for that outlier for every remaining row.
+            if weights.capacity() > 4 * CW_KNN_K {
+                weights = HashMap::new();
             }
             if best_label != labels[u] {
                 if let Some(p) = photos {
@@ -634,6 +675,7 @@ fn cluster_with_until(
         }
     }
 
+    drop((adj, occupied, order, weights));
     let mut groups: HashMap<usize, Vec<u32>> = HashMap::new();
     for (idx, &lbl) in labels.iter().enumerate() {
         groups.entry(lbl).or_default().push(nodes[idx].0);
@@ -655,6 +697,45 @@ fn cluster_with_until(
 #[cfg(test)]
 mod photo_tests {
     use super::*;
+
+    #[test]
+    fn grouping_reuses_worker_buffers_and_preserves_photo_constraints() {
+        let mut nodes = vec![
+            (0, vec![3.0, 4.0]),
+            (1, vec![6.0, 8.0]),
+            (2, vec![-3.0, -4.0]),
+            (3, vec![-6.0, -8.0]),
+            (4, vec![0.0, 0.0]),
+            (5, vec![f32::NAN, 1.0]),
+        ];
+        let photos = ["same", "other", "same", "third", "a", "b"].map(str::to_owned);
+        let ptrs: Vec<_> = nodes.iter().map(|(_, v)| v.as_ptr()).collect();
+        let old = chinese_whispers_cluster_in_photos(&nodes, Some(&photos), 0.58, 2, 42);
+        let groups =
+            cluster_faces_in_place_until(&mut nodes, Some(&photos), 0.58, 2, 42, &|| false)
+                .unwrap();
+        assert_eq!(groups, vec![vec![0, 1], vec![2, 3]]);
+        assert_eq!(groups, old);
+        for ((_, v), ptr) in nodes.iter().zip(ptrs) {
+            assert_eq!(v.as_ptr(), ptr);
+        }
+        assert_eq!(nodes[0].1, vec![0.6, 0.8]);
+        assert_eq!(nodes[4].1, vec![0.0, 0.0]);
+        assert_eq!(nodes[5].1, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn one_way_neighbours_are_symmetrized_once() {
+        let nodes = vec![(0, vec![]), (1, vec![]), (2, vec![])];
+        let groups = chinese_whispers_cluster_with(&nodes, None, 0.55, 2, 1, |i| {
+            if i == 0 {
+                vec![(1, 0.95), (2, 0.95)]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(groups, vec![vec![0, 1, 2]]);
+    }
 
     #[test]
     fn two_faces_of_one_photo_are_never_linked() {

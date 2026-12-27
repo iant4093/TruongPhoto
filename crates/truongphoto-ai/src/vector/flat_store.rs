@@ -21,17 +21,26 @@ pub const CHUNK_VECTORS: usize = 4096;
 
 /// L2-normalizes a float32 slice into a new `Vec<f32>`.
 pub fn l2_normalize(vec: &[f32]) -> Vec<f32> {
+    let mut normalized = vec.to_vec();
+    normalize_in_place(&mut normalized);
+    normalized
+}
+
+pub(crate) fn normalize_in_place(vec: &mut [f32]) {
     let mut norm_sq: f64 = 0.0;
-    for &x in vec {
+    for &x in vec.iter() {
         let xf = x as f64;
         norm_sq += xf * xf;
     }
     let norm = norm_sq.sqrt();
     if norm <= 1e-12 || !norm.is_finite() {
-        return vec![0.0; vec.len()];
+        vec.fill(0.0);
+        return;
     }
     let inv = (1.0 / norm) as f32;
-    vec.iter().map(|&x| x * inv).collect()
+    for x in vec {
+        *x *= inv;
+    }
 }
 
 /// Inner product of matching coordinates. Independent partial sums let the

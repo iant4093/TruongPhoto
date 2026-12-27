@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_ai::{
-    clustering::{chinese_whispers_cluster_until, match_with_limits, FaceMatch},
+    clustering::{cluster_faces_in_place_until, match_with_limits, FaceMatch},
     decode_centroid_le, encode_centroid_le,
     keyframes::stream_video_keyframes_cancellable,
     l2_normalize, AiError, DetectedFace, FrameStream, OcrResult, SampledKeyframe,
@@ -1488,7 +1488,7 @@ fn grouping_interrupted(state: &AppState, epoch: u64, incremental: bool) -> bool
     // Explicit grouping can run when indexing is paused. A new chat,
     // Gaming or an explicit resource release still takes priority.
     state.shutdown_token.is_cancelled()
-        || state.resources.gaming()
+        || state.resources.constrained()
         || state.resources.busy()
         || state
             .resources
@@ -1508,7 +1508,7 @@ async fn group_faces(
     let host = state.clone();
     if grouping_interrupted(state, epoch, incremental) {
         return Err(AppError::conflict(
-            "Face grouping paused. Exit Gaming mode or wait for the current chat to finish.",
+            "Face grouping paused. Exit Gaming mode, free memory or wait for the current chat to finish.",
         ));
     }
     let faces_idx = Arc::clone(state.ai.faces_index());
@@ -1718,22 +1718,29 @@ async fn group_faces(
             nodes.push((face.vid, vec));
             by_vid.insert(face.vid, face);
         }
+        // Release the known-person index and its decoded samples before building
+        // the graph of unmatched faces. The two indexes can both be large.
+        drop((known, existing_centroids, occupied, loaded, samples));
         let mut prepared = Vec::new();
         if nodes.len() >= minimum {
             let photos: Vec<_> = nodes
                 .iter()
                 .map(|(vid, _)| by_vid[vid].asset.clone())
                 .collect();
-            let groups = chinese_whispers_cluster_until(
-                &nodes,
+            let groups = cluster_faces_in_place_until(
+                &mut nodes,
                 Some(&photos),
                 cluster_score,
                 minimum,
                 CW_SEED,
                 &|| grouping_interrupted(&host, epoch, incremental),
             )?;
+            drop(photos);
             let vecs: HashMap<_, _> = nodes.into_iter().collect();
             for group in groups {
+                if grouping_interrupted(&host, epoch, incremental) {
+                    return None;
+                }
                 let mut members = group
                     .iter()
                     .filter_map(|vid| by_vid.get(vid))
