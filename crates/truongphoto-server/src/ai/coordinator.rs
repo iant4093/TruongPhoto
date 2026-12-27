@@ -215,7 +215,8 @@ impl AiCoordinator {
             && !self.vectors_dir.join(format!("{name}.usearch")).is_file()
     }
 
-    /// Lazily opens and caches the `HybridVectorIndex` for `tier`.
+    /// Share one writer per tier. Opening the flat store for cleanup, journal
+    /// replay or a narrow search must never build or map a search graph.
     pub fn vision_index(&self, tier: AiTier) -> Result<Arc<HybridVectorIndex>, AiError> {
         if let Some(idx) = self.vision_indices.read().get(&tier) {
             return Ok(Arc::clone(idx));
@@ -226,7 +227,7 @@ impl AiCoordinator {
             return Ok(Arc::clone(idx));
         }
 
-        let opened = Arc::new(HybridVectorIndex::open(
+        let opened = Arc::new(HybridVectorIndex::open_deferred(
             &self.vectors_dir,
             tier_index_name(tier),
             tier.dim(),

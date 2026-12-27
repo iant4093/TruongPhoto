@@ -204,6 +204,15 @@ impl HybridVectorIndex {
         Ok(())
     }
 
+    /// Only materialize a delta for an existing base. Initial imports can
+    /// append directly to the flat store until the first compaction is due.
+    pub fn prepare_updates(&self, cancelled: impl Fn() -> bool) -> Result<(), AiError> {
+        if !self.graph_loaded() && self.base_path.is_file() {
+            self.load_graph_until(false, &cancelled)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare_grouping(
         &self,
         allowed: &RoaringBitmap,
@@ -583,6 +592,19 @@ impl HybridVectorIndex {
         allowed: &RoaringBitmap,
         k: usize,
     ) -> Result<(Vec<(u32, f32)>, PlannerMode), AiError> {
+        self.search_hybrid_until(query, allowed, k, || false)
+    }
+
+    pub fn search_hybrid_until(
+        &self,
+        query: &[f32],
+        allowed: &RoaringBitmap,
+        k: usize,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<(Vec<(u32, f32)>, PlannerMode), AiError> {
+        if cancelled() {
+            return Err(AiError::Cancelled);
+        }
         if k == 0 || query.len() != self.dim || allowed.is_empty() {
             return Ok((Vec::new(), PlannerMode::ExactSimd));
         }
@@ -590,17 +612,21 @@ impl HybridVectorIndex {
             let tombstones = self.tombstones.read();
             allowed - &*tombstones
         };
-        if effective.is_empty() {
-            return Ok((Vec::new(), PlannerMode::ExactSimd));
+        // Small or highly filtered queries never need to open the graph.
+        if effective.len() > EXACT_SCAN_THRESHOLD {
+            self.prepare_updates(&cancelled)?;
+            if self.hnsw_ready(&effective) {
+                let hits = self.search_hnsw(query, allowed, k)?;
+                if cancelled() {
+                    return Err(AiError::Cancelled);
+                }
+                return Ok((hits, PlannerMode::Hnsw));
+            }
         }
-
-        if effective.len() <= EXACT_SCAN_THRESHOLD || !self.hnsw_ready(&effective) {
-            let hits = self.flat.exact_top_k(query, &effective, k);
-            Ok((hits, PlannerMode::ExactSimd))
-        } else {
-            let hits = self.search_hnsw(query, allowed, k)?;
-            Ok((hits, PlannerMode::Hnsw))
-        }
+        let hits = self
+            .flat
+            .exact_top_k_until(query, &effective, k, &cancelled)?;
+        Ok((hits, PlannerMode::ExactSimd))
     }
 }
 
@@ -745,6 +771,57 @@ mod deferred_tests {
         assert!(!index.has_embedding(1));
         assert!(index.prepare_grouping(&ids, || false).unwrap());
         assert_eq!(index.search_hnsw(&query, &ids, 3).unwrap()[0].0, 0);
+    }
+
+    #[test]
+    fn cleanup_and_narrow_search_leave_a_saved_graph_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = [1., 0., 0., 0.];
+        {
+            let first = HybridVectorIndex::open(dir.path(), "photos", 4).unwrap();
+            first.add(0, &q).unwrap();
+            first.add(1, &[0., 1., 0., 0.]).unwrap();
+            first.compact_and_swap().unwrap();
+        }
+        let idx = HybridVectorIndex::open_deferred(dir.path(), "photos", 4).unwrap();
+        idx.mark_deleted(0).unwrap();
+        idx.add(2, &q).unwrap();
+        let ids = RoaringBitmap::from_iter([0, 1, 2]);
+        let (hits, mode) = idx.search_hybrid(&q, &ids, 2).unwrap();
+        assert_eq!(mode, PlannerMode::ExactSimd);
+        assert_eq!(hits.iter().map(|p| p.0).collect::<Vec<_>>(), vec![2, 1]);
+        assert!(!idx.graph_loaded());
+        let mut large = RoaringBitmap::new();
+        large.insert_range(0..40_000);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let stopped = idx.search_hybrid_until(&q, &large, 2, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0
+        });
+        assert!(matches!(stopped, Err(AiError::Cancelled)));
+        assert!(!idx.graph_loaded());
+        let (hits, mode) = idx.search_hybrid(&q, &large, 2).unwrap();
+        assert_eq!(mode, PlannerMode::Hnsw);
+        assert_eq!(hits[0].0, 2);
+        assert_eq!(idx.delta_len(), 1);
+    }
+
+    #[test]
+    fn exact_search_merges_bounded_blocks_and_cancels_without_partial_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = HybridVectorIndex::open_deferred(dir.path(), "photos", 4).unwrap();
+        index.add(0, &[0., 1., 0., 0.]).unwrap();
+        index.add(32_768, &[1., 0., 0., 0.]).unwrap();
+        index.add(32_769, &[1., 0., 0., 0.]).unwrap();
+        let mut ids = RoaringBitmap::new();
+        ids.insert_range(0..32_770);
+        let q = [1., 0., 0., 0.];
+        let (hits, _) = index.search_hybrid(&q, &ids, 2).unwrap();
+        assert_eq!(hits, vec![(32768, 1.), (32769, 1.)]);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let stopped = index.search_hybrid_until(&q, &ids, 2, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 3
+        });
+        assert!(matches!(stopped, Err(AiError::Cancelled)));
     }
 
     #[test]

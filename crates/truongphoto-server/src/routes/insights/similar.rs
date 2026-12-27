@@ -9,6 +9,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use truongphoto_core::{SearchHit, SearchResponse};
 use truongphoto_db::repo;
@@ -27,6 +28,12 @@ pub async fn similar_assets(
     AxumPath(asset_id): AxumPath<String>,
     Query(q): Query<SimilarQuery>,
 ) -> Result<Json<SearchResponse>, AppError> {
+    if state.resources.constrained() {
+        return Err(AppError::conflict(
+            "Similar photo search is paused to conserve memory.",
+        ));
+    }
+    let epoch = state.resources.release_epoch.load(Ordering::Acquire);
     let started = std::time::Instant::now();
     let limit = q.limit.unwrap_or(60).clamp(1, 200);
     let scope = rbac.scope;
@@ -49,9 +56,21 @@ pub async fn similar_assets(
             "This photo has not been analyzed by AI yet, so similar photos can't be found.",
         ));
     };
-    let ai = state.ai.clone();
+    let host = state.clone();
+    let disconnected = tokio_util::sync::CancellationToken::new();
+    let _request = disconnected.clone().drop_guard();
     let (hits, mode) = tokio::task::spawn_blocking(move || {
-        let index = ai
+        let stop = || {
+            disconnected.is_cancelled()
+                || host.resources.constrained()
+                || epoch != host.resources.release_epoch.load(Ordering::Acquire)
+        };
+        if stop() {
+            return Err(AppError::conflict("Similar photo search stopped."));
+        }
+        let _span = host.resources.activity.search.start();
+        let index = host
+            .ai
             .vision_index(tier)
             .map_err(|e| AppError::internal(format!("Failed to open vision vector index: {e}")))?;
         let query = index
@@ -59,8 +78,13 @@ pub async fn similar_assets(
             .get_f32(query_vid)
             .ok_or_else(|| AppError::not_found("This photo's AI analysis is missing."))?;
         let (raw, mode) = index
-            .search_hybrid(&query, &allowed, limit)
-            .map_err(|e| AppError::internal(format!("Vector search failed: {e}")))?;
+            .search_hybrid_until(&query, &allowed, limit, stop)
+            .map_err(|e| match e {
+                truongphoto_ai::AiError::Cancelled => {
+                    AppError::conflict("Similar photo search stopped.")
+                }
+                _ => AppError::internal(format!("Vector search failed: {e}")),
+            })?;
         Ok::<_, AppError>((raw, mode))
     })
     .await

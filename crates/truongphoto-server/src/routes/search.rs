@@ -657,7 +657,10 @@ async fn rank(
         }
         match embed_res {
             Ok(q_vec) => {
-                let ai = state.ai.clone();
+                let host = state.clone();
+                let chat = lease.clone();
+                let disconnected = tokio_util::sync::CancellationToken::new();
+                let _request = disconnected.clone().drop_guard();
                 let has_explicit_sort =
                     req.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
                 let fetch_k = if has_explicit_sort {
@@ -670,12 +673,33 @@ async fn rank(
                 let allowed_vids = vector_ids;
 
                 let (raw_vec_hits, mode) = tokio::task::spawn_blocking(move || {
-                    ai.vision_index(active_tier)?
-                        .search_hybrid(&q_vec, &allowed_vids, fetch_k)
+                    let stop = || {
+                        disconnected.is_cancelled()
+                            || host.resources.constrained()
+                            || epoch
+                                != host
+                                    .resources
+                                    .release_epoch
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            || chat.as_ref().is_some_and(|l| l.cancel.is_cancelled())
+                    };
+                    if stop() {
+                        return Err(AiError::Cancelled);
+                    }
+                    let _span = host.resources.activity.search.start();
+                    host.ai.vision_index(active_tier)?.search_hybrid_until(
+                        &q_vec,
+                        &allowed_vids,
+                        fetch_k,
+                        stop,
+                    )
                 })
                 .await
                 .map_err(|e| AppError::internal(format!("Vector search worker panicked: {e}")))?
-                .map_err(|e| AppError::internal(format!("Vector search failed: {e}")))?;
+                .map_err(|e| match e {
+                    AiError::Cancelled => AppError::conflict("Search stopped."),
+                    _ => AppError::internal(format!("Vector search failed: {e}")),
+                })?;
 
                 if available > fetch_k
                     && raw_vec_hits.len() == fetch_k

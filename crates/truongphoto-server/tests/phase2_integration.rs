@@ -1404,6 +1404,45 @@ async fn ai_admin_endpoints_rbac_and_pause_resume_settings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gaming_defers_vector_cleanup_and_multi_page_person_repairs_without_warming_search() {
+    let app = TestHarness::new_deterministic();
+    let (_, _admin) = app.initialize_admin().await;
+    let tier=app.db.write(|db| {
+        let tier = truongphoto_db::repo::ai::get_ai_index_state(db)?.active_vision_tier;
+        db.execute_batch(
+            "WITH RECURSIVE series(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM series WHERE n<67)
+             INSERT INTO people(id,created_at_ms,updated_at_ms) SELECT 'repair-' || n,1,1 FROM series;
+             INSERT INTO pending_centroids(person_id) SELECT id FROM people;"
+        )?;
+        db.execute("INSERT INTO vector_log(namespace,slot) VALUES(?1,4)", [tier.as_str()])?;
+        Ok(tier)
+    }).await.unwrap();
+    let outstanding = || {
+        app.db.read(|db| {
+            Ok(db.query_row(
+        "SELECT (SELECT COUNT(*) FROM pending_centroids), (SELECT COUNT(*) FROM vector_log)",
+        [], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?)
+        })
+    };
+    app.state
+        .resources
+        .automatic
+        .store(true, std::sync::atomic::Ordering::Release);
+    app.drain_stage2().await;
+    assert_eq!(outstanding().await.unwrap(), (67, 1));
+    app.state
+        .resources
+        .automatic
+        .store(false, std::sync::atomic::Ordering::Release);
+    app.drain_stage2().await;
+    assert_eq!(outstanding().await.unwrap(), (0, 0));
+    let idx = app.state.ai.vision_index(tier).unwrap();
+    assert_eq!(idx.tombstone_len(), 1);
+    assert!(!idx.graph_loaded());
+    assert!(!app.state.ai.faces_index().graph_loaded());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_repairs_missing_vectors_in_place_without_losing_review_decisions() {
     let app = TestHarness::new_deterministic();
     let (_, admin) = app.initialize_admin().await;

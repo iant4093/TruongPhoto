@@ -20,8 +20,18 @@ pub fn enqueue(db: &Connection, namespace: &str, slot: u32, vector: &[f32]) -> D
 
 type Entries = BTreeMap<String, Vec<(u32, Option<Vec<u8>>)>>;
 
-pub async fn drain(state: &Arc<AppState>) -> anyhow::Result<()> {
+/// Return false when a higher priority task interrupted recovery. Each
+/// acknowledged batch is durable, so the next tick resumes where it left off.
+pub async fn drain(state: &Arc<AppState>) -> anyhow::Result<bool> {
+    let epoch = state
+        .resources
+        .analysis_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let paused = || super::worker::analysis_interrupted(state, epoch);
     loop {
+        if paused() {
+            return Ok(false);
+        }
         let (last, changes) = state
             .db
             .read(|db| {
@@ -92,28 +102,41 @@ pub async fn drain(state: &Arc<AppState>) -> anyhow::Result<()> {
         })
         .await?;
     if dirty {
-        let idx = state.ai.faces_index().clone();
-        state
-            .db
-            .write(move |db| {
-                let tx = db.transaction()?;
-                let ids = tx
-                    .prepare("SELECT person_id FROM pending_centroids")?
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                for id in ids {
-                    crate::routes::people::recompute_person_centroid(
-                        &tx,
-                        &idx,
-                        &id,
-                        chrono::Utc::now().timestamp_millis(),
-                    )?;
-                }
-                tx.execute("DELETE FROM pending_centroids", [])?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await?;
+        // A large relink or restore may touch thousands of people. Let
+        // interactive writes through between batches and leave pending rows
+        // intact if a chat starts or the machine switches to Gaming.
+        const PAGE: usize = 32;
+        while !paused() {
+            let monitor = state.clone();
+            let idx = state.ai.faces_index().clone();
+            let done =
+                state
+                    .db
+                    .write(move |db| {
+                        let tx = db.transaction()?;
+                        let ids = tx.prepare(
+                    "SELECT person_id FROM pending_centroids ORDER BY person_id LIMIT ?1"
+                )?.query_map([PAGE as i64], |r| r.get::<_, String>(0))?
+                  .collect::<Result<Vec<_>, _>>()?;
+                        let now = chrono::Utc::now().timestamp_millis();
+                        let mut repaired = 0;
+                        for id in &ids {
+                            if super::worker::analysis_interrupted(&monitor, epoch) {
+                                break;
+                            }
+                            crate::routes::people::recompute_person_centroid(&tx, &idx, id, now)?;
+                            tx.execute("DELETE FROM pending_centroids WHERE person_id=?1", [id])?;
+                            repaired += 1;
+                        }
+                        tx.commit()?;
+                        Ok(repaired == ids.len() && repaired < PAGE)
+                    })
+                    .await?;
+            if done {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
     }
-    Ok(())
+    Ok(!paused())
 }

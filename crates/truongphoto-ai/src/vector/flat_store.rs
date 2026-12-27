@@ -243,62 +243,74 @@ impl FlatVectorStore {
         allowed: &RoaringBitmap,
         k: usize,
     ) -> Vec<(u32, f32)> {
+        // The non-cancellable entry point can never return Cancelled.
+        self.exact_top_k_until(query_f32, allowed, k, &|| false)
+            .expect("uncancellable flat search")
+    }
+
+    pub(super) fn exact_top_k_until(
+        &self,
+        query_f32: &[f32],
+        allowed: &RoaringBitmap,
+        k: usize,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Result<Vec<(u32, f32)>, AiError> {
         if k == 0 || query_f32.len() != self.dim || allowed.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let norm_query = l2_normalize(query_f32);
         let guard = self.inner.read();
-        let count = guard.count;
-        if count == 0 {
-            return Vec::new();
-        }
         let Some(mmap) = guard.mmap.as_ref() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-
-        let ids: Vec<u32> = allowed
-            .iter()
-            .take_while(|&id| (id as u64) < count)
-            .collect();
-        if ids.is_empty() {
-            return Vec::new();
-        }
-
         let dim = self.dim;
         let row_bytes = dim * 2;
         let mmap_bytes: &[u8] = mmap;
-
-        let mut scored: Vec<(u32, f32)> = crate::bounded_compute(|| {
-            ids.par_chunks(512)
-                .flat_map_iter(|chunk| {
-                    let mut scratch = vec![0.0f32; dim];
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for &id in chunk {
-                        let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
-                        let end = start + row_bytes;
-                        if end <= mmap_bytes.len() {
-                            let row_bytes_slice = &mmap_bytes[start..end];
-                            let f16_slice = bytes_to_f16_slice(row_bytes_slice);
-                            f16_slice.convert_to_f32_slice(&mut scratch);
-                            let score = dot_f32(&norm_query, &scratch);
-                            // A gap left by an incomplete restore is not a zero-score match.
-                            if score.is_finite()
-                                && (score != 0.0 || scratch.iter().any(|x| *x != 0.0))
-                            {
-                                local.push((id, score));
+        let mut rows = allowed.iter().take_while(|&id| u64::from(id) < guard.count);
+        let mut best = Vec::new();
+        // Keep a fixed amount of scratch space even for an unindexed restore
+        // containing millions of keyframes. Each block contributes at most k.
+        let mut ids = Vec::with_capacity(32_768.min(allowed.len() as usize));
+        loop {
+            if cancelled() {
+                return Err(AiError::Cancelled);
+            }
+            ids.clear();
+            ids.extend(rows.by_ref().take(32_768));
+            if ids.is_empty() {
+                return Ok(best);
+            }
+            let blocks = crate::bounded_compute(|| {
+                ids.par_chunks(512)
+                    .map(|chunk| {
+                        if cancelled() {
+                            return Err(AiError::Cancelled);
+                        }
+                        let mut scratch = vec![0.0f32; dim];
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for &id in chunk {
+                            let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
+                            if let Some(bytes) = mmap_bytes.get(start..start + row_bytes) {
+                                bytes_to_f16_slice(bytes).convert_to_f32_slice(&mut scratch);
+                                let score = dot_f32(&norm_query, &scratch);
+                                // A gap left by an incomplete restore is not a zero-score match.
+                                if score.is_finite()
+                                    && (score != 0.0 || scratch.iter().any(|x| *x != 0.0))
+                                {
+                                    local.push((id, score));
+                                }
                             }
                         }
-                    }
-                    if local.len() > k {
-                        top_k_sort(&mut local, k);
-                    }
-                    local
-                })
-                .collect()
-        });
-
-        top_k_sort(&mut scored, k);
-        scored
+                        if local.len() > k {
+                            top_k_sort(&mut local, k);
+                        }
+                        Ok(local)
+                    })
+                    .collect::<Result<Vec<_>, AiError>>()
+            })?;
+            best.extend(blocks.into_iter().flatten());
+            top_k_sort(&mut best, k);
+        }
     }
 }
 

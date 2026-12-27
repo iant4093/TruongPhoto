@@ -499,7 +499,9 @@ pub async fn process_stage2_batch(
         return Ok(0);
     }
 
-    super::journal::drain(state).await?;
+    if !super::journal::drain(state).await? {
+        return Ok(0);
+    }
     let cache_dir = PathBuf::from(&settings.cache_dir);
     // Keep the OCR backend on the Text in Photos choice (also covers app start-up).
     state.ai.pipeline().ocr.set_quality(ai_state.ocr_quality);
@@ -828,8 +830,11 @@ async fn process_staging_tier_batch(
         }
     }
 
-    super::journal::drain(state).await?;
-    if more || engine_unavailable || analysis_interrupted(state, epoch) {
+    if !super::journal::drain(state).await?
+        || more
+        || engine_unavailable
+        || analysis_interrupted(state, epoch)
+    {
         return Ok(processed);
     }
     // Recheck the live queue before cutting over, including work newer
@@ -860,6 +865,10 @@ async fn process_staging_tier_batch(
         let invalid = tokio::task::spawn_blocking(move || -> Result<_, AiError> {
             let _priority = truongphoto_core::process::background_priority();
             let idx = monitor.ai.vision_index(staging_tier)?;
+            match idx.prepare_updates(|| analysis_interrupted(&monitor, epoch)) {
+                Err(AiError::Cancelled) => return Ok(None),
+                result => result?,
+            }
             let mut invalid = Vec::new();
             for (i, id) in checked.into_iter().enumerate() {
                 if i % 256 == 0 && analysis_interrupted(&monitor, epoch) {
@@ -1010,9 +1019,22 @@ async fn process_active_stage2_batch(
     // creating an empty store or warming any inference sessions.
     let need_index = available.vision
         && (!asset_ids.is_empty() || state.ai.vision_needs_maintenance(active_tier));
+    let epoch = state
+        .resources
+        .analysis_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let vision_idx = if need_index {
-        let ai = state.ai.clone();
-        Some(tokio::task::spawn_blocking(move || ai.vision_index(active_tier)).await??)
+        let monitor = state.clone();
+        let next = tokio::task::spawn_blocking(move || -> Result<_, AiError> {
+            let idx = monitor.ai.vision_index(active_tier)?;
+            idx.prepare_updates(|| analysis_interrupted(&monitor, epoch))?;
+            Ok(idx)
+        })
+        .await?;
+        match next {
+            Err(AiError::Cancelled) => return Ok(0),
+            result => Some(result?),
+        }
     } else {
         None
     };
@@ -1021,10 +1043,6 @@ async fn process_active_stage2_batch(
     // The dashboard supplies library totals on demand. This event covers
     // only this batch and avoids two library-wide counts every 16 photos.
     let total_pending = asset_ids.len() as u64;
-    let epoch = state
-        .resources
-        .analysis_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
     let mut processed = 0usize;
 
     for asset_id in asset_ids {
@@ -1421,8 +1439,7 @@ async fn process_active_stage2_batch(
         }
     }
 
-    super::journal::drain(state).await?;
-    if is_paused_by_power_or_throttle(state) {
+    if !super::journal::drain(state).await? || is_paused_by_power_or_throttle(state) {
         return Ok(processed);
     }
     if !state
