@@ -117,6 +117,7 @@ export interface AppState {
   searchLoading: boolean;
   searchLoadingMore: boolean;
   searchError: string | null;
+  searchPageFailure: 'retry' | 'expired' | null;
   /** Title shown while the search results are "photos similar to" an asset (not a text query). */
   searchSimilarTo: string | null;
   /** The photo whose similar photos are shown (so Retry can ask again). */
@@ -247,6 +248,7 @@ const initialDataState = {
   searchLoading: false,
   searchLoadingMore: false,
   searchError: null as string | null,
+  searchPageFailure: null,
   searchSimilarTo: null as string | null,
   searchSimilarAssetId: null as string | null,
   aiDashboard: null as AiModelsDashboardResponse | null,
@@ -279,7 +281,19 @@ const FOLDER_CHANGED_DELAY_MS = 1500;
  * 70,000-photo timeline every second and a half made scrolling it stutter during scans.
  */
 const FOLDER_CHANGED_MIN_INTERVAL_MS = 8000;
-let searchSeq = 0;
+let pendingSearch: AbortController | null = null;
+
+function cancelSearch() {
+  pendingSearch?.abort();
+  pendingSearch = null;
+}
+
+function beginSearch() {
+  cancelSearch();
+  pendingSearch = new AbortController();
+  return pendingSearch;
+}
+
 let chatSeq = 0;
 let chatListRequest: AbortController | null = null;
 let chatPageRequest: AbortController | null = null;
@@ -430,6 +444,7 @@ const signedOutState = () => ({
   searchLoading: false,
   searchLoadingMore: false,
   searchError: null as string | null,
+  searchPageFailure: null,
   searchSimilarTo: null as string | null,
   searchSimilarAssetId: null as string | null,
   aiDashboard: null as AiModelsDashboardResponse | null,
@@ -526,7 +541,7 @@ export const useAppStore = create<AppState>((set, get) => {
     void clearCachedLayouts();
     useSlideshow.getState().stop();
     useFeedback.getState().clearAll();
-    searchSeq++;
+    cancelSearch();
     chatSeq++;
   };
 
@@ -577,7 +592,7 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => {
         const shouldClearSearch = s.searchActive || s.searchQuery.length > 0;
         if (shouldClearSearch) {
-          searchSeq += 1;
+          cancelSearch();
         }
         return {
           activeNav: nav,
@@ -587,6 +602,9 @@ export const useAppStore = create<AppState>((set, get) => {
           ...(shouldClearSearch
             ? {
                 searchActive: false,
+                searchSimilarTo: null,
+                searchSimilarAssetId: null,
+                searchPageFailure: null,
                 searchQuery: '',
                 searchRequest: defaultSearchRequest(),
                 searchResponse: null,
@@ -669,8 +687,9 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       }
       const nextQuery = merged.query ?? '';
-      const seq = ++searchSeq;
+      const request = beginSearch();
       set({
+        searchPageFailure: null,
         searchSimilarTo: null,
         searchSimilarAssetId: null,
         searchActive: true,
@@ -682,25 +701,38 @@ export const useAppStore = create<AppState>((set, get) => {
       });
 
       try {
-        const res = await searchLibrary(merged);
-        if (seq === searchSeq) {
+        const res = await searchLibrary(merged, request.signal);
+        if (!request.signal.aborted) {
           set({ searchResponse: res, searchLoading: false, searchError: null });
         }
       } catch (err) {
-        if (seq === searchSeq) {
-          set({
-            searchResponse: null,
-            searchLoading: false,
-            searchError: errorMessage(err),
-          });
-        }
+        if (request.signal.aborted) return;
+        // A background refresh should not erase a loaded page if the server goes offline.
+        const retained =
+          opts?.keepInput && (prev.query ?? '') === (merged.query ?? '')
+            ? get().searchResponse
+            : null;
+        set({
+          searchResponse: retained,
+          searchPageFailure: retained ? 'expired' : null,
+          searchLoading: false,
+          searchError: errorMessage(err),
+        });
         throw err;
+      } finally {
+        if (pendingSearch === request) pendingSearch = null;
       }
     },
 
     loadMoreSearch: async () => {
       const state = get();
-      if (state.searchLoading || state.searchLoadingMore || !state.searchResponse) return;
+      if (
+        state.searchLoading ||
+        state.searchLoadingMore ||
+        !state.searchResponse ||
+        state.searchPageFailure === 'expired'
+      )
+        return;
       const loadedCount = state.searchResponse.items.length;
       const cursor = state.searchResponse.next_cursor;
       if (
@@ -708,16 +740,16 @@ export const useAppStore = create<AppState>((set, get) => {
         (cursor === undefined && loadedCount >= state.searchResponse.total_count)
       )
         return;
-      const seq = searchSeq;
+      const request = beginSearch();
       const nextReq: SearchRequest = {
         ...state.searchRequest,
         offset: loadedCount,
         ...(cursor ? { cursor } : {}),
       };
-      set({ searchLoadingMore: true, searchError: null });
+      set({ searchLoadingMore: true, searchError: null, searchPageFailure: null });
       try {
-        const res = await searchLibrary(nextReq);
-        if (seq === searchSeq) {
+        const res = await searchLibrary(nextReq, request.signal);
+        if (!request.signal.aborted) {
           set((cur) => {
             const existing = cur.searchResponse?.items ?? [];
             const seen = new Set(existing.map((h) => h.asset.id));
@@ -739,10 +771,16 @@ export const useAppStore = create<AppState>((set, get) => {
           });
         }
       } catch (err) {
-        if (seq === searchSeq) {
-          set({ searchLoadingMore: false, searchError: errorMessage(err) });
-        }
+        if (request.signal.aborted) return;
+        set({
+          searchLoadingMore: false,
+          searchError: errorMessage(err),
+          searchPageFailure:
+            err instanceof ApiClientError && err.status === 409 ? 'expired' : 'retry',
+        });
         throw err;
+      } finally {
+        if (pendingSearch === request) pendingSearch = null;
       }
     },
 
@@ -756,8 +794,9 @@ export const useAppStore = create<AppState>((set, get) => {
       })),
 
     showSimilar: async (assetId, label) => {
-      const seq = ++searchSeq;
+      const request = beginSearch();
       set({
+        searchPageFailure: null,
         lightboxAssetId: null,
         lightboxAssetIds: [],
         searchActive: true,
@@ -770,16 +809,19 @@ export const useAppStore = create<AppState>((set, get) => {
         searchResponse: null,
       });
       try {
-        const res = await getSimilarAssets(assetId);
-        if (seq === searchSeq) set({ searchResponse: res, searchLoading: false });
+        const res = await getSimilarAssets(assetId, undefined, request.signal);
+        if (!request.signal.aborted) set({ searchResponse: res, searchLoading: false });
       } catch (err) {
-        if (seq === searchSeq) set({ searchError: errorMessage(err), searchLoading: false });
+        if (!request.signal.aborted) set({ searchError: errorMessage(err), searchLoading: false });
+      } finally {
+        if (pendingSearch === request) pendingSearch = null;
       }
     },
 
     clearSearch: () => {
-      searchSeq += 1;
+      cancelSearch();
       set({
+        searchPageFailure: null,
         searchSimilarTo: null,
         searchSimilarAssetId: null,
         searchActive: false,
@@ -1566,7 +1608,7 @@ export const useAppStore = create<AppState>((set, get) => {
       abortActiveChatRequest();
       setUnauthorizedHandler(null);
       desktopReloginInFlight = false;
-      searchSeq += 1;
+      cancelSearch();
       chatSeq += 1;
       if (wsClient) {
         wsClient.disconnect();

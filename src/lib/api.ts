@@ -946,8 +946,9 @@ export const listShareableUsers = async (): Promise<ShareableUser[]> => {
 };
 
 // Phase 2 Search, People & AI Models
-export const searchLibrary = (req: SearchRequest): Promise<SearchResponse> =>
+export const searchLibrary = (req: SearchRequest, signal?: AbortSignal): Promise<SearchResponse> =>
   request<SearchResponse>('/api/search', {
+    signal,
     method: 'POST',
     body: JSON.stringify(req),
   });
@@ -1012,8 +1013,13 @@ export const mergeObviousPeople = (): Promise<{ people_merged: number }> =>
   request<{ people_merged: number }>('/api/people/merge-suggestions/auto', { method: 'POST' });
 
 /** Photos that look like `assetId` according to the AI analysis. */
-export const getSimilarAssets = (assetId: string, limit = 60): Promise<SearchResponse> =>
+export const getSimilarAssets = (
+  assetId: string,
+  limit = 60,
+  signal?: AbortSignal,
+): Promise<SearchResponse> =>
   request<SearchResponse>(`/api/assets/${encodeURIComponent(assetId)}/similar?limit=${limit}`, {
+    signal,
     method: 'GET',
   });
 

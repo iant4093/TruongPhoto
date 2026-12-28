@@ -168,6 +168,57 @@ describe('Phase 2 store & API helpers', () => {
     });
   });
 
+  it('cancels obsolete searches, result pages and lookalikes without showing a failure', async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+      const signal = init.signal!;
+      signals.push(signal);
+      if (signals.length === 2)
+        return Promise.resolve(jsonResponse({ ...sampleSearchResponse, total_count: 3 }));
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    });
+    const store = useAppStore.getState;
+    const first = store().runSearch({ query: 'old' });
+    await store().runSearch({ query: 'new' });
+    expect(signals[0].aborted).toBe(true);
+    await first;
+    expect(store().searchRequest.query).toBe('new');
+    const page = store().loadMoreSearch();
+    const similar = store().showSimilar('source', 'Clouds');
+    expect(signals[2].aborted).toBe(true);
+    store().setActiveNav('people');
+    expect(signals[3].aborted).toBe(true);
+    await Promise.all([page, similar]);
+    expect(store().searchActive).toBe(false);
+    expect(store().searchSimilarTo).toBeNull();
+    expect(store().searchSimilarAssetId).toBeNull();
+    const pending = store().runSearch({ query: 'clouds' });
+    store().clearSearch();
+    expect(signals[4].aborted).toBe(true);
+    await pending;
+    expect(store().searchResponse).toBeNull();
+    expect(store().searchError).toBeNull();
+  });
+
+  it('keeps earlier results when a background refresh fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(sampleSearchResponse))
+        .mockRejectedValueOnce(new Error('Offline')),
+    );
+    const store = useAppStore.getState;
+    await store().runSearch({ query: 'trees' });
+    store().setSearchQuery('draft');
+    await expect(store().runSearch({ query: 'trees' }, { keepInput: true })).rejects.toThrow();
+    expect(store().searchResponse).toEqual(sampleSearchResponse);
+    expect(store().searchPageFailure).toBe('expired');
+    expect(store().searchQuery).toBe('draft');
+  });
+
   it('a background refresh keeps text typed in the search box and re-runs the shown query', async () => {
     const bodies: Array<{ query?: string }> = [];
     vi.stubGlobal(

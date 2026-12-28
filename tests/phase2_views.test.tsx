@@ -941,6 +941,52 @@ describe('AiModelsPanel & SettingsView RBAC', () => {
 });
 
 describe('SearchResultsView viewer', () => {
+  it.each([503, 409])(
+    'retries the failed page or refreshes an expired ranking (%i)',
+    async (status) => {
+      const cursor = { kind: 'ranked' as const, token: 'token', position: 1 };
+      const requests: Array<{ cursor?: unknown; offset?: number; query?: string }> = [];
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        if (url !== '/api/search') return jsonResponse({ items: [] });
+        requests.push(JSON.parse(String(init.body)));
+        if (requests.length === 1) return jsonResponse({ error: { message: 'Try again' } }, status);
+        return jsonResponse({
+          ...sampleSearchResponse,
+          items: status === 409 ? sampleSearchResponse.items : sampleSearchResponse.items.slice(1),
+          next_cursor: null,
+        });
+      });
+      useAppStore.setState({
+        initialized: true,
+        authenticated: true,
+        user: sampleAdmin,
+        searchActive: true,
+        searchQuery: 'draft text',
+        searchRequest: { mode: 'hybrid', query: 'sunset', limit: 60, offset: 0 },
+        searchResponse: {
+          ...sampleSearchResponse,
+          items: sampleSearchResponse.items.slice(0, 1),
+          next_cursor: cursor,
+        },
+      });
+      render(<SearchResultsView />);
+      expect(screen.getByText('Results for "sunset"')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: /Load More/ }));
+      const retry = await screen.findByRole('button', {
+        name: status === 409 ? 'Refresh results' : 'Retry',
+      });
+      expect(screen.getByRole('button', { name: /Open Beach Sunset Clip/i })).toBeTruthy();
+      if (status === 409) expect(screen.queryByRole('button', { name: /Load More/ })).toBeNull();
+      fireEvent.click(retry);
+      await screen.findByText('OCR: RECEIPT');
+      expect(requests.map((r) => r.cursor)).toEqual([cursor, status === 409 ? undefined : cursor]);
+      expect(requests[1].offset).toBe(status === 409 ? 0 : 1);
+      expect(requests[1].query).toBe('sunset');
+      expect(useAppStore.getState().searchQuery).toBe('draft text');
+      expect(useAppStore.getState().searchResponse?.items).toHaveLength(2);
+    },
+  );
+
   it('loads the next page of results when the viewer nears the end', async () => {
     const searchCalls: Array<Record<string, unknown>> = [];
     vi.stubGlobal(

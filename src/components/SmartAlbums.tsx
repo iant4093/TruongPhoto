@@ -122,7 +122,7 @@ export const SmartAlbumsSection: React.FC = () => {
             <button
               type="button"
               className="smart-album-open"
-              onClick={() => void runSearch({ ...album.request, offset: 0 })}
+              onClick={() => void runSearch({ ...album.request, offset: 0 }).catch(() => {})}
             >
               <Search size={13} />
               <span>{album.title}</span>

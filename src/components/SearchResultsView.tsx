@@ -207,7 +207,8 @@ export function patchAffectsSearch(req: SearchRequest, patch: Partial<AssetSumma
 }
 
 export const SearchResultsView: React.FC = () => {
-  const searchQuery = useAppStore((s) => s.searchQuery);
+  const searchQuery = useAppStore((s) => s.searchRequest.query ?? '');
+  const pageFailure = useAppStore((s) => s.searchPageFailure);
   const searchResponse = useAppStore((s) => s.searchResponse);
   const searchLoading = useAppStore((s) => s.searchLoading);
   const searchLoadingMore = useAppStore((s) => s.searchLoadingMore);
@@ -223,7 +224,12 @@ export const SearchResultsView: React.FC = () => {
   const refreshResults = React.useCallback(() => {
     // "Similar photos" results are not a text query and cannot be re-run here.
     const st = useAppStore.getState();
-    if (st.searchSimilarTo) return;
+    if (st.searchSimilarTo || !st.searchActive) return;
+    if (st.searchLoading || st.searchLoadingMore) {
+      // Do not keep cancelling a slow search while a scan is sending updates.
+      setStale(true);
+      return;
+    }
     // Re-run for everything already loaded, so "Load more" pages aren't lost when a favourite
     // or scan refreshes the results.
     const loaded = st.searchResponse?.items.length ?? 0;
@@ -339,7 +345,7 @@ export const SearchResultsView: React.FC = () => {
   // viewer, so a lost connection never turns into a request loop.
   const loadedCount = allHitIds.length;
   React.useEffect(() => {
-    if (!hasMore || searchLoading || searchLoadingMore) return;
+    if (!hasMore || searchLoading || searchLoadingMore || pageFailure === 'expired') return;
     const check = (state: ReturnType<typeof useAppStore.getState>) => {
       const currentId = state.lightboxAssetId;
       if (currentId === null || !viewerShowsResults(state.lightboxAssetIds)) return false;
@@ -360,7 +366,15 @@ export const SearchResultsView: React.FC = () => {
       if (requested || state.lightboxAssetId === prev.lightboxAssetId) return;
       requested = check(state);
     });
-  }, [hasMore, loadMoreSearch, loadedCount, searchLoading, searchLoadingMore, viewerShowsResults]);
+  }, [
+    hasMore,
+    loadMoreSearch,
+    loadedCount,
+    pageFailure,
+    searchLoading,
+    searchLoadingMore,
+    viewerShowsResults,
+  ]);
 
   return (
     <div>
@@ -408,17 +422,23 @@ export const SearchResultsView: React.FC = () => {
           <button
             type="button"
             className="button"
-            disabled={searchLoading}
+            disabled={searchLoading || searchLoadingMore}
             onClick={() => {
               const { searchSimilarAssetId, showSimilar } = useAppStore.getState();
               if (searchSimilarTo && searchSimilarAssetId) {
                 void showSimilar(searchSimilarAssetId, searchSimilarTo);
                 return;
               }
-              void runSearch({ offset: 0 }).catch((err) => notifyError(err, 'Search failed'));
+              if (pageFailure === 'retry') {
+                void loadMoreSearch().catch(() => {});
+                return;
+              }
+              void runSearch({ offset: 0, query: searchQuery }, { keepInput: true }).catch(
+                () => {},
+              );
             }}
           >
-            Retry
+            {pageFailure === 'expired' ? 'Refresh results' : 'Retry'}
           </button>
         </div>
       )}
@@ -429,7 +449,7 @@ export const SearchResultsView: React.FC = () => {
         </div>
       ) : hits.length > 0 ? (
         <>
-          {stale && (
+          {stale && !pageFailure && !searchLoading && !searchLoadingMore && (
             <div role="status" className="row">
               The library changed.{' '}
               <button
@@ -452,7 +472,7 @@ export const SearchResultsView: React.FC = () => {
               Showing the highest-ranked matches. Narrow the search to see more.
             </p>
           )}
-          {hasMore && (
+          {hasMore && pageFailure !== 'expired' && (
             <div style={{ display: 'flex', justifyContent: 'center', marginTop: 18 }}>
               <button
                 type="button"
