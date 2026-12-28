@@ -66,7 +66,7 @@ pub(crate) fn recompute_person_centroid(
     // photos. User-confirmed faces take precedence over automatic assignments.
     let mut query = conn.prepare_cached(&format!(
         "SELECT COALESCE(fe.vector_id,f.vector_id), COALESCE(f.quality,0.5), f.assigned_by='manual',
-                {}, a.capture_at_ms, meta.camera_model
+                {}
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id=f.id
          LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
@@ -79,9 +79,7 @@ pub(crate) fn recompute_person_centroid(
             r.get::<_, Option<u32>>(0)?,
             r.get::<_, f32>(1)?,
             r.get::<_, bool>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, Option<String>>(5)?,
+            repo::people::FaceSighting::from_row(r, 3)?,
         ))
     })?;
     let candidates = vids.collect::<Result<Vec<_>, _>>()?;
@@ -93,11 +91,8 @@ pub(crate) fn recompute_person_centroid(
             vid.is_some() && (*manual || *quality >= MIN_SEED_FACE_QUALITY)
         })
         .collect();
-    let selected = repo::people::independent_sightings(
-        valid
-            .iter()
-            .map(|(_, _, _, stack, time, camera)| (stack.as_str(), camera.as_deref(), *time)),
-    );
+    let selected =
+        repo::people::independent_sightings(valid.iter().map(|(_, _, _, source)| source));
     let mut samples = Vec::new();
     for rank in selected {
         let (Some(vid), quality, manual, ..) = valid[rank] else {

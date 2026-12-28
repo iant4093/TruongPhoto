@@ -10,8 +10,9 @@ use truongphoto_core::models::{
 use truongphoto_core::rbac::RbacScope;
 use uuid::Uuid;
 
-// Same camera and less than this gap from the previous frame.
-const BURST_GAP_MS: u64 = 3_000;
+mod appearances;
+pub use appearances::{independent_sightings, FaceSighting, FACE_SOURCE_SQL};
+
 const DEFAULT_PERSON_ASSETS_LIMIT: usize = 100;
 const MAX_PERSON_ASSETS_LIMIT: usize = 500;
 
@@ -241,25 +242,10 @@ pub fn summaries_by_id(
         .collect())
 }
 
-/// Use the same evidence for grouping, profile placement, examples and
-/// review votes. Prefer a stack, then the stored primary file fingerprint.
-/// This is only a conservative vote discount. It never identifies a face,
-/// merges assets or removes a file. The caller must use `assets a`.
-pub const FACE_SOURCE_SQL: &str = "COALESCE(a.stack_group_id,
-    (SELECT 'copy:' || af.partial_blake3 FROM asset_files af
-       WHERE af.id=a.primary_file_id AND af.asset_id=a.id
-         AND af.file_size>0 AND length(af.partial_blake3)=64),
-    a.id)";
-
 fn group_placement_sql(allowed: &str, check_from: usize, profile_filter: &str) -> String {
-    // Count independent appearances for placement only. First reduce copies,
-    // stacks and repeated detections to one source. Then compare adjacent
-    // shots per camera so even a long continuous burst counts once. No camera
-    // or conflicting cameras in a stack means there is no evidence to
-    // collapse different photos. Use explicit aggregates so tied times
-    // can't choose a camera based on scan order. The window is
-    // scoped to one profile, skipped for named, pinned and already small groups.
-    // Keep raw counts for the card and its stable pagination cursor.
+    // The same counter drives recognition, examples and section placement.
+    // Keep raw face totals for the cards and stable pagination. Skip the more
+    // expensive grouping step when the raw total already settles placement.
     format!("WITH visible AS MATERIALIZED (
       SELECT p.id,-p.is_pinned AS pin,p.created_at_ms AS created,(COALESCE(trim(p.name),'')!='') AS named,
         (SELECT COUNT(*) FROM faces f JOIN assets a ON a.id=f.asset_id
@@ -267,23 +253,11 @@ fn group_placement_sql(allowed: &str, check_from: usize, profile_filter: &str) -
       FROM people p WHERE {profile_filter}
     ), sources AS MATERIALIZED (
       SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
-        SELECT COUNT(*) FROM (
-          SELECT 1 FROM (
-            SELECT camera,shot,LAG(shot) OVER(PARTITION BY camera ORDER BY shot) AS previous
-            FROM (
-              SELECT CASE WHEN MIN(meta.camera_model)=MAX(meta.camera_model)
-                     THEN TRIM(MIN(meta.camera_model)) END AS camera,
-                     MIN(a.capture_at_ms) AS shot
-              FROM faces f JOIN assets a ON a.id=f.asset_id
-              LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
-              WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
-                AND a.deleted_at_ms IS NULL AND {allowed}
-              GROUP BY {FACE_SOURCE_SQL}
-            )
-          )
-          WHERE COALESCE(camera,'')='' OR previous IS NULL OR shot-previous>={BURST_GAP_MS}
-          LIMIT 6
-        )
+        SELECT tp_appearances({FACE_SOURCE_SQL})
+        FROM faces f JOIN assets a ON a.id=f.asset_id
+        LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+        WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
+          AND a.deleted_at_ms IS NULL AND {allowed}
       ) ELSE sightings END AS photos
       FROM visible WHERE sightings>0
     ), groups AS MATERIALIZED (
@@ -329,6 +303,7 @@ impl PeopleOrder {
         }
         let mut args = Vec::new();
         let allowed = rbac_sql::folder_clause("a", scope, &mut args);
+        appearances::ensure_counter(db)?;
         let groups = group_placement_sql(&allowed, 2, "p.is_hidden=0");
         let sql=format!("{groups} SELECT pin,weight,created,id,small,recurring,named FROM groups ORDER BY pin,weight,created,id");
         let mut stmt = db.prepare_cached(&sql)?;
@@ -487,6 +462,7 @@ pub fn people_page(
     let pin = rbac_sql::folder_clause("ca", scope, &mut args);
     let fallback = rbac_sql::folder_clause("fa", scope, &mut args);
     let summary = summary_select(&pin, &fallback, "-page.weight");
+    appearances::ensure_counter(db)?;
     let groups = group_placement_sql(
         &allowed,
         check_from,
@@ -1280,43 +1256,6 @@ pub fn create_person_for_cluster(
     Ok(person_id)
 }
 
-/// Input is ordered by preference (manual choices, then quality). Keep the
-/// best row for each stack and each continuous burst from the same camera.
-/// Group chronologically before picking winners so that a long burst cannot
-/// collect extra votes just because the strongest shots are far apart.
-pub fn independent_sightings<'a>(
-    ranked: impl Iterator<Item = (&'a str, Option<&'a str>, i64)>,
-) -> Vec<usize> {
-    let mut stacks = HashSet::new();
-    let mut bursts = Vec::new();
-    let mut selected = Vec::new();
-    for (rank, (stack, camera, captured)) in ranked.enumerate() {
-        if !stacks.insert(stack) {
-            continue;
-        }
-        if let Some(model) = camera.map(str::trim).filter(|s| !s.is_empty()) {
-            bursts.push((model, captured, rank));
-        } else {
-            selected.push(rank);
-        }
-    }
-    bursts.sort_unstable();
-    let mut previous = None;
-    for (camera, time, rank) in bursts {
-        if let Some((model, last, position)) = previous {
-            if camera == model && time.abs_diff(last) < BURST_GAP_MS {
-                selected[position] = rank.min(selected[position]);
-                previous = Some((camera, time, position));
-                continue;
-            }
-        }
-        previous = Some((camera, time, selected.len()));
-        selected.push(rank);
-    }
-    selected.sort_unstable();
-    selected
-}
-
 #[test]
 fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbResult<()> {
     let mut db = Connection::open_in_memory()?;
@@ -1340,7 +1279,7 @@ fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbRes
     assert_eq!(unassigned.len(), 6);
     assert!(unassigned
         .iter()
-        .all(|r| r.sighting == unassigned[0].sighting));
+        .all(|r| r.sighting.file == unassigned[0].sighting.file));
     db.execute("UPDATE faces SET person_id='p',assigned_by='auto'", [])?;
     let page = |section| people_page(&db, &RbacScope::AdminAll, section, "", 50, None);
     assert_eq!(page("people")?.total_count, 0);
@@ -1356,6 +1295,29 @@ fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbRes
     )?;
     assert_eq!(page("people")?.items[0].face_count, 6);
     assert_eq!(sample_face_vector_ids_by_person(&db, 24)?["p"].len(), 6);
+    // A loose duplicate, two different stacks, and a copy common to
+    // both stacks. The shared file can be the last one read. A restricted
+    // viewer must not inherit a link that exists only in a different folder.
+    db.execute_batch(
+        "UPDATE assets SET stack_group_id=CASE
+            WHEN id IN ('a1','a4') THEN 'left'
+            WHEN id IN ('a2','a5') THEN 'right' END;
+         UPDATE asset_files SET partial_blake3=printf('%064x',CASE
+            WHEN asset_id='a2' THEN 2 WHEN asset_id IN ('a4','a5') THEN 4 ELSE 1 END);
+         UPDATE faces SET assigned_by='manual' WHERE asset_id='a2';",
+    )?;
+    assert_eq!(page("recurring")?.total_count, 0);
+    assert_eq!(page("discover")?.items[0].face_count, 6);
+    assert_eq!(review_examples(&db, "p")?, ["face-a2"]);
+    assert_eq!(sample_face_vector_ids_by_person(&db, 24)?["p"], [2]);
+    let limited = RbacScope::RestrictedFolders(vec!["one".into()]);
+    let recurring = people_page(&db, &limited, "recurring", "", 50, None)?;
+    assert_eq!(recurring.items[0].face_count, 3);
+    db.execute("UPDATE assets SET is_hidden=1 WHERE id='a5'", [])?;
+    assert_eq!(page("recurring")?.items[0].face_count, 5);
+    assert_eq!(review_examples(&db, "p")?.len(), 2);
+    db.execute("UPDATE assets SET stack_group_id=NULL,is_hidden=0", [])?;
+
     // Old libraries without usable file information retain per-photo evidence.
     db.execute("UPDATE assets SET primary_file_id=NULL", [])?;
     assert_eq!(page("people")?.total_count, 1);
@@ -1458,6 +1420,7 @@ fn camera_bursts_keep_small_profiles_in_discover_without_losing_faces() -> DbRes
         [],
     )?;
     assert_eq!(page("recurring")?.total_count, 1);
+    assert_eq!(review_examples(&db, "p")?.len(), 2);
     // A stack with conflicting metadata still counts once but does
     // not erase an appearance by borrowing an arbitrary camera.
     db.execute(
@@ -1465,6 +1428,7 @@ fn camera_bursts_keep_small_profiles_in_discover_without_losing_faces() -> DbRes
         [],
     )?;
     assert_eq!(page("recurring")?.total_count, 1);
+    assert_eq!(review_examples(&db, "p")?.len(), 2);
     let limited = RbacScope::RestrictedFolders(vec!["one".into()]);
     assert_eq!(
         people_page(&db, &limited, "recurring", "", 50, None)?.total_count,
@@ -1497,34 +1461,36 @@ fn continuous_camera_bursts_vote_once_even_when_the_middle_shots_rank_last() {
         ("mid1", Some("Phone"), 2000),
         ("unknown", None, 2000),
     ];
-    assert_eq!(independent_sightings(ranked.into_iter()), [0, 3, 4, 7]);
+    let ranked = ranked.map(|(file, camera, captured)| FaceSighting {
+        file: file.to_owned(),
+        stack: None,
+        camera: camera.map(str::to_owned),
+        captured,
+    });
+    assert_eq!(independent_sightings(ranked.iter()), [0, 3, 4, 7]);
 }
 
 /// One profile at a time. We keep only small row descriptors while grouping
 /// bursts, never the decoded 512-dimensional vectors.
 #[derive(Default)]
 struct RankedFaces<T> {
-    rows: Vec<(T, String, Option<String>, i64)>,
+    rows: Vec<(T, FaceSighting)>,
 }
 
 impl<T: Clone> RankedFaces<T> {
     fn best(&self, limit: usize) -> Vec<T> {
-        independent_sightings(
-            self.rows
-                .iter()
-                .map(|(_, stack, camera, time)| (stack.as_str(), camera.as_deref(), *time)),
-        )
-        .into_iter()
-        .take(limit)
-        .map(|rank| self.rows[rank].0.clone())
-        .collect()
+        independent_sightings(self.rows.iter().map(|(_, source)| source))
+            .into_iter()
+            .take(limit)
+            .map(|rank| self.rows[rank].0.clone())
+            .collect()
     }
 }
 
 /// Choose examples using the same independent sources as merge voting.
 pub fn review_examples(conn: &Connection, person_id: &str) -> DbResult<Vec<String>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT f.id, {FACE_SOURCE_SQL}, meta.camera_model, a.capture_at_ms
+        "SELECT f.id, {FACE_SOURCE_SQL}
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
          WHERE f.person_id=?1 AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL
@@ -1535,7 +1501,7 @@ pub fn review_examples(conn: &Connection, person_id: &str) -> DbResult<Vec<Strin
     while let Some(row) = rows.next()? {
         samples
             .rows
-            .push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+            .push((row.get(0)?, FaceSighting::from_row(row, 1)?));
     }
     Ok(samples.best(5))
 }
@@ -1564,8 +1530,7 @@ pub fn sample_face_vector_ids_for(
     };
     let args = people.map(serde_json::to_string).transpose()?;
     let mut stmt=conn.prepare(&format!(
-        "SELECT f.person_id,COALESCE(fe.vector_id,f.vector_id) AS vid,{FACE_SOURCE_SQL},
-                a.capture_at_ms,meta.camera_model
+        "SELECT f.person_id,COALESCE(fe.vector_id,f.vector_id) AS vid,{FACE_SOURCE_SQL}
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
          LEFT JOIN face_embeddings fe ON fe.face_id=f.id
@@ -1590,9 +1555,7 @@ pub fn sample_face_vector_ids_for(
                 samples.rows.clear();
             }
         }
-        samples
-            .rows
-            .push((vid, row.get(2)?, row.get(4)?, row.get(3)?));
+        samples.rows.push((vid, FaceSighting::from_row(row, 2)?));
     }
     if let Some(id) = last_person {
         out.insert(id, samples.best(per_person));

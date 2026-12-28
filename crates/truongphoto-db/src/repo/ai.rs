@@ -1,6 +1,10 @@
 use crate::error::{DbError, DbResult};
 use crate::rbac_sql;
-use crate::repo::{bool_to_int, people::FACE_SOURCE_SQL, to_sql_err, with_savepoint};
+use crate::repo::{
+    bool_to_int,
+    people::{FaceSighting, FACE_SOURCE_SQL},
+    to_sql_err, with_savepoint,
+};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -816,9 +820,7 @@ pub struct PendingFace {
     pub vid: u32,
     pub quality: f32,
     pub asset: String,
-    pub sighting: String,
-    pub captured: i64,
-    pub camera: Option<String>,
+    pub sighting: FaceSighting,
 }
 
 /// Stacks and repeated primary files count once. The camera/time guard also catches unstacked bursts.
@@ -839,10 +841,10 @@ pub fn unassigned_for_slots(
     let args = slots.map(serde_json::to_string).transpose()?;
     let mut stmt = conn.prepare(&format!(
         "SELECT f.id,COALESCE(fe.vector_id,f.vector_id),COALESCE(f.quality,0.3),
-         a.id,{FACE_SOURCE_SQL},a.capture_at_ms,pm.camera_model
+         a.id,{FACE_SOURCE_SQL}
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id=f.id
-         LEFT JOIN deterministic_photo_meta pm ON pm.asset_id=a.id
+         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
          WHERE f.person_id IS NULL AND f.assigned_by!='manual' AND a.deleted_at_ms IS NULL
          AND a.is_hidden=0 AND COALESCE(fe.vector_id,f.vector_id) IS NOT NULL
          AND f.ignored=0 {filter}
@@ -854,9 +856,7 @@ pub fn unassigned_for_slots(
             vid: r.get(1)?,
             quality: r.get(2)?,
             asset: r.get(3)?,
-            sighting: r.get(4)?,
-            captured: r.get(5)?,
-            camera: r.get(6)?,
+            sighting: FaceSighting::from_row(r, 4)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)

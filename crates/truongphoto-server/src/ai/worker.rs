@@ -39,14 +39,10 @@ fn same_detection([x, y, w, h]: [f64; 4], [a, b, c, d]: [f64; 4]) -> bool {
 /// initial profile. All good matches can still be assigned to the person.
 /// The input is ordered best first, with one detection per photo.
 fn independent_samples<'a>(faces: &[&'a repo::ai::PendingFace]) -> Vec<&'a repo::ai::PendingFace> {
-    repo::people::independent_sightings(
-        faces
-            .iter()
-            .map(|f| (f.sighting.as_str(), f.camera.as_deref(), f.captured)),
-    )
-    .into_iter()
-    .map(|i| faces[i])
-    .collect()
+    repo::people::independent_sightings(faces.iter().map(|f| &f.sighting))
+        .into_iter()
+        .map(|i| faces[i])
+        .collect()
 }
 
 #[test]
@@ -55,9 +51,12 @@ fn strongest_independent_sightings_seed_new_profiles() {
         vid,
         id: format!("f{vid}"),
         asset: format!("a{vid}"),
-        sighting: stack.into(),
-        captured,
-        camera: Some(camera.into()),
+        sighting: repo::people::FaceSighting {
+            file: format!("file-{vid}"),
+            stack: Some(stack.into()),
+            captured,
+            camera: Some(camera.into()),
+        },
         quality,
     };
     let faces = [
