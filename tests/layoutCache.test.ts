@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getTimelineLayout } from '../src/lib/api';
+import { patchTimeline, refreshTimeline, timelineIndex } from '../src/lib/timelineIndex';
 import type { TimelineLayoutResponse } from '../src/types/api';
 
 /** Just enough of IndexedDB for the layout cache: one store, async requests. */
@@ -51,8 +53,13 @@ describe('layout cache', () => {
   it('keeps only the most recently used layouts', async () => {
     const { factory, data } = fakeIndexedDb();
     (globalThis as { indexedDB?: unknown }).indexedDB = factory;
-    const { MAX_CACHED_LAYOUTS, readCachedLayout, writeCachedLayout, cachedLayoutHolds } =
-      await import('../src/lib/layoutCache');
+    const {
+      MAX_CACHED_LAYOUTS,
+      readCachedLayout,
+      writeCachedLayout,
+      cachedLayoutHolds,
+      cachedLayoutTag,
+    } = await import('../src/lib/layoutCache');
     // A layout cached before the limit existed is dropped too.
     data.set('old|{}', layout('old'));
     for (const key of ['a', 'b', 'c']) {
@@ -82,10 +89,13 @@ describe('layout cache', () => {
       expect(data.has('damaged')).toBe(false);
     }
     const shown = {};
-    await writeCachedLayout('ok', layout('ok'), shown);
+    await writeCachedLayout('ok', { ...layout('ok'), cacheTag: '"5-6-7"' }, shown);
+    expect(cachedLayoutTag('ok')).toBeUndefined();
     expect(cachedLayoutHolds('ok', shown)).toBe(false);
     await flush();
     expect(cachedLayoutHolds('ok', shown)).toBe(true);
+    expect(cachedLayoutTag('ok')).toBe('"5-6-7"');
+    expect(cachedLayoutTag('other')).toBeUndefined();
     const cancelled = new AbortController();
     const stale = readCachedLayout('ok', cancelled.signal);
     cancelled.abort();
@@ -96,6 +106,97 @@ describe('layout cache', () => {
     clearProfileMemory();
     await flush();
     expect(cachedLayoutHolds('old-profile', nextProfile)).toBe(false);
+    expect(cachedLayoutTag('ok')).toBeUndefined();
     delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  });
+});
+
+describe('timeline revalidation', () => {
+  const tag = '"a-1-b"';
+  const updated = '"a-2-b"';
+  const saved = { ...layout('old'), cacheTag: tag };
+  const same = () => new Response(null, { status: 304, headers: { ETag: tag } });
+  const fresh = () => Response.json(layout('new'), { headers: { ETag: updated } });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('reuses a validated body for the exact view without a second JSON parse', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(same());
+    vi.stubGlobal('fetch', fetcher);
+    const index = timelineIndex(saved);
+    const result = await getTimelineLayout({ folder_id: 'summer' }, undefined, {
+      tag,
+      data: Promise.resolve(saved),
+    });
+    expect(result).toBe(saved);
+    expect(refreshTimeline(index, result)).toBe(index);
+    expect(fetcher).toHaveBeenCalledOnce();
+    const [url, options] = fetcher.mock.calls[0];
+    expect(url).toContain('folder_id=summer');
+    expect(new Headers(options?.headers).get('If-None-Match')).toBe(tag);
+    expect(options?.cache).toBe('no-store');
+  });
+
+  it('fetches a replacement if the disk copy was evicted or another tab replaced it', async () => {
+    for (const stale of [null, { ...layout('another'), cacheTag: updated }]) {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(same())
+        .mockResolvedValueOnce(fresh());
+      vi.stubGlobal('fetch', fetcher);
+      const result = await getTimelineLayout({}, undefined, { tag, data: Promise.resolve(stale) });
+      expect(result).toEqual({ ...layout('new'), cacheTag: updated });
+      expect(new Headers(fetcher.mock.calls[1][1]?.headers).has('If-None-Match')).toBe(false);
+    }
+  });
+
+  it('does not wait indefinitely for storage', async () => {
+    vi.useFakeTimers();
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(same())
+      .mockResolvedValueOnce(fresh());
+    vi.stubGlobal('fetch', fetcher);
+    const result = getTimelineLayout({}, undefined, { tag, data: new Promise(() => {}) });
+    await vi.advanceTimersByTimeAsync(550);
+    expect((await result).ids).toEqual(['new']);
+  });
+
+  it('will not retry an old account request after sign-out', async () => {
+    const { clearProfileMemory } = await import('../src/lib/profileCache');
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(same());
+    vi.stubGlobal('fetch', fetcher);
+    let finish!: (copy: null) => void;
+    const result = getTimelineLayout({}, undefined, {
+      tag,
+      data: new Promise((resolve) => {
+        finish = resolve;
+      }),
+    });
+    await flush();
+    clearProfileMemory();
+    finish(null);
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('ignores invalid validators and never tags optimistic changes as server data', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(fresh());
+    vi.stubGlobal('fetch', fetcher);
+    const data = await getTimelineLayout({}, undefined, {
+      tag: 'old entry',
+      data: Promise.resolve(saved),
+    });
+    expect(new Headers(fetcher.mock.calls[0][1]?.headers).has('If-None-Match')).toBe(false);
+    const index = timelineIndex(data);
+    const edited = patchTimeline(index, ['new'], { is_favorite: true });
+    if (edited === 'reload') throw new Error('Expected to edit the visible row');
+    expect(edited.layout.cacheTag).toBeUndefined();
+    expect(index.layout.cacheTag).toBe(updated);
+    const revalidated = refreshTimeline(index, { ...layout('new'), cacheTag: tag });
+    expect(revalidated.layout.cacheTag).toBe(tag);
+    expect(revalidated.ids).toBe(index.ids);
   });
 });

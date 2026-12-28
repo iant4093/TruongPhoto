@@ -400,6 +400,8 @@ export interface ListAssetsParams {
 
 /** Compact, column-oriented index of every timeline tile (`GET /api/assets/layout`). */
 export interface TimelineLayoutResponse {
+  /** Client-only validator for the unedited index, taken from the HTTP response. */
+  cacheTag?: string;
   total_count: number;
   ids: string[];
   capture_at_ms: number[];

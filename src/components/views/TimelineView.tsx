@@ -16,6 +16,7 @@ import { getTimelineLayout, getTimelinePlaceholders, listFolderSubfolders } from
 import { onProfileReset, profileGeneration } from '../../lib/profileCache';
 import {
   cachedLayoutHolds,
+  cachedLayoutTag,
   noteCachedLayout,
   readCachedLayout,
   writeCachedLayout,
@@ -266,18 +267,30 @@ export const TimelineView: React.FC = () => {
     }
     // On first open the disk copy and the authoritative server response can race.
     // Only accept a disk result for the current request, never over a server result.
-    if (!hasLoadedOnceRef.current) {
-      void readCachedLayout(cacheKey, controller.signal).then((cached) => {
+    const disk = !hasLoadedOnceRef.current ? readCachedLayout(cacheKey, controller.signal) : null;
+    const previous = itemsRef.current;
+    const tag = disk
+      ? cachedLayoutTag(cacheKey)
+      : !previous?.hidden
+        ? previous?.layout.cacheTag
+        : undefined;
+    if (disk) {
+      void disk.then((cached) => {
         if (!cached || !isCurrent() || hasLoadedOnceRef.current) return;
         const index = timelineIndex(cached);
-        noteCachedLayout(cacheKey, index);
+        noteCachedLayout(cacheKey, index, cached.cacheTag);
         showItems(index);
         setShownKey(cacheKey);
         setLoading(false);
       });
     }
     try {
-      const layout = await getTimelineLayout(params, controller.signal);
+      const layout = tag
+        ? await getTimelineLayout(params, controller.signal, {
+            tag,
+            data: disk ?? Promise.resolve(previous?.layout ?? null),
+          })
+        : await getTimelineLayout(params, controller.signal);
       if (!isCurrent()) return;
       const next = refreshTimeline(itemsRef.current, layout);
       duringLoad.current = null;

@@ -166,6 +166,7 @@ export function refreshTimeline(
   previous: TimelineIndex | null,
   layout: TimelineLayoutResponse,
 ): TimelineIndex {
+  if (previous && previous.layout === layout && !previous.hidden) return previous;
   if (!validLayout(layout)) throw new Error('Could not read the photo list. Refresh to try again.');
   if (!previous) return timelineIndex(layout);
   const prev = previous.layout;
@@ -193,6 +194,10 @@ export function refreshTimeline(
         sameEntries(layout.titles, prev.titles) &&
         sameEntries(layout.durations_ms, prev.durations_ms)
       ) {
+        // The server revision can change without changing the visible columns.
+        if (layout.cacheTag !== prev.cacheTag) {
+          return { ...previous, layout: { ...prev, cacheTag: layout.cacheTag } };
+        }
         return previous;
       }
     }
@@ -295,8 +300,11 @@ export function patchTimeline(
     missing = wanted.size > 0;
   }
   if (missing && favoritesOnly && patch !== 'trash' && patch.is_favorite) return 'reload';
+  // A pending local change is never proof of what the server would return.
   const next =
-    flags === layout.flags && titles === layout.titles ? layout : { ...layout, flags, titles };
+    flags === layout.flags && titles === layout.titles
+      ? layout
+      : { ...layout, flags, titles, cacheTag: undefined };
   if (hidden) return filterTimeline(next, hidden);
   return next === layout ? index : { ...index, layout: next };
 }

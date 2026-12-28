@@ -3,7 +3,7 @@
  * the next app start, while the fresh index loads in the background (stale-while-revalidate).
  */
 import { validLayout } from './timelineIndex';
-import { profileGeneration } from './profileCache';
+import { onProfileReset, profileGeneration } from './profileCache';
 import type { TimelineLayoutResponse } from '../types/api';
 
 const DB_NAME = 'truongphoto-cache';
@@ -15,13 +15,22 @@ const VERSION = 1;
  * The tiles last drawn from or written to the cache, and under which key, so a refresh that
  * changed nothing (including coming back to the view) writes nothing.
  */
-let lastStored: { key: string; shown: WeakRef<object> } | null = null;
+let lastStored: { key: string; shown: WeakRef<object>; tag?: string } | null = null;
+
+onProfileReset(() => {
+  lastStored = null;
+});
+
+/** This hint outlives the grid, but does not keep any photos in memory. */
+export function cachedLayoutTag(key: string): string | undefined {
+  return lastStored?.key === key ? lastStored.tag : undefined;
+}
 
 /** Records that the layout cached under `key` is exactly what `shown` holds. */
-export function noteCachedLayout(key: string, shown: unknown): void {
+export function noteCachedLayout(key: string, shown: unknown, tag?: string): void {
   lastStored =
     typeof WeakRef !== 'undefined' && typeof shown === 'object' && shown !== null
-      ? { key, shown: new WeakRef(shown) }
+      ? { key, shown: new WeakRef(shown), tag }
       : null;
 }
 
@@ -149,7 +158,7 @@ export async function writeCachedLayout(
     const tx = db.transaction(STORE, 'readwrite');
     // A successful put may still be rolled back on quota or I/O errors.
     tx.oncomplete = () => {
-      if (generation === profileGeneration()) noteCachedLayout(key, shown);
+      if (generation === profileGeneration()) noteCachedLayout(key, shown, layout.cacheTag);
     };
     const store = tx.objectStore(STORE);
     store.put(layout, key);
