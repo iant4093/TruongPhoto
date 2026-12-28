@@ -29,14 +29,13 @@ import {
 } from '../../lib/api';
 import { assetsTrashedRevision, observeAssetsTrashed } from '../../lib/assetPatches';
 import { plural } from '../../lib/format';
-import { notifyError, notifySuccess } from '../../store/feedback';
+import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
 import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
 import { openContextMenu } from '../PhotoMenu';
 import { useActionMenu } from '../useActionMenu';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
-import { Dropdown } from '../Dropdown';
 import {
   needsTimelinePreviews,
   patchTimeline,
@@ -792,6 +791,8 @@ const PeopleGrid: React.FC<{
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     if (el.parentElement) observer.observe(el.parentElement);
+    const view = el.closest('.people-view');
+    if (view) observer.observe(view);
     return () => observer.disconnect();
   }, [getScrollElement]);
 
@@ -922,7 +923,7 @@ export const PeopleView: React.FC = () => {
       : null;
   const [items, setItems] = useState<PersonSummary[]>(() => remembered?.items ?? []);
   const [loading, setLoading] = useState(() => !remembered);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; cursor?: string } | null>(null);
   const [section, setSection] = useState<'people' | 'discover' | 'hidden'>('people');
   const [info, setInfo] = useState<PageInfo>(remembered?.info ?? {});
   const [paging, setPaging] = useState(false);
@@ -941,8 +942,12 @@ export const PeopleView: React.FC = () => {
 
   // Admin merge mode state
   const [mergeMode, setMergeMode] = useState(false);
-  const [mergeSelectedIds, setMergeSelectedIds] = useState<string[]>([]);
-  const mergeSelectedSet = useMemo(() => new Set(mergeSelectedIds), [mergeSelectedIds]);
+  // Keep the exact version reviewed, even when a search hides its card.
+  const [mergeSelection, setMergeSelection] = useState<PersonSummary[]>([]);
+  const mergeSelectedSet = useMemo(
+    () => new Set(mergeSelection.map((person) => person.id)),
+    [mergeSelection],
+  );
   // Where the People grid was scrolled to when a person was opened, and where that person's
   // card sat on screen (rows are drawn as they scroll into view and first placed at about the
   // right height, so the card itself is the exact place to come back to).
@@ -952,7 +957,6 @@ export const PeopleView: React.FC = () => {
     offset: 0,
   });
   const [mergeTargetId, setMergeTargetId] = useState<string>('');
-  const selection = useRef(new Map<string, PersonSummary>());
   const [merging, setMerging] = useState(false);
 
   // Admin clustering state
@@ -1034,7 +1038,7 @@ export const PeopleView: React.FC = () => {
           };
         }
       } catch (err) {
-        if (!signal.aborted) setError(errorMessage(err));
+        if (!signal.aborted) setError({ message: errorMessage(err), cursor });
       } finally {
         if (!signal.aborted) {
           setLoading(false);
@@ -1109,14 +1113,14 @@ export const PeopleView: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!mergeMode) return;
+    if (!mergeMode || merging) return;
     const layer = pushEscapeLayer();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
         event.stopPropagation();
         setMergeMode(false);
-        setMergeSelectedIds([]);
+        setMergeSelection([]);
         setMergeTargetId('');
       }
     };
@@ -1125,7 +1129,7 @@ export const PeopleView: React.FC = () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
     };
-  }, [mergeMode]);
+  }, [mergeMode, merging]);
 
   const selectedPersonFromList = selectedPersonId
     ? (items.find((p) => p.id === selectedPersonId) ?? null)
@@ -1188,45 +1192,49 @@ export const PeopleView: React.FC = () => {
   }
 
   const handleToggleMergeMode = () => {
-    if (!isAdmin) return;
-    selection.current.clear();
+    if (!isAdmin || merging) return;
+    setRenamingId(null);
     setMergeMode((prev) => !prev);
-    setMergeSelectedIds([]);
+    setMergeSelection([]);
     setMergeTargetId('');
   };
 
   const toggleMergeSelect = (personId: string) => {
+    if (merging) return;
     const person = items.find((p) => p.id === personId);
-    if (mergeSelectedSet.has(personId)) selection.current.delete(personId);
-    else if (person) selection.current.set(personId, person);
     const next = mergeSelectedSet.has(personId)
-      ? mergeSelectedIds.filter((id) => id !== personId)
-      : [...mergeSelectedIds, personId];
-    setMergeSelectedIds(next);
-    if (next.length > 0 && !next.includes(mergeTargetId)) {
-      setMergeTargetId(next[0]);
-    } else if (next.length === 0) {
-      setMergeTargetId('');
-    }
+      ? mergeSelection.filter((p) => p.id !== personId)
+      : person
+        ? [...mergeSelection, person]
+        : mergeSelection;
+    setMergeSelection(next);
+    if (!next.some((p) => p.id === mergeTargetId)) setMergeTargetId(next[0]?.id ?? '');
   };
 
   const handleMergeSubmit = async () => {
-    if (!isAdmin || mergeSelectedIds.length < 2) return;
-    const targetId =
-      mergeTargetId && mergeSelectedIds.includes(mergeTargetId)
-        ? mergeTargetId
-        : mergeSelectedIds[0];
-    const sourceIds = mergeSelectedIds.filter((id) => id !== targetId);
-    if (sourceIds.length === 0) return;
-
+    if (!isAdmin || merging || mergeSelection.length < 2) return;
+    const target = mergeSelection.find((p) => p.id === mergeTargetId);
+    if (!target) return;
+    const names = new Set(mergeSelection.map((p) => personLookupKey(p.name ?? '')).filter(Boolean));
     setMerging(true);
     try {
+      if (names.size > 1) {
+        const label = target.name?.trim();
+        const result = label
+          ? `The combined profile will be named “${label}”.`
+          : 'The unnamed profile will take the name of the largest named group.';
+        const confirmed = await confirmAction(
+          'Merge profiles with different names?',
+          'Merge profiles',
+          `${result} The other names will be removed. You can undo the merge in People.`,
+          'primary',
+        );
+        if (!confirmed) return;
+      }
       const res = await mergePeople({
-        source_person_ids: sourceIds,
-        target_person_id: targetId,
-        expected_versions: Object.fromEntries(
-          [...selection.current.values()].map((p) => [p.id, p.updated_at_ms]),
-        ),
+        source_person_ids: mergeSelection.filter((p) => p.id !== target.id).map((p) => p.id),
+        target_person_id: target.id,
+        expected_versions: Object.fromEntries(mergeSelection.map((p) => [p.id, p.updated_at_ms])),
       });
       notifySuccess(
         `Merged ${plural(res.merged_faces, 'face')} into ${res.person.name || 'Unnamed'}`,
@@ -1234,10 +1242,14 @@ export const PeopleView: React.FC = () => {
       // Other views (Same person?, people pages, counts) must drop the merged-away groups.
       useAppStore.getState().bumpLibraryRevision();
       setMergeMode(false);
-      setMergeSelectedIds([]);
+      setMergeSelection([]);
       setMergeTargetId('');
-      selection.current.clear();
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        setMergeSelection([]);
+        setMergeTargetId('');
+        useAppStore.getState().bumpLibraryRevision();
+      }
       notifyError(err, 'Could not merge people');
     } finally {
       setMerging(false);
@@ -1359,7 +1371,7 @@ export const PeopleView: React.FC = () => {
       <ViewHeader
         title="People"
         subtitle={
-          loading && items.length === 0
+          (loading || error) && items.length === 0
             ? '\u00A0'
             : `${plural(info.total_count ?? visible.length, 'person', 'people')} visible in your allowed folders`
         }
@@ -1509,8 +1521,8 @@ export const PeopleView: React.FC = () => {
       {!mergeMode && section === 'discover' && !query && (
         <div className="discover-choices">
           <p className="view-subtitle">
-            Name or pin someone to move them to People. Copies, stacked versions and a continuous
-            camera burst each count as one appearance.
+            {isAdmin ? 'Name or pin someone to move them to People. ' : ''}
+            Copies, stacked versions and a continuous camera burst each count as one appearance.
           </p>
           <label>
             <input
@@ -1530,55 +1542,73 @@ export const PeopleView: React.FC = () => {
       )}
       {isAdmin && mergeMode && (
         <div className="person-merge-bar" role="region" aria-label="Merge people">
-          <div className="row" style={{ flexWrap: 'wrap', gap: 10 }}>
-            <span style={{ fontSize: 12, fontWeight: 500 }}>
-              {mergeSelectedIds.length < 2
-                ? `Select at least 2 people to merge (${mergeSelectedIds.length} selected)`
-                : `${mergeSelectedIds.length} selected`}
-            </span>
-
-            {mergeSelectedIds.length >= 2 && (
-              <div
-                className="row"
-                style={{ gap: 6, fontSize: 12, flexWrap: 'wrap', maxWidth: '100%' }}
-              >
-                <span className="workspace-label">Merge into:</span>
-                <Dropdown
-                  label="Target person"
-                  value={mergeTargetId}
-                  options={mergeSelectedIds.map((id) => {
-                    const p = items.find((item) => item.id === id) ?? selection.current.get(id);
-                    return [
-                      id,
-                      `${p?.name || 'Unnamed'} (${plural(p?.face_count ?? 0, 'face')})`,
-                    ] as const;
-                  })}
-                  onChange={(val) => setMergeTargetId(val)}
-                />
-              </div>
-            )}
-          </div>
-
+          <span className="person-merge-hint" role="status">
+            {mergeSelection.length < 2
+              ? `Select at least 2 people (${mergeSelection.length} selected)`
+              : `${mergeSelection.length} selected. Choose the profile to keep.`}
+          </span>
           <div className="row" style={{ gap: 8 }}>
             <button
               type="button"
               className="button button-primary"
-              disabled={mergeSelectedIds.length < 2 || merging}
+              disabled={mergeSelection.length < 2 || merging}
               onClick={() => void handleMergeSubmit()}
             >
               {merging ? 'Merging…' : 'Merge Selected'}
             </button>
-            <button type="button" className="button" onClick={handleToggleMergeMode}>
+            <button
+              type="button"
+              className="button"
+              disabled={merging}
+              onClick={handleToggleMergeMode}
+            >
               Cancel
             </button>
           </div>
+          {mergeSelection.length > 0 && (
+            <div className="merge-choices" role="group" aria-label="Selected profiles">
+              {mergeSelection.map((person, i) => {
+                const name = person.name || 'Unnamed';
+                return (
+                  <div key={person.id} className="merge-choice">
+                    <div aria-hidden="true">
+                      <PersonAvatar person={person} size={36} />
+                    </div>
+                    <label>
+                      <input
+                        type="radio"
+                        name="merge-target"
+                        checked={mergeTargetId === person.id}
+                        aria-label={`Keep ${name}, profile ${i + 1}`}
+                        disabled={merging}
+                        onChange={() => setMergeTargetId(person.id)}
+                      />
+                      <span>
+                        <strong title={name}>{name}</strong>
+                        <small>{plural(person.face_count, 'face')}</small>
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      className="button button-quiet"
+                      aria-label={`Remove ${name} from selection, profile ${i + 1}`}
+                      disabled={merging}
+                      onClick={() => toggleMergeSelect(person.id)}
+                    >
+                      <X size={15} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
-          <span>{error}</span>
-          <button type="button" className="button" onClick={() => void load()}>
+          <span>{error.message}</span>
+          <button type="button" className="button" onClick={() => void load(error.cursor)}>
             Retry
           </button>
         </div>
@@ -1588,14 +1618,14 @@ export const PeopleView: React.FC = () => {
         <div className="view-loading" role="status">
           Loading people…
         </div>
-      ) : visible.length > 0 ? (
+      ) : error && !visible.length ? null : visible.length > 0 ? (
         <div className="people-grid-page">
           <PeopleGrid
             people={visible}
             withActions={isAdmin && !mergeMode}
             renderCard={renderCard}
           />
-          {info.next_cursor && (
+          {info.next_cursor && !error?.cursor && (
             <button
               type="button"
               className="button"
@@ -1620,7 +1650,9 @@ export const PeopleView: React.FC = () => {
           }
           description={
             section === 'people'
-              ? 'Name or pin someone in Discover to add them here. Groups with six separate appearances also show up here.'
+              ? isAdmin
+                ? 'Name or pin someone in Discover to add them here. Groups with six separate appearances also show up here.'
+                : 'People with a name, a pin or six separate appearances show up here. You can browse smaller groups in Discover.'
               : section === 'discover' && !showSingleStack && smallGroupCount > 0
                 ? 'Use the checkbox above to include people seen just once.'
                 : 'New groups appear here when available.'

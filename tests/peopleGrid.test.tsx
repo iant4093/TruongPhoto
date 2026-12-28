@@ -6,6 +6,7 @@ import {
   peopleGridColumns,
   reuseUnchangedPeople,
 } from '../src/components/views/PeopleView';
+import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
 import type { PersonSummary, UserPublic } from '../src/types/api';
 
@@ -217,6 +218,75 @@ describe('People grid', () => {
       }
     },
   );
+
+  it('does not offer clustering for a failed list and retries the failed page in place', async () => {
+    const pages: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'https://example.test');
+      if (url.pathname !== '/api/people') return jsonResponse({ items: [] });
+      const next = url.searchParams.get('cursor');
+      pages.push(next ?? 'first');
+      if (pages.length === 1 || pages.length === 3)
+        return new Response('Photos are temporarily unavailable', { status: 503 });
+      return jsonResponse(
+        next ? { items: [person(1), person(2)] } : { items: [person(1)], next_cursor: 'more' },
+      );
+    });
+    useAppStore.setState({ initialized: true, authenticated: true, user: admin });
+    render(<PeopleView />);
+    expect((await screen.findByRole('alert')).textContent).toContain('temporarily unavailable');
+    expect(screen.queryByText('No people clustered yet')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Run Face Clustering' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show more people' }));
+    await screen.findByRole('alert');
+    expect(screen.getByRole('button', { name: 'Person 1' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByRole('button', { name: 'Person 2' });
+    expect(screen.getAllByRole('button', { name: 'Person 1' })).toHaveLength(1);
+    expect(pages).toEqual(['first', 'first', 'more', 'more']);
+  });
+
+  it('shows the names to keep, lets the user cancel, and clears stale merge selections', async () => {
+    const posts: unknown[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = new URL(String(input), 'https://example.test');
+      if (url.pathname === '/api/people/merge') {
+        posts.push(JSON.parse(String(init.body)));
+        return new Response('A selected profile changed.', { status: 409 });
+      }
+      return jsonResponse({
+        items: url.pathname === '/api/people' ? [person(1), person(2), person(3)] : [],
+      });
+    });
+    useAppStore.setState({ initialized: true, authenticated: true, user: admin });
+    render(<PeopleView />);
+    await screen.findByRole('button', { name: 'Person 1' });
+    fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Merge people' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Person 1' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Person 2' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Person 3' }));
+    fireEvent.click(screen.getByRole('button', { name: /Remove Person 3 from selection/ }));
+    const keep = screen.getByRole('radio', { name: /Keep Person 2/ }) as HTMLInputElement;
+    fireEvent.click(keep);
+    expect(keep.checked).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Merge Selected' }));
+    expect(useFeedback.getState().confirm?.message).toContain('“Person 2”');
+    await act(async () => useFeedback.getState().answer(false));
+    expect(posts).toEqual([]);
+    expect(keep.checked).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Merge Selected' }));
+    await act(async () => useFeedback.getState().answer(true));
+    await waitFor(() => expect(screen.queryByRole('radio')).toBeNull());
+    expect(posts).toEqual([
+      {
+        source_person_ids: ['p-1'],
+        target_person_id: 'p-2',
+        expected_versions: { 'p-1': person(1).updated_at_ms, 'p-2': person(2).updated_at_ms },
+      },
+    ]);
+  });
 
   it('refreshes all expanded pages together after a change in the library', async () => {
     let revised = false;
