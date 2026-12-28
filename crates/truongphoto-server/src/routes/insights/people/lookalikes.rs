@@ -86,13 +86,11 @@ const VISIBLE_CENTERS: &str =
     "SELECT p.id, c.centroid_blob, p.name FROM person_centroids c JOIN people p ON p.id=c.person_id
      WHERE p.id!=?1 AND p.is_hidden=0
        AND EXISTS(SELECT 1 FROM faces f JOIN assets a ON a.id=f.asset_id
-                  WHERE f.person_id=p.id AND a.is_hidden=0 AND a.deleted_at_ms IS NULL)";
+                  WHERE f.person_id=p.id AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL)";
 
 const TOGETHER_OR_DISMISSED: &str = "SELECT EXISTS(
         SELECT 1 FROM faces a JOIN faces b ON b.asset_id=a.asset_id
-          JOIN assets x ON x.id=a.asset_id
-        WHERE a.person_id=?1 AND b.person_id=?2 AND a.ignored=0 AND b.ignored=0
-          AND x.deleted_at_ms IS NULL AND x.is_hidden=0
+        WHERE a.person_id=?1 AND b.person_id=?2
         UNION ALL SELECT 1 FROM person_merge_dismissals
           WHERE person_a=MIN(?1,?2) AND person_b=MAX(?1,?2)
         UNION ALL SELECT 1 FROM people_auto_exclusions
@@ -311,6 +309,30 @@ mod tests {
             // A differently named person cannot be suggested but can still
             // make a vote ambiguous.
             repo::ai::upsert_person_centroid(&db, "named", 2, &encode_centroid_le(&[1., 0.]), 2)?;
+        }
+        // Hidden and restorable photos are excluded from visible examples but
+        // still block the exact same pair at review and at commit time.
+        db.execute_batch(
+            "INSERT INTO assets(id,folder_id,kind,is_hidden,capture_at_ms,created_at_ms,updated_at_ms)
+                VALUES('together-hidden','f','photo',1,1,1,1);
+             INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,assigned_by,created_at_ms,updated_at_ms)
+                VALUES('kept-a','together-hidden','target',0,0,0.3,0.3,0.9,'manual',1,1),
+                      ('kept-b','together-hidden','possible',0.6,0,0.3,0.3,0.9,'manual',1,1);"
+        )?;
+        for deleted in [false, true] {
+            if deleted {
+                db.execute(
+                    "UPDATE assets SET is_hidden=0,deleted_at_ms=7 WHERE id='together-hidden'",
+                    [],
+                )?;
+            }
+            let graph = PeopleGraph::from_db(&db)?;
+            let index = |name: &str| graph.people.iter().position(|p| p.id == name).unwrap();
+            assert!(graph.seen_together(index("target"), index("possible")));
+            assert!(select_lookalikes(&db, "target", &faces, &|| false)?
+                .unwrap()
+                .is_empty());
+            assert!(!repo::people::review_examples(&db, "target")?.contains(&"kept-a".to_string()));
         }
         assert!(select_lookalikes(&db, "target", &faces, &|| true)?.is_none());
         assert!(!faces.graph_loaded());

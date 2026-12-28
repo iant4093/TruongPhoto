@@ -1340,15 +1340,16 @@ impl ProfilePhotos {
 
 /// Only compare ordinals produced by the same call. Repeated assignments
 /// flag a possibly mixed identity without inflating its shared-photo count.
+/// These ordinals only veto a merge. Keep co-occurrences from hidden and
+/// trashed photos too: restoring one must not assign the same person twice.
+/// Samples, counts and images still come from the visible library only.
 pub fn profile_photos(
     conn: &Connection,
 ) -> DbResult<std::collections::HashMap<String, ProfilePhotos>> {
     let mut stmt = conn.prepare(
         "SELECT f.asset_id, f.person_id
          FROM faces f
-         JOIN assets a ON a.id = f.asset_id
-         WHERE f.person_id IS NOT NULL AND f.ignored = 0
-           AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
+         WHERE f.person_id IS NOT NULL
          ORDER BY f.asset_id",
     )?;
     let mut rows = stmt.query([])?;

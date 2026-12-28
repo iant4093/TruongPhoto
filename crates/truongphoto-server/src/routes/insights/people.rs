@@ -393,6 +393,26 @@ fn review_candidates_until(
     Some(out)
 }
 
+// Pair order is strongest first. This mirrors the review cards: an identity
+// shown as a match cannot also be a card owner in this round.
+fn suggested_cards(pairs: &[PersonMergeSuggestion]) -> usize {
+    let mut owners = HashSet::new();
+    let mut placed = HashSet::new();
+    for pair in pairs {
+        let keep = pair.keep.id.as_str();
+        let candidate = pair.merge.id.as_str();
+        if keep == candidate
+            || placed.contains(keep)
+            || owners.contains(candidate)
+            || !placed.insert(candidate)
+        {
+            continue;
+        }
+        owners.insert(keep);
+    }
+    owners.len()
+}
+
 /// `GET /api/people/merge-suggestions` (RequireAdmin): people who may be the same person.
 pub async fn list_merge_suggestions(
     RequireAdmin(_auth): RequireAdmin,
@@ -404,12 +424,7 @@ pub async fn list_merge_suggestions(
     if query.count_only {
         let count = memo
             .project(&(), state.db.any_generation(), |response| {
-                response
-                    .items
-                    .iter()
-                    .map(|pair| &pair.keep.id)
-                    .collect::<HashSet<_>>()
-                    .len()
+                suggested_cards(&response.items)
             })
             .unwrap_or(0);
         return Ok(Json(serde_json::json!({ "items": [], "match_count": count })).into_response());
@@ -988,6 +1003,26 @@ mod auto_merge_tests {
             created_at_ms: 0,
             updated_at_ms: 0,
         }
+    }
+
+    #[test]
+    fn cached_match_count_excludes_repeated_and_transitive_cards() {
+        let pair = |a, b| PersonMergeSuggestion {
+            keep: person(a, None, 3),
+            merge: person(b, None, 2),
+            similarity: 0.8,
+            confidence: 1.0,
+        };
+        let choices = [
+            pair("a", "b"),
+            pair("a", "d"),
+            pair("b", "c"),
+            pair("q", "a"),
+            pair("e", "d"),
+            pair("x", "c"),
+        ];
+        assert_eq!(suggested_cards(&choices), 2);
+        assert_eq!(suggested_cards(&choices[2..3]), 1);
     }
 
     /// Unit vector at `deg` degrees in the plane (cosine of two = cos of the angle between).

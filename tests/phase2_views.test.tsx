@@ -10,6 +10,7 @@ import { VideoPlayer } from '../src/components/VideoPlayer';
 import { MergeSuggestionsPanel } from '../src/components/views/MergeSuggestionsPanel';
 import { PeopleView } from '../src/components/views/PeopleView';
 import { SettingsView } from '../src/components/views/SettingsView';
+import { groupSuggestions } from '../src/lib/peopleMatches';
 import { GB, MB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
@@ -607,72 +608,116 @@ describe('PeopleView RBAC & Interactions', () => {
     view.unmount();
   });
 
-  it('groups look-alike people into one card per person and answers a card in one click', async () => {
-    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
-    const twin: PersonSummary = {
-      ...samplePeople[0],
-      id: 'p-twin',
-      name: null,
-      is_pinned: false,
-      face_count: 7,
-    };
-    const unsure: PersonSummary = { ...samplePeople[0], id: 'p-unsure', name: null, face_count: 3 };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const method = init?.method ?? 'GET';
-        calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-        if (url === '/api/people/merge-suggestions/dismiss') {
-          return new Response(null, { status: 204 });
-        }
-        if (url === '/api/people/merge') {
-          return jsonResponse({ person: { ...samplePeople[0], face_count: 19 }, merged_faces: 7 });
-        }
-        if (url.startsWith('/api/people/merge-suggestions')) {
-          return jsonResponse({
-            items: [
-              { keep: samplePeople[0], merge: twin, similarity: 0.7, confidence: 0.9 },
-              { keep: samplePeople[0], merge: unsure, similarity: 0.55, confidence: 0.1 },
-            ],
-          });
-        }
-        if (url.startsWith('/api/people')) {
-          return jsonResponse({ items: [...samplePeople, twin, unsure] });
-        }
-        return jsonResponse({});
-      }),
-    );
-    useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
-    // The People page only links to the suggestions; they are answered under Clean up.
-    const people = render(<PeopleView />);
-    await screen.findByText(/1 match to check/);
-    people.unmount();
-
-    const view = render(<MergeSuggestionsPanel />);
-    await screen.findByText(`Are these also ${samplePeople[0].name}?`);
-    // The confident match starts ticked, the unsure one doesn't.
-    expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe(
-      'true',
-    );
-    expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe(
-      'false',
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Merge 1' }));
-    await screen.findByText('Nothing to check');
-    expect(calls.find((c) => c.url === '/api/people/merge')?.body).toEqual({
-      source_person_ids: ['p-twin'],
-      target_person_id: samplePeople[0].id,
-      respect_not_same: true,
-      dismiss_ids: ['p-unsure'],
-      expected_versions: {
-        [samplePeople[0].id]: samplePeople[0].updated_at_ms,
-        'p-twin': twin.updated_at_ms,
-        'p-unsure': unsure.updated_at_ms,
-      },
+  it('uses disjoint cards, keeping the strongest match and no transitive batch decisions', () => {
+    const pair = (keep: string, merge: string, similarity: number) => ({
+      keep: { ...samplePeople[0], id: keep },
+      merge: { ...samplePeople[0], id: merge },
+      confidence: 1,
+      similarity,
     });
-    view.unmount();
+    const suggestions = [
+      pair('c', 'a', 0.54),
+      pair('b', 'c', 0.65),
+      pair('a', 'b', 0.92),
+      pair('a', 'd', 0.8),
+      pair('e', 'd', 0.6),
+      pair('x', 'c', 0.51),
+      pair('a', 'a', 0.99),
+    ];
+    const cards = groupSuggestions(suggestions);
+    expect(cards.map((g) => [g.keep.id, g.candidates.map((c) => c.merge.id)])).toEqual([
+      ['a', ['b', 'd']],
+      ['x', ['c']],
+    ]);
+    // A deferred comparison is still available after a stronger match was rejected.
+    expect(groupSuggestions(suggestions.filter((s) => s.keep.id === 'b'))[0].keep.id).toBe('b');
   });
+
+  it.each([false, true])(
+    'merges the ticked group and rejects the others only by choice (%s)',
+    async (rejectOthers) => {
+      const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+      const twin: PersonSummary = {
+        ...samplePeople[0],
+        id: 'p-twin',
+        name: null,
+        is_pinned: false,
+        face_count: 7,
+      };
+      const unsure: PersonSummary = {
+        ...samplePeople[0],
+        id: 'p-unsure',
+        name: null,
+        face_count: 3,
+      };
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const method = init?.method ?? 'GET';
+          calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+          if (url === '/api/people/merge-suggestions/dismiss') {
+            return new Response(null, { status: 204 });
+          }
+          if (url === '/api/people/merge') {
+            return jsonResponse({
+              person: { ...samplePeople[0], face_count: 19 },
+              merged_faces: 7,
+            });
+          }
+          if (url.startsWith('/api/people/merge-suggestions')) {
+            return jsonResponse({
+              items: [
+                { keep: samplePeople[0], merge: twin, similarity: 0.7, confidence: 0.9 },
+                { keep: samplePeople[0], merge: unsure, similarity: 0.55, confidence: 0.1 },
+              ],
+            });
+          }
+          if (url.startsWith('/api/people')) {
+            return jsonResponse({ items: [...samplePeople, twin, unsure] });
+          }
+          return jsonResponse({});
+        }),
+      );
+      useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
+      // The People page only links to the suggestions; they are answered under Clean up.
+      const people = render(<PeopleView />);
+      await screen.findByText(/1 match to check/);
+      people.unmount();
+
+      const view = render(<MergeSuggestionsPanel />);
+      await screen.findByText(`Are these also ${samplePeople[0].name}?`);
+      // The confident match starts ticked, the unsure one doesn't.
+      expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe(
+        'true',
+      );
+      expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe(
+        'false',
+      );
+      const reject = screen.getByRole('checkbox', { name: /Also mark the 1 unticked group/ });
+      expect((reject as HTMLInputElement).checked).toBe(false);
+      if (rejectOthers) fireEvent.click(reject);
+      fireEvent.click(screen.getByRole('button', { name: 'Merge 1' }));
+      if (rejectOthers) await screen.findByText('Nothing to check');
+      else {
+        await screen.findByRole('button', { name: 'None are the same' });
+        expect(screen.getByRole('button', { name: /^Not / })).toBeTruthy();
+        expect(screen.queryByRole('button', { name: /Merge all ticked/ })).toBeNull();
+      }
+      expect(calls.find((c) => c.url === '/api/people/merge')?.body).toEqual({
+        source_person_ids: ['p-twin'],
+        target_person_id: samplePeople[0].id,
+        respect_not_same: true,
+        dismiss_ids: rejectOthers ? ['p-unsure'] : [],
+        expected_versions: {
+          [samplePeople[0].id]: samplePeople[0].updated_at_ms,
+          'p-twin': twin.updated_at_ms,
+          ...(rejectOthers ? { 'p-unsure': unsure.updated_at_ms } : {}),
+        },
+      });
+      view.unmount();
+    },
+  );
 
   it('renders Admin controls, opens Person Detail timeline, and runs rename/merge/cluster for admin', async () => {
     const calls: Array<{ url: string; method: string; body?: unknown }> = [];

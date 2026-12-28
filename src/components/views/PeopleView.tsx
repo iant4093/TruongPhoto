@@ -83,8 +83,8 @@ export interface MatchResult {
 }
 
 /**
- * "Are these all <person>?": the likely matches start ticked, so one click answers the whole
- * card. Ticked groups are merged in; unticked ones are remembered as different people.
+ * A partial selection merges only those matches. Recording a negative
+ * answer for the remaining faces is a separate, explicit choice.
  */
 export const PersonMatchCard: React.FC<{
   keep: PersonSummary;
@@ -99,11 +99,13 @@ export const PersonMatchCard: React.FC<{
 }> = ({ keep, candidates, onDone, onLater, onStale, ticked, onTickedChange, disabled = false }) => {
   const [ownTicked, setOwnTicked] = useState<Set<string>>(() => defaultTicked(candidates));
   const selected = ticked ?? ownTicked;
+  const [rejectOthers, setRejectOthers] = useState(false);
   const [ownBusy, setBusy] = useState(false);
   const busy = ownBusy || disabled;
   const name = keep.name || 'this person';
 
   const toggle = (id: string) => {
+    setRejectOthers(false);
     const next = new Set(selected);
     if (next.has(id)) next.delete(id);
     else next.add(id);
@@ -113,7 +115,10 @@ export const PersonMatchCard: React.FC<{
 
   const submit = async () => {
     let merged = candidates.map((c) => c.merge.id).filter((id) => selected.has(id));
-    const dismissed = candidates.map((c) => c.merge.id).filter((id) => !selected.has(id));
+    const dismissed =
+      !merged.length || rejectOthers
+        ? candidates.map((c) => c.merge.id).filter((id) => !selected.has(id))
+        : [];
     setBusy(true);
     try {
       const res = await mergePeople({
@@ -121,10 +126,12 @@ export const PersonMatchCard: React.FC<{
         target_person_id: keep.id,
         respect_not_same: true,
         expected_versions: Object.fromEntries(
-          [keep, ...candidates.map((candidate) => candidate.merge)].map((p) => [
-            p.id,
-            p.updated_at_ms,
-          ]),
+          [
+            keep,
+            ...candidates
+              .map((candidate) => candidate.merge)
+              .filter((p) => selected.has(p.id) || dismissed.includes(p.id)),
+          ].map((p) => [p.id, p.updated_at_ms]),
         ),
         dismiss_ids: dismissed,
       });
@@ -147,7 +154,7 @@ export const PersonMatchCard: React.FC<{
     }
   };
 
-  const count = selected.size;
+  const count = candidates.filter((c) => selected.has(c.merge.id)).length;
   return (
     <div className="match-card">
       <div className="match-card-head">
@@ -181,7 +188,19 @@ export const PersonMatchCard: React.FC<{
           );
         })}
       </div>
-      <small>Unticked groups will be remembered as different people.</small>
+      {count > 0 && count < candidates.length ? (
+        <label className="match-remaining">
+          <input
+            type="checkbox"
+            checked={rejectOthers}
+            disabled={busy}
+            onChange={(e) => setRejectOthers(e.target.checked)}
+          />
+          Also mark the {plural(candidates.length - count, 'unticked group')} as different
+        </label>
+      ) : count === 0 ? (
+        <small>“None are the same” keeps every group on this card separate from {name}.</small>
+      ) : null}
       <details className="face-samples">
         <summary>Compare more photos</summary>
         <FaceSamples person={keep} />
@@ -241,7 +260,11 @@ const Lookalikes: React.FC<{
         onDone={(result) => {
           if (result.person) onMerged(result.person);
           const done = new Set([...result.merged, ...result.dismissed]);
-          setItems(items.filter((s) => !done.has(s.merge.id)));
+          setItems(
+            items
+              .filter((s) => !done.has(s.merge.id))
+              .map((s) => (result.person ? { ...s, keep: result.person } : s)),
+          );
         }}
       />
     </section>

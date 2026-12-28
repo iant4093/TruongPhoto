@@ -1,3 +1,4 @@
+import { groupSuggestions } from './peopleMatches';
 import { profileGeneration } from './profileCache';
 import type {
   AdminUserView,
@@ -991,7 +992,7 @@ export const getCachedMatchCount = async (signal: AbortSignal): Promise<number> 
   if (typeof res?.match_count === 'number') return res.match_count;
   // Desktop servers before the compact count returned all cached pairs.
   const items = Array.isArray(res?.items) ? res.items : [];
-  return new Set(items.filter((s) => s?.keep?.id && s?.merge?.id).map((s) => s.keep.id)).size;
+  return groupSuggestions(items).length;
 };
 
 export const getMergeSuggestions = (

@@ -1,3 +1,5 @@
+import { groupSuggestions } from '../../lib/peopleMatches';
+export { groupSuggestions } from '../../lib/peopleMatches';
 import { UndoPeople } from '../FaceReview';
 import React, { useEffect, useMemo, useState } from 'react';
 import { GitMerge, Users } from 'lucide-react';
@@ -40,9 +42,9 @@ function ProfileSamples({ person, label }: { person: PersonSummary; label: strin
   return (
     <article>
       <span className="view-subtitle">{label}</span>
-      <h3>
+      <h2>
         {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
-      </h3>
+      </h2>
       <div>
         {ids.map((id) => (
           <img
@@ -71,33 +73,6 @@ function ProfileSamples({ person, label }: { person: PersonSummary; label: strin
 const PAGE_SIZE = 12;
 /** The server returns at most this many pairs at a time (more may be waiting). */
 const SERVER_PAGE = 400;
-
-export interface MatchGroup {
-  keep: PersonSummary;
-  candidates: PersonMergeSuggestion[];
-}
-
-/**
- * One card per person: every group that may be them. Each look-alike appears once (under its
- * strongest match), and cards for named and larger people come first.
- */
-export function groupSuggestions(items: PersonMergeSuggestion[]): MatchGroup[] {
-  const groups = new Map<string, MatchGroup>();
-  const placed = new Set<string>();
-  const sorted = [...items].sort((a, b) => b.similarity - a.similarity);
-  for (const s of sorted) {
-    if (!s?.keep?.id || !s?.merge?.id || placed.has(s.merge.id)) continue;
-    placed.add(s.merge.id);
-    const group = groups.get(s.keep.id) ?? { keep: s.keep, candidates: [] };
-    group.candidates.push(s);
-    groups.set(s.keep.id, group);
-  }
-  return [...groups.values()].sort(
-    (a, b) =>
-      Number(Boolean(b.keep.name)) - Number(Boolean(a.keep.name)) ||
-      b.keep.face_count - a.keep.face_count,
-  );
-}
 
 // A survivor may appear in other cards too. Carry the server's new name,
 // cover, count and revision into all subsequent decisions on this page.
@@ -165,7 +140,12 @@ export const MergeSuggestionsPanel: React.FC = () => {
   }, [round]);
 
   const groups = useMemo(
-    () => groupSuggestions(items).filter((g) => !hidden.has(g.keep.id)),
+    () =>
+      groupSuggestions(
+        hidden.size
+          ? items.filter((pair) => !hidden.has(pair.keep.id) && !hidden.has(pair.merge.id))
+          : items,
+      ),
     [items, hidden],
   );
 
@@ -197,8 +177,11 @@ export const MergeSuggestionsPanel: React.FC = () => {
     );
   };
 
-  const tickedFor = (g: (typeof groups)[number]) =>
-    tickEdits.get(g.keep.id) ?? defaultTicked(g.candidates);
+  const tickedFor = (g: (typeof groups)[number]) => {
+    const saved = tickEdits.get(g.keep.id);
+    if (!saved) return defaultTicked(g.candidates);
+    return new Set(g.candidates.map((c) => c.merge.id).filter((id) => saved.has(id)));
+  };
   const plannedMerges = groups
     .map((g) => {
       const ticked = tickedFor(g);
@@ -395,8 +378,8 @@ export const MergeSuggestionsPanel: React.FC = () => {
         <div>
           <strong>Same person?</strong>
           <span className="merge-suggestions-sub">
-            {plural(groups.length, 'person', 'people')} may also appear under other groups. Saving a
-            card keeps unticked people apart. Merge all ticked leaves the others for review.
+            {plural(groups.length, 'profile')} to check. Merge the faces you recognize. Unticked
+            groups stay available unless you mark them as different.
           </span>
         </div>
         <UndoPeople onUndo={reloadAfterUndo} disabled={bulk} />

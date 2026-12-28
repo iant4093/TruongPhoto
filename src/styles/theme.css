@@ -4486,6 +4486,16 @@ input[type="search"]::-webkit-search-decoration {
   line-height: 16px;
   text-align: center;
 }
+.match-remaining {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  min-height: 32px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.match-remaining input { flex-shrink: 0; }
 .match-card-actions {
   display: flex;
   gap: 8px;
@@ -5521,13 +5531,13 @@ input[type="search"]::-webkit-search-decoration {
 .guided-people .row { flex-wrap: wrap; gap: 8px; margin-block: 14px; }
 .guided-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: clamp(8px,2vw,24px); }
 .guided-pair article { border: 1px solid var(--border); border-radius: 12px; padding: clamp(8px,1.5vw,16px); background: var(--surface-card); }
-.guided-pair h3 { margin-block: 6px 10px; overflow-wrap: anywhere; }
+.guided-pair h2 { margin-block: 6px 10px; overflow-wrap: anywhere; }
 .guided-pair article > div { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(85px,100%),1fr)); gap: 6px; }
 .guided-pair img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; max-width: 190px; }
 @media (max-width: 620px) {
   .merge-suggestions-head > button { width: 100%; justify-content: center; white-space: normal; }
   .guided-pair article > div { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .guided-pair h3 { font-size: 14px; }
+  .guided-pair h2 { font-size: 14px; }
 }
 .guided-pair img:first-child { grid-column: 1 / -1; justify-self: center; }
 .guided-people small { color: var(--text-secondary); }
