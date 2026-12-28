@@ -811,11 +811,71 @@ async fn unmatched_person_sentinel_prevents_leaks_even_if_router_emits_admin_per
 }
 
 #[tokio::test]
+async fn balanced_cold_start_resamples_memory_but_filters_and_pressure_do_not_start_chat() {
+    use std::sync::atomic::Ordering;
+    use truongphoto_core::ChatTier;
+
+    let app = TestHarness::new_deterministic();
+    let (_, cookie) = app.initialize_admin().await;
+    app.state.resources.policy.write().gpu_layers = 0;
+    app.db
+        .write(|db| truongphoto_db::repo::ai::set_chat_tier(db, ChatTier::Tier3, Some(true), 1))
+        .await
+        .unwrap();
+    let (status, _, created) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/chat/sessions",
+            &[&cookie],
+            Some(json!({})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["session"]["id"].as_str().unwrap();
+    let path = format!("/api/chat/sessions/{id}/messages");
+    let ask = |content: &str| {
+        app.send(TestHarness::req_json(
+            Method::POST,
+            &path,
+            &[&cookie],
+            Some(json!({"content":content})),
+        ))
+    };
+    let resources = &app.state.resources;
+    // An old reading can be too generous if another app just allocated RAM.
+    // No load monitor runs in this harness.
+    resources.available.store(u64::MAX, Ordering::Relaxed);
+    let (status, _, reply) = ask("Show my newest still photos").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(resources.available.load(Ordering::Relaxed), u64::MAX);
+    assert!(!app.state.ai.pipeline().chat.is_loaded());
+
+    resources.pressure.store(true, Ordering::Relaxed);
+    let (status, _, reply) = ask("Find photos of a sunset over a pier").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["reranked"], false);
+    assert!(!app.state.ai.pipeline().chat.is_loaded());
+    assert_eq!(resources.available.load(Ordering::Relaxed), u64::MAX);
+
+    resources.pressure.store(false, Ordering::Relaxed);
+    let (status, _, reply) = ask("Find waterfalls in a forest").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // Only check that a new sample was taken. The amount available and
+    // whether a large model would fit depend on the machine running this.
+    assert_ne!(resources.available.load(Ordering::Relaxed), u64::MAX);
+}
+
+#[tokio::test]
 async fn chat_tier_hot_swap_rbac_and_tier3_vlm_rerank() {
     let app = TestHarness::new_deterministic();
-    // This in-memory fake uses no GPU. Do not let other foreground apps
-    // determine whether the test exercises the reranking path.
-    app.state.resources.policy.write().gpu_layers = 0;
+    // This test exercises tier changes, ordering and reranking with an
+    // in-memory fake. A real host's RAM budget must not skip either fake
+    // model. Balanced admission and fallback are exercised separately.
+    {
+        let mut policy = app.state.resources.policy.write();
+        policy.mode = truongphoto_server::ai::resources::Mode::Maximum;
+        policy.gpu_layers = 0;
+    }
     let (_admin_id, admin_cookie) = app.initialize_admin().await;
 
     let folder_dir = app._tmp.path().join("rerank_folder");

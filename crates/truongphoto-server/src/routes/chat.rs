@@ -956,21 +956,21 @@ fn build_zero_hit_relaxation_suggestions(
 async fn refresh_chat_budget(
     state: &Arc<AppState>,
     turn: &crate::ai::resources::Turn,
-    refresh_ram: bool,
     gpu_layers: u8,
 ) -> Result<(), AppError> {
-    if refresh_ram {
-        let host = state.clone();
-        tokio::task::spawn_blocking(move || host.resources.refresh_available_ram())
-            .await
-            .map_err(|e| AppError::internal(e.to_string()))?;
-        turn.check()?;
-    }
+    // The five-second monitor sample can be too high after a foreground
+    // allocation, or too low after a process exits. Sample only memory,
+    // and only for a real cold start or optional visual pass.
+    let host = state.clone();
+    tokio::task::spawn_blocking(move || host.resources.refresh_available_ram())
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    turn.check()?;
     if gpu_layers > 0 {
         // A slow GPU driver must not hold up chat or cancellation indefinitely.
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            state.resources.sample_gpu(true, 5),
+            state.resources.sample_gpu(true, 0),
         )
         .await;
         turn.check()?;
@@ -1185,16 +1185,8 @@ pub async fn send_message(
         && ai_state.active_chat_tier != ChatTier::Tier0
         && !state.ai.pipeline().chat.is_loaded()
         && !state.resources.constrained();
-    // Stop can reap the process asynchronously. A prompt sent immediately
-    // afterwards should recheck a stale estimate before falling back to Basic.
     if cold_start {
-        let limited = state.resources.cold_start_limited(
-            &state.hardware,
-            ai_state.active_chat_tier,
-            false,
-            false,
-        );
-        refresh_chat_budget(&state, &turn, limited, policy.gpu_layers).await?;
+        refresh_chat_budget(&state, &turn, policy.gpu_layers).await?;
     }
     let limited = state.resources.constrained()
         || state.resources.cold_start_limited(
@@ -1409,7 +1401,7 @@ pub async fn send_message(
     if wants_visual && policy.mode == crate::ai::resources::Mode::Balanced {
         // The text model and search encoder may both have loaded since
         // admission. Measure again before allocating the optional projector.
-        refresh_chat_budget(&state, &turn, true, policy.gpu_layers).await?;
+        refresh_chat_budget(&state, &turn, policy.gpu_layers).await?;
     }
     if wants_visual
         && !state.resources.visual_limited(
