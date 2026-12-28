@@ -89,7 +89,11 @@ function parseTagsInput(raw: string): string[] | null {
 }
 
 // Ask AI and smart albums can set constraints with no corresponding field.
-type FilterKey = Exclude<keyof SearchRequest, 'mode' | 'query' | 'cursor' | 'limit' | 'offset'>;
+// The relationship belongs to the people filter, not a separate chip.
+type FilterKey = Exclude<
+  keyof SearchRequest,
+  'mode' | 'query' | 'cursor' | 'limit' | 'offset' | 'match_any_person'
+>;
 const filterNames: Record<FilterKey, string> = {
   folder_id: 'Folder',
   ocr_query: 'Image text',
@@ -130,7 +134,9 @@ function describeFilter(key: FilterKey, request: SearchRequest, folder?: string,
   if (key === 'folder_id') label = folder ?? 'Selected folder';
   else if (key === 'person_ids' || key === 'exclude_person_ids') {
     const count = request[key]!.length;
-    label = key === 'person_ids' && count === 1 && person ? person : String(count);
+    if (key === 'person_ids' && count > 1) {
+      label = request.match_any_person ? `Any of ${count}` : `All ${count}`;
+    } else label = key === 'person_ids' && person ? person : String(count);
   } else if (key === 'date_from_ms' || key === 'date_to_ms') {
     label = msToDateInput(request[key], key === 'date_from_ms' ? 'start' : 'end');
   } else if (key === 'kind' || key === 'exclude_kind') {
@@ -241,7 +247,12 @@ export const SearchFilterBar: React.FC = () => {
   const removeFilters = (keys: FilterKey[]) => {
     const patch = Object.fromEntries(keys.map((key) => [key, null]));
     void runSearch(
-      { ...patch, query: searchRequest.query ?? '', offset: 0 },
+      {
+        ...patch,
+        ...(keys.includes('person_ids') && { match_any_person: false }),
+        query: searchRequest.query ?? '',
+        offset: 0,
+      },
       { keepInput: true },
     ).catch((err) => notifyError(err, 'Search failed'));
     toggle.current?.focus({ preventScroll: true });
@@ -493,6 +504,7 @@ export const SearchFilterBar: React.FC = () => {
                 setSelected(people.find((person) => person.id === val));
                 executeSearch({
                   person_ids: val ? [val] : null,
+                  match_any_person: false,
                 });
               }}
             />

@@ -423,7 +423,8 @@ describe('SearchResultsView & SearchFilterBar', () => {
         date_from_ms: from,
         date_to_ms: to,
         has_people: false,
-        person_ids: ['private-id'],
+        person_ids: ['private-id', 'private-id-2'],
+        match_any_person: true,
         favorite: true,
       },
     });
@@ -433,6 +434,7 @@ describe('SearchResultsView & SearchFilterBar', () => {
     });
     expect(lookups).toBe(0);
     expect(screen.queryByText(/private-id/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Remove People · Any of 2' })).toBeTruthy();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Remove Without faces' }));
     });
@@ -469,6 +471,7 @@ describe('SearchResultsView & SearchFilterBar', () => {
       date_from_ms: null,
       date_to_ms: null,
       person_ids: null,
+      match_any_person: false,
     });
     expect(screen.queryByRole('group', { name: 'Applied filters' })).toBeNull();
     expect(useAppStore.getState().searchQuery).toBe('my next query');
