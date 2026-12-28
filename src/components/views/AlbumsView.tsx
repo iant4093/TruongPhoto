@@ -22,6 +22,7 @@ import {
   updateAlbum,
 } from '../../lib/api';
 import { observeAssetsTrashed } from '../../lib/assetPatches';
+import { cycleDialogTab, focusDialog } from '../../lib/dialogFocus';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatRelativeTime, plural } from '../../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
@@ -170,12 +171,18 @@ export const AlbumsView: React.FC = () => {
   const modalBusyRef = useRef(false);
   modalBusyRef.current = creating || savingEdit || savingShares;
 
-  // Escape key for modals
+  const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!createOpen && !editOpen && !shareOpen) return;
+    const restoreFocus = focusDialog(
+      dialogRef.current,
+      shareOpen ? 'button' : 'input[type="text"]',
+    );
     const layer = pushEscapeLayer();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer) && !modalBusyRef.current) {
+      if (!isTopEscapeLayer(layer)) return;
+      cycleDialogTab(event, dialogRef.current);
+      if (event.key === 'Escape' && !modalBusyRef.current) {
         event.preventDefault();
         event.stopPropagation();
         if (shareOpen) setShareOpen(false);
@@ -187,6 +194,7 @@ export const AlbumsView: React.FC = () => {
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
+      restoreFocus();
     };
   }, [createOpen, editOpen, shareOpen]);
 
@@ -227,7 +235,7 @@ export const AlbumsView: React.FC = () => {
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || savingEdit) return;
     const title = editTitle.trim();
     if (!title) {
       notifyError(new Error('Album title is required.'));
@@ -307,7 +315,7 @@ export const AlbumsView: React.FC = () => {
 
   const handleSaveShares = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail || !shareLoaded) return;
+    if (!detail || !shareLoaded || savingShares) return;
     setSavingShares(true);
     const payload: AlbumShareInput[] = Object.entries(shareMap)
       .filter((entry): entry is [string, AlbumSharePermission] => entry[1] !== 'none')
@@ -540,15 +548,17 @@ export const AlbumsView: React.FC = () => {
         {editOpen && (
           <div
             className="modal-backdrop"
+            ref={dialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Edit album"
             onClick={() => {
               if (!savingEdit) setEditOpen(false);
             }}
           >
             <form
               className="panel upload-modal stack"
-              role="dialog"
-              aria-modal="true"
-              aria-label="Edit album"
               onClick={(e) => e.stopPropagation()}
               onSubmit={(e) => void handleSaveEdit(e)}
             >
@@ -558,6 +568,7 @@ export const AlbumsView: React.FC = () => {
                   type="button"
                   className="icon-button"
                   aria-label="Close edit album"
+                  disabled={savingEdit}
                   onClick={() => setEditOpen(false)}
                 >
                   <X size={16} />
@@ -593,7 +604,12 @@ export const AlbumsView: React.FC = () => {
                 />
               </div>
               <div className="confirm-actions">
-                <button type="button" className="button" onClick={() => setEditOpen(false)}>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={savingEdit}
+                  onClick={() => setEditOpen(false)}
+                >
                   Cancel
                 </button>
                 <button type="submit" className="button button-primary" disabled={savingEdit}>
@@ -607,15 +623,17 @@ export const AlbumsView: React.FC = () => {
         {shareOpen && (
           <div
             className="modal-backdrop"
+            ref={dialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Share album"
             onClick={() => {
               if (!savingShares) setShareOpen(false);
             }}
           >
             <form
               className="panel share-modal stack"
-              role="dialog"
-              aria-modal="true"
-              aria-label="Share album"
               onClick={(e) => e.stopPropagation()}
               onSubmit={(e) => void handleSaveShares(e)}
             >
@@ -625,6 +643,7 @@ export const AlbumsView: React.FC = () => {
                   type="button"
                   className="icon-button"
                   aria-label="Close share dialog"
+                  disabled={savingShares}
                   onClick={() => setShareOpen(false)}
                 >
                   <X size={16} />
@@ -706,7 +725,12 @@ export const AlbumsView: React.FC = () => {
               )}
 
               <div className="confirm-actions">
-                <button type="button" className="button" onClick={() => setShareOpen(false)}>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={savingShares}
+                  onClick={() => setShareOpen(false)}
+                >
                   Cancel
                 </button>
                 <button
@@ -883,15 +907,17 @@ export const AlbumsView: React.FC = () => {
       {createOpen && (
         <div
           className="modal-backdrop"
+          ref={dialogRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
+          aria-label="New album"
           onClick={() => {
             if (!creating) setCreateOpen(false);
           }}
         >
           <form
             className="panel upload-modal stack"
-            role="dialog"
-            aria-modal="true"
-            aria-label="New album"
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => void handleCreateAlbum(e)}
           >
@@ -901,6 +927,7 @@ export const AlbumsView: React.FC = () => {
                 type="button"
                 className="icon-button"
                 aria-label="Close new album modal"
+                disabled={creating}
                 onClick={() => setCreateOpen(false)}
               >
                 <X size={16} />
@@ -929,7 +956,12 @@ export const AlbumsView: React.FC = () => {
               />
             </label>
             <div className="confirm-actions">
-              <button type="button" className="button" onClick={() => setCreateOpen(false)}>
+              <button
+                type="button"
+                className="button"
+                disabled={creating}
+                onClick={() => setCreateOpen(false)}
+              >
                 Cancel
               </button>
               <button type="submit" className="button button-primary" disabled={creating}>

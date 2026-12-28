@@ -121,7 +121,7 @@ button svg { flex-shrink: 0; }
 }
 
 .view-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
-.view-header h2 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: -.5px; line-height: 1.3; }
+.view-header h1 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: -.5px; line-height: 1.3; }
 .view-subtitle { font-size: 12px; color: var(--text-muted); margin-top: 6px; }
 .view-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .section-title { margin: 26px 0 12px; color: var(--n-c7, #c7c7c7); font-size: 12px; font-weight: 500; }
@@ -417,6 +417,34 @@ input[type='number'].text-input { width: 90px; }
   -webkit-touch-callout: none;
 }
 
+.tile-open, .person-open {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}
+.tile-open {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.person-open {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.person-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.person-actions button { position: relative; }
+.person-open:focus-visible, .tile-open:focus-visible { outline-offset: -2px; }
+@supports selector(:has(*)) {
+  .person-open:focus-visible, .tile-open:focus-visible { outline: 0; }
+}
+
 .timeline-tile img {
   width: 100%;
   height: 100%;
@@ -490,8 +518,8 @@ input[type='number'].text-input { width: 90px; }
   position: absolute;
   top: 6px;
   left: 6px;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3310,7 +3338,8 @@ input[type='number'].text-input { width: 90px; }
 }
 
 /* Inset focus ring on overflow:hidden interactive cards/tiles so focus is never clipped */
-.timeline-tile:focus-visible,
+.timeline-tile:has(.tile-open:focus-visible),
+.person-card:has(.person-open:focus-visible),
 .album-card:focus-visible,
 .search-hit-card:focus-visible,
 .card[role='button']:focus-visible {
@@ -4593,8 +4622,8 @@ input[type="search"]::-webkit-search-decoration {
   position: absolute;
   top: 6px;
   left: 6px;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -5184,6 +5213,10 @@ input[type="search"]::-webkit-search-decoration {
 /* Touch screens have no hover: the corner Favorite/Select buttons stay hidden (and untappable,
    so a tap on a tile's corner opens the photo) unless already active. Long-press selects. */
 @media (hover: none) {
+  .tile-fav-btn, .tile-select-btn, .duplicate-item-check {
+    width: 32px;
+    height: 32px;
+  }
   .tile-fav-btn:not(.is-favorite) {
     display: none;
   }

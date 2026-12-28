@@ -510,7 +510,7 @@ export const App: React.FC = () => {
 
   if (bootstrapping || signOutState === 'pending') {
     return (
-      <div
+      <main
         className={`app-window-frame auth-viewport${macDesktop ? ' native-titlebar' : ''}${winDesktop ? ' windows-caption' : ''}`}
         data-tauri-drag-region
       >
@@ -526,13 +526,13 @@ export const App: React.FC = () => {
             <p>{signOutState === 'pending' ? 'Signing out…' : 'Connecting to library server…'}</p>
           </div>
         </div>
-      </div>
+      </main>
     );
   }
 
   if ((bootstrapError || signOutState === 'unconfirmed') && !authenticated) {
     return (
-      <div
+      <main
         className={`app-window-frame auth-viewport${macDesktop ? ' native-titlebar' : ''}${winDesktop ? ' windows-caption' : ''}`}
         data-tauri-drag-region
       >
@@ -562,7 +562,7 @@ export const App: React.FC = () => {
             </button>
           </div>
         </div>
-      </div>
+      </main>
     );
   }
 

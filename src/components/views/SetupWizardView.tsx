@@ -86,7 +86,7 @@ export const SetupWizardView: React.FC = () => {
 
   if (!setupStatus) {
     return (
-      <div className={authViewportClass} data-tauri-drag-region>
+      <main className={authViewportClass} data-tauri-drag-region>
         {winDesktop && (
           <div className="windows-auth-chrome" data-tauri-drag-region>
             <WindowsCaptionButtons />
@@ -102,7 +102,7 @@ export const SetupWizardView: React.FC = () => {
             </button>
           </div>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -244,7 +244,7 @@ export const SetupWizardView: React.FC = () => {
   };
 
   return (
-    <div className={authViewportClass} data-tauri-drag-region>
+    <main className={authViewportClass} data-tauri-drag-region>
       {winDesktop && (
         <div className="windows-auth-chrome" data-tauri-drag-region>
           <WindowsCaptionButtons />
@@ -697,6 +697,6 @@ export const SetupWizardView: React.FC = () => {
           </form>
         )}
       </div>
-    </div>
+    </main>
   );
 };

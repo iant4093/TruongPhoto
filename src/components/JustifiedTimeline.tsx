@@ -156,16 +156,15 @@ function getTilePill(asset: AssetSummary): string | null {
 /** Tile event handlers; stable across renders (they read the grid's latest state). */
 interface TileHandlers {
   thumbSrc: (asset: AssetSummary, flinging: boolean) => string | undefined;
-  touchStart: (e: React.TouchEvent<HTMLDivElement>, asset: AssetSummary) => void;
-  touchMove: (e: React.TouchEvent<HTMLDivElement>) => void;
+  touchStart: (e: React.TouchEvent<HTMLButtonElement>, asset: AssetSummary) => void;
+  touchMove: (e: React.TouchEvent<HTMLButtonElement>) => void;
   touchEnd: () => void;
-  click: (e: React.MouseEvent<HTMLDivElement>, asset: AssetSummary) => void;
+  click: (e: React.MouseEvent<HTMLButtonElement>, asset: AssetSummary) => void;
   contextMenu: (
     e: React.MouseEvent<HTMLDivElement>,
     asset: AssetSummary,
     isSelected: boolean,
   ) => void;
-  keyDown: (e: React.KeyboardEvent<HTMLDivElement>, asset: AssetSummary) => void;
   toggleSelect: (e: React.MouseEvent<HTMLButtonElement>, asset: AssetSummary) => void;
   toggleFavorite: (e: React.MouseEvent<HTMLButtonElement>, asset: AssetSummary) => void;
 }
@@ -202,8 +201,6 @@ const TimelineTile = React.memo(function TimelineTile({
   const pill = getTilePill(asset);
   return (
     <div
-      role="button"
-      tabIndex={0}
       className={`timeline-tile${isSelected ? ' is-selected' : ''}`}
       style={{
         width,
@@ -211,32 +208,36 @@ const TimelineTile = React.memo(function TimelineTile({
         backgroundColor: placeholderColor(asset.placeholder_rgb),
         ...placeholderImageStyle(asset.placeholder_hash),
       }}
-      aria-label={asset.title || `${asset.kind} item`}
-      onTouchStart={(e) => handlers.touchStart(e, asset)}
-      onTouchMove={handlers.touchMove}
-      onTouchEnd={handlers.touchEnd}
-      onTouchCancel={handlers.touchEnd}
-      onClick={(e) => handlers.click(e, asset)}
       onContextMenu={(e) => handlers.contextMenu(e, asset, isSelected)}
-      onKeyDown={(e) => handlers.keyDown(e, asset)}
     >
-      <img
-        ref={releaseThumbOnUnmount}
-        src={handlers.thumbSrc(asset, flinging)}
-        // The tile itself is labelled; an empty alt keeps the browser from drawing
-        // "photo thumbnail" text while the image is still loading during fast scrolls.
-        alt=""
-        loading="lazy"
-        decoding="async"
-        draggable={false}
-        onLoad={(e) => {
-          e.currentTarget.style.opacity = '1';
-        }}
-        onError={(e) => {
-          e.currentTarget.style.opacity = '0';
-        }}
-      />
-
+      <button
+        className="tile-open"
+        type="button"
+        aria-label={asset.title || `${asset.kind.replaceAll('_', ' ')} ${index + 1}`}
+        aria-description={pill ?? undefined}
+        onTouchStart={(e) => handlers.touchStart(e, asset)}
+        onTouchMove={handlers.touchMove}
+        onTouchEnd={handlers.touchEnd}
+        onTouchCancel={handlers.touchEnd}
+        onClick={(e) => handlers.click(e, asset)}
+      >
+        <img
+          ref={releaseThumbOnUnmount}
+          src={handlers.thumbSrc(asset, flinging)}
+          // The tile itself is labelled; an empty alt keeps the browser from drawing
+          // "photo thumbnail" text while the image is still loading during fast scrolls.
+          alt=""
+          loading="lazy"
+          decoding="async"
+          draggable={false}
+          onLoad={(e) => {
+            e.currentTarget.style.opacity = '1';
+          }}
+          onError={(e) => {
+            e.currentTarget.style.opacity = '0';
+          }}
+        />
+      </button>
       {selectable && (
         <button
           type="button"
@@ -1091,14 +1092,6 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           : []),
       ]);
     },
-    keyDown: (e, asset) => {
-      if (e.target !== e.currentTarget) return;
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        selectAsset(asset.id);
-        openViewer(asset);
-      }
-    },
     toggleSelect: (e, asset) => {
       e.stopPropagation();
       toggleSelect(asset.id, e.shiftKey);
@@ -1117,7 +1110,6 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       click: (e, asset) => tileHandlersRef.current!.click(e, asset),
       contextMenu: (e, asset, isSelected) =>
         tileHandlersRef.current!.contextMenu(e, asset, isSelected),
-      keyDown: (e, asset) => tileHandlersRef.current!.keyDown(e, asset),
       toggleSelect: (e, asset) => tileHandlersRef.current!.toggleSelect(e, asset),
       toggleFavorite: (e, asset) => tileHandlersRef.current!.toggleFavorite(e, asset),
     }),

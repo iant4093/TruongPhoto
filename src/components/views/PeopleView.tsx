@@ -423,7 +423,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
           <PersonAvatar person={person} size={64} />
           <div>
             <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-              <h2 style={{ margin: 0, fontSize: 19 }}>{person.name || 'Unnamed'}</h2>
+              <h1 style={{ margin: 0, fontSize: 19 }}>{person.name || 'Unnamed'}</h1>
               {person.is_pinned && <Badge tone="info">Pinned</Badge>}
               {person.is_hidden && <Badge tone="warn">Hidden</Badge>}
             </div>
@@ -560,19 +560,8 @@ const PersonCard = React.memo(function PersonCard({
   const label = person.name || 'Unnamed';
   return (
     <div
-      role="button"
-      tabIndex={0}
       className={`person-card${isMergeSelected ? ' is-selected' : ''}`}
       data-person-id={person.id}
-      aria-label={label}
-      aria-pressed={mergeMode ? isMergeSelected : undefined}
-      onClick={() => {
-        if (mergeMode) {
-          handlers.toggleMerge(person.id);
-        } else if (!isRenaming) {
-          handlers.open(person.id);
-        }
-      }}
       onContextMenu={(e) =>
         openContextMenu(e, [
           {
@@ -605,14 +594,6 @@ const PersonCard = React.memo(function PersonCard({
             : []),
         ])
       }
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) return;
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          if (mergeMode) handlers.toggleMerge(person.id);
-          else if (!isRenaming) handlers.open(person.id);
-        }
-      }}
     >
       <PersonAvatar person={person} />
 
@@ -662,7 +643,15 @@ const PersonCard = React.memo(function PersonCard({
           </div>
         </form>
       ) : (
-        <strong style={{ fontSize: 13 }}>{label}</strong>
+        <button
+          type="button"
+          className="person-open"
+          aria-pressed={mergeMode ? isMergeSelected : undefined}
+          aria-description={plural(person.face_count, 'face')}
+          onClick={() => (mergeMode ? handlers.toggleMerge(person.id) : handlers.open(person.id))}
+        >
+          <strong>{label}</strong>
+        </button>
       )}
 
       <div className="view-subtitle" style={{ marginTop: 0 }}>
@@ -676,7 +665,7 @@ const PersonCard = React.memo(function PersonCard({
 
       {isAdmin && !mergeMode && !isRenaming && (
         <div
-          className="row"
+          className="row person-actions"
           style={{ gap: 4, marginTop: 2, flexWrap: 'wrap', justifyContent: 'center' }}
         >
           <button

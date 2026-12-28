@@ -12,7 +12,7 @@ export const ViewHeader: React.FC<{
 }> = ({ title, subtitle, actions }) => (
   <div className="view-header">
     <div>
-      <h2>{title}</h2>
+      <h1>{title}</h1>
       {subtitle && <div className="view-subtitle">{subtitle}</div>}
     </div>
     {actions && <div className="view-actions">{actions}</div>}

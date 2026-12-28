@@ -233,6 +233,9 @@ describe('timeline grid updates', () => {
     const assets = change(initial, ['id-0', 'id-2'], 'trash');
     const { rerender } = render(<JustifiedTimeline assets={assets} />);
     const beach = screen.getByRole('button', { name: 'Beach' });
+    expect(beach.tagName).toBe('BUTTON');
+    expect(beach.querySelector('button')).toBeNull();
+    expect(screen.getByRole('button', { name: 'photo 1' })).toBeTruthy();
     fireEvent.click(beach);
     expect(useAppStore.getState().lightboxAssetIds).toEqual(['id-1', 'id-3', 'id-4']);
     expect(useAppStore.getState().lightboxAssetId).toBe('id-3');
@@ -243,6 +246,7 @@ describe('timeline grid updates', () => {
     expect(
       screen
         .getByRole('button', { name: 'Ocean' })
+        .closest('.timeline-tile')!
         .querySelector('.tile-fav-btn')
         ?.getAttribute('aria-pressed'),
     ).toBe('true');
@@ -254,6 +258,7 @@ describe('timeline grid updates', () => {
     const fav = () =>
       screen
         .getByRole('button', { name: 'Photo 2' })
+        .closest('.timeline-tile')!
         .querySelector('.tile-fav-btn')!
         .getAttribute('aria-pressed');
     expect(fav()).toBe('false');

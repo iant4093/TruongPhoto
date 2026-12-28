@@ -442,7 +442,8 @@ describe('Sign-out feedback', () => {
         'server may still have you signed in',
       );
       expect(send).not.toHaveBeenCalled();
-      expect(screen.queryByRole('main')).toBeNull();
+      expect(screen.getByRole('main').classList.contains('auth-viewport')).toBe(true);
+      expect(document.querySelector('.content-viewport, .timeline-tile, .chat-workspace')).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: 'Retry sign-out' }));
       expect(await screen.findByLabelText('Server PIN')).toBeTruthy();
       expect(send).toHaveBeenCalledTimes(1);
@@ -779,6 +780,18 @@ describe('AlbumsView CRUD & Share', () => {
 
     // 1. Create Album
     const newAlbumBtns = await screen.findAllByRole('button', { name: /New Album/i });
+    newAlbumBtns[0].focus();
+    fireEvent.click(newAlbumBtns[0]);
+    expect(document.activeElement).toBe(screen.getByLabelText('New album title'));
+    const close = screen.getByRole('button', { name: 'Close new album modal' });
+    const create = screen.getByRole('button', { name: 'Create Album' });
+    close.focus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(create);
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.activeElement).toBe(newAlbumBtns[0]);
     fireEvent.click(newAlbumBtns[0]);
     fireEvent.change(screen.getByLabelText('New album title'), {
       target: { value: 'Kyoto Trip' },

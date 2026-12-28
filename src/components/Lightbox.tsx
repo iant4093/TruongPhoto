@@ -30,6 +30,7 @@ import {
   trashAssets,
   triggerAssetDownload,
 } from '../lib/api';
+import { cycleDialogTab, focusDialog } from '../lib/dialogFocus';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { publishAssetPatch, publishAssetsTrashed } from '../lib/assetPatches';
 import { formatDateTime } from '../lib/format';
@@ -167,7 +168,6 @@ export const Lightbox: React.FC = () => {
   const exitingTimerRef = useRef<number | null>(null);
   const slideSeqRef = useRef(0);
   const prevAssetRef = useRef<{ id: string; previewUrl: string } | null>(null);
-  const wasOpenRef = useRef(false);
   const zoomRef = useRef(1);
   const panRef = useRef(ZERO_PAN);
   const readyOverlayUrlRef = useRef<string | null>(null);
@@ -609,15 +609,6 @@ export const Lightbox: React.FC = () => {
     };
   }, []);
 
-  // Move focus into Lightbox overlay ONLY when transitioning from closed -> open (prevents focus-ring flicker on next/prev).
-  useEffect(() => {
-    const isOpen = Boolean(lightboxAssetId);
-    if (isOpen && !wasOpenRef.current) {
-      overlayRef.current?.focus({ preventScroll: true });
-    }
-    wasOpenRef.current = isOpen;
-  }, [lightboxAssetId]);
-
   const handleToggleFavorite = useCallback(async () => {
     if (!canMutate || !displayedAssetId || !activeDetail) return;
     const generation = profileGeneration();
@@ -703,8 +694,10 @@ export const Lightbox: React.FC = () => {
   const isLightboxOpen = Boolean(lightboxAssetId);
   useEffect(() => {
     if (!isLightboxOpen) return;
+    const restoreFocus = focusDialog(overlayRef.current);
     const layer = pushEscapeLayer();
     const onEscape = (event: KeyboardEvent) => {
+      if (isTopEscapeLayer(layer)) cycleDialogTab(event, overlayRef.current);
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
         event.stopPropagation();
@@ -719,6 +712,7 @@ export const Lightbox: React.FC = () => {
     return () => {
       document.removeEventListener('keydown', onEscape);
       popEscapeLayer(layer);
+      restoreFocus();
     };
   }, [isLightboxOpen]);
 
@@ -1560,7 +1554,7 @@ export const Lightbox: React.FC = () => {
       aria-modal="true"
       aria-label="Media lightbox"
     >
-      <header className="lightbox-toolbar" data-tauri-drag-region="deep">
+      <div className="lightbox-toolbar" data-tauri-drag-region="deep">
         <div className="row lightbox-toolbar-left" style={{ gap: 10, minWidth: 0, flex: '1 1 0%' }}>
           <button
             type="button"
@@ -1773,7 +1767,7 @@ export const Lightbox: React.FC = () => {
           )}
         </div>
         {showWindowsCaption && <WindowsCaptionButtons />}
-      </header>
+      </div>
 
       <div className="lightbox-body">
         <div

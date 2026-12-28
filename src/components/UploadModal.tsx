@@ -3,6 +3,7 @@ import { UploadCloud, X } from 'lucide-react';
 import { uploadSelection, type UploadReport, type TransferProgress } from '../lib/uploadSelection';
 import { onProfileReset, profileGeneration } from '../lib/profileCache';
 import { plural } from '../lib/format';
+import { cycleDialogTab, focusDialog } from '../lib/dialogFocus';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { errorMessage, useAppStore } from '../store/useAppStore';
@@ -117,29 +118,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       return;
     }
 
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialogRef.current?.focus();
+    const restoreFocus = focusDialog(dialogRef.current);
     const layer = pushEscapeLayer();
     const onKeyDown = (event: KeyboardEvent) => {
       if (!isTopEscapeLayer(layer)) return;
-      if (event.key === 'Tab') {
-        const controls = dialogRef.current?.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), [tabindex="0"]',
-        );
-        if (!controls?.length) return;
-        const first = controls[0];
-        const last = controls[controls.length - 1];
-        const active = document.activeElement;
-        if (
-          !dialogRef.current?.contains(active) ||
-          active === dialogRef.current ||
-          (event.shiftKey ? active === first : active === last)
-        ) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        }
-        return;
-      }
+      cycleDialogTab(event, dialogRef.current);
       if (event.key === 'Escape' && !uploadingRef.current) {
         event.preventDefault();
         event.stopPropagation();
@@ -150,7 +133,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
-      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      restoreFocus();
     };
   }, [open]);
 

@@ -109,7 +109,7 @@ export const PinGateView: React.FC = () => {
   };
 
   return (
-    <div
+    <main
       className={`app-window-frame auth-viewport${isTauri() && nativeMacTitlebar ? ' native-titlebar' : ''}${winDesktop ? ' windows-caption' : ''}`}
       data-tauri-drag-region
     >
@@ -252,6 +252,6 @@ export const PinGateView: React.FC = () => {
           </form>
         )}
       </div>
-    </div>
+    </main>
   );
 };

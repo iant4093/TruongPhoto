@@ -124,7 +124,10 @@ describe('People grid', () => {
     });
     useAppStore.setState({ initialized: true, authenticated: true, user: admin });
     render(<PeopleView />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Person 1' }));
+    const personButton = await screen.findByRole('button', { name: 'Person 1' });
+    expect(personButton.tagName).toBe('BUTTON');
+    expect(personButton.querySelector('button, input')).toBeNull();
+    fireEvent.click(personButton);
     await screen.findByText(/11 faces · 1 shown/);
     const toggle = screen.getByRole('checkbox', { name: 'Show all matching versions' });
     expect((toggle as HTMLInputElement).checked).toBe(false);
