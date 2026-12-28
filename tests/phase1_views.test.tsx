@@ -443,7 +443,9 @@ describe('Sign-out feedback', () => {
       );
       expect(send).not.toHaveBeenCalled();
       expect(screen.getByRole('main').classList.contains('auth-viewport')).toBe(true);
-      expect(document.querySelector('.content-viewport, .timeline-tile, .chat-workspace')).toBeNull();
+      expect(
+        document.querySelector('.content-viewport, .timeline-tile, .chat-workspace'),
+      ).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: 'Retry sign-out' }));
       expect(await screen.findByLabelText('Server PIN')).toBeTruthy();
       expect(send).toHaveBeenCalledTimes(1);

@@ -561,7 +561,9 @@ describe('AI resources and browser memory', () => {
     store().abortChatPrompt();
     expect(stopped).toEqual([`POST /api/chat/stop/${requestId}`]);
     finish(json({ user_message: message('old'), assistant_message: message('late') }));
-    await send;
+    // Even a fetch implementation that ignored cancellation must not deliver
+    // the stale payload to the caller or to the conversation.
+    await expect(send).rejects.toMatchObject({ name: 'AbortError' });
     expect(store().chatSending).toBe(false);
     expect(store().chatMessages).toEqual([]);
     expect(store().chatError).toBeNull();
