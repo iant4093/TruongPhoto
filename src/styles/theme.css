@@ -2378,8 +2378,13 @@ input[type='number'].text-input { width: 90px; }
 .context-menu {
   position: fixed;
   z-index: 1650;
-  min-width: 196px;
-  max-width: 268px;
+  min-width: min(196px, calc(100vw - 16px));
+  width: max-content;
+  max-width: min(268px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 5px;
   border-radius: 10px;
   border: 1px solid var(--border-strong);
@@ -2392,6 +2397,10 @@ input[type='number'].text-input { width: 90px; }
   gap: 2px;
   animation: ctx-pop 110ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
 }
+
+.context-menu > * { flex-shrink: 0; }
+.context-menu [role="menuitem"]:focus-visible { outline-offset: -2px; }
+.context-menu li:focus:not(.is-disabled) { background: var(--n-44, #444); }
 
 @keyframes ctx-pop {
   from {
@@ -2423,7 +2432,7 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .context-menu-item:hover:not(:disabled),
-.context-menu-item.is-highlighted:not(:disabled) {
+.context-menu-item:focus:not(:disabled) {
   background: rgba(255, 255, 255, 0.11);
 }
 
@@ -2437,7 +2446,7 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .context-menu-item.is-danger:hover:not(:disabled),
-.context-menu-item.is-danger.is-highlighted:not(:disabled) {
+.context-menu-item.is-danger:focus:not(:disabled) {
   background: rgba(239, 68, 68, 0.16);
 }
 

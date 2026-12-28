@@ -1,12 +1,12 @@
 // TruongPhoto's own right-click menus (photos, albums, people, the viewer): `openContextMenu`
 // from a row's handler. In the desktop app, clicks nothing handled go to the shared
 // ContextMenu.tsx (editing items plus `photoAppItems`); in a browser, this host shows them.
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { create } from 'zustand';
 import { RefreshCw, Settings, Sparkles, Upload } from 'lucide-react';
 import type { ContextMenuItem } from './ContextMenu';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { useContextActions } from './useContextActions';
 import { isTauri } from '../lib/tauri';
 import { useAppStore } from '../store/useAppStore';
 
@@ -128,30 +128,9 @@ export const PhotoMenuHost: React.FC = () => {
   const x = useContextMenuStore((s) => s.x);
   const y = useContextMenuStore((s) => s.y);
   const items = useContextMenuStore((s) => s.items);
-  const close = useContextMenuStore((s) => s.close);
-
+  const dismiss = useContextMenuStore((s) => s.close);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const [measuredCoords, setMeasuredCoords] = useState<{
-    key: string;
-    left: number;
-    top: number;
-  } | null>(null);
-  const [activeIdx, setActiveIdx] = useState<number>(-1);
-  const openKey = `${x}:${y}:${items.length}`;
-
-  const clampEstimate = () => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-    const pad = 8;
-    const estW = 216;
-    const estH = Math.min(340, items.length * 34 + 12);
-    return {
-      left: Math.max(pad, Math.min(x, vw - estW - pad)),
-      top: Math.max(pad, Math.min(y, vh - estH - pad)),
-    };
-  };
-  const coords =
-    measuredCoords && measuredCoords.key === openKey ? measuredCoords : clampEstimate();
+  const close = useContextActions(menuRef, open ? items : null, x, y, dismiss);
 
   // Global right-click interceptor: replace raw browser context menu on desktop surfaces
   // while preserving native copy/image menus on touch devices and when text is selected.
@@ -186,82 +165,6 @@ export const PhotoMenuHost: React.FC = () => {
     return () => document.removeEventListener('contextmenu', onGlobalContextMenu);
   }, []);
 
-  useLayoutEffect(() => {
-    if (!open) return;
-    setActiveIdx(-1);
-    const el = menuRef.current;
-    const width = el?.offsetWidth ?? 216;
-    const height = el?.offsetHeight ?? Math.min(340, items.length * 34 + 12);
-    const pad = 8;
-    const left = Math.max(pad, Math.min(x, window.innerWidth - width - pad));
-    const top = Math.max(pad, Math.min(y, window.innerHeight - height - pad));
-    setMeasuredCoords({ key: openKey, left, top });
-  }, [open, openKey, x, y, items.length]);
-
-  const activeIdxRef = useRef(activeIdx);
-  activeIdxRef.current = activeIdx;
-
-  useEffect(() => {
-    if (!open) return;
-    const layer = pushEscapeLayer();
-
-    const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && menuRef.current?.contains(event.target)) {
-        return;
-      }
-      close();
-    };
-
-    const onScrollOrResize = () => close();
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
-        event.preventDefault();
-        event.stopPropagation();
-        close();
-        return;
-      }
-      const actionIndices = items
-        .map((it, idx) => (it.type !== 'separator' && !it.disabled ? idx : -1))
-        .filter((idx) => idx >= 0);
-      if (actionIndices.length === 0) return;
-
-      if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        const curPos = actionIndices.indexOf(activeIdxRef.current);
-        const nextPos = curPos < 0 ? 0 : (curPos + 1) % actionIndices.length;
-        setActiveIdx(actionIndices[nextPos]);
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        const curPos = actionIndices.indexOf(activeIdxRef.current);
-        const nextPos =
-          curPos < 0
-            ? actionIndices.length - 1
-            : (curPos - 1 + actionIndices.length) % actionIndices.length;
-        setActiveIdx(actionIndices[nextPos]);
-      } else if (event.key === 'Enter' && activeIdxRef.current >= 0) {
-        const entry = items[activeIdxRef.current];
-        if (entry && entry.type !== 'separator' && !entry.disabled) {
-          event.preventDefault();
-          close();
-          void entry.onSelect();
-        }
-      }
-    };
-
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
-    window.addEventListener('scroll', onScrollOrResize, true);
-    window.addEventListener('resize', onScrollOrResize);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('scroll', onScrollOrResize, true);
-      window.removeEventListener('resize', onScrollOrResize);
-      popEscapeLayer(layer);
-    };
-  }, [close, items, open]);
-
   if (!open || items.length === 0) return null;
 
   return createPortal(
@@ -270,10 +173,10 @@ export const PhotoMenuHost: React.FC = () => {
       role="menu"
       aria-label="Context actions"
       className="context-menu"
-      style={{ left: coords.left, top: coords.top }}
+      tabIndex={-1}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {items.map((entry, idx) => {
+      {items.map((entry) => {
         if (entry.type === 'separator') {
           return <div key={entry.id} role="separator" className="context-menu-separator" />;
         }
@@ -283,8 +186,9 @@ export const PhotoMenuHost: React.FC = () => {
             type="button"
             role="menuitem"
             disabled={entry.disabled}
-            className={`context-menu-item${entry.danger ? ' is-danger' : ''}${idx === activeIdx ? ' is-highlighted' : ''}`}
-            onMouseEnter={() => setActiveIdx(idx)}
+            className={`context-menu-item${entry.danger ? ' is-danger' : ''}`}
+            tabIndex={-1}
+            onMouseMove={(e) => e.currentTarget.focus({ preventScroll: true })}
             onClick={() => {
               if (entry.disabled) return;
               close();

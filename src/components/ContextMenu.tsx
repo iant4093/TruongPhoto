@@ -7,9 +7,9 @@
 //     appItems={(target) => [{ label: 'Settings', icon: <Settings size={14} />, run: openSettings }]}
 //     onError={(err, title) => toast.error(err, title)}
 //   />
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ClipboardPaste, Copy, Scissors, TextSelect } from 'lucide-react';
-import { popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { useContextActions } from './useContextActions';
 
 export interface ContextMenuItem {
   label: string;
@@ -132,9 +132,15 @@ export const ContextMenuHost: React.FC<{
     items: ContextMenuItem[];
     split: number;
   } | null>(null);
-  const [highlight, setHighlight] = useState(-1);
   const listRef = useRef<HTMLUListElement>(null);
-  const close = useCallback(() => setMenu(null), []);
+  const dismiss = useCallback(() => setMenu(null), []);
+  const close = useContextActions(
+    listRef,
+    menu?.items ?? null,
+    menu?.x ?? 0,
+    menu?.y ?? 0,
+    dismiss,
+  );
 
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
@@ -145,71 +151,19 @@ export const ContextMenuHost: React.FC<{
       const own = appItems?.(event.target) ?? [];
       const items = [...edit, ...own];
       if (items.length === 0) return;
-      setHighlight(-1);
       setMenu({ x: event.clientX, y: event.clientY, items, split: edit.length });
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);
   }, [appItems, onError]);
 
-  // Keep the menu inside the window.
-  useLayoutEffect(() => {
-    const list = listRef.current;
-    if (!menu || !list) return;
-    const rect = list.getBoundingClientRect();
-    list.style.left = `${Math.max(4, Math.min(menu.x, window.innerWidth - rect.width - 4))}px`;
-    list.style.top = `${Math.max(4, Math.min(menu.y, window.innerHeight - rect.height - 4))}px`;
-    list.focus();
-  }, [menu]);
-
-  useEffect(() => {
-    if (!menu) return;
-    // While the menu is open it is the top Escape layer, so Escape closes only the menu.
-    const layer = pushEscapeLayer();
-    const onPointer = (event: PointerEvent) => {
-      if (!listRef.current?.contains(event.target as Node)) close();
-    };
-    window.addEventListener('pointerdown', onPointer, true);
-    window.addEventListener('blur', close);
-    window.addEventListener('resize', close);
-    document.addEventListener('scroll', close, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointer, true);
-      window.removeEventListener('blur', close);
-      window.removeEventListener('resize', close);
-      document.removeEventListener('scroll', close, true);
-      popEscapeLayer(layer);
-    };
-  }, [menu, close]);
-
   if (!menu) return null;
-  const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
   const run = (item: ContextMenuItem) => {
     if (item.disabled) return;
     close();
     void Promise.resolve(item.run()).catch((err) =>
       onError?.(err, `Could not ${item.label.toLowerCase()}`),
     );
-  };
-  const onKeyDown = (event: React.KeyboardEvent) => {
-    // Keys the menu uses stop here, so a viewer or dialog behind it doesn't react too.
-    if (['Escape', 'ArrowDown', 'ArrowUp', 'Enter', ' '].includes(event.key))
-      event.stopPropagation();
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      close();
-      return;
-    }
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault();
-      const at = enabled.indexOf(highlight);
-      const step = event.key === 'ArrowDown' ? 1 : -1;
-      setHighlight(enabled[(at + step + enabled.length) % enabled.length] ?? -1);
-    }
-    if ((event.key === 'Enter' || event.key === ' ') && highlight >= 0) {
-      event.preventDefault();
-      run(menu.items[highlight]);
-    }
   };
   return (
     <ul
@@ -218,8 +172,7 @@ export const ContextMenuHost: React.FC<{
       aria-label="Context menu"
       tabIndex={-1}
       className="dropdown-menu context-menu"
-      style={{ left: menu.x, top: menu.y }}
-      onKeyDown={onKeyDown}
+      onContextMenu={(e) => e.preventDefault()}
     >
       {menu.items.map((item, i) => (
         <React.Fragment key={`${i}-${item.label}`}>
@@ -227,8 +180,11 @@ export const ContextMenuHost: React.FC<{
           <li
             role="menuitem"
             aria-disabled={item.disabled || undefined}
-            className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
-            onMouseEnter={() => setHighlight(item.disabled ? -1 : i)}
+            className={item.disabled ? 'is-disabled' : undefined}
+            tabIndex={-1}
+            onMouseMove={(e) => {
+              if (!item.disabled) e.currentTarget.focus({ preventScroll: true });
+            }}
             onClick={() => run(item)}
           >
             <span className="context-menu-label">
