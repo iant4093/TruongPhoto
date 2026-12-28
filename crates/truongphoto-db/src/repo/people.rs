@@ -11,7 +11,7 @@ use truongphoto_core::rbac::RbacScope;
 use uuid::Uuid;
 
 mod appearances;
-pub use appearances::{independent_sightings, FaceSighting, FACE_SOURCE_SQL};
+pub use appearances::{independent_sightings, FaceSighting, FACE_SOURCE_JOINS, FACE_SOURCE_SQL};
 
 const DEFAULT_PERSON_ASSETS_LIMIT: usize = 100;
 const MAX_PERSON_ASSETS_LIMIT: usize = 500;
@@ -255,7 +255,7 @@ fn group_placement_sql(allowed: &str, check_from: usize, profile_filter: &str) -
       SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
         SELECT tp_appearances({FACE_SOURCE_SQL})
         FROM faces f JOIN assets a ON a.id=f.asset_id
-        LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+        {FACE_SOURCE_JOINS}
         WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
           AND a.deleted_at_ms IS NULL AND {allowed}
       ) ELSE sightings END AS photos
@@ -1492,7 +1492,7 @@ pub fn review_examples(conn: &Connection, person_id: &str) -> DbResult<Vec<Strin
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT f.id, {FACE_SOURCE_SQL}
          FROM faces f JOIN assets a ON a.id=f.asset_id
-         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         {FACE_SOURCE_JOINS}
          WHERE f.person_id=?1 AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL
          ORDER BY (f.assigned_by='manual') DESC, COALESCE(f.quality,0.3)*f.det_score DESC, f.id",
     ))?;
@@ -1532,7 +1532,7 @@ pub fn sample_face_vector_ids_for(
     let mut stmt=conn.prepare(&format!(
         "SELECT f.person_id,COALESCE(fe.vector_id,f.vector_id) AS vid,{FACE_SOURCE_SQL}
          FROM faces f JOIN assets a ON a.id=f.asset_id
-         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         {FACE_SOURCE_JOINS}
          LEFT JOIN face_embeddings fe ON fe.face_id=f.id
          WHERE f.person_id IS NOT NULL AND f.ignored=0 {filter}
            AND (f.assigned_by='manual' OR COALESCE(f.quality,0.3)>=0.3)

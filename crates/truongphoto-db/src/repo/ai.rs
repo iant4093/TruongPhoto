@@ -2,7 +2,7 @@ use crate::error::{DbError, DbResult};
 use crate::rbac_sql;
 use crate::repo::{
     bool_to_int,
-    people::{FaceSighting, FACE_SOURCE_SQL},
+    people::{FaceSighting, FACE_SOURCE_JOINS, FACE_SOURCE_SQL},
     to_sql_err, with_savepoint,
 };
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
@@ -844,7 +844,7 @@ pub fn unassigned_for_slots(
          a.id,{FACE_SOURCE_SQL}
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id=f.id
-         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         {FACE_SOURCE_JOINS}
          WHERE f.person_id IS NULL AND f.assigned_by!='manual' AND a.deleted_at_ms IS NULL
          AND a.is_hidden=0 AND COALESCE(fe.vector_id,f.vector_id) IS NOT NULL
          AND f.ignored=0 {filter}

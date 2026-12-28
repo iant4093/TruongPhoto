@@ -9,15 +9,19 @@ use std::collections::HashMap;
 // belong to the same burst even if the best frames are much farther apart.
 const BURST_GAP_MS: u64 = 3_000;
 
-/// The caller supplies assets as a and deterministic_photo_meta as meta.
-/// Always retain BOTH keys. A second copy might be loose or in another
-/// stack. The partial fingerprint can only discount evidence, never assign
-/// a face, merge photos or remove a file.
+/// Join by the primary file id before gathering evidence. Checking its
+/// asset id keeps incomplete entries on the per-asset fallback.
+pub const FACE_SOURCE_JOINS: &str = "
+    LEFT JOIN asset_files af ON af.id=a.primary_file_id AND af.asset_id=a.id
+    LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id";
+
+/// Always retain both keys. A copy might be loose or in another stack.
+/// A partial fingerprint can only discount evidence, never assign a face,
+/// merge photos or remove a file.
 pub const FACE_SOURCE_SQL: &str = "COALESCE(
-    (SELECT 'copy:' || af.partial_blake3 FROM asset_files af
-       WHERE af.id=a.primary_file_id AND af.asset_id=a.id
-         AND af.file_size>0 AND length(af.partial_blake3)=64),
-    a.id),a.stack_group_id,a.capture_at_ms,meta.camera_model";
+    CASE WHEN af.file_size>0 AND length(af.partial_blake3)=64
+         THEN 'copy:' || af.partial_blake3 END, a.id),
+    a.stack_group_id,a.capture_at_ms,meta.camera_model";
 
 #[derive(Debug)]
 pub struct FaceSighting {

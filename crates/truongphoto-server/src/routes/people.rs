@@ -73,10 +73,11 @@ pub(crate) fn recompute_person_centroid(
                 {}
          FROM faces f JOIN assets a ON a.id=f.asset_id
          LEFT JOIN face_embeddings fe ON fe.face_id=f.id
-         LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+         {}
          WHERE f.person_id=?1 AND f.ignored=0 AND a.deleted_at_ms IS NULL AND a.is_hidden=0
          ORDER BY (f.assigned_by='manual') DESC, f.quality DESC, f.id",
-         repo::people::FACE_SOURCE_SQL
+         repo::people::FACE_SOURCE_SQL,
+         repo::people::FACE_SOURCE_JOINS
     ))?;
     let vids = query.query_map([person_id], |r| {
         Ok((
