@@ -3,7 +3,7 @@
 //! can offer the same identity picker for including and excluding someone.
 use super::{extract_ocr, extract_semantic_query, StripSuffixWord};
 use std::collections::{HashMap, HashSet};
-use truongphoto_core::RouterPlan;
+use truongphoto_core::{person_lookup_key, RouterPlan};
 
 #[derive(Default)]
 pub(super) struct People {
@@ -20,7 +20,16 @@ struct Word {
 }
 
 fn trim_word(s: &str) -> &str {
-    s.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+    // A trailing combining mark can carry an accent. Keep it until NFC
+    // normalization, trimming only spaces and surrounding punctuation.
+    s.trim_matches(|c: char| {
+        c.is_whitespace()
+            || (c.is_ascii_punctuation() && !matches!(c, '-' | '_'))
+            || matches!(
+                c,
+                '“' | '”' | '‘' | '’' | '，' | '、' | '。' | '！' | '？' | '…'
+            )
+    })
 }
 
 fn words(text: &str) -> Vec<Word> {
@@ -35,7 +44,7 @@ fn words(text: &str) -> Vec<Word> {
             }
             let start = base + piece.find(word)?;
             Some(Word {
-                key: word.to_lowercase(),
+                key: person_lookup_key(word),
                 start,
                 end: start + word.len(),
             })
@@ -71,7 +80,7 @@ fn find_names<'a>(
         let Some(first) = parts.next() else {
             continue;
         };
-        let key = trim_word(first).to_lowercase();
+        let key = person_lookup_key(trim_word(first));
         let Some(positions) = starts.get(key.as_str()) else {
             continue;
         };
@@ -82,7 +91,7 @@ fn find_names<'a>(
                     return false;
                 };
                 if !text[tokens[last].end..next.start].trim().is_empty()
-                    || next.key != trim_word(part).to_lowercase()
+                    || next.key != person_lookup_key(trim_word(part))
                 {
                     return false;
                 }
@@ -108,7 +117,10 @@ fn find_names<'a>(
                             exact: false,
                         })
                     }
-                    Some(hit) if !hit.exact && hit.label != name => {
+                    Some(hit)
+                        if !hit.exact
+                            && person_lookup_key(hit.label) != person_lookup_key(name) =>
+                    {
                         hits[i] = Some(Hit {
                             label: &text[tokens[i].start..tokens[i].end],
                             ..hit
@@ -191,12 +203,11 @@ pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) 
         // A location or topic can also be a name. In model mode do not add
         // a positive filter for an incidental token the model didn't request.
         if let Some(plan) = model {
-            let typed = &text[word.start..end];
+            let typed = person_lookup_key(&text[word.start..end]);
+            let label = person_lookup_key(hit.label);
             let requested = |p: &String| {
-                let p = p.trim().to_lowercase();
-                p == hit.label.to_lowercase()
-                    || p == typed.to_lowercase()
-                    || p.split_whitespace().next() == Some(word.key.as_str())
+                let p = person_lookup_key(p);
+                p == label || p == typed || p.split_whitespace().next() == Some(word.key.as_str())
             };
             let negative = plan.exclude_person_names.iter().any(requested);
             if !excluded && !negative && !plan.person_names.iter().any(requested) {
@@ -208,7 +219,7 @@ pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) 
         }
         result.all_explicit &= explicit;
         previous = Some(excluded);
-        if seen.insert(hit.label.to_lowercase()) {
+        if seen.insert(person_lookup_key(hit.label)) {
             let names = if excluded {
                 &mut result.excluded
             } else {

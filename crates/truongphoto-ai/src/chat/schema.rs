@@ -2,7 +2,7 @@ use crate::AiError;
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::HashSet;
-use truongphoto_core::RouterPlan;
+use truongphoto_core::{person_lookup_key, RouterPlan};
 
 /// Strict JSON Schema for `RouterPlan` structured output (`additionalProperties: false`).
 /// Uses human-readable ISO date strings (`date_from` / `date_to` as `YYYY-MM-DD`) so local LLMs
@@ -434,7 +434,11 @@ pub fn parse_and_validate_router_plan(raw_json: &str) -> Result<RouterPlan, AiEr
     Ok(plan)
 }
 
-fn merge_string_lists(prior: &[String], next: &[String]) -> Vec<String> {
+fn merge_string_lists(
+    prior: &[String],
+    next: &[String],
+    key_for: fn(&str) -> String,
+) -> Vec<String> {
     if next.is_empty() {
         return prior.to_vec();
     }
@@ -445,8 +449,7 @@ fn merge_string_lists(prior: &[String], next: &[String]) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let key = trimmed.to_ascii_lowercase();
-        if seen.insert(key) {
+        if seen.insert(key_for(trimmed)) {
             merged.push(trimmed.to_string());
         }
     }
@@ -586,25 +589,29 @@ pub fn merge_router_plan(prior: &RouterPlan, next: &RouterPlan) -> RouterPlan {
         next.max_faces,
     );
 
-    let mut merged_people = merge_string_lists(&prior.person_names, &next.person_names);
-    let mut merged_exclude_people =
-        merge_string_lists(&prior.exclude_person_names, &next.exclude_person_names);
+    let mut merged_people =
+        merge_string_lists(&prior.person_names, &next.person_names, person_lookup_key);
+    let mut merged_exclude_people = merge_string_lists(
+        &prior.exclude_person_names,
+        &next.exclude_person_names,
+        person_lookup_key,
+    );
     // If a person was explicitly included in this turn, remove them from exclusions and vice versa.
     if !next.person_names.is_empty() {
         let inc_low: HashSet<String> = next
             .person_names
             .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| person_lookup_key(s))
             .collect();
-        merged_exclude_people.retain(|s| !inc_low.contains(&s.to_ascii_lowercase()));
+        merged_exclude_people.retain(|s| !inc_low.contains(&person_lookup_key(s)));
     }
     if !next.exclude_person_names.is_empty() {
         let exc_low: HashSet<String> = next
             .exclude_person_names
             .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| person_lookup_key(s))
             .collect();
-        merged_people.retain(|s| !exc_low.contains(&s.to_ascii_lowercase()));
+        merged_people.retain(|s| !exc_low.contains(&person_lookup_key(s)));
     }
 
     let mut merged_has_people = next.has_people.or(prior.has_people);
@@ -688,7 +695,7 @@ pub fn merge_router_plan(prior: &RouterPlan, next: &RouterPlan) -> RouterPlan {
         max_faces: merged_max_faces,
         sort_by: normalize_opt_string(next.sort_by.clone())
             .or_else(|| normalize_opt_string(prior.sort_by.clone())),
-        tags: merge_string_lists(&prior.tags, &next.tags),
+        tags: merge_string_lists(&prior.tags, &next.tags, str::to_ascii_lowercase),
         kind: merged_kind,
         exclude_kind: merged_exclude_kind,
         favorite: next.favorite.or(prior.favorite),

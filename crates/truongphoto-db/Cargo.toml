@@ -9,7 +9,6 @@ authors.workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-icu_normalizer.workspace = true
 parking_lot.workspace = true
 roaring.workspace = true
 rusqlite = { workspace = true, features = ["hooks"] }

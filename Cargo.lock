@@ -7216,6 +7216,7 @@ name = "truongphoto-core"
 version = "1.0.0"
 dependencies = [
  "blake3",
+ "icu_normalizer",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -7228,7 +7229,6 @@ version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
- "icu_normalizer",
  "parking_lot",
  "roaring",
  "rusqlite",

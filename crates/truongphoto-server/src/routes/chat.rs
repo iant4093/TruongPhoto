@@ -148,21 +148,21 @@ fn equivalent_name_spellings_leave_both_matches_for_the_user() {
 
 fn candidates<'a>(query: &str, people: &'a [NamedPerson]) -> Vec<&'a NamedPerson> {
     let query = person_lookup_key(query);
-    let exact = people
-        .iter()
-        .filter(|p| person_lookup_key(&p.name) == query)
-        .collect::<Vec<_>>();
+    // Normalize each visible name once for both exact and word matches.
+    // An exact name still wins even if a shared first name was seen first.
+    let mut exact = Vec::new();
+    let mut tokens = Vec::new();
+    for person in people {
+        let name = person_lookup_key(&person.name);
+        if name == query {
+            exact.push(person);
+        } else if exact.is_empty() && name.split_whitespace().any(|word| word == query) {
+            tokens.push(person);
+        }
+    }
     if !exact.is_empty() {
         return exact;
     }
-    let tokens = people
-        .iter()
-        .filter(|p| {
-            p.name
-                .split_whitespace()
-                .any(|w| person_lookup_key(w) == query)
-        })
-        .collect::<Vec<_>>();
     let len = query.chars().count();
     if !tokens.is_empty() || len < 3 {
         return tokens;
@@ -1552,6 +1552,7 @@ pub async fn send_message(
         .iter()
         .map(|p| p.name.trim())
         .filter(|n| !n.is_empty())
+        .take(8)
         .map(str::to_string)
         .collect();
 

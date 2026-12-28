@@ -3039,6 +3039,37 @@ mod tests {
     }
 
     #[test]
+    fn name_filters_recognize_decomposed_accents_and_keep_them_distinct() {
+        let mut input = test_input(
+            "Show photos of ĐU\u{031B}\u{0301}C without JOSE\u{0301}",
+            RouterPlan::default(),
+        );
+        input.known_person_names = vec!["Đức Anh".into(), "José".into(), "Jose".into()];
+        assert!(is_filter_only_request(&input));
+        let plan = ClassicChatRouter::new().parse_turn(&input);
+        assert_eq!(plan.person_names, ["Đức Anh"]);
+        assert_eq!(plan.exclude_person_names, ["José"]);
+        let mut generated = RouterPlan {
+            person_names: vec!["ĐỨC ANH".into(), "Jose".into()],
+            ..Default::default()
+        };
+        ground_people(
+            &input.user_message,
+            &input.known_person_names,
+            &mut generated,
+        );
+        assert_eq!(generated.person_names, plan.person_names);
+        assert_eq!(generated.exclude_person_names, plan.exclude_person_names);
+        let next = RouterPlan {
+            person_names: vec!["Jose\u{0301}".into()],
+            ..Default::default()
+        };
+        let refined = merge_router_plan(&plan, &next);
+        assert!(refined.exclude_person_names.is_empty());
+        assert_eq!(refined.person_names.len(), 2);
+    }
+
+    #[test]
     fn fixed_values_survive_when_the_model_only_supplies_a_subject() {
         let route = |prompt: &str, subject: &str, place: Option<&str>| {
             let mut input = test_input(prompt, RouterPlan::default());

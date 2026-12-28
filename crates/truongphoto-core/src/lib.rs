@@ -13,6 +13,7 @@ pub mod error;
 pub mod fingerprint;
 pub mod layout;
 pub mod models;
+mod person_name;
 pub mod process;
 pub mod rbac;
 pub mod ws;
@@ -47,5 +48,6 @@ pub use models::{
     UpdateOverridesRequest, UpdatePersonRequest, UploadItemError, UploadResponse,
     UserOverridesView, UserPublic, UserRecord, VideoMetaView, YearInReviewResponse, YearPerson,
 };
+pub use person_name::person_lookup_key;
 pub use rbac::{RbacScope, Role};
 pub use ws::{WsClientMessage, WsServerEvent};
