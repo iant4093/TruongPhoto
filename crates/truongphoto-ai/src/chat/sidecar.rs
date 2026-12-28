@@ -477,6 +477,18 @@ impl SidecarLlamaRouter {
         let packaged = bin_path
             .parent()
             .is_some_and(|dir| dir.join("runtime-info.json").is_file());
+        #[cfg(unix)]
+        if packaged {
+            // The pinned llama-server b12596 instance role monitors stdin
+            // after loading. The write end lives in Child.stdin, so even
+            // SIGKILL of the desktop app closes it and frees the model.
+            // No router listens on this port. Its presence enables the
+            // built-in parent lifecycle in server-common.cpp. Recheck this
+            // contract when updating the runtime. Windows uses a Job Object.
+            cmd.env("LLAMA_SERVER_ROUTER_PORT", "0")
+                .env("LLAMA_SERVER_CHILD_ROLE", "instance")
+                .stdin(Stdio::piped());
+        }
         tune_inference(&mut cmd, options, direct_load, packaged);
         // On a Mac the GPU shares the computer's memory, so the attention cache for the long
         // contexts above comes out of RAM: keep it 8-bit (about half the default, with no visible
