@@ -618,6 +618,26 @@ describe('timeline grid updates', () => {
     ).toBe('Photo 1');
   });
 
+  it('keeps only the unfinished album selection for retry after a partial write', async () => {
+    const remove = vi
+      .fn()
+      .mockResolvedValueOnce({ removed_count: 1, processed: 2, failure: 'Offline.' })
+      .mockResolvedValueOnce({ removed_count: 1, processed: 1 });
+    render(<JustifiedTimeline assets={tiles()} onRemoveFromAlbum={remove} />);
+    const buttons = screen.getAllByRole('button', { name: 'Select item' });
+    for (const button of buttons.slice(0, 3)) fireEvent.click(button);
+    const action = screen.getByRole('button', { name: 'Remove from Album' });
+    await act(async () => {
+      fireEvent.click(action);
+    });
+    expect(screen.getByText('1 selected')).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(action);
+    });
+    expect(remove).toHaveBeenLastCalledWith(['id-2']);
+    expect(screen.queryByText('1 selected')).toBeNull();
+  });
+
   it('serializes album removals with other actions and leaves the selection ready for a retry', async () => {
     let reject!: (err: Error) => void;
     const remove = vi
@@ -627,7 +647,7 @@ describe('timeline grid updates', () => {
           reject = r;
         }),
       )
-      .mockResolvedValueOnce(1);
+      .mockResolvedValueOnce({ removed_count: 1, processed: 1 });
     render(<JustifiedTimeline assets={tiles()} onRemoveFromAlbum={remove} />);
     fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);
     const action = screen.getByRole('button', { name: 'Remove from Album' });

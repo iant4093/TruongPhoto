@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   addAlbumAssets,
+  type AlbumRemoval,
   createStack,
   mediaThumbUrl,
   trashAssets,
@@ -286,7 +287,7 @@ export interface JustifiedTimelineProps {
   /** The same patch for several photos at once (bulk favourite); falls back to `onAssetUpdated`. */
   onAssetsUpdated?: (assetIds: string[], patch: Partial<AssetSummary>) => void;
   onAssetsTrashed?: (assetIds: string[]) => void;
-  onRemoveFromAlbum?: (ids: string[]) => Promise<number>;
+  onRemoveFromAlbum?: (ids: string[]) => Promise<AlbumRemoval>;
   onAlbumAdded?: () => void;
   /** Shows a floating "Month Year" label while the user scrolls (full-library timelines). */
   showScrollDate?: boolean;
@@ -913,21 +914,29 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     const generation = profileGeneration();
     const ids = Array.from(selectedIds);
     try {
-      if (album) {
-        const res = await addAlbumAssets(album.id, ids).finally(() => {
-          // A late batch may fail after earlier ones were accepted.
-          if (generation === profileGeneration()) onAlbumAdded?.();
-        });
-        if (generation !== profileGeneration()) return;
+      const res = album
+        ? await addAlbumAssets(album.id, ids).finally(() => {
+            // A late batch may fail after earlier ones were accepted.
+            if (generation === profileGeneration()) onAlbumAdded?.();
+          })
+        : await onRemoveFromAlbum!(ids);
+      if (generation !== profileGeneration()) return;
+      if (res.failure) {
+        finishSelection(ids.slice(0, res.processed));
+        notifyError(
+          new Error(res.failure),
+          `Album edit · ${res.processed} of ${ids.length} items confirmed`,
+        );
+        return;
+      }
+      if ('removed_count' in res) {
+        notifySuccess(`Removed ${plural(res.removed_count, 'item')} from album`);
+      } else if (album) {
         notifySuccess(
           res.added_count
             ? `Added ${plural(res.added_count, 'item')} to "${album.title}"`
             : `No new items added to "${album.title}"`,
         );
-      } else if (onRemoveFromAlbum) {
-        const count = await onRemoveFromAlbum(ids);
-        if (generation !== profileGeneration()) return;
-        notifySuccess(`Removed ${plural(count, 'item')} from album`);
       }
       finishSelection(ids);
     } catch (err) {

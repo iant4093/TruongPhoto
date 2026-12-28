@@ -11,7 +11,13 @@ import { AlbumsView } from '../src/components/views/AlbumsView';
 import { TrashView } from '../src/components/views/TrashView';
 import { useBatchEdits } from '../src/store/batchEdits';
 import { clearProfileMemory } from '../src/lib/profileCache';
-import { purgeTrashAssets, restoreTrashAssets, setAssetsFavorite } from '../src/lib/api';
+import {
+  addAlbumAssets,
+  removeAlbumAssets,
+  purgeTrashAssets,
+  restoreTrashAssets,
+  setAssetsFavorite,
+} from '../src/lib/api';
 import { GB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
@@ -595,6 +601,55 @@ describe('Trash cleanup', () => {
     });
     expect(onProgress).toHaveBeenCalledWith(2000);
     expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(useBatchEdits.getState()).toBe(0);
+  });
+
+  it('holds updates through album batches and keeps confirmed work when a later write times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const ids = Array.from({ length: 4001 }, (_, i) => String(i));
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ added_count: 1800 }), {
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+        .mockImplementation(() => new Promise<Response>(() => {}));
+      vi.stubGlobal('fetch', fetcher);
+      const saving = addAlbumAssets('test/name', ids);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(useBatchEdits.getState()).toBe(1);
+      await vi.advanceTimersByTimeAsync(45_001);
+      const result = await saving;
+      expect(result.processed).toBe(2000);
+      expect(result.added_count).toBe(1800);
+      expect(result.failure).toContain('did not confirm');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher.mock.calls[1][1].signal.aborted).toBe(true);
+      expect(useBatchEdits.getState()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts confirmed album removals across chunks and rejects impossible counts', async () => {
+    const send = vi.fn(async (_path: string, init: RequestInit) => {
+      const ids = JSON.parse(String(init.body)).asset_ids;
+      expect(init.method).toBe('DELETE');
+      expect(ids.length).toBeLessThanOrEqual(2000);
+      return new Response(JSON.stringify({ removed_count: ids[0] === 'bad' ? 2 : ids.length }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', send);
+    const ids = Array.from({ length: 2001 }, (_, i) => String(i));
+    await expect(removeAlbumAssets('album', ids)).resolves.toMatchObject({
+      processed: 2001,
+      removed_count: 2001,
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    await expect(removeAlbumAssets('album', ['bad'])).rejects.toThrow('Invalid album confirmation');
     expect(useBatchEdits.getState()).toBe(0);
   });
 

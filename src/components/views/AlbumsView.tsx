@@ -728,14 +728,14 @@ function AlbumPanel({
   };
 
   const handleRemoveAssetsFromAlbum = async (assetIds: string[]) => {
-    if (!detail || !assetIds.length) return 0;
+    if (!detail || !assetIds.length) return { removed_count: 0, processed: 0, failure: undefined };
     const albumId = detail.album.id;
     try {
       const res = await removeAlbumAssets(albumId, assetIds);
       if (res.removed_count === assetIds.length && activeAlbum.current === albumId) {
         setDetail((prev) => patchAlbum(prev, assetIds, 'trash'));
       }
-      return res.removed_count;
+      return res;
     } finally {
       // A later batch can fail after earlier writes. Refresh only the affected view.
       void loadList();

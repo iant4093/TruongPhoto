@@ -1015,44 +1015,51 @@ export const updateAlbum = async (id: string, req: UpdateAlbumRequest): Promise<
 export const deleteAlbum = (id: string): Promise<void> =>
   request<void>(`/api/albums/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
-/** The server takes at most this many photos per album add/remove request. */
-const ALBUM_BATCH = 2000;
+/** Keep the update on hold across chunks. A confirmed batch may have
+ * fewer changes than submitted items (already present or already removed). */
+async function editAlbumAssets(id: string, assetIds: string[], method: 'POST' | 'DELETE') {
+  const path = `/api/albums/${encodeURIComponent(id)}/assets`;
+  const field = method === 'POST' ? 'added_count' : 'removed_count';
+  const { parts, failure } = await inChunks(
+    assetIds,
+    async (chunk) => {
+      const result = await withDeadline(
+        (signal) =>
+          request<Record<typeof field, number>>(path, {
+            method,
+            body: JSON.stringify({ asset_ids: chunk }),
+            signal,
+          }),
+        45_000,
+        'The server did not confirm the album change. Refresh to check before retrying.',
+      );
+      const count = result[field];
+      if (!Number.isInteger(count) || count < 0 || count > chunk.length) {
+        throw new Error('Invalid album confirmation. Refresh to check before retrying.');
+      }
+      return { count, processed: chunk.length };
+    },
+    undefined,
+    'Check the remaining selection before retrying.',
+  );
+  return {
+    count: parts.reduce((sum, part) => sum + part.count, 0),
+    processed: parts.reduce((sum, part) => sum + part.processed, 0),
+    failure,
+  };
+}
 
-/** Adds photos to an album, in batches (selecting a whole year can be tens of thousands). */
-export const addAlbumAssets = async (
-  id: string,
-  assetIds: string[],
-): Promise<{ added_count: number }> => {
-  let added = 0;
-  const generation = profileGeneration();
-  for (let i = 0; i < assetIds.length; i += ALBUM_BATCH) {
-    if (generation !== profileGeneration()) throw new DOMException('Profile changed', 'AbortError');
-    const res = await request<{ added_count: number }>(
-      `/api/albums/${encodeURIComponent(id)}/assets`,
-      { method: 'POST', body: JSON.stringify({ asset_ids: assetIds.slice(i, i + ALBUM_BATCH) }) },
-    );
-    added += res.added_count;
-  }
-  return { added_count: added };
+export const addAlbumAssets = async (id: string, assetIds: string[]) => {
+  const { count, ...receipt } = await editAlbumAssets(id, assetIds, 'POST');
+  return { added_count: count, ...receipt };
 };
 
-/** Removes photos from an album, in batches. */
-export const removeAlbumAssets = async (
-  id: string,
-  assetIds: string[],
-): Promise<{ removed_count: number }> => {
-  let removed = 0;
-  const generation = profileGeneration();
-  for (let i = 0; i < assetIds.length; i += ALBUM_BATCH) {
-    if (generation !== profileGeneration()) throw new DOMException('Profile changed', 'AbortError');
-    const res = await request<{ removed_count: number }>(
-      `/api/albums/${encodeURIComponent(id)}/assets`,
-      { method: 'DELETE', body: JSON.stringify({ asset_ids: assetIds.slice(i, i + ALBUM_BATCH) }) },
-    );
-    removed += res.removed_count;
-  }
-  return { removed_count: removed };
+export const removeAlbumAssets = async (id: string, assetIds: string[]) => {
+  const { count, ...receipt } = await editAlbumAssets(id, assetIds, 'DELETE');
+  return { removed_count: count, ...receipt };
 };
+
+export type AlbumRemoval = Awaited<ReturnType<typeof removeAlbumAssets>>;
 
 export const replaceAlbumShares = async (
   id: string,
