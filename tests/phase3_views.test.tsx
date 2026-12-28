@@ -5,7 +5,12 @@ import { App } from '../src/App';
 import { AiModelsPanel } from '../src/components/AiModelsPanel';
 import { ChatDrawer } from '../src/components/ChatDrawer';
 import { FeedbackHost } from '../src/components/Feedback';
-import { MapView, buildMapStyle, hasWebGLSupport } from '../src/components/views/MapView';
+import {
+  MapView,
+  buildMapStyle,
+  hasWebGLSupport,
+  libraryBounds,
+} from '../src/components/views/MapView';
 import { SettingsView } from '../src/components/views/SettingsView';
 import { GB, MB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
@@ -576,6 +581,27 @@ describe('MapView offline-first jsdom fallback & cluster strip', () => {
     max_lon: 139.8,
     label: 'Tokyo, Japan',
   };
+
+  it('frames all locations on entry including both sides of the date line', () => {
+    expect(libraryBounds([])).toBeNull();
+    expect(libraryBounds([tokyoCluster])?.toArray()).toEqual([
+      [139.6, 35.6],
+      [139.8, 35.75],
+    ]);
+    const east = { ...tokyoCluster, min_lon: 178, max_lon: 179 };
+    const west = { ...tokyoCluster, min_lon: -179, max_lon: -176, max_lat: 39 };
+    const input = [east, west, { ...east, max_lon: 178.4 }];
+    expect(libraryBounds(input)?.toArray()).toEqual([
+      [178, 35.6],
+      [184, 39],
+    ]);
+    expect(input[0]).toBe(east);
+    const original = { ...tokyoCluster, min_lon: -9, max_lon: 0 };
+    expect(libraryBounds([tokyoCluster, original])?.toArray()).toEqual([
+      [-9, 35.6],
+      [139.8, 35.75],
+    ]);
+  });
 
   const installMap = (
     points: (url: URL, signal?: AbortSignal | null) => Response | Promise<Response>,

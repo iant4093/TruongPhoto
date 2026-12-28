@@ -6,6 +6,7 @@ import {
   addProtocol,
   setWorkerUrl,
   type GeoJSONSourceSpecification,
+  type MapMovementEvent,
   type StyleSpecification,
 } from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
@@ -183,6 +184,42 @@ function lngRange(west: number, east: number): { min_lng: number; max_lng: numbe
   return { min_lng: min, max_lng: max <= 180 ? max : max - 360 };
 }
 
+// Leave the largest empty longitude gap outside the frame. A library
+// straddling the date line should not open on the other side of the world.
+export function libraryBounds(clusters: readonly MapCluster[]): LngLatBounds | null {
+  if (!clusters.length) return null;
+  const ordered = [...clusters].sort((a, b) => a.min_lon - b.min_lon);
+  const extent = new LngLatBounds();
+  for (const c of ordered) {
+    extent.extend([c.min_lon, c.min_lat]);
+    extent.extend([c.max_lon, c.max_lat]);
+  }
+  let west = extent.getWest();
+  let east = extent.getEast();
+  let gap = west + 360 - east;
+  let covered = west;
+  for (const c of ordered) {
+    if (c.min_lon - covered > gap) {
+      gap = c.min_lon - covered;
+      west = c.min_lon;
+      east = covered + 360;
+    }
+    covered = Math.max(covered, c.max_lon);
+  }
+  return new LngLatBounds([west, extent.getSouth()], [east, extent.getNorth()]);
+}
+
+function fitLibrary(map: MapLibreMap, clusters: MapCluster[], animate: boolean) {
+  const bounds = libraryBounds(clusters);
+  if (!bounds) {
+    map.flyTo({ center: [0, 20], zoom: 2, animate });
+    return;
+  }
+  const { clientWidth, clientHeight } = map.getContainer();
+  const padding = Math.min(64, clientWidth / 5, clientHeight / 5);
+  map.fitBounds(bounds, { padding, maxZoom: 12, animate });
+}
+
 interface StripAnchor {
   cursor: string;
   start: number;
@@ -231,6 +268,7 @@ export const MapView: React.FC = () => {
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<MapLibreMap | null>(null);
+  const awaitingInitialFit = useRef(true);
   const [mapInstanceVersion, setMapInstanceVersion] = useState(0);
   const markersByIdRef = useRef<
     Map<
@@ -248,7 +286,7 @@ export const MapView: React.FC = () => {
   const loadClusters = useCallback(async (fitAll = false) => {
     const map = mapInstanceRef.current;
     const signal = replaceRequest(clustersRequest);
-    const bounds = !fitAll && map ? map.getBounds() : null;
+    const bounds = !fitAll && map && !awaitingInitialFit.current ? map.getBounds() : null;
     const area =
       bounds && map
         ? {
@@ -264,16 +302,8 @@ export const MapView: React.FC = () => {
       setClusters(response.clusters);
       setError(null);
       if (fitAll && map && map === mapInstanceRef.current) {
-        if (!response.clusters.length) {
-          map.flyTo({ center: [0, 20], zoom: 2 });
-          return;
-        }
-        const extent = new LngLatBounds();
-        for (const c of response.clusters) {
-          extent.extend([c.min_lon, c.min_lat]);
-          extent.extend([c.max_lon, c.max_lat]);
-        }
-        map.fitBounds(extent, { padding: 64, maxZoom: 12 });
+        awaitingInitialFit.current = false;
+        fitLibrary(map, response.clusters, true);
       }
     } catch (err) {
       if (!signal.aborted) setError(errorMessage(err));
@@ -418,14 +448,22 @@ export const MapView: React.FC = () => {
     mapInstanceRef.current = map;
     setMapInstanceVersion((v) => v + 1);
 
+    // A resize during startup must not replace the pending world query
+    // with a query around the temporary camera position.
+    awaitingInitialFit.current = true;
+    const onMoveStart = (event: MapMovementEvent) => {
+      if (event.originalEvent) awaitingInitialFit.current = false;
+    };
     const onMoveEnd = () => {
-      void loadClusters();
+      if (!awaitingInitialFit.current) void loadClusters();
     };
 
     const markers = markersByIdRef.current;
+    map.on('movestart', onMoveStart);
     map.on('moveend', onMoveEnd);
 
     return () => {
+      map.off('movestart', onMoveStart);
       map.off('moveend', onMoveEnd);
       for (const entry of markers.values()) {
         entry.marker.remove();
@@ -444,6 +482,13 @@ export const MapView: React.FC = () => {
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!webglAvailable || !map) return;
+
+    // The world response and renderer can arrive in either order. Fit only
+    // once per map, preserving pans and zooms on later library refreshes.
+    if (awaitingInitialFit.current && clusters.length) {
+      awaitingInitialFit.current = false;
+      fitLibrary(map, clusters, false);
+    }
 
     const mapEntries = markersByIdRef.current;
     const nextIds = new Set<string>();
