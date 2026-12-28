@@ -953,6 +953,31 @@ fn build_zero_hit_relaxation_suggestions(
     out
 }
 
+async fn refresh_chat_budget(
+    state: &Arc<AppState>,
+    turn: &crate::ai::resources::Turn,
+    refresh_ram: bool,
+    gpu_layers: u8,
+) -> Result<(), AppError> {
+    if refresh_ram {
+        let host = state.clone();
+        tokio::task::spawn_blocking(move || host.resources.refresh_available_ram())
+            .await
+            .map_err(|e| AppError::internal(e.to_string()))?;
+        turn.check()?;
+    }
+    if gpu_layers > 0 {
+        // A slow GPU driver must not hold up chat or cancellation indefinitely.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            state.resources.sample_gpu(true, 5),
+        )
+        .await;
+        turn.check()?;
+    }
+    Ok(())
+}
+
 const MAX_CHAT_MESSAGE_CHARS: usize = 2_000;
 
 /// `POST /api/chat/sessions/{id}/messages` (AuthSession + RbacContext; multi-turn RBAC-enforced hybrid search + optional Tier 3 VLM reranker).
@@ -1162,29 +1187,14 @@ pub async fn send_message(
         && !state.resources.constrained();
     // Stop can reap the process asynchronously. A prompt sent immediately
     // afterwards should recheck a stale estimate before falling back to Basic.
-    if cold_start
-        && state.resources.cold_start_limited(
+    if cold_start {
+        let limited = state.resources.cold_start_limited(
             &state.hardware,
             ai_state.active_chat_tier,
             false,
             false,
-        )
-    {
-        let host = state.clone();
-        tokio::task::spawn_blocking(move || host.resources.refresh_available_ram())
-            .await
-            .map_err(|e| AppError::internal(e.to_string()))?;
-        turn.check()?;
-    }
-    if cold_start && policy.gpu_layers > 0 {
-        // The first prompt can arrive before the background monitor sees
-        // demand. Keep a slow or unavailable GPU driver off the hot path.
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            state.resources.sample_gpu(true, 5),
-        )
-        .await;
-        turn.check()?;
+        );
+        refresh_chat_budget(&state, &turn, limited, policy.gpu_layers).await?;
     }
     let limited = state.resources.constrained()
         || state.resources.cold_start_limited(
@@ -1243,6 +1253,11 @@ pub async fn send_message(
     };
 
     turn.check()?;
+    if cold_start && policy.gpu_layers > 0 && state.ai.pipeline().chat.is_loaded() {
+        // The pre-launch estimate can overstate free VRAM by several GiB
+        // until the next regular sample. A visual pass must not use it.
+        state.resources.invalidate_gpu_sample();
+    }
     let is_answer_only = plan.intent.as_deref() == Some("answer");
     // Removing a single chip replaces the filter snapshot but preserves
     // the identities selected for any names that are still present.
@@ -1385,12 +1400,18 @@ pub async fn send_message(
     turn.check()?;
     let mut reranked = false;
 
-    if active_chat_tier.supports_visual_rerank()
+    let wants_visual = active_chat_tier.supports_visual_rerank()
         && !state.resources.constrained()
         && ai_state.vlm_rerank_enabled
         && search_resp.items.len() >= 2
         && should_trigger_vlm_rerank(&content, &plan)
-        && !state.ai.pipeline().chat.runtime_info().fallback
+        && !state.ai.pipeline().chat.runtime_info().fallback;
+    if wants_visual && policy.mode == crate::ai::resources::Mode::Balanced {
+        // The text model and search encoder may both have loaded since
+        // admission. Measure again before allocating the optional projector.
+        refresh_chat_budget(&state, &turn, true, policy.gpu_layers).await?;
+    }
+    if wants_visual
         && !state.resources.visual_limited(
             &state.hardware,
             active_chat_tier,

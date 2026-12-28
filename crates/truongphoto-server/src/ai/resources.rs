@@ -234,8 +234,8 @@ impl Resources {
                 && self.pressure.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// The previous reading can include the just-released model. A driver
-    /// call already in progress must not publish that old result afterwards.
+    /// A model launch or release changes the amount of memory in use.
+    /// A driver call already in progress must not publish an old result.
     /// Avoid waking the GPU during unload or Gaming. The next real demand
     /// can bypass the usual sampling interval.
     pub(crate) fn invalidate_gpu_sample(&self) {
@@ -837,6 +837,27 @@ mod tests {
         assert!(limited());
         assert!(!r.cold_start_limited(&host(), ChatTier::Tier0, false, false));
     }
+    #[test]
+    fn a_resident_text_model_does_not_guarantee_room_for_visual_reranking() {
+        let host = host();
+        let r = Resources::default();
+        r.available.store(20 << 30, Ordering::Relaxed);
+        let set_free = |free| {
+            *r.gpu.write() = Some(crate::ai::gpu::Memory {
+                free,
+                used: (16 << 30) - free,
+            });
+        };
+        set_free(13 << 30);
+        assert!(!r.visual_limited(&host, ChatTier::Tier3, true));
+        r.invalidate_gpu_sample();
+        set_free(2 << 30);
+        assert!(!r.cold_start_limited(&host, ChatTier::Tier3, false, true));
+        assert!(r.visual_limited(&host, ChatTier::Tier3, true));
+        r.policy.write().gpu_layers = 0;
+        assert!(!r.visual_limited(&host, ChatTier::Tier3, true));
+    }
+
     #[test]
     fn cold_visual_pass_budgets_weights_after_an_idle_unload() {
         let r = Resources::default();
