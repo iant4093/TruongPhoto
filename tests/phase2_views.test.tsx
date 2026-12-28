@@ -462,6 +462,64 @@ describe('SearchResultsView & SearchFilterBar', () => {
     });
   });
 
+  it('pages through portraits, retries the same page and batches missing selections', async () => {
+    const people = Array.from({ length: 52 }, (_, i) => ({
+      ...samplePeople[0],
+      id: 'id' + i,
+      name: 'Profile ' + i,
+    }));
+    const cursors: Array<string | null> = [];
+    const batches: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const params = new URL(String(input), 'http://localhost').searchParams;
+        const ids = params.get('ids');
+        if (ids) {
+          batches.push(ids);
+          return jsonResponse({ items: people.filter((p) => ids.split(',').includes(p.id)) });
+        }
+        const cursor = params.get('cursor');
+        cursors.push(cursor);
+        if (cursor && cursors.length === 2)
+          return jsonResponse({ error: { message: 'Interrupted' } }, 503);
+        return jsonResponse(
+          cursor
+            ? { items: people.slice(48) }
+            : { items: people.slice(0, 48), next_cursor: 'page-two' },
+        );
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      searchActive: true,
+      searchResponse: sampleSearchResponse,
+      searchRequest: { query: 'garden', person_ids: ['id50', 'id51'] },
+    });
+    render(<SearchResultsView />);
+    const button = (name: string) => screen.getByRole('button', { name });
+    fireEvent.click(button('Filters'));
+    fireEvent.click(button('Choose people'));
+    await screen.findByRole('button', { name: 'More people' });
+    fireEvent.click(button('Selected (2)'));
+    expect(await screen.findByText('Profile 51')).toBeTruthy();
+    expect(batches).toEqual(['id50,id51']);
+    fireEvent.click(button('All people'));
+    fireEvent.click(button('Include Profile 0, 14 faces'));
+    fireEvent.click(button('More people'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry people' }));
+    await screen.findByText('Profile 51');
+    expect(screen.queryByText('Profile 0')).toBeNull();
+    expect(button('Include Profile 50, 14 faces').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(button('Previous'));
+    expect(button('Include Profile 0, 14 faces').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(button('More people'));
+    expect(screen.getByText('Profile 51')).toBeTruthy();
+    expect(cursors).toEqual([null, 'page-two', 'page-two']);
+  });
+
   it('loads people on demand, preserves precise dates and removes saved filters without replacing a draft', async () => {
     const calls: Array<Record<string, unknown>> = [];
     let lookups = 0;

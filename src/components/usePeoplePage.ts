@@ -3,6 +3,8 @@ import { listPeople } from '../lib/api';
 import type { PersonSummary } from '../types/api';
 import { useAppStore } from '../store/useAppStore';
 
+export const PEOPLE_PAGE_SIZE = 48;
+
 /** Small profile pickers never download the entire People directory. */
 export function usePeoplePage(active: boolean, raw: string, exact = false) {
   const revision = useAppStore((s) => s.libraryRevision);
@@ -26,7 +28,7 @@ export function usePeoplePage(active: boolean, raw: string, exact = false) {
       setFailed(false);
       try {
         const res = await listPeople({
-          limit: 48,
+          limit: PEOPLE_PAGE_SIZE,
           q,
           section: exact ? 'exact' : 'all',
           ...(exact && { include_hidden: true }),
@@ -68,6 +70,6 @@ export function usePeoplePage(active: boolean, raw: string, exact = false) {
     busy,
     more: !!current?.cursor,
     loadMore: () => void load(current?.cursor ?? undefined),
-    retry: () => void load(),
+    retry: () => void load(current?.cursor ?? undefined),
   };
 }

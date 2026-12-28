@@ -1,12 +1,12 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, CircleMinus, X } from 'lucide-react';
-import { getPerson } from '../lib/api';
+import { listPeople } from '../lib/api';
 import { plural } from '../lib/format';
 import type { PersonSummary, SearchRequest } from '../types/api';
 import { PersonAvatar } from './PersonAvatar';
 import { SegmentedControl } from './ui';
-import { usePeoplePage } from './usePeoplePage';
+import { PEOPLE_PAGE_SIZE, usePeoplePage } from './usePeoplePage';
 import { usePickerDialog } from './usePickerDialog';
 
 const LIMIT = 50;
@@ -34,42 +34,42 @@ export function PeopleFilterPicker({ initial, onClose, onApply }: Props) {
   const [remembered, setRemembered] = useState(() => new Map<string, PersonSummary>());
   const [unavailable, setUnavailable] = useState(() => new Set<string>());
   const picker = usePeoplePage(true, query);
-  const options = picker.people ?? [];
+  const [desiredPage, setPage] = useState(0);
+  const profiles = useMemo(() => new Map(picker.people?.map((p) => [p.id, p])), [picker.people]);
+  const lastPage = Math.max(0, Math.ceil(profiles.size / PEOPLE_PAGE_SIZE) - 1);
+  const page = Math.min(lastPage, desiredPage);
+  const canAdvance = page < lastPage || picker.more;
   const selected = [...choices.keys()];
   const included = selected.filter((id) => choices.get(id) === 'include');
   const excluded = selected.filter((id) => choices.get(id) === 'exclude');
-  const profile = (id: string) => options.find((p) => p.id === id) ?? remembered.get(id);
+  const profile = (id: string) => profiles.get(id) ?? remembered.get(id);
   const chosenButton = useRef<HTMLButtonElement>(null);
   const field = useRef<HTMLInputElement>(null);
-  const lookup = review
-    ? selected.filter((id) => !profile(id) && !unavailable.has(id)).slice(0, 2)
-    : [];
+  const lookup = review ? selected.filter((id) => !profile(id) && !unavailable.has(id)) : [];
   const lookupKey = JSON.stringify(lookup);
 
-  // Saved searches can refer to a profile outside the first page. Resolve
-  // just those visible in the selection review, at most two at a time.
+  // Saved searches may reference people outside the loaded pages. Look up
+  // just those selections in one scoped request, only when reviewing them.
   useEffect(() => {
     const ids = JSON.parse(lookupKey) as string[];
     if (!ids.length) return;
     const controller = new AbortController();
-    void Promise.all(
-      ids.map(async (id) => {
-        const person = await getPerson(id, controller.signal).catch(() => undefined);
-        return { id, person: person?.id === id && !person.is_hidden ? person : undefined };
-      }),
-    ).then((rows) => {
-      if (controller.signal.aborted) return;
-      setRemembered((prev) => {
-        const next = new Map(prev);
-        for (const { id, person } of rows) if (person) next.set(id, person);
-        return next;
-      });
-      setUnavailable((prev) => {
-        const next = new Set(prev);
-        for (const { id, person } of rows) if (!person) next.add(id);
-        return next;
-      });
-    });
+    void listPeople({ ids, signal: controller.signal }).then(
+      ({ items }) => {
+        if (controller.signal.aborted) return;
+        const missing = new Set(ids);
+        const found = items.filter((p) => !p.is_hidden && missing.delete(p.id));
+        setRemembered((prev) => {
+          const next = new Map(prev);
+          for (const p of found) next.set(p.id, p);
+          return next;
+        });
+        setUnavailable((prev) => new Set([...prev, ...missing]));
+      },
+      () => {
+        if (!controller.signal.aborted) setUnavailable((prev) => new Set([...prev, ...ids]));
+      },
+    );
     return () => controller.abort();
   }, [lookupKey]);
 
@@ -101,7 +101,14 @@ export function PeopleFilterPicker({ initial, onClose, onApply }: Props) {
       included.length === 1 ? profile(included[0]) : undefined,
     );
   };
-  const ids = review ? selected : options.map((person) => person.id);
+  const start = page * PEOPLE_PAGE_SIZE;
+  const ids = review
+    ? selected
+    : (picker.people?.slice(start, start + PEOPLE_PAGE_SIZE).map((person) => person.id) ?? []);
+  const paged = !review && (lastPage > 0 || picker.more);
+  const shortList = review
+    ? selected.length < 5
+    : !query.trim() && !!picker.people && !paged && profiles.size < 5;
 
   return createPortal(
     <dialog
@@ -116,7 +123,7 @@ export function PeopleFilterPicker({ initial, onClose, onApply }: Props) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="people-filter-body">
+      <div className={`people-filter-body${shortList ? ' is-short' : ''}`}>
         <header className="album-picker-header">
           <h3 id={title}>Filter by people</h3>
           <button
@@ -136,9 +143,10 @@ export function PeopleFilterPicker({ initial, onClose, onApply }: Props) {
             className="text-input"
             aria-label="Find a person"
             placeholder="Find a person"
-            value={query}
+            value={review ? '' : query}
             onChange={(e) => {
               setReview(false);
+              setPage(0);
               setQuery(e.currentTarget.value);
             }}
             onKeyDown={(e) => {
@@ -153,12 +161,14 @@ export function PeopleFilterPicker({ initial, onClose, onApply }: Props) {
             onClick={() => {
               setReview(!review);
               setUnavailable(new Set());
-              if (!review) setQuery('');
             }}
           >
-            Selected ({selected.length})
+            {review ? 'All people' : `Selected (${selected.length})`}
           </button>
         </div>
+        {included.length < 2 && (
+          <span className="people-filter-hint">Select a portrait to include that person.</span>
+        )}
         {included.length > 1 && (
           <SegmentedControl
             value={any ? 'any' : 'all'}
@@ -171,12 +181,24 @@ export function PeopleFilterPicker({ initial, onClose, onApply }: Props) {
         )}
         <div
           className="people-filter-list"
-          key={review ? 'selected' : 'page-' + query.trim()}
+          key={review ? 'selected' : `page-${page}-${query.trim()}`}
           role="group"
           aria-label={review ? 'Selected people' : 'Available people'}
         >
           {!review && !picker.people && !picker.failed && (
             <span role="status">Loading people…</span>
+          )}
+          {review && selected.some((id) => unavailable.has(id) && !profile(id)) && (
+            <button
+              type="button"
+              className="button"
+              onClick={() => {
+                chosenButton.current?.focus({ preventScroll: true });
+                setUnavailable(new Set());
+              }}
+            >
+              Retry unavailable profiles
+            </button>
           )}
           {ids.map((id, index) => {
             const person = profile(id);
@@ -247,24 +269,43 @@ export function PeopleFilterPicker({ initial, onClose, onApply }: Props) {
           {!review && picker.people && !ids.length && !picker.failed && (
             <span role="status">{query.trim() ? 'No matching people.' : 'No people found.'}</span>
           )}
-          {!review && picker.failed && (
+          {!review && picker.failed && !paged && (
             <button type="button" className="button" onClick={picker.retry}>
               Retry people
             </button>
           )}
-          {!review && picker.more && !picker.failed && (
+        </div>
+        {paged && (
+          <div className="people-filter-pages">
             <button
               type="button"
               className="button"
-              aria-disabled={picker.busy}
+              aria-disabled={!page || picker.busy}
               onClick={() => {
-                if (!picker.busy) picker.loadMore();
+                if (page && !picker.busy) setPage(page - 1);
               }}
             >
-              {picker.busy ? 'Loading…' : 'More people'}
+              Previous
             </button>
-          )}
-        </div>
+            <span role="status">Page {page + 1}</span>
+            <button
+              type="button"
+              className="button"
+              aria-disabled={!canAdvance || picker.busy}
+              onClick={() => {
+                if (picker.busy || !canAdvance) return;
+                setPage(page + 1);
+                if (page === lastPage) picker.loadMore();
+              }}
+            >
+              {picker.busy
+                ? 'Loading…'
+                : picker.failed && page === lastPage
+                  ? 'Retry people'
+                  : 'More people'}
+            </button>
+          </div>
+        )}
         {(included.length >= LIMIT || excluded.length >= LIMIT) && (
           <span role="status">Up to {LIMIT} people per group.</span>
         )}

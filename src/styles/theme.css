@@ -5879,6 +5879,10 @@ dialog.people-filter-picker {
   min-height: 292px;
   padding: 14px;
 }
+.people-filter-body.is-short { height: min(456px, calc(100dvh - 32px)); }
+.people-filter-hint { font-size: 13px; color: var(--text-secondary); }
+.people-filter-pages { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
+.people-filter-pages .button[aria-disabled='true'] { opacity: .52; cursor: default; }
 .people-filter-search, .people-filter-body footer { display: flex; gap: 8px; align-items: center; }
 .people-filter-search .text-input { flex: 1; min-width: 0; height: 40px; font-size: 16px; }
 .people-filter-body footer .button:first-child { margin-right: auto; }
@@ -5935,4 +5939,10 @@ dialog.people-filter-picker {
   .people-filter-body { gap: 6px; padding: 9px; }
   .people-filter-row .people-filter-exclude { padding-inline: 4px; }
   .people-filter-body footer { gap: 5px; }
+  .people-filter-pages .button { padding-inline: 7px; }
+}
+@media (max-height: 380px) {
+  .people-filter-hint { display:none; }
+  .people-filter-body .button { min-height: 32px; }
+  .people-filter-body .text-input { height: 34px; }
 }
