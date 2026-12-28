@@ -124,6 +124,12 @@ function patchAlbum(
   return { ...state, grid, album: { ...state.album, asset_count: count } };
 }
 
+function hasSlideshowPhotos(grid: GridSource): boolean {
+  if (Array.isArray(grid)) return grid.some((item) => item.kind !== 'video');
+  const { layout, positions } = grid;
+  return grid.ids.some((_, i) => layout.kind_names[layout.kinds[positions?.[i] ?? i]] !== 'video');
+}
+
 function albumIds(grid: GridSource, photosOnly = false): string[] {
   if (Array.isArray(grid))
     return grid.filter((item) => !photosOnly || item.kind !== 'video').map((item) => item.id);
@@ -796,10 +802,11 @@ function AlbumPanel({
               .join(' · ')}
             actions={
               <>
-                {detail.album.asset_count > 0 && (
+                {hasSlideshowPhotos(detail.grid) && (
                   <button
                     type="button"
                     className="button"
+                    {...dialogTriggerProps}
                     onClick={() => playSlideshow(albumIds(detail.grid, true), detail.album.title)}
                   >
                     <Play size={14} />

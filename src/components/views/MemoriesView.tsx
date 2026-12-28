@@ -12,6 +12,7 @@ import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, TripSummary, YearInReviewResponse } from '../../types/api';
 import { canExportToFolder, exportPhotosToFolder } from '../../lib/exportPhotos';
 import { JustifiedTimeline } from '../JustifiedTimeline';
+import { dialogTriggerProps } from '../../lib/dialogFocus';
 import { playSlideshow } from '../Slideshow';
 import { EmptyState, ViewHeader } from '../ui';
 
@@ -124,22 +125,25 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
         actions={
           items.length > 0 ? (
             <>
-              <button
-                type="button"
-                className="button button-primary"
-                onClick={() =>
-                  playSlideshow(
-                    items
-                      .filter((a) => a.kind !== 'video')
-                      .map((a) => a.id)
-                      .reverse(),
-                    trip.title,
-                  )
-                }
-              >
-                <Play size={14} />
-                <span>Slideshow</span>
-              </button>
+              {items.some((item) => item.kind !== 'video') && (
+                <button
+                  {...dialogTriggerProps}
+                  type="button"
+                  className="button button-primary"
+                  onClick={() =>
+                    playSlideshow(
+                      items
+                        .filter((a) => a.kind !== 'video')
+                        .map((a) => a.id)
+                        .reverse(),
+                      trip.title,
+                    )
+                  }
+                >
+                  <Play size={14} />
+                  <span>Slideshow</span>
+                </button>
+              )}
               {canExportToFolder() && (
                 <button
                   type="button"
@@ -372,14 +376,24 @@ export const MemoriesView: React.FC = () => {
               <div className="review-block">
                 <h3 style={{ justifyContent: 'space-between' }}>
                   <span>Highlights</span>
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={() => playSlideshow(highlightIds, `${review.year} highlights`)}
-                  >
-                    <Play size={13} />
-                    <span>Play</span>
-                  </button>
+                  {review.highlights.some((item) => item.kind !== 'video') && (
+                    <button
+                      {...dialogTriggerProps}
+                      type="button"
+                      className="button"
+                      onClick={() =>
+                        playSlideshow(
+                          review.highlights
+                            .filter((item) => item.kind !== 'video')
+                            .map((item) => item.id),
+                          `${review.year} highlights`,
+                        )
+                      }
+                    >
+                      <Play size={13} />
+                      <span>Play</span>
+                    </button>
+                  )}
                 </h3>
                 <div className="review-highlights">
                   {review.highlights.map((a) => (

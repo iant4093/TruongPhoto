@@ -407,6 +407,96 @@ describe('Slideshow', () => {
     vi.unstubAllGlobals();
   });
 
+  function controlledSlides() {
+    const images: Frame[] = [];
+    class Frame {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      src = '';
+      removeAttribute = vi.fn();
+      constructor() {
+        images.push(this);
+      }
+    }
+    vi.stubGlobal('Image', Frame);
+    return images;
+  }
+
+  it('retains the keyboard in the show and restores focus when it closes', () => {
+    controlledSlides();
+    render(
+      <>
+        <button>Opener</button>
+        <SlideshowHost />
+      </>,
+    );
+    const opener = screen.getByText('Opener');
+    opener.focus();
+    act(() => playSlideshow(['a', 'b'], 'Trip'));
+    const dialog = screen.getByRole('dialog');
+    expect(document.activeElement).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(screen.getByLabelText('Close slideshow'));
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
+    expect(document.activeElement).toBe(screen.getByLabelText('Previous photo'));
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('cancels stalled previews, ignores late completions and supports a manual retry', () => {
+    vi.useFakeTimers();
+    const images = controlledSlides();
+    render(<SlideshowHost />);
+    act(() => playSlideshow(['a', 'b', 'c'], 'Trip'));
+    expect(images).toHaveLength(1);
+    const old = images[0].onload;
+    act(() => vi.advanceTimersByTime(15000));
+    expect(screen.getByRole('status').textContent).toContain('Couldn’t load');
+    expect(images[0].removeAttribute).toHaveBeenCalledWith('src');
+    fireEvent.click(screen.getByText('Retry photo'));
+    act(() => old?.());
+    expect(document.querySelector('.slideshow-image')).toBeNull();
+    expect(images).toHaveLength(2);
+    act(() => images[1].onload?.());
+    expect(document.querySelector('.slideshow-image')?.getAttribute('src')).toBe(images[1].src);
+    expect(images).toHaveLength(3);
+    fireEvent.click(screen.getByLabelText('Pause slideshow'));
+    expect(images[2].removeAttribute).toHaveBeenCalledWith('src');
+    fireEvent.click(screen.getByLabelText('Next photo'));
+    act(() => images[3].onload?.());
+    const previous = document.querySelector('.is-leaving')!;
+    expect(previous).toBeTruthy();
+    fireEvent.animationEnd(previous);
+    expect(document.querySelector('.is-leaving')).toBeNull();
+    expect(images).toHaveLength(4);
+  });
+
+  it('waits while hidden and pauses after failed slides instead of polling a disconnected album', () => {
+    vi.useFakeTimers();
+    const images = controlledSlides();
+    let hidden = true;
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+    render(<SlideshowHost />);
+    act(() => playSlideshow(['a', 'b', 'c', 'd', 'e'], 'Trip'));
+    expect(images).toHaveLength(0);
+    hidden = false;
+    fireEvent(document, new Event('visibilitychange'));
+    for (let i = 0; i < 3; i++) {
+      act(() => images[i].onerror?.());
+      act(() => vi.advanceTimersByTime(2500));
+    }
+    expect(screen.getByLabelText('Play slideshow')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain('paused');
+    act(() => vi.advanceTimersByTime(60000));
+    expect(images).toHaveLength(3);
+    fireEvent.click(screen.getByLabelText('Next photo'));
+    hidden = true;
+    fireEvent(document, new Event('visibilitychange'));
+    expect(images[3].removeAttribute).toHaveBeenCalledWith('src');
+    expect(document.querySelector('.slideshow-image')).toBeNull();
+  });
+
   it('holds while the window is hidden and carries on when it is shown', async () => {
     vi.useFakeTimers();
     // Every photo "loads" at once.

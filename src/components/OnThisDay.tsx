@@ -6,6 +6,7 @@ import { observeAssetsTrashed } from '../lib/assetPatches';
 import { plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { OnThisDayYear } from '../types/api';
+import { dialogTriggerProps } from '../lib/dialogFocus';
 import { playSlideshow } from './Slideshow';
 
 /** In settings.json; the old web view key is brought over once in main.tsx. */
@@ -73,29 +74,32 @@ export const OnThisDay: React.FC = () => {
     <section className="on-this-day" aria-label="On this day">
       <div className="on-this-day-head">
         <span className="on-this-day-title">On this day · {today}</span>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="Play On this day as a slideshow"
-          title="Play as a slideshow"
-          style={{ marginLeft: 'auto' }}
-          onClick={() =>
-            playSlideshow(
-              years
-                .slice()
-                .reverse()
-                .flatMap((y) =>
-                  y.items
-                    .filter((a) => a.kind !== 'video')
-                    .map((a) => a.id)
-                    .reverse(),
-                ),
-              `On this day · ${today}`,
-            )
-          }
-        >
-          <Play size={14} />
-        </button>
+        {years.some((year) => year.items.some((item) => item.kind !== 'video')) && (
+          <button
+            {...dialogTriggerProps}
+            type="button"
+            className="icon-button"
+            aria-label="Play On this day as a slideshow"
+            title="Play as a slideshow"
+            style={{ marginLeft: 'auto' }}
+            onClick={() =>
+              playSlideshow(
+                years
+                  .slice()
+                  .reverse()
+                  .flatMap((y) =>
+                    y.items
+                      .filter((a) => a.kind !== 'video')
+                      .map((a) => a.id)
+                      .reverse(),
+                  ),
+                `On this day · ${today}`,
+              )
+            }
+          >
+            <Play size={14} />
+          </button>
+        )}
         <button
           type="button"
           className="icon-button"
