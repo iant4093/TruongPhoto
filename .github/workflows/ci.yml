@@ -1,8 +1,8 @@
 name: CI
 
 # The shared runner selector cannot be overridden. Use the pinned workflow
-# locally while macos-latest jobs expire without acquiring a runner. The
-# only change to the template is the Apple Silicon image (macos-15).
+# locally while automatic and macOS 15 jobs expire in the queue. The
+# Apple Silicon runner image is the only change to the shared template.
 # Upstream: iant4093/TruongTemplate/.github/workflows/tauri-desktop.yml@e8f7ee79909e400d98a369a1e69d2c3bb8017f63
 # App-specific steps go in optional composite actions under .github/actions (see the shared
 # workflow's header for the four names and when each runs).
