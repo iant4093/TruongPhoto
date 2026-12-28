@@ -369,6 +369,11 @@ input[type='number'].text-input { width: 90px; }
 }
 
 /* Phase 1: Justified Timeline, Scrubber, Lightbox, Asset Inspector, Upload & Albums */
+/* The virtual grid restores the visible photo after a header or width
+   change. Native anchoring here would also shift it when memories arrive. */
+.content-viewport:has(.justified-timeline) {
+  overflow-anchor: none;
+}
 .justified-timeline {
   position: relative;
   width: 100%;
