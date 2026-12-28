@@ -3,7 +3,6 @@
 //! has the current copy gets `304 Not Modified` instead of megabytes of JSON again.
 
 use crate::extractors::RbacContext;
-use crate::state::AppState;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -29,13 +28,7 @@ static BOOT_ID: LazyLock<u64> = LazyLock::new(|| {
 /// A tag for "this user's view of `what` at the current database version". Read it BEFORE
 /// querying: a write landing mid-query then just makes the next request fetch again. The
 /// user's folder access is part of it, so a change of access never serves an old copy.
-pub(crate) fn library_etag(
-    state: &AppState,
-    rbac: &RbacContext,
-    what: &str,
-    query: &str,
-    uses_ai_results: bool,
-) -> String {
+pub(crate) fn library_etag(rbac: &RbacContext, what: &str, query: &str, generation: u64) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     rbac.auth.user.id.hash(&mut h);
     rbac.auth.user.role.hash(&mut h);
@@ -50,16 +43,7 @@ pub(crate) fn library_etag(
     }
     what.hash(&mut h);
     query.hash(&mut h);
-    format!(
-        "\"{:x}-{:x}-{:x}\"",
-        *BOOT_ID,
-        if uses_ai_results {
-            state.db.any_generation()
-        } else {
-            state.db.write_generation()
-        },
-        h.finish()
-    )
+    format!("\"{:x}-{:x}-{:x}\"", *BOOT_ID, generation, h.finish())
 }
 
 /// Whether the client already holds the response tagged `etag`.

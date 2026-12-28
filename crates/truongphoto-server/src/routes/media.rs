@@ -426,14 +426,16 @@ pub(crate) async fn generate_missing_thumb(
     let now_ms = Utc::now().timestamp_millis();
     state
         .db
-        .write(move |conn| {
-            if conn.execute(
+        .write_thumbnails(move |conn| {
+            let tx = conn.transaction()?;
+            if tx.execute(
                 "UPDATE assets
                  SET thumb_rel_path = ?1, thumb_ready = 1, updated_at_ms = ?2
                  WHERE id = ?3 AND EXISTS(SELECT 1 FROM asset_files WHERE asset_id=?3 AND id=?4 AND partial_blake3=?5 AND is_missing=0)",
                 truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd,source.0,source.1],
             )?==0{return Err(truongphoto_db::DbError::NotFound("Photo changed during thumbnail generation.".into()));}
-            repo::assets::set_asset_thumb_stats(conn, &aid_upd, &stats)?;
+            repo::assets::set_asset_thumb_stats(&tx, &aid_upd, &stats)?;
+            tx.commit()?;
             Ok(())
         })
         .await?;

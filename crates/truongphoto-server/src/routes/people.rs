@@ -187,11 +187,10 @@ pub async fn list_people(
     Query(query): Query<ListPeopleQuery>,
 ) -> Result<axum::response::Response, AppError> {
     let etag = super::etag::library_etag(
-        &state,
         &rbac,
         "people",
         raw_query.as_deref().unwrap_or(""),
-        true,
+        state.db.people_generation(),
     );
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));

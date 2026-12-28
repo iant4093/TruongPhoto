@@ -784,7 +784,7 @@ async fn process_staging_tier_batch(
             let now_ms = Utc::now().timestamp_millis();
             state
                 .db
-                .write_batched_ai(move |tx| {
+                .write_batched_analysis(move |tx| {
                     if !repo::analysis::still_current(tx, &aid_write, &source)?
                         || repo::ingest::media_revision(tx, &aid_write)? != revision
                     {
@@ -1079,7 +1079,7 @@ async fn process_active_stage2_batch(
         if !needed.any() {
             state
                 .db
-                .write_batched_ai(move |tx| {
+                .write_batched_analysis(move |tx| {
                     repo::ai::mark_asset_ai_stage(tx, &asset_id, 2, Utc::now().timestamp_millis())
                 })
                 .await?;

@@ -44,7 +44,7 @@ pub(crate) async fn ordered_people_page(
     let memo = &state.resources.insights.people_order;
     // Avoid doing the same cold scan on multiple reader connections. A hit
     // only needs to read the visible page and can run concurrently.
-    let generation = state.db.any_generation();
+    let generation = state.db.people_generation();
     let cached = memo.get(&scope, generation);
     let _building = if cached.is_none() {
         Some(memo.building.lock().await)
@@ -52,6 +52,11 @@ pub(crate) async fn ordered_people_page(
         None
     };
     let epoch = state.resources.release_epoch.load(Acquire);
+    let generation = if cached.is_some() {
+        generation
+    } else {
+        state.db.people_generation()
+    };
     let cached = cached.or_else(|| memo.get(&scope, generation));
     let build = cached.is_none();
     let db_version = state.db.clone();
@@ -61,7 +66,7 @@ pub(crate) async fn ordered_people_page(
         .read(move |db| {
             // Counts, covers and names for the first page share a read snapshot.
             let tx = db.unchecked_transaction()?;
-            let index = if generation != db_version.any_generation() {
+            let index = if generation != db_version.people_generation() {
                 None
             } else if let Some(index) = cached {
                 Some(index)
@@ -78,7 +83,7 @@ pub(crate) async fn ordered_people_page(
         .await?;
     if build
         && !state.resources.constrained()
-        && generation == state.db.any_generation()
+        && generation == state.db.people_generation()
         && epoch == state.resources.release_epoch.load(Acquire)
     {
         if let Some(order) = order {

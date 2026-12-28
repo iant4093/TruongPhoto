@@ -45,6 +45,10 @@ pub struct DbHandle {
     write_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Bumped by AI results ([`DbHandle::write_batched_ai`]) instead of `write_generation`.
     ai_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Thumbnail generation affects tile metadata, never which face belongs to which person.
+    thumbnail_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Derived values such as sharpness that do not affect either grid.
+    analysis_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Private conversations change backup contents without changing photo lists.
     chat_generation: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -80,14 +84,51 @@ impl DbHandle {
             reader,
             write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ai_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            thumbnail_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            analysis_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             chat_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
     /// Changes on library writes. AI results and conversations keep timeline caches valid.
     pub fn write_generation(&self) -> u64 {
+        use std::sync::atomic::Ordering::Acquire;
         self.write_generation
-            .load(std::sync::atomic::Ordering::Acquire)
+            .load(Acquire)
+            .wrapping_add(self.thumbnail_generation.load(Acquire))
+    }
+
+    /// Person timelines include both face assignments and tile metadata.
+    pub fn layout_generation(&self, person: bool) -> u64 {
+        let tiles = self.write_generation();
+        if person {
+            tiles.wrapping_add(
+                self.ai_generation
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+        } else {
+            tiles
+        }
+    }
+
+    /// Profiles, face assignments, burst metadata, visibility and library edits affect
+    /// the People order. Preparing an existing thumbnail's colour or sharpness does not.
+    pub fn people_generation(&self) -> u64 {
+        use std::sync::atomic::Ordering::Acquire;
+        self.write_generation
+            .load(Acquire)
+            .wrapping_add(self.ai_generation.load(Acquire))
+    }
+
+    /// Only for thumbnail paths, ready flags and statistics on existing photos.
+    /// Still invalidates the timeline, insight data, and backup snapshots.
+    pub async fn write_thumbnails<F>(&self, f: F) -> DbResult<()>
+    where
+        F: FnOnce(&mut Connection) -> DbResult<()> + Send + 'static,
+    {
+        self.writer
+            .write_tracked(f, Some(self.thumbnail_generation.clone()))
+            .await
     }
 
     /// Returns the filesystem path to the primary SQLite database file.
@@ -108,10 +149,10 @@ impl DbHandle {
     /// Changes whenever library content changes, AI results included. Use for results that depend on
     /// faces, tags or embeddings (people, duplicates, year in review).
     pub fn any_generation(&self) -> u64 {
-        self.write_generation().wrapping_add(
-            self.ai_generation
-                .load(std::sync::atomic::Ordering::Acquire),
-        )
+        use std::sync::atomic::Ordering::Acquire;
+        self.write_generation()
+            .wrapping_add(self.ai_generation.load(Acquire))
+            .wrapping_add(self.analysis_generation.load(Acquire))
     }
 
     /// [`DbHandle::write_batched`] for AI results (embeddings, faces, tags, text): they don't
@@ -125,6 +166,17 @@ impl DbHandle {
     {
         self.writer
             .write_batched_tracked(f, Some(self.ai_generation.clone()))
+            .await
+    }
+
+    /// Analysis that changes neither the timeline nor People (sharpness,
+    /// staging embeddings or stage flags). Insight reports and backups stay current.
+    pub async fn write_batched_analysis<F>(&self, f: F) -> DbResult<()>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()> + Send + 'static,
+    {
+        self.writer
+            .write_batched_tracked(f, Some(self.analysis_generation.clone()))
             .await
     }
 

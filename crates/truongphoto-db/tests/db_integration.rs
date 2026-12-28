@@ -863,3 +863,120 @@ async fn an_uncommitted_write_reports_failure_and_leaves_the_writer_usable() {
     .unwrap();
     db.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn thumbnail_repair_walks_past_failures_and_keeps_the_people_order() {
+    use repo::assets::{
+        fill_sharpness, pending_thumbnails, set_asset_thumb_stats_for_thumb, ThumbStatsRow,
+        ThumbnailTask,
+    };
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        insert_test_folder(conn, "on", "Pictures", "Pictures");
+        insert_test_folder(conn, "off", "Detached", "Detached");
+        conn.execute("UPDATE folders SET is_offline=1 WHERE id='off'",[])?;
+        for (id, time) in [("a",11),("b",11),("c",12),("d",12),("e",12),("f",9),("g",8),("h",8),("i",8),("j",8),("k",8)] {
+            let folder = if id == "j" {"off"} else {"on"};
+            insert_test_asset(conn,id,folder,"photo",time,false,None);
+            conn.execute("INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+                VALUES(?1,?1,?2,?1||'.png','primary','image/png','png',3,42,'fixture',1,1)",params![id,folder])?;
+        }
+        conn.execute("UPDATE assets SET thumb_rel_path=id||'.webp',thumb_ready=1 WHERE id<='e'", [])?;
+        conn.execute("UPDATE assets SET thumbhash=X'02',avg_rgb=1 WHERE id='a'", [])?;
+        conn.execute("UPDATE assets SET is_hidden=1 WHERE id IN ('d','h')", [])?;
+        conn.execute("UPDATE assets SET deleted_at_ms=1 WHERE id IN ('e','i')", [])?;
+        conn.execute("UPDATE asset_files SET is_missing=1 WHERE id='k'", [])?;
+        Ok(())
+    }).await.unwrap();
+
+    db.read(|conn| {
+        let stats = ThumbnailTask::Statistics;
+        let page = pending_thumbnails(conn, stats, None, 2)?;
+        assert_eq!(
+            page.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["c", "b"]
+        );
+        assert!(page[1].needs_placeholder);
+        let next = pending_thumbnails(conn, stats, Some(&(11, "b".to_owned())), 2)?;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].id, "a");
+        assert!(!next[0].needs_placeholder);
+        assert!(pending_thumbnails(conn, stats, Some(&(11, "a".to_owned())), 2)?.is_empty());
+        let work = pending_thumbnails(conn, ThumbnailTask::Generate, None, 30)?;
+        assert_eq!(
+            work.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["f", "g"]
+        );
+        assert_eq!(
+            pending_thumbnails(conn, ThumbnailTask::Generate, Some(&(9, "f".to_owned())), 1)?[0].id,
+            "g"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let people = db.people_generation();
+    let timeline = db.write_generation();
+    let all = db.any_generation();
+    db.write_batched_analysis(|tx| {
+        fill_sharpness(tx, "a", "replaced.webp", 0.9)?;
+        assert!(tx.query_row(
+            "SELECT sharpness IS NULL FROM assets WHERE id='a'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        fill_sharpness(tx, "a", "a.webp", 0.5)?;
+        fill_sharpness(tx, "a", "a.webp", 0.7)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.people_generation(), people);
+    assert_eq!(db.write_generation(), timeline);
+    assert_eq!(db.any_generation(), all + 1);
+    assert_eq!(db.backup_generation(), all + 1);
+    assert_eq!(db.layout_generation(true), timeline);
+    assert_eq!(db.layout_generation(false), timeline);
+    db.write_thumbnails(|conn| {
+        let stats = ThumbStatsRow {
+            avg_rgb: 7,
+            thumbhash: vec![1, 2],
+            sharpness: 0.4,
+        };
+        set_asset_thumb_stats_for_thumb(conn, "b", &stats, "replaced.webp")?;
+        set_asset_thumb_stats_for_thumb(conn, "c", &stats, "c.webp")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.people_generation(), people);
+    assert_eq!(db.write_generation(), timeline + 1);
+    assert_eq!(db.any_generation(), all + 2);
+    db.read(|conn| {
+        assert!(conn.query_row(
+            "SELECT sharpness=0.5 AND avg_rgb=1 AND thumbhash=X'02' FROM assets WHERE id='a'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        let left = pending_thumbnails(conn, ThumbnailTask::Statistics, None, 20)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "b");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.write_batched_ai(|_| Ok(())).await.unwrap();
+    assert_eq!(db.people_generation(), people + 1);
+    assert_eq!(db.layout_generation(true), timeline + 2);
+    assert_eq!(db.layout_generation(false), timeline + 1);
+    assert_eq!(db.write_generation(), timeline + 1);
+    db.write(|conn| {
+        conn.execute("UPDATE assets SET is_hidden=1 WHERE id='b'", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.people_generation(), people + 2);
+    assert_eq!(db.write_generation(), timeline + 2);
+}

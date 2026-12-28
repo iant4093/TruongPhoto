@@ -10,18 +10,18 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use truongphoto_core::RbacScope;
 use truongphoto_db::repo;
-use truongphoto_media::ThumbStats;
+use truongphoto_db::repo::assets::{ThumbnailCandidate, ThumbnailTask};
 
 /// First pass waits for startup work (stack/EXIF backfill, watchers) to settle.
 const STARTUP_DELAY: Duration = Duration::from_secs(20);
 /// How often to look for newly missing thumbnails once the backlog is done.
 const IDLE_INTERVAL: Duration = Duration::from_secs(120);
-const BATCH: usize = 16;
+const BATCH: usize = 128;
 /// Favourites plus the newest photos get their 2048 px viewer preview built ahead of time, so
 /// opening them never waits on decoding an original from a slow disk.
 const PREVIEW_PREWARM_COUNT: usize = 400;
 /// Average colours are read from existing 400 px thumbnails on the app drive: cheap, so larger.
-const COLOUR_BATCH: usize = 1024;
+const COLOUR_BATCH: usize = 512;
 /// While the library is unchanged an idle pass would find nothing, so it is skipped; one still
 /// runs this often in case cached previews were cleared on disk.
 const UNCHANGED_RECHECK_PASSES: u32 = 15;
@@ -34,7 +34,9 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
             _ = state.shutdown_token.cancelled() => return,
             _ = tokio::time::sleep(STARTUP_DELAY) => {}
         }
-        // Assets that failed in this process are not retried until the next app start.
+        // Back off temporarily on unavailable files. The cursor always advances,
+        // so even a large damaged folder cannot starve later photos.
+        let mut last_retry = std::time::Instant::now();
         let mut failed: HashSet<String> = HashSet::new();
         let mut colour_failed: HashSet<String> = HashSet::new();
         let mut preview_failed: HashSet<String> = HashSet::new();
@@ -67,10 +69,19 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
         let mut idle_at_generation: Option<u64> = None;
         let mut skipped_passes = 0u32;
         loop {
-            if idle_at_generation == Some(state.db.any_generation())
-                && skipped_passes < UNCHANGED_RECHECK_PASSES
+            if last_retry.elapsed() >= IDLE_INTERVAL * (UNCHANGED_RECHECK_PASSES + 1) {
+                failed.clear();
+                colour_failed.clear();
+                preview_failed.clear();
+                face_failed.clear();
+                idle_at_generation = None;
+                last_retry = std::time::Instant::now();
+            }
+            if should_pause(&state)
+                || (idle_at_generation == Some(state.db.any_generation())
+                    && skipped_passes < UNCHANGED_RECHECK_PASSES)
             {
-                skipped_passes += 1;
+                skipped_passes = skipped_passes.saturating_add(1);
                 tokio::select! {
                     _ = state.shutdown_token.cancelled() => return,
                     _ = tokio::time::sleep(IDLE_INTERVAL) => {}
@@ -155,76 +166,126 @@ pub fn spawn_thumbnail_backfill(state: Arc<AppState>) -> JoinHandle<()> {
     })
 }
 
+// Keep a fixed number of failures per kind between retries. Missing paths
+// and detached drives must not leave unbounded lists of IDs in memory.
+fn remember_failure(failed: &mut HashSet<String>, id: String) {
+    if failed.len() < 2048 {
+        failed.insert(id);
+    }
+}
+
+async fn next_batch(
+    state: &AppState,
+    task: ThumbnailTask,
+    cursor: &mut Option<(i64, String)>,
+    limit: usize,
+) -> anyhow::Result<(Vec<ThumbnailCandidate>, PathBuf)> {
+    let after = cursor.take();
+    let default_paths = state.default_paths.clone();
+    let (rows, dir) = state
+        .db
+        .read(move |conn| {
+            let rows = repo::assets::pending_thumbnails(conn, task, after.as_ref(), limit)?;
+            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
+            Ok((rows, PathBuf::from(settings.thumbnails_dir)))
+        })
+        .await?;
+    *cursor = rows.last().map(|row| (row.capture_at_ms, row.id.clone()));
+    Ok((rows, dir))
+}
+
 /// Computes placeholders (average colour + ThumbHash) from existing thumbnails that lack one.
 async fn colour_pass(
     state: &Arc<AppState>,
     pool: &Arc<rayon::ThreadPool>,
     failed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
+    let mut cursor = None;
+    enum Measurement {
+        Score(f32),
+        Full(truongphoto_media::ThumbStats),
+    }
     let mut updated = 0usize;
     loop {
         if state.shutdown_token.is_cancelled() || should_pause(state) {
             return Ok(updated);
         }
-        let fetch = COLOUR_BATCH + failed.len();
-        let default_paths = state.default_paths.clone();
-        let (rows, settings) = state
-            .db
-            .read(move |conn| {
-                let rows = repo::assets::list_assets_missing_thumb_stats(conn, fetch)?;
-                let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-                Ok((rows, settings))
-            })
-            .await?;
-        let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
-        let batch: Vec<(String, String)> = rows
-            .into_iter()
-            .filter(|(id, _)| !failed.contains(id))
-            .take(COLOUR_BATCH)
-            .collect();
+        let (batch, thumbs_dir) =
+            next_batch(state, ThumbnailTask::Statistics, &mut cursor, COLOUR_BATCH).await?;
         if batch.is_empty() {
             return Ok(updated);
         }
+        let batch: Vec<_> = batch
+            .into_iter()
+            .filter(|row| !failed.contains(&row.id))
+            .collect();
+        if batch.is_empty() {
+            continue;
+        }
         let pool = Arc::clone(pool);
-        let computed: Vec<(String, Option<ThumbStats>)> = tokio::task::spawn_blocking(move || {
+        let work = Arc::clone(state);
+        let computed = tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
             pool.install(|| {
                 batch
                     .into_par_iter()
-                    .map(|(id, rel)| {
-                        let placeholder =
-                            crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel)
-                                .and_then(|p| truongphoto_media::thumb_stats_from_file(&p));
-                        (id, placeholder)
+                    .filter_map(|row| {
+                        if work.shutdown_token.is_cancelled() || should_pause(&work) {
+                            return None;
+                        }
+                        let rel = row.thumb_rel_path?;
+                        let value = crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel)
+                            .and_then(|p| {
+                                if row.needs_placeholder {
+                                    truongphoto_media::thumb_stats_from_file(&p)
+                                        .map(Measurement::Full)
+                                } else {
+                                    truongphoto_media::thumb_sharpness_from_file(&p)
+                                        .map(Measurement::Score)
+                                }
+                            });
+                        Some((row.id, rel, value))
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
         })
         .await?;
-        let mut writes = Vec::with_capacity(computed.len());
-        for (id, placeholder) in computed {
-            match placeholder {
-                Some(stats) => writes.push((
+        let mut writes = Vec::new();
+        let mut scores = Vec::new();
+        for (id, rel, value) in computed {
+            match value {
+                Some(Measurement::Score(score)) => scores.push((id, rel, score)),
+                Some(Measurement::Full(stats)) => writes.push((
                     id,
+                    rel,
                     repo::assets::ThumbStatsRow {
                         avg_rgb: stats.avg_rgb,
                         thumbhash: stats.thumbhash,
                         sharpness: stats.sharpness,
                     },
                 )),
-                None => {
-                    failed.insert(id);
-                }
+                None => remember_failure(failed, id),
             }
         }
-        updated += writes.len();
+        updated += writes.len() + scores.len();
+        if !scores.is_empty() {
+            state
+                .db
+                .write_batched_analysis(move |tx| {
+                    for (id, rel, score) in scores {
+                        repo::assets::fill_sharpness(tx, &id, &rel, score)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
         if !writes.is_empty() {
             state
                 .db
-                .write(move |conn| {
+                .write_thumbnails(move |conn| {
                     let tx = conn.transaction()?;
-                    for (id, stats) in &writes {
-                        repo::assets::set_asset_thumb_stats(&tx, id, stats)?;
+                    for (id, rel, stats) in &writes {
+                        repo::assets::set_asset_thumb_stats_for_thumb(&tx, id, stats, rel)?;
                     }
                     tx.commit()?;
                     Ok(())
@@ -234,11 +295,18 @@ async fn colour_pass(
     }
 }
 
+fn prewarm_paused(state: &AppState) -> bool {
+    state.shutdown_token.is_cancelled() || should_pause(state) || crate::ai::worker::is_analysing()
+}
+
 /// Builds missing viewer previews for favourites and the newest photos, one at a time.
 async fn preview_prewarm_pass(
     state: &Arc<AppState>,
     failed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
+    if prewarm_paused(state) {
+        return Ok(0);
+    }
     let default_paths = state.default_paths.clone();
     let (ids, settings) = state
         .db
@@ -251,10 +319,7 @@ async fn preview_prewarm_pass(
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let mut built = 0usize;
     for (id, revision) in ids {
-        if state.shutdown_token.is_cancelled()
-            || should_pause(state)
-            || crate::ai::worker::is_analysing()
-        {
+        if prewarm_paused(state) {
             break;
         }
         if failed.contains(&id) {
@@ -264,7 +329,10 @@ async fn preview_prewarm_pass(
             .join("previews")
             .join(crate::routes::media::asset_prefix(&id))
             .join(crate::routes::media::preview_name(&id, revision));
-        if preview.is_file() {
+        if tokio::fs::metadata(&preview)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
             continue;
         }
         match crate::routes::media::ensure_preview(
@@ -279,47 +347,43 @@ async fn preview_prewarm_pass(
             Ok(_) => built += 1,
             Err(err) => {
                 tracing::debug!(asset_id = %id, error = ?err, "preview prewarm skipped asset");
-                failed.insert(id);
+                remember_failure(failed, id);
             }
         }
     }
     Ok(built)
 }
 
-/// People shown on the People page by default (unnamed groups smaller than this sit behind
-/// "Show small groups") get their avatar made ahead of time.
-const AVATAR_PREWARM_MIN_FACES: u64 = 3;
-const AVATAR_PREWARM_COUNT: usize = 3_000;
+/// Prepare the first page people actually see. Do not materialize every
+/// profile or decode thousands of original photos for hidden burst groups.
+const AVATAR_PREWARM_COUNT: usize = 100;
 
-/// Builds missing avatar crops for the people on the People page, largest first, so the page
-/// never waits on decoding originals from a slow disk.
 async fn face_cover_prewarm_pass(
     state: &Arc<AppState>,
     failed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
+    if prewarm_paused(state) {
+        return Ok(0);
+    }
+    let page = crate::routes::insights::ordered_people_page(
+        state,
+        RbacScope::AdminAll,
+        "people".into(),
+        String::new(),
+        AVATAR_PREWARM_COUNT,
+        None,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("could not read People page: {err:?}"))?;
     let default_paths = state.default_paths.clone();
-    let (people, settings) = state
+    let settings = state
         .db
-        .read(move |conn| {
-            let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((people, settings))
-        })
+        .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
         .await?;
-    let faces_dir = PathBuf::from(&settings.cache_dir).join("faces");
-    let mut covers: Vec<(u64, String)> = people
-        .into_iter()
-        .filter(|p| p.name.is_some() || p.face_count >= AVATAR_PREWARM_MIN_FACES)
-        .filter_map(|p| Some((p.face_count, p.cover_face_id?)))
-        .collect();
-    covers.sort_by_key(|row| std::cmp::Reverse(row.0));
-    covers.truncate(AVATAR_PREWARM_COUNT);
+    let faces_dir = PathBuf::from(settings.cache_dir).join("faces");
     let mut built = 0usize;
-    for (_, face_id) in covers {
-        if state.shutdown_token.is_cancelled()
-            || should_pause(state)
-            || crate::ai::worker::is_analysing()
-        {
+    for face_id in page.items.into_iter().filter_map(|p| p.cover_face_id) {
+        if prewarm_paused(state) {
             break;
         }
         if failed.contains(&face_id) {
@@ -328,14 +392,17 @@ async fn face_cover_prewarm_pass(
         let cached = faces_dir
             .join(&face_id[..face_id.len().min(2)])
             .join(format!("{face_id}.webp"));
-        if cached.is_file() {
+        if tokio::fs::metadata(&cached)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
             continue;
         }
         match crate::routes::people::face_thumb_bytes(state, RbacScope::AdminAll, &face_id).await {
             Ok(_) => built += 1,
             Err(err) => {
                 tracing::debug!(face_id = %face_id, error = ?err, "avatar prewarm skipped face");
-                failed.insert(face_id);
+                remember_failure(failed, face_id);
             }
         }
     }
@@ -436,32 +503,32 @@ async fn backfill_pass(
     state: &Arc<AppState>,
     failed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
+    let mut cursor = None;
     let mut generated = 0usize;
     loop {
         if state.shutdown_token.is_cancelled() || should_pause(state) {
             return Ok(generated);
         }
-        let fetch = BATCH + failed.len();
-        let default_paths = state.default_paths.clone();
-        let (ids, settings) = state
-            .db
-            .read(move |conn| {
-                let ids = repo::assets::list_assets_missing_thumbnails(conn, fetch)?;
-                let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-                Ok((ids, settings))
-            })
-            .await?;
-        let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
-        let batch: Vec<String> = ids
-            .into_iter()
-            .filter(|id| !failed.contains(id))
-            .take(BATCH)
-            .collect();
+        let (batch, thumbs_dir) =
+            next_batch(state, ThumbnailTask::Generate, &mut cursor, BATCH).await?;
         if batch.is_empty() {
             return Ok(generated);
         }
 
-        for asset_id in batch {
+        for row in batch {
+            if state.shutdown_token.is_cancelled() || should_pause(state) {
+                return Ok(generated);
+            }
+            let asset_id = row.id;
+            if failed.contains(&asset_id) {
+                continue;
+            }
+            // Read once under the same lock as an on-demand request. A competing
+            // request or rescan might already have made or replaced the thumbnail.
+            let _guard = state
+                .cache_mgr
+                .singleflight_lock(&format!("thumb:{asset_id}"))
+                .await;
             if state.shutdown_token.is_cancelled() || should_pause(state) {
                 return Ok(generated);
             }
@@ -473,27 +540,21 @@ async fn backfill_pass(
                 })
                 .await?;
             let Some((summary, files, folder, _)) = asset else {
-                failed.insert(asset_id);
                 continue;
             };
-            // Same lock as the thumbnail request: never decode a photo twice at once, and skip
-            // it if a request made the thumbnail while this waited.
-            let _guard = state
-                .cache_mgr
-                .singleflight_lock(&format!("thumb:{asset_id}"))
-                .await;
-            let aid = asset_id.clone();
-            let made_meanwhile = state
-                .db
-                .read(move |conn| {
-                    repo::assets::get_asset_with_files(conn, &RbacScope::AdminAll, &aid)
-                })
-                .await?
-                .and_then(|(s, ..)| s.thumb_rel_path)
-                .and_then(|rel| crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, &rel))
-                .is_some_and(|p| p.is_file());
-            if made_meanwhile {
+            if folder.is_offline {
                 continue;
+            }
+            if summary.thumb_ready {
+                if let Some(path) = summary
+                    .thumb_rel_path
+                    .as_ref()
+                    .and_then(|rel| crate::ingest::cache_mgr::safe_join_relative(&thumbs_dir, rel))
+                {
+                    if tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()) {
+                        continue;
+                    }
+                }
             }
             match crate::routes::media::generate_missing_thumb(
                 state,
@@ -508,7 +569,7 @@ async fn backfill_pass(
                 Ok(_) => generated += 1,
                 Err(err) => {
                     tracing::debug!(asset_id = %asset_id, error = ?err, "thumbnail backfill skipped asset");
-                    failed.insert(asset_id);
+                    remember_failure(failed, asset_id);
                 }
             }
         }

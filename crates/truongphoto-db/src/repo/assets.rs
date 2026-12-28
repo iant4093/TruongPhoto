@@ -1020,48 +1020,76 @@ pub fn set_asset_thumb_stats_for_thumb(
     Ok(())
 }
 
-/// Lists up to `limit` `(asset_id, thumb_rel_path)` pairs for visible assets that have a
-/// thumbnail but no statistics (colour, ThumbHash or sharpness) yet (newest first).
-pub fn list_assets_missing_thumb_stats(
+/// Score an existing thumbnail without rewriting its colour or placeholder.
+/// If the photo or thumbnail changed while we decoded it, leave it for a later pass.
+pub fn fill_sharpness(
     conn: &Connection,
-    limit: usize,
-) -> DbResult<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.thumb_rel_path
-         FROM assets a
-         WHERE (a.avg_rgb IS NULL OR a.thumbhash IS NULL OR a.sharpness IS NULL)
-           AND a.thumb_ready = 1
-           AND a.thumb_rel_path IS NOT NULL
-           AND a.deleted_at_ms IS NULL
-         ORDER BY a.capture_at_ms DESC, a.id DESC
-         LIMIT ?1",
+    asset_id: &str,
+    thumb_rel_path: &str,
+    score: f32,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE assets SET sharpness=?1
+        WHERE id=?2 AND thumb_rel_path=?3 AND sharpness IS NULL AND thumb_ready=1
+          AND deleted_at_ms IS NULL AND is_hidden=0",
+        params![f64::from(score), asset_id, thumb_rel_path],
     )?;
-    let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    Ok(())
 }
 
-/// Lists up to `limit` visible assets (newest first) whose thumbnail has not been generated,
-/// on online folders with at least one present file.
-pub fn list_assets_missing_thumbnails(conn: &Connection, limit: usize) -> DbResult<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id
-         FROM assets a
-         JOIN folders f ON f.id = a.folder_id
-         WHERE (a.thumb_ready = 0 OR a.thumb_rel_path IS NULL)
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND f.is_offline = 0
-           AND EXISTS (
-               SELECT 1 FROM asset_files af
-               WHERE af.asset_id = a.id AND af.is_missing = 0
-           )
-         ORDER BY a.capture_at_ms DESC, a.id DESC
-         LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-        row.get::<_, String>(0)
+#[derive(Clone, Copy)]
+pub enum ThumbnailTask {
+    Generate,
+    Statistics,
+}
+
+pub struct ThumbnailCandidate {
+    pub id: String,
+    pub capture_at_ms: i64,
+    pub thumb_rel_path: Option<String>,
+    pub needs_placeholder: bool,
+}
+
+/// Page through the active capture index once. Failed or offline items left in
+/// place must not force a progressively larger read of all previous pages.
+pub fn pending_thumbnails(
+    conn: &Connection,
+    task: ThumbnailTask,
+    after: Option<&(i64, String)>,
+    limit: usize,
+) -> DbResult<Vec<ThumbnailCandidate>> {
+    let (join, filter) = match task {
+        ThumbnailTask::Statistics => (
+            "",
+            "a.thumb_ready=1 AND a.thumb_rel_path IS NOT NULL
+            AND (a.avg_rgb IS NULL OR a.thumbhash IS NULL OR a.sharpness IS NULL)",
+        ),
+        ThumbnailTask::Generate => (
+            "JOIN folders f ON f.id=a.folder_id",
+            "(a.thumb_ready=0 OR a.thumb_rel_path IS NULL) AND f.is_offline=0
+             AND EXISTS(SELECT 1 FROM asset_files af WHERE af.asset_id=a.id AND af.is_missing=0)",
+        ),
+    };
+    let mut args = vec![rusqlite::types::Value::Integer(limit.min(1024) as i64)];
+    let cursor = match after {
+        None => "",
+        Some((stamp, id)) => {
+            args.push((*stamp).into());
+            args.push(id.clone().into());
+            "AND (a.capture_at_ms, a.id) < (?2, ?3)"
+        }
+    };
+    let sql=format!("SELECT a.id,a.capture_at_ms,a.thumb_rel_path,a.avg_rgb IS NULL OR a.thumbhash IS NULL FROM assets a {join}
+         WHERE a.deleted_at_ms IS NULL AND a.is_hidden=0 AND {filter} {cursor}
+         ORDER BY a.capture_at_ms DESC, a.id DESC LIMIT ?1");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+        Ok(ThumbnailCandidate {
+            id: row.get(0)?,
+            capture_at_ms: row.get(1)?,
+            thumb_rel_path: row.get(2)?,
+            needs_placeholder: row.get(3)?,
+        })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }

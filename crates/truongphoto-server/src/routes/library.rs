@@ -232,12 +232,11 @@ pub async fn list_asset_layout(
     Query(params): Query<AssetsQueryParams>,
 ) -> Result<axum::response::Response, AppError> {
     let etag = super::etag::library_etag(
-        &state,
         &rbac,
         "layout",
         raw_query.as_deref().unwrap_or(""),
         // Faces are assigned to people by AI passes.
-        params.person_id.is_some(),
+        state.db.layout_generation(params.person_id.is_some()),
     );
     ensure_person_visible(&state, &rbac, params.person_id.as_deref()).await?;
     if super::etag::is_fresh(&headers, &etag) {
@@ -271,12 +270,11 @@ pub async fn list_asset_layout_placeholders(
     Query(params): Query<AssetsQueryParams>,
 ) -> Result<axum::response::Response, AppError> {
     let etag = super::etag::library_etag(
-        &state,
         &rbac,
         "placeholders",
         raw_query.as_deref().unwrap_or(""),
         // Faces are assigned to people by AI passes.
-        params.person_id.is_some(),
+        state.db.layout_generation(params.person_id.is_some()),
     );
     ensure_person_visible(&state, &rbac, params.person_id.as_deref()).await?;
     if super::etag::is_fresh(&headers, &etag) {

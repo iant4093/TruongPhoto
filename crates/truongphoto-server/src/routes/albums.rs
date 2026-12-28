@@ -92,7 +92,7 @@ pub async fn list_albums(
 ) -> Result<axum::response::Response, AppError> {
     // Counting every album's photos takes a while with thousands of albums: a client that
     // already has the current list gets `304 Not Modified`.
-    let etag = super::etag::library_etag(&state, &rbac, "albums", "", false);
+    let etag = super::etag::library_etag(&rbac, "albums", "", state.db.write_generation());
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }

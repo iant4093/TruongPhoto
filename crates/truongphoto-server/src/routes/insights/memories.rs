@@ -38,11 +38,10 @@ pub async fn on_this_day(
         return Err(AppError::validation("month must be 1-12 and day 1-31."));
     }
     let etag = crate::routes::etag::library_etag(
-        &state,
         &rbac,
         "on_this_day",
         raw_query.as_deref().unwrap_or(""),
-        false,
+        state.db.write_generation(),
     );
     if crate::routes::etag::is_fresh(&headers, &etag) {
         return Ok(crate::routes::etag::not_modified(&etag));

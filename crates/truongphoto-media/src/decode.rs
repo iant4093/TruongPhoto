@@ -58,12 +58,15 @@ pub const fn dhash_hamming_distance(a: i64, b: i64) -> u32 {
 
 /// Computes a 64-bit perceptual difference hash from an existing thumbnail/image file on disk.
 pub fn compute_dhash64_from_file(path: &Path) -> Option<i64> {
+    Some(compute_dhash64(&read_thumbnail_rgb(path)?))
+}
+
+fn read_thumbnail_rgb(path: &Path) -> Option<RgbImage> {
     let file = File::open(path).ok()?;
     let reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .ok()?;
-    let img = reader.decode().ok()?;
-    Some(compute_dhash64(&img.to_rgb8()))
+    Some(reader.decode().ok()?.into_rgb8())
 }
 
 /// Per-thumbnail statistics used by the timeline and the duplicate finder.
@@ -91,22 +94,18 @@ impl ThumbStats {
 /// The 256-bin RGB + Luma histogram of an existing thumbnail file on disk (the detail panel's
 /// histogram; computed when asked rather than stored for every photo).
 pub fn histogram_from_file(path: &Path) -> Option<Histogram256> {
-    let file = File::open(path).ok()?;
-    let reader = ImageReader::new(BufReader::new(file))
-        .with_guessed_format()
-        .ok()?;
-    let rgb = reader.decode().ok()?.to_rgb8();
-    Some(compute_histogram(&rgb))
+    Some(compute_histogram(&read_thumbnail_rgb(path)?))
 }
 
 /// Statistics of an existing thumbnail file on disk.
 pub fn thumb_stats_from_file(path: &Path) -> Option<ThumbStats> {
-    let file = File::open(path).ok()?;
-    let reader = ImageReader::new(BufReader::new(file))
-        .with_guessed_format()
-        .ok()?;
-    let rgb = reader.decode().ok()?.to_rgb8();
-    Some(ThumbStats::from_rgb(&rgb))
+    Some(ThumbStats::from_rgb(&read_thumbnail_rgb(path)?))
+}
+
+/// An older library may already have the colour and ThumbHash. In that case
+/// score the image without regenerating either placeholder.
+pub fn thumb_sharpness_from_file(path: &Path) -> Option<f32> {
+    Some(sharpness_score(&read_thumbnail_rgb(path)?))
 }
 
 /// Edge size at which sharpness is measured, so scores compare across source resolutions.
@@ -129,21 +128,24 @@ pub fn sharpness_score(rgb: &RgbImage) -> f32 {
     } else {
         rgb
     };
-    let (w, h) = img.dimensions();
-    let luma: Vec<f32> = img
-        .pixels()
-        .map(|p| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
-        .collect();
-    let (wu, hu) = (w as usize, h as usize);
+    // The Laplacian only needs the current row and its two neighbours.
+    // Reuse three rows (4.7 KiB), even for a square photo at the full 400 px.
+    let width = img.width() as usize;
+    let mut lines = [[0.0_f32; SHARPNESS_EDGE as usize]; 3];
     let (mut sum, mut sum_sq, mut n) = (0.0f64, 0.0f64, 0u64);
-    for y in 1..hu - 1 {
-        for x in 1..wu - 1 {
-            let c = luma[y * wu + x];
-            let lap = luma[(y - 1) * wu + x]
-                + luma[(y + 1) * wu + x]
-                + luma[y * wu + x - 1]
-                + luma[y * wu + x + 1]
-                - 4.0 * c;
+    for (y, pixels) in img.as_raw().chunks_exact(width * 3).enumerate() {
+        let row = &mut lines[y % 3];
+        for (value, p) in row.iter_mut().zip(pixels.chunks_exact(3)) {
+            *value = 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+        }
+        if y < 2 {
+            continue;
+        }
+        let top = &lines[(y - 2) % 3];
+        let middle = &lines[(y - 1) % 3];
+        let bottom = &lines[y % 3];
+        for x in 1..width - 1 {
+            let lap = top[x] + bottom[x] + middle[x - 1] + middle[x + 1] - 4.0 * middle[x];
             let v = f64::from(lap);
             sum += v;
             sum_sq += v * v;
@@ -876,6 +878,49 @@ mod tests {
         let (rgb, dims) = decode_image_max_edge(&src, 800).expect("decode AVIF");
         assert_eq!(dims, (3000, 2000));
         assert_eq!(rgb.dimensions(), (800, 533));
+    }
+
+    #[test]
+    fn rolling_sharpness_matches_a_full_luma_image() {
+        for (w, h) in [(1, 7), (3, 3), (17, 4), (5, 301), (400, 400), (399, 238)] {
+            let rgb = RgbImage::from_fn(w, h, |x, y| {
+                image::Rgb([(x * 73 + y * 5) as u8, (y * 29) as u8, (x + y * 91) as u8])
+            });
+            let light = |x, y| {
+                let p = rgb.get_pixel(x, y);
+                0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
+            };
+            let (mut sum, mut squares, mut count) = (0.0, 0.0, 0.0);
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let v = f64::from(
+                        light(x, y - 1) + light(x, y + 1) + light(x - 1, y) + light(x + 1, y)
+                            - 4.0 * light(x, y),
+                    );
+                    sum += v;
+                    squares += v * v;
+                    count += 1.0;
+                }
+            }
+            let mean = sum / count;
+            let expected = if count == 0.0 {
+                0.0
+            } else {
+                (squares / count - mean * mean).max(0.0) as f32
+            };
+            assert_eq!(sharpness_score(&rgb), expected, "{w}x{h}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let thumb = dir.path().join("small.png");
+        RgbImage::from_fn(720, 720, |x, y| {
+            image::Rgb([x as u8, y as u8, (x * y) as u8])
+        })
+        .save(&thumb)
+        .unwrap();
+        assert_eq!(
+            thumb_sharpness_from_file(&thumb).unwrap(),
+            thumb_stats_from_file(&thumb).unwrap().sharpness
+        );
     }
 
     #[test]
