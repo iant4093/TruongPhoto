@@ -23,6 +23,7 @@ pub(crate) use smart_albums::*;
 #[derive(Default)]
 pub(crate) struct InsightCache {
     duplicates: Memo<RbacScope, DuplicatesResponse>,
+    people_order: Memo<RbacScope, std::sync::Arc<truongphoto_db::repo::people::PeopleOrder>>,
     suggestions: Memo<(), PersonMergeSuggestionsResponse>,
     lookalikes: Memo<String, PersonMergeSuggestionsResponse>,
     trips: Memo<RbacScope, TripsResponse>,
@@ -31,12 +32,14 @@ pub(crate) struct InsightCache {
 
 impl InsightCache {
     pub(crate) fn people_changed(&self) {
+        self.people_order.expire(true);
         self.suggestions.expire(true);
         self.lookalikes.expire(true);
     }
 
     pub(crate) fn expire(&self, force: bool) {
         self.duplicates.expire(force);
+        self.people_order.expire(force);
         self.suggestions.expire(force);
         self.lookalikes.expire(force);
         self.trips.expire(force);

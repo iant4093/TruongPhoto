@@ -21,7 +21,7 @@ fn person_summary_select_sql(
     count_clause: &str,
 ) -> String {
     let count=format!("(SELECT COUNT(*) FROM faces fc JOIN assets fca ON fca.id=fc.asset_id
-        WHERE fc.person_id=p.id AND fca.deleted_at_ms IS NULL AND fca.is_hidden=0 AND {count_clause})");
+        WHERE fc.person_id=p.id AND fc.ignored=0 AND fca.deleted_at_ms IS NULL AND fca.is_hidden=0 AND {count_clause})");
     summary_select(cover_pin_clause, cover_fallback_clause, &count)
 }
 
@@ -39,6 +39,7 @@ fn summary_select(cover_pin_clause: &str, cover_fallback_clause: &str, count: &s
                     JOIN assets ca ON ca.id = cf.asset_id
                     WHERE cf.id = p.cover_face_id
                       AND cf.person_id = p.id
+                     AND cf.ignored = 0
                       AND ca.deleted_at_ms IS NULL
                       AND ca.is_hidden = 0
                       AND {cover_pin_clause}
@@ -49,6 +50,7 @@ fn summary_select(cover_pin_clause: &str, cover_fallback_clause: &str, count: &s
                     FROM faces ff
                     JOIN assets fa ON fa.id = ff.asset_id
                     WHERE ff.person_id = p.id
+                     AND ff.ignored = 0
                       AND fa.deleted_at_ms IS NULL
                       AND fa.is_hidden = 0
                       AND {cover_fallback_clause}
@@ -249,6 +251,157 @@ pub const FACE_SOURCE_SQL: &str = "COALESCE(a.stack_group_id,
          AND af.file_size>0 AND length(af.partial_blake3)=64),
     a.id)";
 
+fn group_placement_sql(allowed: &str, check_from: usize, profile_filter: &str) -> String {
+    // Count independent appearances for placement only. First reduce copies,
+    // stacks and repeated detections to one source. Then compare adjacent
+    // shots per camera so even a long continuous burst counts once. No camera
+    // or conflicting cameras in a stack means there is no evidence to
+    // collapse different photos. Use explicit aggregates so tied times
+    // can't choose a camera based on scan order. The window is
+    // scoped to one profile, skipped for named, pinned and already small groups.
+    // Keep raw counts for the card and its stable pagination cursor.
+    format!("WITH visible AS MATERIALIZED (
+      SELECT p.id,-p.is_pinned AS pin,p.created_at_ms AS created,(COALESCE(trim(p.name),'')!='') AS named,
+        (SELECT COUNT(*) FROM faces f JOIN assets a ON a.id=f.asset_id
+           WHERE f.person_id=p.id AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND {allowed}) AS sightings
+      FROM people p WHERE {profile_filter}
+    ), sources AS MATERIALIZED (
+      SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
+        SELECT COUNT(*) FROM (
+          SELECT 1 FROM (
+            SELECT camera,shot,LAG(shot) OVER(PARTITION BY camera ORDER BY shot) AS previous
+            FROM (
+              SELECT CASE WHEN MIN(meta.camera_model)=MAX(meta.camera_model)
+                     THEN TRIM(MIN(meta.camera_model)) END AS camera,
+                     MIN(a.capture_at_ms) AS shot
+              FROM faces f JOIN assets a ON a.id=f.asset_id
+              LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+              WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
+                AND a.deleted_at_ms IS NULL AND {allowed}
+              GROUP BY {FACE_SOURCE_SQL}
+            )
+          )
+          WHERE COALESCE(camera,'')='' OR previous IS NULL OR shot-previous>={BURST_GAP_MS}
+          LIMIT 6
+        )
+      ) ELSE sightings END AS photos
+      FROM visible WHERE sightings>0
+    ), groups AS MATERIALIZED (
+      SELECT id,pin,-sightings AS weight,created,named,(named=0 AND pin=0 AND photos<6) AS small,
+        (named=0 AND pin=0 AND photos BETWEEN 2 AND 5) AS recurring
+      FROM sources
+    )")
+}
+
+/// The visible, unfiltered People order for a single folder scope. It contains
+/// only sort keys and section membership. Names and cover faces are read from
+/// the database on each page. Never reuse this across library revisions.
+pub struct PeopleOrder {
+    scope: RbacScope,
+    rows: Vec<PersonPosition>,
+}
+
+struct PersonPosition {
+    key: PeopleAfter,
+    small: bool,
+    recurring: bool,
+    named: bool,
+}
+
+impl PeopleOrder {
+    pub fn supports(section: &str, query: &str) -> bool {
+        query.trim().is_empty()
+            && matches!(
+                section,
+                "people" | "discover" | "recurring" | "all" | "named"
+            )
+    }
+
+    pub fn load(db: &Connection, scope: &RbacScope) -> DbResult<Option<Self>> {
+        // Bound the one-entry cache even for libraries with huge numbers
+        // of unnamed faces. Larger libraries can always use SQL-only paging.
+        const MAX_PROFILES: usize = 40_000;
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        let count =
+            db.query_row("SELECT COUNT(*) FROM people", [], |r| r.get::<_, i64>(0))? as usize;
+        if count > MAX_PROFILES {
+            return Ok(None);
+        }
+        let mut args = Vec::new();
+        let allowed = rbac_sql::folder_clause("a", scope, &mut args);
+        let groups = group_placement_sql(&allowed, 2, "p.is_hidden=0");
+        let sql=format!("{groups} SELECT pin,weight,created,id,small,recurring,named FROM groups ORDER BY pin,weight,created,id");
+        let mut stmt = db.prepare_cached(&sql)?;
+        let mut positions = stmt.query(params_from_iter(args))?;
+        let mut rows = Vec::with_capacity(count);
+        let mut bytes = rows.capacity() * std::mem::size_of::<PersonPosition>();
+        while let Some(row) = positions.next()? {
+            let id: String = row.get(3)?;
+            bytes += id.capacity();
+            if rows.len() >= count || bytes > MAX_BYTES {
+                return Ok(None);
+            }
+            rows.push(PersonPosition {
+                key: (row.get(0)?, row.get(1)?, row.get(2)?, id),
+                small: row.get(4)?,
+                recurring: row.get(5)?,
+                named: row.get(6)?,
+            });
+        }
+        Ok(Some(Self {
+            scope: scope.clone(),
+            rows,
+        }))
+    }
+
+    pub fn page(
+        &self,
+        db: &Connection,
+        scope: &RbacScope,
+        section: &str,
+        limit: usize,
+        after: Option<PeopleAfter>,
+    ) -> DbResult<PeoplePage> {
+        if &self.scope != scope || !Self::supports(section, "") {
+            return Err(DbError::InvalidArgument(
+                "This People list needs to be refreshed.".into(),
+            ));
+        }
+        let limit = limit.clamp(1, 500);
+        let mut page = PeoplePage {
+            visible_count: self.rows.len(),
+            ..Default::default()
+        };
+        let mut ids = Vec::with_capacity(limit);
+        let mut tail = None;
+        for row in &self.rows {
+            page.small_count += usize::from(row.small);
+            let included = match section {
+                "people" => !row.small,
+                "discover" => row.small,
+                "recurring" => row.recurring,
+                "named" => row.named,
+                _ => true,
+            };
+            if !included {
+                continue;
+            }
+            page.total_count += 1;
+            if after.as_ref().is_some_and(|cursor| &row.key <= cursor) {
+                continue;
+            }
+            if ids.len() < limit {
+                ids.push(row.key.3.clone());
+                tail = Some(&row.key);
+            } else if page.next_cursor.is_none() {
+                page.next_cursor = Some(serde_json::json!(tail).to_string());
+            }
+        }
+        page.items = summaries_by_id(db, scope, &ids, false)?;
+        Ok(page)
+    }
+}
+
 /// Count only allowed sightings. Do not sort or decode all cover faces to
 /// discard most of them while paging. The cursor includes every tie-breaker.
 pub fn people_page(
@@ -307,14 +460,6 @@ pub fn people_page(
         Value::Integer(visibility),
     ];
     let allowed = rbac_sql::folder_clause("a", scope, &mut args);
-    // Count independent appearances for placement only. First reduce copies,
-    // stacks and repeated detections to one source. Then compare adjacent
-    // shots per camera so even a long continuous burst counts once. No camera
-    // or conflicting cameras in a stack means there is no evidence to
-    // collapse different photos. Use explicit aggregates so tied times
-    // can't choose a camera based on scan order. The window is
-    // scoped to one profile, skipped for named, pinned and already small groups.
-    // Keep raw counts for the card and its stable pagination cursor.
     let check_from = if section == "recurring" { 2 } else { 6 };
     let condition = match section {
         "people" => "small=0",
@@ -345,37 +490,12 @@ pub fn people_page(
     let pin = rbac_sql::folder_clause("ca", scope, &mut args);
     let fallback = rbac_sql::folder_clause("fa", scope, &mut args);
     let summary = summary_select(&pin, &fallback, "-page.weight");
-    let sql=format!("WITH visible AS MATERIALIZED (
-      SELECT p.id,-p.is_pinned AS pin,p.created_at_ms AS created,(COALESCE(trim(p.name),'')!='') AS named,
-        (SELECT COUNT(*) FROM faces f JOIN assets a ON a.id=f.asset_id
-           WHERE f.person_id=p.id AND f.ignored=0 AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND {allowed}) AS sightings
-      FROM people p WHERE (p.is_hidden=?3 OR ?3=2) AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))
-    ), sources AS MATERIALIZED (
-      SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
-        SELECT COUNT(*) FROM (
-          SELECT 1 FROM (
-            SELECT camera,shot,LAG(shot) OVER(PARTITION BY camera ORDER BY shot) AS previous
-            FROM (
-              SELECT CASE WHEN MIN(meta.camera_model)=MAX(meta.camera_model)
-                     THEN TRIM(MIN(meta.camera_model)) END AS camera,
-                     MIN(a.capture_at_ms) AS shot
-              FROM faces f JOIN assets a ON a.id=f.asset_id
-              LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
-              WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
-                AND a.deleted_at_ms IS NULL AND {allowed}
-              GROUP BY {FACE_SOURCE_SQL}
-            )
-          )
-          WHERE COALESCE(camera,'')='' OR previous IS NULL OR shot-previous>={BURST_GAP_MS}
-          LIMIT 6
-        )
-      ) ELSE sightings END AS photos
-      FROM visible WHERE sightings>0
-    ), groups AS MATERIALIZED (
-      SELECT id,pin,-sightings AS weight,created,named,(named=0 AND pin=0 AND photos<6) AS small,
-        (named=0 AND pin=0 AND photos BETWEEN 2 AND 5) AS recurring
-      FROM sources
-    ), stats AS (
+    let groups = group_placement_sql(
+        &allowed,
+        check_from,
+        "(p.is_hidden=?3 OR ?3=2) AND (?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))",
+    );
+    let sql=format!("{groups}, stats AS (
       SELECT COUNT(*) FILTER (WHERE {condition}) AS n,COUNT(*) FILTER(WHERE small=1) AS small_count,COUNT(*) AS visible FROM groups
     ), page AS MATERIALIZED (
       SELECT * FROM groups WHERE {condition} {cursor} ORDER BY pin,weight,created,id LIMIT ?2
@@ -1226,6 +1346,68 @@ fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbRes
 }
 
 #[test]
+fn repeated_pages_keep_scoped_counts_cursors_and_covers() -> DbResult<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    crate::migrations::run_migrations(&mut db)?;
+    db.execute_batch(
+       "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+         VALUES('one','First','/one',1,1),('two','Second','/two',1,1);
+        WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<45)
+        INSERT INTO people(id,name,is_pinned,is_hidden,created_at_ms,updated_at_ms)
+        SELECT 'p'||i,CASE WHEN i%5=0 THEN 'Person '||i END,i%6=0,i%13=0,i%3,1 FROM seq;
+        WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<8)
+        INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+        SELECT 'a'||i,CASE WHEN i%2=0 THEN 'one' ELSE 'two' END,'photo',i*4000,1,1 FROM seq;
+        INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,created_at_ms,updated_at_ms,ignored)
+        SELECT p.id||a.id,a.id,p.id,0,0,0.4,0.4,0.90+CAST(substr(a.id,2) AS INTEGER)*0.01,0.9,1,1,a.id='a8'
+        FROM people p CROSS JOIN assets a WHERE CAST(substr(a.id,2) AS INTEGER)<=CAST(substr(p.id,2) AS INTEGER)%8 OR a.id='a8';
+        UPDATE people SET cover_face_id=id||'a8';
+        INSERT INTO deterministic_photo_meta(asset_id,camera_model) SELECT id,'Phone' FROM assets;
+        UPDATE assets SET capture_at_ms=31000 WHERE id='a6';")?;
+    let restricted = RbacScope::RestrictedFolders(vec!["two".into()]);
+    for scope in [
+        &RbacScope::AdminAll,
+        &restricted,
+        &RbacScope::RestrictedFolders(vec![]),
+    ] {
+        let index = PeopleOrder::load(&db, scope)?.unwrap();
+        for section in ["people", "discover", "recurring", "all", "named"] {
+            let mut after = None;
+            let mut seen = HashSet::new();
+            loop {
+                let actual = index.page(&db, scope, section, 3, after.clone())?;
+                let direct = people_page(&db, scope, section, "", 3, after)?;
+                assert_eq!(
+                    serde_json::json!(actual),
+                    serde_json::json!(direct),
+                    "{section} {scope:?}"
+                );
+                for item in actual.items {
+                    assert!(seen.insert(item.id));
+                    assert!(!item.cover_face_id.unwrap().ends_with("a8"));
+                }
+                if let Some(cursor) = actual.next_cursor {
+                    after = Some(serde_json::from_str(&cursor).unwrap());
+                } else {
+                    assert_eq!(seen.len(), actual.total_count);
+                    break;
+                }
+            }
+        }
+        assert!(index.page(&db, scope, "hidden", 3, None).is_err());
+        if scope != &RbacScope::AdminAll {
+            assert!(index
+                .page(&db, &RbacScope::AdminAll, "all", 10, None)
+                .is_err());
+        }
+    }
+    assert!(!PeopleOrder::supports("people", "Sam"));
+    assert!(!PeopleOrder::supports("exact_all", ""));
+    Ok(())
+}
+
+#[test]
 fn camera_bursts_keep_small_profiles_in_discover_without_losing_faces() -> DbResult<()> {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", "ON")?;
@@ -1411,18 +1593,34 @@ impl ProfilePhotos {
 
 /// Only compare ordinals produced by the same call. Repeated assignments
 /// flag a possibly mixed identity without inflating its shared-photo count.
-/// These ordinals only veto a merge. Keep co-occurrences from hidden and
-/// trashed photos too: restoring one must not assign the same person twice.
-/// Samples, counts and images still come from the visible library only.
+/// Visible photos only, for shared counts and profile diagnostics.
 pub fn profile_photos(
     conn: &Connection,
 ) -> DbResult<std::collections::HashMap<String, ProfilePhotos>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.asset_id, f.person_id
-         FROM faces f
-         WHERE f.person_id IS NOT NULL
-         ORDER BY f.asset_id",
-    )?;
+    photo_ordinals(conn, false)
+}
+
+/// Use these only as a veto when considering a merge. Two people can be
+/// seen together in a hidden or trashed photo. Restoring that photo must
+/// not assign the same person twice. Do not use these for visible counts.
+pub fn merge_veto_photos(
+    conn: &Connection,
+) -> DbResult<std::collections::HashMap<String, ProfilePhotos>> {
+    photo_ordinals(conn, true)
+}
+
+fn photo_ordinals(
+    conn: &Connection,
+    include_inactive: bool,
+) -> DbResult<std::collections::HashMap<String, ProfilePhotos>> {
+    let mut stmt = conn.prepare(if include_inactive {
+        "SELECT f.asset_id, f.person_id FROM faces f
+         WHERE f.person_id IS NOT NULL AND f.ignored=0 ORDER BY f.asset_id"
+    } else {
+        "SELECT f.asset_id, f.person_id FROM faces f JOIN assets a ON a.id=f.asset_id
+         WHERE f.person_id IS NOT NULL AND f.ignored=0
+           AND a.deleted_at_ms IS NULL AND a.is_hidden=0 ORDER BY f.asset_id"
+    })?;
     let mut rows = stmt.query([])?;
     let mut profiles = std::collections::HashMap::<String, ProfilePhotos>::new();
     let mut current_asset = String::new();

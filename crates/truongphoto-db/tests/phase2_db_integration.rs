@@ -1036,6 +1036,18 @@ async fn shared_photo_counts_between_people() {
     assert_eq!(shared("p1", "p3"), 1);
     assert_eq!(shared("p2", "p3"), 1);
 
+    // Merge decisions must also account for the hidden and trashed
+    // photos without adding either of them to the visible counts above.
+    let veto = db
+        .read(repo::people::merge_veto_photos)
+        .await
+        .expect("merge evidence");
+    let together = |a: &str, b: &str| veto[a].assets.intersection_len(&veto[b].assets);
+    assert_eq!(together("p1", "p2"), 3);
+    assert_eq!(together("p1", "p3"), 1);
+    assert_eq!(together("p2", "p3"), 2);
+    assert_eq!(veto["p1"].repeated.len(), 1);
+
     db.shutdown().await.expect("shutdown");
 }
 

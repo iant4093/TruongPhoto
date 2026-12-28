@@ -22,6 +22,72 @@ use truongphoto_core::{
 };
 use truongphoto_db::repo::{self, people::name_key};
 
+/// Reuse the visible sort order between sections and pages. Keep search,
+/// hidden profiles and low-memory requests on the direct SQL path.
+pub(crate) async fn ordered_people_page(
+    state: &AppState,
+    scope: RbacScope,
+    section: String,
+    query: String,
+    limit: usize,
+    after: Option<repo::people::PeopleAfter>,
+) -> Result<repo::people::PeoplePage, AppError> {
+    use repo::people::{people_page, PeopleOrder};
+    use std::sync::atomic::Ordering::Acquire;
+    if state.resources.constrained() || !PeopleOrder::supports(&section, &query) {
+        return Ok(state
+            .db
+            .read(move |db| people_page(db, &scope, &section, &query, limit, after))
+            .await?);
+    }
+
+    let memo = &state.resources.insights.people_order;
+    // Avoid doing the same cold scan on multiple reader connections. A hit
+    // only needs to read the visible page and can run concurrently.
+    let generation = state.db.any_generation();
+    let cached = memo.get(&scope, generation);
+    let _building = if cached.is_none() {
+        Some(memo.building.lock().await)
+    } else {
+        None
+    };
+    let epoch = state.resources.release_epoch.load(Acquire);
+    let cached = cached.or_else(|| memo.get(&scope, generation));
+    let build = cached.is_none();
+    let db_version = state.db.clone();
+    let key = scope.clone();
+    let (page, order) = state
+        .db
+        .read(move |db| {
+            // Counts, covers and names for the first page share a read snapshot.
+            let tx = db.unchecked_transaction()?;
+            let index = if generation != db_version.any_generation() {
+                None
+            } else if let Some(index) = cached {
+                Some(index)
+            } else {
+                PeopleOrder::load(&tx, &scope)?.map(Arc::new)
+            };
+            let page = match &index {
+                Some(index) => index.page(&tx, &scope, &section, limit, after)?,
+                None => people_page(&tx, &scope, &section, &query, limit, after)?,
+            };
+            tx.commit()?;
+            Ok((page, index))
+        })
+        .await?;
+    if build
+        && !state.resources.constrained()
+        && generation == state.db.any_generation()
+        && epoch == state.resources.release_epoch.load(Acquire)
+    {
+        if let Some(order) = order {
+            memo.put(key, generation, &order);
+        }
+    }
+    Ok(page)
+}
+
 /// People whose average faces are at least this similar may be suggested as the same person.
 const MERGE_SUGGESTION_MIN_SIMILARITY: f32 = 0.5;
 /// Below this share of the smaller group's faces pointing at the other person, a pair is only
@@ -102,7 +168,7 @@ impl PeopleGraph {
         let centroids = repo::ai::list_person_centroids(conn)?;
         let samples = repo::people::sample_face_vector_ids_by_person(conn, AGREEMENT_SAMPLE_FACES)?;
         let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
-        let mut photos = repo::people::profile_photos(conn)?;
+        let mut photos = repo::people::merge_veto_photos(conn)?;
         let mut by_id: HashMap<String, PersonSummary> =
             people.into_iter().map(|p| (p.id.clone(), p)).collect();
         let mut graph = PeopleGraph {

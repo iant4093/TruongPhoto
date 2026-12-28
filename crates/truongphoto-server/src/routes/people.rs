@@ -241,19 +241,15 @@ pub async fn list_people(
             .map(|cursor| serde_json::from_str::<repo::people::PeopleAfter>(&cursor))
             .transpose()
             .map_err(|_| AppError::validation("Invalid People cursor."))?;
-        let page = state
-            .db
-            .read(move |db| {
-                repo::people::people_page(
-                    db,
-                    &scope,
-                    &section,
-                    &q,
-                    query.limit.unwrap_or(100),
-                    after,
-                )
-            })
-            .await?;
+        let page = super::insights::ordered_people_page(
+            &state,
+            scope,
+            section,
+            q,
+            query.limit.unwrap_or(100),
+            after,
+        )
+        .await?;
         return Ok(super::etag::tagged_json(page, &etag));
     }
     let items = state

@@ -1914,4 +1914,42 @@ async fn recurring_people_use_distinct_stacks_in_visible_folders() {
         ))
         .await;
     assert_eq!(admin_page["total_count"], 2);
+
+    // Warming a broader list must not alter this viewer's page. Repeat
+    // the same query on both sides of changes to faces and curation.
+    let read = |url: &str| TestHarness::req_json(Method::GET, url, &[&viewer], None);
+    assert_eq!(app.send(read(recurring)).await.2["total_count"], 1);
+    app.db
+        .write(|db| {
+            db.execute_batch(
+                "INSERT INTO deterministic_photo_meta(asset_id,camera_model)
+          SELECT id,'Phone' FROM assets WHERE id IN ('raw','next');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(app.send(read(recurring)).await.2["total_count"], 0);
+    let main = "/api/people?section=people";
+    assert_eq!(app.send(read(main)).await.2["total_count"], 0);
+    app.db
+        .write(|db| {
+            db.execute("UPDATE people SET is_pinned=1 WHERE id='multi'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, _, pinned) = app.send(read(main)).await;
+    assert_eq!(pinned["total_count"], 1);
+    assert_eq!(pinned["items"][0]["id"], "multi");
+    app.db
+        .write(|db| {
+            db.execute("UPDATE people SET is_hidden=1 WHERE id='multi'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, _, hidden) = app.send(read(main)).await;
+    assert_eq!(hidden["total_count"], 0);
+    assert_eq!(hidden["visible_count"], 1);
 }
