@@ -193,8 +193,15 @@ interface StripPage extends MapPointsResponse {
   history: StripAnchor[];
 }
 
-function replaceRequest(ref: React.RefObject<AbortController | null>) {
+// The latest controller can change between setup and cleanup as the user
+// moves the map, retries, or pages. Cancel whichever request is active now.
+function cancelRequest(ref: React.RefObject<AbortController | null>) {
   ref.current?.abort();
+  ref.current = null;
+}
+
+function replaceRequest(ref: React.RefObject<AbortController | null>) {
+  cancelRequest(ref);
   const controller = new AbortController();
   ref.current = controller;
   return controller.signal;
@@ -292,14 +299,14 @@ export const MapView: React.FC = () => {
   useEffect(() => {
     void loadInitialMap();
     return () => {
-      configRequest.current?.abort();
-      clustersRequest.current?.abort();
-      pointsRequest.current?.abort();
+      cancelRequest(configRequest);
+      cancelRequest(clustersRequest);
+      cancelRequest(pointsRequest);
     };
   }, [loadInitialMap, libraryRevision]);
 
   const closeStrip = useCallback(() => {
-    pointsRequest.current?.abort();
+    cancelRequest(pointsRequest);
     setSelectedCluster(null);
     setStrip(null);
     setFailedPage(null);
