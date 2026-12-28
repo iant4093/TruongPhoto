@@ -59,6 +59,8 @@ import type {
   WsServerEvent,
 } from '../types/api';
 
+import { signOutInterrupted, shareSessionChange, watchSessionChanges } from '../lib/browserSession';
+
 export interface LiveMetrics {
   uptime_secs: number;
   process_ram_bytes: number;
@@ -79,6 +81,7 @@ export interface AppState {
 
   bootstrapping: boolean;
   signOutState: 'pending' | 'unconfirmed' | null;
+  sessionChanged: boolean;
   bootstrapError: string | null;
   initialized: boolean;
   authenticated: boolean;
@@ -183,6 +186,7 @@ export interface AppState {
   abortChatPrompt: () => void;
   clearChatError: () => void;
 
+  observeSession: () => () => void;
   bootstrap: () => Promise<void>;
   submitServerPin: (pin: string) => Promise<ProfileSummary[]>;
   submitProfileLogin: (
@@ -217,6 +221,7 @@ const initialDataState = {
   searchQuery: '',
   bootstrapping: true,
   signOutState: null,
+  sessionChanged: false,
   bootstrapError: null as string | null,
   initialized: false,
   authenticated: false,
@@ -412,6 +417,7 @@ function abortActiveChatRequest(): void {
 
 const signedOutState = () => ({
   signOutState: null,
+  sessionChanged: false,
   authenticated: false,
   serverGatePassed: false,
   bootstrapError: null as string | null,
@@ -477,24 +483,6 @@ export function errorMessage(err: unknown): string {
 
 // Remember only the intent to sign out in this window. A reload during an
 // interrupted request should not silently reopen the previous profile.
-const SIGN_OUT_PENDING = 'tp.signOutPending';
-function rememberSignOut(pending: boolean) {
-  try {
-    if (pending) sessionStorage.setItem(SIGN_OUT_PENDING, '1');
-    else sessionStorage.removeItem(SIGN_OUT_PENDING);
-  } catch {
-    // Storage may be unavailable. The current window still clears immediately.
-  }
-}
-
-function signOutInterrupted() {
-  try {
-    return sessionStorage.getItem(SIGN_OUT_PENDING) === '1';
-  } catch {
-    return false;
-  }
-}
-
 export const useAppStore = create<AppState>((set, get) => {
   // Keep the sidebar photo count, watched-folder counts and the AI queue live while a scan or AI
   // analysis is running, without re-fetching on every progress tick.
@@ -1249,6 +1237,22 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    observeSession: () =>
+      watchSessionChanges((notice) => {
+        // A different tab can replace the cookie while this tab is loading,
+        // streaming or asleep. Never open another profile automatically.
+        if (notice === 'signing-out' && get().signOutState === 'pending') return;
+        cancelStartup();
+        leaveProfile();
+        set({
+          ...signedOutState(),
+          initialized: true,
+          bootstrapping: false,
+          signOutState: notice === 'signing-out' ? 'unconfirmed' : null,
+          sessionChanged: notice === 'signed-in',
+        });
+      }),
+
     bootstrap: () => {
       if (get().signOutState === 'pending') return Promise.resolve();
       if (startup) return startup.pending;
@@ -1273,7 +1277,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set({ bootstrapping: false });
         });
       startup = { controller, pending };
-      set({ bootstrapping: true, bootstrapError: null });
+      set({ bootstrapping: true, bootstrapError: null, sessionChanged: false });
       return pending;
     },
 
@@ -1294,6 +1298,7 @@ export const useAppStore = create<AppState>((set, get) => {
           },
           signal,
         );
+        shareSessionChange('signed-in');
         await loadAuthenticatedSession(signal);
       }),
 
@@ -1309,13 +1314,14 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         throw err;
       }
+      shareSessionChange('signed-in');
       await withConnectionDeadline(loadAuthenticatedSession);
     },
 
     logout: async () => {
       if (get().signOutState === 'pending') return;
       cancelStartup();
-      rememberSignOut(true);
+      shareSessionChange('signing-out');
       if (get().authenticated && (get().activeNav === 'chat' || get().chatSending)) {
         void releaseChat().catch(() => {});
       }
@@ -1337,7 +1343,7 @@ export const useAppStore = create<AppState>((set, get) => {
         clearTimeout(timeout);
       }
       if (generation !== profileGeneration()) return;
-      rememberSignOut(false);
+      shareSessionChange('signed-out');
       set({ signOutState: null });
     },
 

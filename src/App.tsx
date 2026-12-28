@@ -169,6 +169,7 @@ const SearchOmnibar: React.FC<{
 export const App: React.FC = () => {
   const bootstrapping = useAppStore((s) => s.bootstrapping);
   const bootstrapError = useAppStore((s) => s.bootstrapError);
+  const sessionChanged = useAppStore((s) => s.sessionChanged);
   const signOutState = useAppStore((s) => s.signOutState);
   const profile = profileGeneration();
   const initialized = useAppStore((s) => s.initialized);
@@ -294,7 +295,9 @@ export const App: React.FC = () => {
   }, [activeNav]);
 
   useEffect(() => {
+    const stop = useAppStore.getState().observeSession();
     void bootstrap();
+    return stop;
   }, [bootstrap]);
 
   // Reset stuck file-drag overlay if OS drag is cancelled outside the window
@@ -534,7 +537,7 @@ export const App: React.FC = () => {
     );
   }
 
-  if ((bootstrapError || signOutState === 'unconfirmed') && !authenticated) {
+  if ((bootstrapError || sessionChanged || signOutState === 'unconfirmed') && !authenticated) {
     return (
       <main
         className={`app-window-frame auth-viewport${macDesktop ? ' native-titlebar' : ''}${winDesktop ? ' windows-caption' : ''}`}
@@ -549,21 +552,42 @@ export const App: React.FC = () => {
           <div className="auth-header">
             <img src="/app-icon.png" width={36} height={36} alt="" />
             <h1>TruongPhoto</h1>
-            <p>{signOutState ? 'Sign-out not confirmed' : 'Unable to reach the local server.'}</p>
+            <p>
+              {sessionChanged
+                ? 'Your session changed'
+                : signOutState
+                  ? 'Sign-out not confirmed'
+                  : 'Unable to reach the local server.'}
+            </p>
           </div>
           <div className="card card-body stack">
-            <div className="error-banner" role="alert" style={{ marginBottom: 4 }}>
-              {signOutState
-                ? 'The library is hidden in this window. The server may still have you signed in. Reconnect and retry before leaving a shared device.'
-                : bootstrapError}
+            <div
+              className={sessionChanged ? undefined : 'error-banner'}
+              role={sessionChanged ? 'status' : 'alert'}
+              style={{ marginBottom: 4 }}
+            >
+              {sessionChanged
+                ? 'Someone signed in from another tab. Open the current library or sign out on this browser.'
+                : signOutState
+                  ? 'The library is hidden in this window. The server may still have you signed in. Reconnect and retry before leaving a shared device.'
+                  : bootstrapError}
             </div>
             <button
               type="button"
               className="button button-primary"
               onClick={() => void (signOutState ? logout() : bootstrap())}
             >
-              {signOutState ? 'Retry sign-out' : 'Retry Connection'}
+              {sessionChanged
+                ? 'Open library'
+                : signOutState
+                  ? 'Retry sign-out'
+                  : 'Retry Connection'}
             </button>
+            {sessionChanged && (
+              <button type="button" className="button button-ghost" onClick={() => void logout()}>
+                Sign out
+              </button>
+            )}
           </div>
         </div>
       </main>

@@ -188,6 +188,7 @@ class MockWebSocket {
 }
 
 beforeEach(() => {
+  localStorage.removeItem('tp.librarySession');
   MockWebSocket.instances = [];
   vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
   delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
@@ -429,6 +430,7 @@ describe('useAppStore.ts', () => {
     useFeedback.getState().push({ message: 'Old feedback', tone: 'info' });
     setChatDraft(null, 'Private draft');
     const pending = useAppStore.getState().logout();
+    expect(localStorage.getItem('tp.librarySession')).toBe('signing-out');
     expect(useAppStore.getState()).toMatchObject({
       signOutState: 'pending',
       authenticated: false,
@@ -456,7 +458,105 @@ describe('useAppStore.ts', () => {
     });
     await useAppStore.getState().logout();
     expect(requests).toHaveLength(3);
+    expect(localStorage.getItem('tp.librarySession')).toBe('signed-out');
     expect(useAppStore.getState()).toMatchObject({ signOutState: null, authenticated: false });
+    expect(sessionStorage.getItem('tp.signOutPending')).toBeNull();
+  });
+
+  it('retires a second tab on sign-out and does not open a replacement profile automatically', async () => {
+    const stop = useAppStore.getState().observeSession();
+    onTestFinished(stop);
+    const network = vi.fn();
+    vi.stubGlobal('fetch', network);
+    useAppStore.setState({
+      authenticated: true,
+      initialized: true,
+      bootstrapping: false,
+      user: sampleAdmin,
+      lightboxAssetId: 'private',
+      activeNav: 'chat',
+      folders: sampleFolders,
+    });
+    useAppStore.getState().connectWs();
+    MockWebSocket.instances[0].simulateOpen();
+    setChatDraft(null, 'Private message');
+    const key = 'tp.librarySession';
+    localStorage.setItem(key, 'signing-out');
+    window.dispatchEvent(new StorageEvent('storage', { key }));
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: false,
+      user: null,
+      folders: [],
+      activeNav: 'timeline',
+      lightboxAssetId: null,
+      wsConnected: false,
+      signOutState: 'unconfirmed',
+    });
+    expect(useChatDrafts.getState().drafts.size).toBe(0);
+    expect(MockWebSocket.instances[0].readyState).toBe(MockWebSocket.CLOSED);
+    // A fresh tab cannot use the still-valid cookie while offline sign-out is pending.
+    useAppStore.getState().resetForTest();
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().signOutState).toBe('unconfirmed');
+    localStorage.setItem(key, 'signed-out');
+    window.dispatchEvent(new Event('pageshow'));
+    expect(useAppStore.getState()).toMatchObject({
+      signOutState: null,
+      authenticated: false,
+      sessionChanged: false,
+    });
+    localStorage.setItem(key, 'signed-in-7');
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'signing-out' }));
+    expect(useAppStore.getState()).toMatchObject({
+      signOutState: null,
+      authenticated: false,
+      sessionChanged: true,
+    });
+    expect(network).not.toHaveBeenCalled();
+    stop();
+    localStorage.setItem(key, 'signed-out');
+    window.dispatchEvent(new StorageEvent('storage', { key }));
+    expect(useAppStore.getState().sessionChanged).toBe(true);
+  });
+
+  it('discards a startup that finishes after another tab signs out', async () => {
+    const stop = useAppStore.getState().observeSession();
+    onTestFinished(stop);
+    let resolve!: (res: Response) => void;
+    const response = new Promise<Response>((finish) => {
+      resolve = finish;
+    });
+    const network = vi.fn(() => response);
+    vi.stubGlobal('fetch', network);
+    const starting = useAppStore.getState().bootstrap();
+    localStorage.setItem('tp.librarySession', 'signed-out');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'tp.librarySession' }));
+    resolve(jsonResponse({ authenticated: true, initialized: true }));
+    await starting;
+    expect(network).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: false,
+      bootstrapping: false,
+      bootstrapError: null,
+    });
+  });
+
+  it('keeps the tab-only retry marker when shared storage is unavailable', async () => {
+    onTestFinished(() => sessionStorage.removeItem('tp.signOutPending'));
+    vi.stubGlobal('localStorage', undefined);
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValueOnce(new Response(null, { status: 204 })),
+    );
+    await useAppStore.getState().logout();
+    expect(sessionStorage.getItem('tp.signOutPending')).toBe('1');
+    useAppStore.getState().resetForTest();
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().signOutState).toBe('unconfirmed');
+    await useAppStore.getState().logout();
     expect(sessionStorage.getItem('tp.signOutPending')).toBeNull();
   });
 
