@@ -885,6 +885,64 @@ describe('AI resources and browser memory', () => {
     expect(screen.queryByRole('button', { name: /Saved thread Draft/ })).toBeNull();
   });
 
+  it('waits for the phone drawer and offers a retry instead of claiming failed history is empty', async () => {
+    vi.stubGlobal('innerWidth', 360);
+    let loads = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.includes('/runtime')) return json(status);
+      if (url === '/api/chat/sessions') {
+        if (++loads === 1) throw new TypeError('Disconnected');
+        return json({
+          items: [
+            { id: 'chat', title: 'Saved on this device', created_at_ms: 1, updated_at_ms: 2 },
+          ],
+        });
+      }
+      return json({});
+    });
+    render(<ChatView />);
+    await screen.findByText('Model loads when needed');
+    expect(loads).toBe(0);
+    const reveal = () =>
+      fireEvent.click(screen.getByRole('button', { name: 'Show conversations' }));
+    reveal();
+    const retry = await screen.findByRole('button', { name: 'Retry conversations' });
+    expect(screen.queryByText(/No conversations yet/)).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByText('Saved on this device')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    reveal();
+    expect(screen.getByText('Saved on this device')).toBeTruthy();
+    expect(loads).toBe(2);
+  });
+
+  it('times out a stalled history read without abandoning the active thread or accepting a late result', async () => {
+    vi.useFakeTimers();
+    try {
+      const requests: { signal: AbortSignal; finish: (r: Response) => void }[] = [];
+      vi.stubGlobal(
+        'fetch',
+        (_path: string, init: RequestInit) =>
+          new Promise<Response>((finish) => requests.push({ signal: init.signal!, finish })),
+      );
+      useAppStore.setState({ activeChatSessionId: 'original', chatMessages: [message('saved')] });
+      const opening = expect(store().selectChatSession('late')).rejects.toThrow(/timed out/i);
+      const list = expect(store().loadChatSessions()).rejects.toThrow(/timed out/i);
+      await vi.advanceTimersByTimeAsync(15_001);
+      await Promise.all([opening, list]);
+      expect(requests.every((r) => r.signal.aborted)).toBe(true);
+      requests[0].finish(json({ session: { id: 'late' }, messages: [] }));
+      requests[1].finish(json({ items: [{ id: 'late' }] }));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(store().chatOpeningId).toBeNull();
+      expect(store().chatSessions).toEqual([]);
+      expect(store().activeChatSessionId).toBe('original');
+      expect(store().chatMessages[0].id).toBe('saved');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps keyboard focus in the mobile conversation drawer and returns it on Escape', async () => {
     vi.stubGlobal('innerWidth', 360);
     vi.stubGlobal('fetch', async (url: string) =>

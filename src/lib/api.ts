@@ -1265,13 +1265,38 @@ export const updateAiSettings = (req: UpdateAiSettingsRequest): Promise<AiIndexS
   });
 
 // Phase 3 Conversational Search & Offline-First Map
+// Bound reads of saved messages and thumbnails independently of generation.
+// Keep the caller's signal distinct so a timeout is visible as a retryable
+// failure and switching threads stays a silent cancellation.
+async function readHistory<T>(path: string, parent?: AbortSignal, preview = true): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (parent?.aborted) cancel();
+  else parent?.addEventListener('abort', cancel, { once: true });
+  try {
+    return await withDeadline(
+      (signal) =>
+        request<T>(path, {
+          method: 'GET',
+          ...(preview && { headers: { 'X-Chat-Preview': '1' } }),
+          signal,
+        }),
+      15_000,
+      'Reading this conversation timed out. Check your connection and try again.',
+      controller,
+    );
+  } finally {
+    parent?.removeEventListener('abort', cancel);
+  }
+}
+
 export const listChatSessions = (before?: ChatSessionSummary | null, signal?: AbortSignal) =>
-  request<{ items: ChatSessionSummary[]; has_older?: boolean }>(
+  readHistory<{ items: ChatSessionSummary[]; has_older?: boolean }>(
     '/api/chat/sessions' +
       (before
         ? `?before_ms=${before.updated_at_ms}&before_id=${encodeURIComponent(before.id)}`
         : ''),
-    { method: 'GET', headers: { 'X-Chat-Preview': '1' }, signal },
+    signal,
   );
 
 export const createChatSession = async (
@@ -1296,13 +1321,9 @@ export const getChatSession = async (
   // Older hosts still understand offset. Current hosts prefer the stable anchor.
   if (offset) params.set('offset', String(offset));
   if (beforeMessageId) params.set('before_message_id', beforeMessageId);
-  const page = await request<ChatSessionWithMessagesResponse>(
+  const page = await readHistory<ChatSessionWithMessagesResponse>(
     `/api/chat/sessions/${encodeURIComponent(id)}${params.size ? `?${params}` : ''}`,
-    {
-      method: 'GET',
-      headers: { 'X-Chat-Preview': '1' },
-      signal,
-    },
+    signal,
   );
   const more = new Set(page.more_hits);
   for (const message of page.messages) if (more.has(message.id)) message.has_more_hits = true;
@@ -1310,9 +1331,10 @@ export const getChatSession = async (
 };
 
 export const getMessageHits = (session: string, id: string, signal: AbortSignal) =>
-  request<import('../types/api').SearchHit[]>(
+  readHistory<import('../types/api').SearchHit[]>(
     `/api/chat/sessions/${encodeURIComponent(session)}/messages/${encodeURIComponent(id)}/hits`,
-    { signal },
+    signal,
+    false,
   );
 
 export const deleteChatSession = (id: string): Promise<void> =>

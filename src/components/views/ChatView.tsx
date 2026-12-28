@@ -536,42 +536,70 @@ export const ChatView: React.FC = () => {
     [chatActiveFilters],
   );
 
+  // Don't read saved conversations behind a closed phone drawer. Once
+  // fetched, reuse the list on repeated opens until the view is retired.
+  const needsList = useRef(true);
+  const listAttempt = useRef(0);
+  const [listStatus, setListStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const invalidateList = React.useCallback(() => {
+    needsList.current = true;
+    listAttempt.current++;
+  }, []);
+  const refreshList = React.useCallback(() => {
+    if (!needsList.current || pageHidden()) return;
+    needsList.current = false;
+    const attempt = ++listAttempt.current;
+    setListStatus('loading');
+    void loadChatSessions().then(
+      () => {
+        if (listAttempt.current === attempt) setListStatus('ready');
+      },
+      () => {
+        if (listAttempt.current !== attempt) return;
+        needsList.current = true;
+        setListStatus('failed');
+      },
+    );
+  }, [loadChatSessions]);
+
+  useEffect(() => {
+    if (!threadsOpen) return;
+    refreshList();
+    const stop = observeVisibility(refreshList);
+    window.addEventListener('online', refreshList);
+    return () => {
+      stop();
+      window.removeEventListener('online', refreshList);
+    };
+  }, [threadsOpen, refreshList]);
+
   useEffect(() => {
     const profile = profileGeneration();
-    let needsList = true;
     let trimTimer: ReturnType<typeof setTimeout> | undefined;
-    const refresh = () => {
-      if (!needsList || pageHidden()) return;
-      needsList = false;
-      void loadChatSessions().catch((err) => notifyError(err, 'Could not load conversations'));
-    };
     const onVisibility = () => {
       clearTimeout(trimTimer);
-      if (!pageHidden()) {
-        refresh();
-        return;
-      }
+      if (!pageHidden()) return;
       void releaseChat().catch(() => {});
       // Keep the current scroll position through brief app switches.
       trimTimer = setTimeout(() => {
         if (!pageHidden()) return;
-        needsList = true;
+        invalidateList();
         hitRequest.current?.abort();
         setExpandedHits(null);
         setLoadingHits(null);
         useAppStore.getState().releaseChatHistory();
       }, 30_000);
     };
-    refresh();
     const stopObserving = observeVisibility(onVisibility);
     return () => {
       clearTimeout(trimTimer);
       stopObserving();
+      invalidateList();
       if (profile !== profileGeneration()) return;
       useAppStore.getState().releaseChatHistory();
       void releaseChat().catch(() => {});
     };
-  }, [loadChatSessions]);
+  }, [invalidateList]);
 
   const showOlder = async () => {
     const el = scrollContainerRef.current;
@@ -1055,14 +1083,27 @@ export const ChatView: React.FC = () => {
           </div>
 
           <div className="chat-threads-list">
-            {chatSessions.length === 0 ? (
+            {listStatus === 'failed' && (
               <div className="chat-threads-empty">
-                No conversations yet. Ask a question to start one.
+                <p role="status">
+                  {chatSessions.length
+                    ? 'Could not refresh conversations.'
+                    : 'Could not load conversations.'}
+                </p>
+                <button type="button" className="button" onClick={refreshList}>
+                  Retry conversations
+                </button>
               </div>
-            ) : (
-              threadRows
             )}
-            {olderSessionsBefore && (
+            {chatSessions.length === 0 && listStatus !== 'failed' && (
+              <div className="chat-threads-empty" role="status">
+                {listStatus === 'loading'
+                  ? 'Loading conversations…'
+                  : 'No conversations yet. Ask a question to start one.'}
+              </div>
+            )}
+            {threadRows}
+            {olderSessionsBefore && listStatus !== 'loading' && (
               <button
                 type="button"
                 className="button button-quiet"
