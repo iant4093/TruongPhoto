@@ -2060,6 +2060,45 @@ async fn chat_disambiguates_same_names_and_reuses_the_choice_in_search() {
             }
         }
     }
+
+    // Same first name, different full names. A negative filter must
+    // offer the picker too, then apply exactly the chosen exclusion.
+    app.db
+        .write(|db| {
+            db.execute_batch(
+                "UPDATE people SET name='Alex Lin' WHERE id='a';
+                          UPDATE people SET name='Alex Robertson' WHERE id='b';",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let without = |choices: Value| {
+        TestHarness::req_json(
+            Method::POST,
+            &path,
+            &[&cookie],
+            Some(json!({"content":"Show photos without Alex","person_choices":choices})),
+        )
+    };
+    let (status, _, picker) = app.send(without(json!({}))).await;
+    assert!(status.is_client_error(), "{picker}");
+    let options = &picker["error"]["details"];
+    assert_eq!(options["choose_person"], "alex");
+    assert_eq!(options["people"].as_array().unwrap().len(), 2);
+    let (status, _, filtered) = app.send(without(json!({"alex":"b"}))).await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(
+        filtered["active_filters"]["exclude_person_names"],
+        json!(["Alex"])
+    );
+    assert_eq!(filtered["active_filters"]["person_names"], json!([]));
+    assert_eq!(filtered["active_filters"]["person_choices"]["alex"], "b");
+    assert_eq!(filtered["total_count"], 1, "{filtered}");
+    assert_ne!(
+        filtered["hits"][0]["asset"]["id"],
+        reply["hits"][0]["asset"]["id"]
+    );
 }
 
 #[tokio::test]
