@@ -625,7 +625,12 @@ export const mediaHlsUrl = (id: string): string =>
 
 // Phase 1 Asset Inspection, Overrides, Tags & Trash
 export const getAssetDetail = (id: string, signal?: AbortSignal): Promise<AssetDetail> =>
-  request<AssetDetail>(`/api/assets/${encodeURIComponent(id)}`, { method: 'GET', signal });
+  timedRead(
+    `/api/assets/${encodeURIComponent(id)}`,
+    signal,
+    30_000,
+    'Loading photo details timed out. Try again.',
+  );
 
 // A dropped connection must not hold the photo's edit queue forever.
 // A lost response can mean a committed update. Never replay it automatically.

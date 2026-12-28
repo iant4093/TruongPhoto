@@ -126,6 +126,9 @@ export function preloadPreviewUrl(url: string): void {
     if (previewImageCache.get(url) === img) decodedUrlSet.add(url);
   };
   img.onload = decoded;
+  img.onerror = () => {
+    if (previewImageCache.get(url) === img) releasePreview(url);
+  };
   previewImageCache.set(url, img);
   img.src = url;
   if (typeof img.decode === 'function')
@@ -139,12 +142,13 @@ export function preloadPreviewUrl(url: string): void {
   }
 }
 
-function releasePreview(url: string) {
+export function releasePreview(url: string) {
   const img = previewImageCache.get(url);
   previewImageCache.delete(url);
   decodedUrlSet.delete(url);
   if (img) {
     img.onload = null;
+    img.onerror = null;
     if (!img.complete) img.removeAttribute('src');
   }
 }

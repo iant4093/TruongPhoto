@@ -52,6 +52,7 @@ import {
   preloadPreviewUrl,
   previewUrlFor,
   releasePreviewImages,
+  releasePreview,
   readIsMobileViewport,
   setCachedDetail,
   sizedPreviewUrl,
@@ -160,6 +161,13 @@ export const Lightbox: React.FC = () => {
   const [readyOverlayAssetId, setReadyOverlayAssetId] = useState<string | null>(null);
   const [overlayVisible, setOverlayVisible] = useState(false);
   const [hiResLoading, setHiResLoading] = useState(false);
+  const [viewerHidden, setViewerHidden] = useState(pageHidden);
+  const [detailAttempt, setDetailAttempt] = useState(0);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const [overlayAttempt, setOverlayAttempt] = useState(0);
+  const [previewFailure, setPreviewFailure] = useState<string | null>(null);
+  const [overlayFailure, setOverlayFailure] = useState<string | null>(null);
+  const retryDetails = useCallback(() => setDetailAttempt((n) => n + 1), []);
 
   // Smooth dual-slot slide transition state
   const [navDir, setNavDir] = useState<'fade' | 'next' | 'prev'>('fade');
@@ -206,7 +214,9 @@ export const Lightbox: React.FC = () => {
   // Stop a playing Live Photo clip when the window is closed to the tray or the tab is hidden.
   useEffect(() => {
     const onVisibilityChange = () => {
-      if (!pageHidden()) return;
+      const hidden = pageHidden();
+      setViewerHidden(hidden);
+      if (!hidden) return;
       setLivePlaying(false);
       setLiveVideoReady(false);
     };
@@ -422,6 +432,8 @@ export const Lightbox: React.FC = () => {
 
     let active = true;
     setError(null);
+    setPreviewFailure(null);
+    setOverlayFailure(null);
     setMediaStateAssetId(displayedAssetId);
     setRawDemosaic(false);
     setLivePlaying(false);
@@ -476,12 +488,12 @@ export const Lightbox: React.FC = () => {
       controller.abort();
       clearLongPress();
     };
-  }, [clearLongPress, displayedAssetId]);
+  }, [clearLongPress, displayedAssetId, detailAttempt]);
 
   // Preload neighbouring previews AND AssetDetail metadata so photo switching is instant &
   // fast while keeping only the closest neighbors in memory.
   useEffect(() => {
-    if (!lightboxAssetId || currentIndex < 0) return;
+    if (viewerHidden || !lightboxAssetId || currentIndex < 0) return;
     let cancelled = false;
     const ahead = navDir === 'prev' ? -1 : 1;
     const controller = new AbortController();
@@ -515,21 +527,22 @@ export const Lightbox: React.FC = () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [currentIndex, lightboxAssetId, lightboxAssetIds, navDir]);
+  }, [currentIndex, lightboxAssetId, lightboxAssetIds, navDir, viewerHidden]);
 
   const activeDetail = detail?.summary.id === displayedAssetId ? detail : null;
   // Keep prior detail ONLY to stabilize non-conflicting toolbar layout during cold cache misses.
-  const toolbarDetail = activeDetail ?? detail;
+  const toolbarDetail =
+    activeDetail ??
+    (detail?.stack_members?.some((member) => member.asset_id === displayedAssetId) ? detail : null);
   const stackMembers = useMemo(
     () => activeDetail?.stack_members ?? toolbarDetail?.stack_members ?? [],
     [activeDetail?.stack_members, toolbarDetail?.stack_members],
   );
-  const currentStackGroupId =
-    activeDetail?.summary.stack_group_id ?? toolbarDetail?.summary.stack_group_id ?? null;
+  const currentStackGroupId = activeDetail?.summary.stack_group_id ?? null;
 
   // Preload sibling versions in the active stack so switching Edited <-> JPEG <-> RAW is instant.
   useEffect(() => {
-    if (!displayedAssetId || stackMembers.length <= 1) return;
+    if (viewerHidden || !displayedAssetId || stackMembers.length <= 1) return;
     let cancelled = false;
     const controller = new AbortController();
     for (const member of stackMembers.filter((m) => m.asset_id !== displayedAssetId).slice(0, 2)) {
@@ -552,7 +565,7 @@ export const Lightbox: React.FC = () => {
       cancelled = true;
       controller.abort();
     };
-  }, [displayedAssetId, stackMembers]);
+  }, [displayedAssetId, stackMembers, viewerHidden]);
 
   const switchStackVersion = useCallback(
     (targetAssetId: string) => {
@@ -915,19 +928,19 @@ export const Lightbox: React.FC = () => {
   // Zooming shows the original when the browser can draw it; anything else (RAW, HEIC, TIFF,
   // JPEG XL, Live Photo bundles) comes back from the server as a full-resolution JPEG.
   const fullResUrl = useMemo(() => {
-    if (!displayedAssetId || isVideo) return null;
+    if (!activeDetail || !displayedAssetId || isVideo) return null;
     if (rawDemosaic || (primaryExt !== '' && !browserNativeOriginal)) {
       return mediaOriginalUrl(displayedAssetId, { mode: 'raw_demosaic' });
     }
     return mediaOriginalUrl(displayedAssetId);
-  }, [browserNativeOriginal, displayedAssetId, isVideo, primaryExt, rawDemosaic]);
+  }, [activeDetail, browserNativeOriginal, displayedAssetId, isVideo, primaryExt, rawDemosaic]);
 
   // Zero-flash stacked hi-res / RAW overlay:
   // Keeps the base preview <img> untouched underneath; mounts the overlay <img> at opacity 0
-  // and fades it in smoothly ONLY after load + decode(). Stays mounted on zoom-out so zooming
-  // in and out never swaps src or flashes!
+  // and fades it in after decode. A brief grace period after zooming out
+  // avoids another download if the user immediately zooms back in.
   const wantsOverlay = Boolean(
-    displayedAssetId && !isVideo && fullResUrl && (rawDemosaic || zoom > 1.02),
+    !viewerHidden && displayedAssetId && !isVideo && fullResUrl && (rawDemosaic || zoom > 1.02),
   );
 
   useEffect(() => {
@@ -946,6 +959,7 @@ export const Lightbox: React.FC = () => {
       return;
     }
 
+    if (overlayFailure === fullResUrl) return;
     if (readyOverlayUrl !== fullResUrl || readyOverlayAssetId !== displayedAssetId) {
       setReadyOverlayUrl(fullResUrl);
       setReadyOverlayAssetId(displayedAssetId);
@@ -966,6 +980,8 @@ export const Lightbox: React.FC = () => {
     readyOverlayAssetId,
     readyOverlayUrl,
     wantsOverlay,
+    overlayFailure,
+    overlayAttempt,
   ]);
 
   // Dismiss thumbnail underlay after preview fade completes, even if onTransitionEnd doesn't fire
@@ -986,6 +1002,42 @@ export const Lightbox: React.FC = () => {
     }, 220);
     return () => window.clearTimeout(t);
   }, [activePreviewReady, activePreviewUrl, underlayDismissedUrl]);
+
+  // Keep the last good frame if the original is the only usable image.
+  // Once the preview is ready at 1x, release the much larger decoded
+  // original after a short grace period. Hiding the window drops it now.
+  useEffect(() => {
+    if (!readyOverlayUrl || (!viewerHidden && (wantsOverlay || !activePreviewReady))) return;
+    const release = () => {
+      decodedUrlSet.delete(readyOverlayUrl);
+      setReadyOverlayUrl(null);
+      setReadyOverlayAssetId(null);
+      setOverlayVisible(false);
+      setHiResLoading(false);
+      setOverlayFailure(null);
+    };
+    if (viewerHidden) {
+      release();
+      return;
+    }
+    const timer = window.setTimeout(release, 8000);
+    return () => window.clearTimeout(timer);
+  }, [activePreviewReady, readyOverlayUrl, viewerHidden, wantsOverlay]);
+
+  useEffect(() => {
+    if (!activePreviewUrl || activePreviewReady || error || isVideo || viewerHidden) return;
+    const timer = window.setTimeout(() => setPreviewFailure(activePreviewUrl), 25_000);
+    return () => window.clearTimeout(timer);
+  }, [activePreviewReady, activePreviewUrl, error, isVideo, viewerHidden, previewAttempt]);
+
+  useEffect(() => {
+    if (!readyOverlayUrl || !hiResLoading || !wantsOverlay) return;
+    const timer = window.setTimeout(() => {
+      setHiResLoading(false);
+      setOverlayFailure(readyOverlayUrl);
+    }, 45_000);
+    return () => window.clearTimeout(timer);
+  }, [hiResLoading, readyOverlayUrl, wantsOverlay, overlayAttempt]);
 
   // Native non-passive wheel zoom listener with pointer focal-point anchoring & zero CSS transition jitter.
   useEffect(() => {
@@ -1823,8 +1875,11 @@ export const Lightbox: React.FC = () => {
           )}
 
           {error ? (
-            <div className="error-banner" role="alert">
-              {error}
+            <div className="lightbox-recovery is-details">
+              <span role="alert">{error}</span>
+              <button className="button" type="button" onClick={retryDetails}>
+                Retry details
+              </button>
             </div>
           ) : isVideo && activeDetail ? (
             <div key={displayedAssetId} className={`lightbox-media-frame is-nav-${navDir}`}>
@@ -1864,6 +1919,7 @@ export const Lightbox: React.FC = () => {
 
                 {/* Stable base preview image: NEVER swaps src during zoom-in/out or RAW toggles */}
                 <img
+                  key={`preview-${previewAttempt}`}
                   ref={imgRef}
                   className="lightbox-media"
                   src={previewUrl}
@@ -1875,7 +1931,9 @@ export const Lightbox: React.FC = () => {
                     const el = e.currentTarget;
                     if (el.naturalWidth <= 0) return;
                     const reveal = () => {
+                      if (imgRef.current !== el || el.getAttribute('src') !== previewUrl) return;
                       decodedUrlSet.add(previewUrl);
+                      setPreviewFailure(null);
                       setPreviewLoadedUrl(previewUrl);
                     };
                     if (typeof el.decode === 'function') {
@@ -1885,8 +1943,9 @@ export const Lightbox: React.FC = () => {
                     }
                   }}
                   onError={() => {
-                    // Keep the cached thumbnail underlay visible rather than hiding everything on preview error
+                    releasePreview(previewUrl);
                     setPreviewLoadedUrl(null);
+                    setPreviewFailure(previewUrl);
                   }}
                   onTransitionEnd={(e) => {
                     if (e.propertyName === 'opacity' && previewIsReady) {
@@ -1903,6 +1962,7 @@ export const Lightbox: React.FC = () => {
                 {/* Stacked decoded full-resolution / RAW 100% overlay: fades in seamlessly with zero flash */}
                 {activeOverlayUrl && (
                   <img
+                    key={`original-${activeOverlayUrl}-${overlayAttempt}`}
                     data-testid="lightbox-hires-layer"
                     className="lightbox-media lightbox-media-overlay"
                     src={activeOverlayUrl}
@@ -1914,8 +1974,9 @@ export const Lightbox: React.FC = () => {
                       const el = e.currentTarget;
                       const url = activeOverlayUrl;
                       const reveal = () => {
-                        decodedUrlSet.add(url);
-                        if (readyOverlayUrlRef.current === url) {
+                        if (el.isConnected && readyOverlayUrlRef.current === url) {
+                          decodedUrlSet.add(url);
+                          setOverlayFailure(null);
                           setOverlayVisible(true);
                           setHiResLoading(false);
                         }
@@ -1927,6 +1988,9 @@ export const Lightbox: React.FC = () => {
                       }
                     }}
                     onError={() => {
+                      decodedUrlSet.delete(activeOverlayUrl);
+                      setOverlayVisible(false);
+                      setOverlayFailure(activeOverlayUrl);
                       setHiResLoading(false);
                     }}
                     style={{
@@ -1955,6 +2019,40 @@ export const Lightbox: React.FC = () => {
             </div>
           )}
 
+          {!error &&
+            !isVideo &&
+            !livePlaying &&
+            (previewFailure === previewUrl && !usingHiRes ? (
+              <div className="lightbox-recovery">
+                <span role="status">Preview unavailable.</span>
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => {
+                    overlayRef.current?.focus({ preventScroll: true });
+                    setPreviewFailure(null);
+                    setPreviewAttempt((n) => n + 1);
+                  }}
+                >
+                  Retry preview
+                </button>
+              </div>
+            ) : wantsOverlay && overlayFailure && overlayFailure === activeOverlayUrl ? (
+              <div className="lightbox-recovery">
+                <span role="status">Full resolution unavailable.</span>
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => {
+                    overlayRef.current?.focus({ preventScroll: true });
+                    setOverlayFailure(null);
+                    setOverlayAttempt((n) => n + 1);
+                  }}
+                >
+                  Retry full resolution
+                </button>
+              </div>
+            ) : null)}
           {hasNext && (
             <button
               type="button"
@@ -2099,6 +2197,8 @@ export const Lightbox: React.FC = () => {
                   assetId={displayedAssetId}
                   initialDetail={activeDetail}
                   loadingInitialDetail={detailLoading}
+                  initialError={error}
+                  retryInitialDetail={retryDetails}
                   onAssetUpdated={handleInspectorAssetUpdated}
                 />
               </>

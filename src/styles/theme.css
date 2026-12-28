@@ -685,6 +685,33 @@ input[type='number'].text-input { width: 90px; }
   -webkit-user-select: none;
 }
 
+.lightbox-recovery {
+  position: absolute;
+  z-index: 3;
+  bottom: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  max-width: min(440px, calc(100% - 24px));
+  border: 1px solid #ffffff35;
+  border-radius: 12px;
+  background: #151515ef;
+  color: #fff;
+  text-align: center;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.lightbox-recovery.is-details {
+  position: static;
+  max-width: min(480px, calc(100% - 110px));
+  max-height: 85%;
+  overflow: auto;
+  touch-action: pan-y;
+}
+
 .lightbox-stage.is-video {
   touch-action: auto;
 }

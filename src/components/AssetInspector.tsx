@@ -14,6 +14,8 @@ export interface AssetInspectorProps {
   assetId: string;
   initialDetail?: AssetDetail | null;
   loadingInitialDetail?: boolean;
+  initialError?: string | null;
+  retryInitialDetail?: () => void;
   onAssetUpdated?: (detail: AssetDetail) => void;
 }
 
@@ -70,6 +72,8 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
   assetId,
   initialDetail = null,
   loadingInitialDetail = false,
+  initialError,
+  retryInitialDetail,
   onAssetUpdated,
 }) => {
   const user = useAppStore((s) => s.user);
@@ -83,6 +87,7 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
     !(initialDetail && initialDetail.summary.id === assetId),
   );
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   // Override form state
   const [title, setTitle] = useState('');
@@ -156,9 +161,9 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
     }
 
     // Parent (e.g. Lightbox) is already fetching this asset; wait for initialDetail instead of double-fetching.
-    if (loadingInitialDetail) {
-      setLoading(true);
-      setError(null);
+    if (loadingInitialDetail || retryInitialDetail) {
+      setLoading(loadingInitialDetail || !initialError);
+      setError(initialError ?? null);
       return;
     }
 
@@ -166,7 +171,8 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
     setLoading(true);
     setError(null);
 
-    void getAssetDetail(assetId)
+    const controller = new AbortController();
+    void getAssetDetail(assetId, controller.signal)
       .then((res) => {
         if (!active) return;
         setDetail(res);
@@ -182,8 +188,17 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
 
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [assetId, initialDetail, loadingInitialDetail, syncFormFromDetail]);
+  }, [
+    assetId,
+    initialDetail,
+    initialError,
+    retryInitialDetail,
+    loadingInitialDetail,
+    syncFormFromDetail,
+    attempt,
+  ]);
 
   const activeDetail = detail && detail.summary.id === assetId ? detail : null;
 
@@ -343,6 +358,13 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
         <div className="error-banner" role="alert">
           {error ?? 'Asset details unavailable.'}
         </div>
+        <button
+          type="button"
+          className="button"
+          onClick={retryInitialDetail ?? (() => setAttempt((n) => n + 1))}
+        >
+          Retry details
+        </button>
       </div>
     );
   }

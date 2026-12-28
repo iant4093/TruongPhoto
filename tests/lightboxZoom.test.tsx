@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Lightbox } from '../src/components/Lightbox';
 import { setViewerThumbHint } from '../src/components/lightbox/lightboxCache';
@@ -128,6 +128,61 @@ describe('Lightbox open', () => {
     vi.unstubAllGlobals();
   });
 
+  it('lets a stalled details read time out, aborts it and retries only on request', async () => {
+    vi.useFakeTimers();
+    try {
+      const data = photoDetail('delayed', 'slow.jpg', 'jpeg');
+      const read = vi
+        .fn()
+        .mockImplementationOnce(() => new Promise<Response>(() => {}))
+        .mockResolvedValueOnce(jsonResponse(data));
+      vi.stubGlobal('fetch', read);
+      useAppStore.setState({
+        authenticated: true,
+        lightboxAssetId: 'delayed',
+        lightboxAssetIds: ['delayed'],
+      });
+      render(<Lightbox />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_001);
+      });
+      expect(read.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        fireEvent.click(screen.getByText('Retry details'));
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(screen.getByAltText('Zoom Photo')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries failed previews and ignores a previous decode that finishes after retry', async () => {
+    const data = photoDetail('retry', 'retry.jpg', 'jpeg');
+    const { img, container } = await openViewer(data);
+    layOutPortraitPreview(img);
+    let finish!: () => void;
+    Object.defineProperty(img, 'decode', {
+      value: () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    });
+    fireEvent.load(img);
+    fireEvent.error(img);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry preview' }));
+    const next = screen.getByAltText('Zoom Photo') as HTMLImageElement;
+    expect(next).not.toBe(img);
+    await act(async () => finish());
+    expect(next.style.opacity).toBe('0');
+    expect(container.querySelector('.lightbox-media-underlay')).toBeTruthy();
+    layOutPortraitPreview(next);
+    fireEvent.load(next);
+    expect(next.style.opacity).toBe('1');
+    expect(screen.queryByText('Retry preview')).toBeNull();
+  });
+
   it('starts from the thumbnail the grid already shows', async () => {
     setViewerThumbHint('asset-open', '/api/media/asset-open/thumb?v=7');
     const { container } = await openViewer(photoDetail('asset-open', 'IMG_0003.JPG', 'jpeg'));
@@ -156,6 +211,35 @@ describe('Lightbox zoom', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('allows full resolution retry, briefly holds the original on zoom out and releases it when hidden', async () => {
+    const { img } = await openViewer(photoDetail('drop-original', 'full.jpg', 'jpeg'));
+    layOutPortraitPreview(img);
+    fireEvent.load(img);
+    const zoom = () => fireEvent.click(img, { clientX: 500, clientY: 250 });
+    zoom();
+    const first = await screen.findByTestId('lightbox-hires-layer');
+    fireEvent.error(first);
+    fireEvent.click(screen.getByText('Retry full resolution'));
+    const full = screen.getByTestId('lightbox-hires-layer');
+    expect(full).not.toBe(first);
+    fireEvent.load(full);
+    vi.useFakeTimers();
+    try {
+      zoom();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId('lightbox-hires-layer')).toBeTruthy();
+      act(() => vi.advanceTimersByTime(8000));
+      expect(screen.queryByTestId('lightbox-hires-layer')).toBeNull();
+      zoom();
+      expect(screen.queryByTestId('lightbox-hires-layer')).toBeTruthy();
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+      fireEvent(document, new Event('visibilitychange'));
+      expect(screen.queryByTestId('lightbox-hires-layer')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('zooms an iPhone HEIC into the full-resolution conversion', async () => {

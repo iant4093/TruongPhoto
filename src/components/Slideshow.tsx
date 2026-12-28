@@ -1,5 +1,5 @@
 import { observeVisibility, pageHidden as isPageHidden } from '../lib/pageVisibility';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Pause, Play, X } from 'lucide-react';
 import { create } from 'zustand';
 import { mediaPreviewUrl } from '../lib/api';
@@ -52,7 +52,8 @@ function Player({ ids, title, stop }: SlideshowState) {
   const misses = useRef(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const count = ids.length;
-  const current = preview(ids[index] ?? ids[0]);
+  // A viewport resize must not restart a failed or in-flight preview.
+  const current = useMemo(() => preview(ids[index] ?? ids[0]), [ids, index]);
   const ready = current === shown;
   const unavailable = current === failed;
   const step = useCallback(
