@@ -68,16 +68,20 @@ const KIND_LABELS: Record<AssetKind, string> = {
   raw_jpg_stack: 'RAW + JPG',
 };
 
-const STARTER_PROMPTS: ReadonlyArray<{ title: string; subtitle: string; prompt: string }> = [
+// Keep the first action stable while the compact runtime status arrives.
+// It also works on a new installation before image analysis has run.
+const NEWEST_PHOTOS = {
+  title: 'Newest photos',
+  subtitle: 'Browse by capture date',
+  prompt: 'Show my newest still photos',
+};
+
+const STARTER_PROMPTS: ReadonlyArray<typeof NEWEST_PHOTOS> = [
+  NEWEST_PHOTOS,
   {
     title: 'Explore nature & scenes',
     subtitle: 'Semantic visual search across your library',
     prompt: 'Show me waterfall photos',
-  },
-  {
-    title: 'Find landscapes & mountains',
-    subtitle: 'Search by scenery, mood, or lighting',
-    prompt: 'Show me mountain landscapes',
   },
   {
     title: 'Filter by camera, lens, or EXIF',
@@ -92,18 +96,14 @@ const STARTER_PROMPTS: ReadonlyArray<{ title: string; subtitle: string; prompt: 
 ];
 
 const BASIC_PROMPTS: typeof STARTER_PROMPTS = [
+  NEWEST_PHOTOS,
   { title: 'My favorites', subtitle: 'Photos and videos you starred', prompt: 'Show my favorites' },
   {
-    title: 'Last month',
-    subtitle: 'Browse by capture date',
-    prompt: 'Show photos from last month',
+    title: 'Last two weeks',
+    subtitle: 'Browse recent library items',
+    prompt: 'Show my photos from the last two weeks',
   },
   { title: 'Videos', subtitle: 'Find video clips in your library', prompt: 'Show me videos' },
-  {
-    title: 'Text in photos',
-    subtitle: 'Look for the word “invoice”',
-    prompt: 'Find photos with text "invoice"',
-  },
 ];
 
 function formatTimestamp(seconds: number): string {
@@ -516,6 +516,7 @@ export const ChatView: React.FC = () => {
     ? 'tier0'
     : (runtime?.active_chat_tier ?? aiDashboard?.state.active_chat_tier ?? null);
   const activeTier: ChatTier = resolvedTier ?? 'tier0';
+  const basicStarters = activeTier === 'tier0' || runtime?.phase === 'fallback';
   const tierLabel = resolvedTier ? `Ask AI · ${askAiLabel(resolvedTier)}` : null;
   const tierTooltip = resolvedTier ? chatTierChoice(resolvedTier)?.summary : undefined;
   const activeSession = chatSessions.find((s) => s.id === activeChatSessionId) ?? null;
@@ -1166,13 +1167,13 @@ export const ChatView: React.FC = () => {
                 </div>
                 <h1 className="chat-welcome-title">Ask anything about your photos</h1>
                 <p className="chat-welcome-subtitle">
-                  {basicOnly
-                    ? 'Basic search uses dates, favorites, video types and saved text without loading a model.'
+                  {basicStarters
+                    ? 'These searches use saved dates, favorites and media types. You can also search text already indexed in your photos.'
                     : 'Search locally by scene, people, camera, location or text in images. Refine your search as you go.'}
                 </p>
 
                 <div className="chat-starter-grid">
-                  {(basicOnly ? BASIC_PROMPTS : STARTER_PROMPTS).map((item) => (
+                  {(basicStarters ? BASIC_PROMPTS : STARTER_PROMPTS).map((item) => (
                     <button
                       key={item.prompt}
                       type="button"

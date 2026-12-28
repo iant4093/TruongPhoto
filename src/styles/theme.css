@@ -5254,6 +5254,26 @@ input[type="search"]::-webkit-search-decoration {
   cursor: pointer;
   padding: 5px;
 }
+.rebuild-people > .button {
+  margin: 0 8px 8px 0;
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .chat-workspace .chat-filter-chip.is-removable,
+  .chat-workspace .chat-clear-filters-btn,
+  .chat-workspace .chat-suggestion-pill {
+    min-height: 34px;
+    font-size: 12px;
+  }
+  .people-sections .button,
+  .rebuild-people .button {
+    min-height: 36px;
+  }
+  .rebuild-people > summary {
+    min-height: 36px;
+    padding-block: 10px;
+  }
+}
+
 .repair-group {
   content-visibility: auto;
   contain-intrinsic-size: auto 54px;

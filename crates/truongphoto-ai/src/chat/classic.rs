@@ -2960,6 +2960,8 @@ mod tests {
             "Favorites only",
             "Find my most recent photos",
             "Show my newest still photos",
+            "Show my favorites",
+            "Show me videos",
             "Only show photos",
             "Show videos from yesterday",
         ] {

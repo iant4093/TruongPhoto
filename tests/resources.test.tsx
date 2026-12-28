@@ -397,6 +397,23 @@ describe('AI resources and browser memory', () => {
     expect((screen.getByLabelText('Unload AI now') as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it('uses saved-data starters on a fresh Basic library without waiting for image analysis', async () => {
+    vi.stubGlobal('fetch', async (url: string) =>
+      json(
+        url === '/api/chat/runtime?compact=true'
+          ? { ...status, active_chat_tier: 'tier0', phase: 'basic' }
+          : { items: [] },
+      ),
+    );
+    render(<ChatView />);
+    expect(await screen.findByText('Basic · no chat model')).toBeTruthy();
+    expect(screen.getByText('Newest photos')).toBeTruthy();
+    expect(screen.getByText('Last two weeks')).toBeTruthy();
+    expect(screen.getByText('My favorites')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Videos/ })).toBeTruthy();
+    expect(screen.queryByText('Explore nature & scenes')).toBeNull();
+  });
+
   it('opens chat with only the status and session list, including for a configured tier', async () => {
     const requests: string[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -405,6 +422,8 @@ describe('AI resources and browser memory', () => {
     });
     render(<ChatView />);
     expect(await screen.findByText('Model loads when needed')).toBeTruthy();
+    expect(screen.getByText('Newest photos')).toBeTruthy();
+    expect(screen.getByText('Explore nature & scenes')).toBeTruthy();
     expect(requests.sort()).toEqual([
       'GET /api/chat/runtime?compact=true',
       'GET /api/chat/sessions',
