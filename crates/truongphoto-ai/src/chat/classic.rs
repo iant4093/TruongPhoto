@@ -2854,7 +2854,7 @@ fn build_assistant_reply(plan: &RouterPlan) -> String {
     format!("Searching for {}.", parts.join(" "))
 }
 
-fn build_suggestions(plan: &RouterPlan) -> Vec<String> {
+pub(super) fn build_suggestions(plan: &RouterPlan) -> Vec<String> {
     if !plan_has_any_criteria(plan) {
         return vec![
             "Favorites".to_string(),

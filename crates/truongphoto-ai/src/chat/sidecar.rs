@@ -828,13 +828,12 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             }
         };
 
-        let schema_val: Value = serde_json::from_str(ROUTER_PLAN_JSON_SCHEMA)
-            .map_err(|e| AiError::InvalidInput(format!("invalid ROUTER_PLAN_JSON_SCHEMA: {e}")))?;
-
         let options = *self.options.lock();
         let compact = options.context <= 4096;
+        let search_only = compact && options.balanced && is_initial_photo_search(input);
+        let schema_val = router_schema(search_only)?;
         let system_prompt = if compact {
-            compact_router_prompt(input)
+            compact_router_prompt(input, search_only)
         } else {
             let concise = options.balanced
                 && self
@@ -901,6 +900,10 @@ impl ChatRouterBackend for SidecarLlamaRouter {
 
         match parse_and_validate_router_plan(&content) {
             Ok(mut parsed) => {
+                if search_only {
+                    parsed.intent = Some("search".into());
+                    parsed.clear_prior_filters = true;
+                }
                 sanitize_sidecar_plan_with_tz(
                     &input.user_message,
                     &input.prior_filters,
@@ -911,7 +914,13 @@ impl ChatRouterBackend for SidecarLlamaRouter {
                     &mut parsed,
                 );
                 super::classic::ground_filters(input, &mut parsed);
-                Ok(merge_router_plan(&input.prior_filters, &parsed))
+                let mut merged = merge_router_plan(&input.prior_filters, &parsed);
+                if search_only && merged.intent.as_deref() == Some("search") {
+                    // The server writes the actual match count or explains an empty result.
+                    merged.assistant_reply.clear();
+                    merged.follow_up_suggestions = super::classic::build_suggestions(&merged);
+                }
+                Ok(merged)
             }
             Err(err) => {
                 tracing::warn!(tier = %tier, error = %err, "llama-server returned invalid RouterPlan JSON; falling back to ClassicChatRouter");
@@ -1518,9 +1527,65 @@ fn compact_prior_filters_json(prior: &RouterPlan, tz_offset_minutes: Option<i32>
     serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into())
 }
 
+/// A fresh, explicit search needs only extracted fields. Keep the conversational
+/// schema for library questions and every turn that may depend on earlier context.
+fn is_initial_photo_search(input: &ChatTurnInput) -> bool {
+    if !input.recent_turns.is_empty() || plan_has_any_criteria(&input.prior_filters) {
+        return false;
+    }
+    let lower = input.user_message.trim().to_ascii_lowercase();
+    let request = lower.strip_prefix("please ").unwrap_or(&lower);
+    [
+        "show ",
+        "find ",
+        "look for ",
+        "search for ",
+        "pull up ",
+        "photos of ",
+        "pictures of ",
+        "videos of ",
+        "pics of ",
+        "shots of ",
+    ]
+    .iter()
+    .any(|prefix| request.starts_with(prefix))
+        && !["how", "who", "what", "which", "when", "where", "why"]
+            .iter()
+            .any(|word| has_word(request, word))
+        && !is_meta_library_question(request)
+}
+
+fn router_schema(search_only: bool) -> Result<Value, AiError> {
+    let mut schema: Value = serde_json::from_str(ROUTER_PLAN_JSON_SCHEMA)
+        .map_err(|e| AiError::InvalidInput(format!("invalid ROUTER_PLAN_JSON_SCHEMA: {e}")))?;
+    if search_only {
+        // Keep the complete filter vocabulary, including optional negations and
+        // EXIF fields. Removing null from optional types makes small models
+        // fabricate dates and names to fill those fields.
+        const SERVER_FIELDS: [&str; 4] = [
+            "intent",
+            "clear_prior_filters",
+            "assistant_reply",
+            "follow_up_suggestions",
+        ];
+        if let Some(properties) = schema["properties"].as_object_mut() {
+            for key in SERVER_FIELDS {
+                properties.remove(key);
+            }
+        }
+        if let Some(required) = schema["required"].as_array_mut() {
+            required.retain(|key| {
+                !key.as_str()
+                    .is_some_and(|name| SERVER_FIELDS.contains(&name))
+            });
+        }
+    }
+    Ok(schema)
+}
+
 /// The complete set of worked examples and library summaries can consume
 /// the entire 4k window before the user's message or response fits.
-fn compact_router_prompt(input: &ChatTurnInput) -> String {
+fn compact_router_prompt(input: &ChatTurnInput, search_only: bool) -> String {
     let examples = |values: &[String]| {
         values
             .iter()
@@ -1529,14 +1594,21 @@ fn compact_router_prompt(input: &ChatTurnInput) -> String {
             .collect::<Vec<_>>()
     };
     let prior = compact_prior_filters_json(&input.prior_filters, input.tz_offset_minutes);
+    let instruction = if search_only {
+        "You are TruongPhoto's offline photo search router. Extract filters as one JSON object. \
+         Put only visual subjects and scenes in semantic_query. Use ocr_terms only for literal text. \
+         Put named people in person_names and excluded people in exclude_person_names. \
+         Only use a place name in location_query. Omit unused optional fields. Use ISO dates. Don't invent any filters."
+    } else {
+        "You are TruongPhoto's private, offline photo search router. Return one JSON object following the schema. \
+         Use intent search for requests to show photos or videos. Use answer for questions about the library. \
+         Put visual descriptions in semantic_query, literal text in ocr_terms, and names in person_names. \
+         Use the date, location, camera, lens, kind and EXIF fields for explicit constraints only. Use ISO dates. \
+         Preserve prior filters only for follow-ups. Set clear_prior_filters for a new search. Give a brief assistant_reply. \
+         Never invent information about individual images or result counts."
+    };
     format!(
-        "You are TruongPhoto's private, offline photo search router. Return one JSON object following the schema. \\
-         Use intent search for requests to show photos or videos. Use answer for questions about the library. \\
-         Put visual descriptions in semantic_query, literal text in ocr_terms, and names in person_names. \\
-         Use the date, location, camera, lens, kind and EXIF fields for explicit constraints only. Use ISO dates. \\
-         Preserve prior filters only for follow-ups. Set clear_prior_filters for a new search. Give a brief assistant_reply. \\
-         Never invent information about individual images or result counts.\\n\\
-         Today {}. Library has {} items and {} favorites. Known people {:?}. Cameras {:?}. Lenses {:?}. Prior filters {}",
+        "{instruction}\nToday {}. Library has {} items and {} favorites. Known people {:?}. Cameras {:?}. Lenses {:?}. Prior filters {}",
          input.current_date_utc.date_naive(), input.library.total_assets,input.library.favorite_count,
          examples(&input.known_person_names),examples(&input.known_cameras),examples(&input.known_lenses),
          prior.chars().take(900).collect::<String>()
@@ -2293,6 +2365,32 @@ pub(crate) fn extract_explicit_year(lower: &str) -> Option<i32> {
         .find(|&yr| (1970..=2099).contains(&yr))
 }
 
+fn last_season(lower: &str) -> Option<&'static str> {
+    if extract_explicit_year(lower).is_some()
+        || [
+            " and ",
+            " or ",
+            " since ",
+            " to ",
+            " through ",
+            "last spring water",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        return None;
+    }
+    [
+        "last spring",
+        "last summer",
+        "last fall",
+        "last autumn",
+        "last winter",
+    ]
+    .into_iter()
+    .find(|phrase| has_word(lower, phrase))
+}
+
 pub(crate) fn season_date_range_ms(lower: &str, now_utc: DateTime<Utc>) -> Option<(i64, i64)> {
     let today = now_utc.date_naive();
     let y = today.year();
@@ -2583,6 +2681,13 @@ fn sanitize_sidecar_plan_with_tz(
             plan.date_from_ms = Some(start);
             plan.date_to_ms = Some(end);
             rolling_period = Some(phrase);
+        } else if let Some(phrase) = last_season(&lower) {
+            // A generated date may omit the first month or use the wrong year.
+            if let Some((start, end)) = season_date_range_ms(phrase, now_utc) {
+                plan.date_from_ms = Some(start);
+                plan.date_to_ms = Some(end);
+                rolling_period = Some(phrase);
+            }
         }
     }
 
@@ -3238,6 +3343,7 @@ fn sanitize_sidecar_plan_with_tz(
         "valley",
         "field",
         "meadow",
+        "reeds",
         "backyard",
         "patio",
     ];
@@ -4036,6 +4142,111 @@ mod tests {
         assert!(!pid_file.exists());
         let status = child.wait().expect("wait");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn matches_a_season_to_the_local_calendar_and_keeps_scenery_out_of_the_map() {
+        let mut plan = RouterPlan {
+            intent: Some("search".into()),
+            semantic_query: Some("birds in the reeds".into()),
+            location_query: Some("reeds".into()),
+            date_from_ms: Some(100),
+            date_to_ms: Some(200),
+            ..Default::default()
+        };
+        sanitize_sidecar_plan_with_tz(
+            "Find birds in the reeds last summer",
+            &RouterPlan::default(),
+            &[],
+            &[],
+            fixed_now(),
+            Some(-420),
+            &mut plan,
+        );
+        assert_eq!(plan.location_query, None);
+        assert!(plan.semantic_query.as_deref().unwrap().contains("reeds"));
+        assert_eq!(
+            plan.date_from_ms,
+            Some(
+                Utc.with_ymd_and_hms(2026, 6, 1, 7, 0, 0)
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(
+            plan.date_to_ms,
+            Some(
+                Utc.with_ymd_and_hms(2026, 9, 1, 7, 0, 0)
+                    .unwrap()
+                    .timestamp_millis()
+                    - 1
+            )
+        );
+        assert!(last_season("from last spring to last winter").is_none());
+        assert!(last_season("the last springs").is_none());
+    }
+
+    #[test]
+    fn compact_initial_search_keeps_filters_and_skips_generated_prose() {
+        let mut input = ChatTurnInput {
+            user_message: "Show me photos of blue herons at sunset".into(),
+            prior_filters: RouterPlan::default(),
+            recent_turns: vec![],
+            known_person_names: vec!["Chris".into()],
+            known_cameras: vec!["X-T5".into()],
+            known_lenses: vec![],
+            library: crate::chat::LibraryChatContext::default(),
+            current_date_utc: fixed_now(),
+            tz_offset_minutes: None,
+        };
+        let reduced = router_schema(true).unwrap();
+        let full = router_schema(false).unwrap();
+        let prompt = compact_router_prompt(&input, true);
+        assert!(!prompt.contains("assistant_reply"));
+        assert!(prompt.contains("X-T5") && prompt.contains("Chris"));
+        assert!(compact_router_prompt(&input, false).contains("assistant_reply"));
+        assert_eq!(
+            reduced["required"],
+            json!(["semantic_query", "person_names", "location_query"])
+        );
+        for key in [
+            "assistant_reply",
+            "follow_up_suggestions",
+            "clear_prior_filters",
+            "intent",
+        ] {
+            assert!(reduced["properties"].get(key).is_none());
+            assert!(full["properties"].get(key).is_some());
+        }
+        for (key, field) in reduced["properties"].as_object().unwrap() {
+            assert_eq!(field, &full["properties"][key], "{key}");
+        }
+        assert_eq!(
+            reduced["properties"].as_object().unwrap().len() + 4,
+            full["properties"].as_object().unwrap().len()
+        );
+        let sample = r#"{"semantic_query":"blue heron","person_names":[],"location_query":null,"exclude_person_names":["Chris"]}"#;
+        let plan = parse_and_validate_router_plan(sample).unwrap();
+        assert_eq!(plan.exclude_person_names, ["Chris"]);
+        assert!(plan.assistant_reply.is_empty());
+
+        assert!(is_initial_photo_search(&input));
+        input.recent_turns = vec![(ChatRole::User, "Last March".into())];
+        assert!(!is_initial_photo_search(&input));
+        input.recent_turns.clear();
+        input.prior_filters.favorite = Some(true);
+        assert!(!is_initial_photo_search(&input));
+        input.prior_filters = RouterPlan::default();
+        for msg in [
+            "hello",
+            "Only landscape ones",
+            "Show me what cameras I use",
+            "Find out how many videos I have",
+            "Show my most photographed places",
+        ] {
+            input.user_message = msg.into();
+            assert!(!is_initial_photo_search(&input), "{msg}");
+        }
     }
 
     #[test]

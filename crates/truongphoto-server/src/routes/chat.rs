@@ -1583,21 +1583,11 @@ pub async fn send_message(
             plan.follow_up_suggestions
                 .push("Show me my best photos".to_string());
         }
-    } else if plan.assistant_reply.trim().is_empty() {
-        plan.assistant_reply = if search_resp.items.is_empty() {
-            describe_zero_hit_filters(
-                &plan,
-                &unmatched_people,
-                &ambiguous_people,
-                &known_people_for_msg,
-            )
-        } else {
-            match search_resp.total_count {
-                1 => "Found 1 matching item.".to_string(),
-                count => format!("Found {count} matching items."),
-            }
-        };
-    } else if has_any_search_criteria && search_resp.items.is_empty() {
+    } else if search_resp.items.is_empty()
+        && (has_any_search_criteria || plan.assistant_reply.trim().is_empty())
+    {
+        // Compact initial searches can omit prose. They still need the same
+        // explanation and relevant filter-removal actions as a full reply.
         let lower = plan.assistant_reply.to_ascii_lowercase();
         if !ambiguous_people.is_empty()
             || !unmatched_people.is_empty()
@@ -1623,6 +1613,11 @@ pub async fn send_message(
             plan.follow_up_suggestions =
                 build_zero_hit_relaxation_suggestions(&plan, &library_summary);
         }
+    } else if plan.assistant_reply.trim().is_empty() {
+        plan.assistant_reply = match search_resp.total_count {
+            1 => "Found 1 matching item.".to_string(),
+            count => format!("Found {count} matching items."),
+        };
     } else if has_any_search_criteria && !search_resp.items.is_empty() {
         // Ground exact count / existence questions ("how many photos of Sebastian", "do I have any ...")
         // with the real SQL/hybrid total_count instead of leaving a generic or guessed reply.
