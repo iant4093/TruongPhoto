@@ -10,6 +10,8 @@ use truongphoto_core::models::{
 use truongphoto_core::rbac::RbacScope;
 use uuid::Uuid;
 
+// Same camera and less than this gap from the previous frame.
+const BURST_GAP_MS: u64 = 3_000;
 const DEFAULT_PERSON_ASSETS_LIMIT: usize = 100;
 const MAX_PERSON_ASSETS_LIMIT: usize = 500;
 
@@ -305,10 +307,14 @@ pub fn people_page(
         Value::Integer(visibility),
     ];
     let allowed = rbac_sql::folder_clause("a", scope, &mut args);
-    // A stack, copied file or photo with repeated detections counts once when
-    // deciding where to show a group. Keep the raw face count on its card.
-    // Stop at six distinct sources and avoid the second lookup entirely
-    // for named, pinned and already-small groups on the main page.
+    // Count independent appearances for placement only. First reduce copies,
+    // stacks and repeated detections to one source. Then compare adjacent
+    // shots per camera so even a long continuous burst counts once. No camera
+    // or conflicting cameras in a stack means there is no evidence to
+    // collapse different photos. Use explicit aggregates so tied times
+    // can't choose a camera based on scan order. The window is
+    // scoped to one profile, skipped for named, pinned and already small groups.
+    // Keep raw counts for the card and its stable pagination cursor.
     let check_from = if section == "recurring" { 2 } else { 6 };
     let condition = match section {
         "people" => "small=0",
@@ -347,9 +353,21 @@ pub fn people_page(
     ), sources AS MATERIALIZED (
       SELECT *,CASE WHEN sightings>={check_from} AND pin=0 AND named=0 THEN (
         SELECT COUNT(*) FROM (
-          SELECT DISTINCT {FACE_SOURCE_SQL} FROM faces f JOIN assets a ON a.id=f.asset_id
-          WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
-            AND a.deleted_at_ms IS NULL AND {allowed} LIMIT 6
+          SELECT 1 FROM (
+            SELECT camera,shot,LAG(shot) OVER(PARTITION BY camera ORDER BY shot) AS previous
+            FROM (
+              SELECT CASE WHEN MIN(meta.camera_model)=MAX(meta.camera_model)
+                     THEN TRIM(MIN(meta.camera_model)) END AS camera,
+                     MIN(a.capture_at_ms) AS shot
+              FROM faces f JOIN assets a ON a.id=f.asset_id
+              LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id
+              WHERE f.person_id=visible.id AND f.ignored=0 AND a.is_hidden=0
+                AND a.deleted_at_ms IS NULL AND {allowed}
+              GROUP BY {FACE_SOURCE_SQL}
+            )
+          )
+          WHERE COALESCE(camera,'')='' OR previous IS NULL OR shot-previous>={BURST_GAP_MS}
+          LIMIT 6
         )
       ) ELSE sightings END AS photos
       FROM visible WHERE sightings>0
@@ -1149,7 +1167,7 @@ pub fn independent_sightings<'a>(
     let mut previous = None;
     for (camera, time, rank) in bursts {
         if let Some((model, last, position)) = previous {
-            if camera == model && time.abs_diff(last) < 3000 {
+            if camera == model && time.abs_diff(last) < BURST_GAP_MS {
                 selected[position] = rank.min(selected[position]);
                 previous = Some((camera, time, position));
                 continue;
@@ -1203,6 +1221,59 @@ fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbRes
     assert_eq!(sample_face_vector_ids_by_person(&db, 24)?["p"].len(), 6);
     // Old libraries without usable file information retain per-photo evidence.
     db.execute("UPDATE assets SET primary_file_id=NULL", [])?;
+    assert_eq!(page("people")?.total_count, 1);
+    Ok(())
+}
+
+#[test]
+fn camera_bursts_keep_small_profiles_in_discover_without_losing_faces() -> DbResult<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    crate::migrations::run_migrations(&mut db)?;
+    db.execute_batch(
+        "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+         VALUES('one','First','/one',1,1),('two','Second','/two',1,1);
+         INSERT INTO people(id,created_at_ms,updated_at_ms) VALUES('p',1,1);
+         WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<7)
+         INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+         SELECT 'a'||i,CASE WHEN i=7 THEN 'two' ELSE 'one' END,'photo',i*2000,1,1 FROM seq;
+         INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,created_at_ms,updated_at_ms)
+         SELECT 'face-'||id,id,'p',0,0,0.4,0.4,0.95,0.9,1,1 FROM assets;
+         INSERT INTO deterministic_photo_meta(asset_id,camera_model) SELECT id,'Phone' FROM assets;"
+    )?;
+    let page = |section| people_page(&db, &RbacScope::AdminAll, section, "", 50, None);
+    assert_eq!(page("people")?.total_count, 0);
+    assert_eq!(page("recurring")?.total_count, 0);
+    assert_eq!(page("discover")?.items[0].face_count, 8);
+    // A different camera, even at the same time, is an independent appearance.
+    db.execute(
+        "UPDATE deterministic_photo_meta SET camera_model='Other' WHERE asset_id='a7'",
+        [],
+    )?;
+    assert_eq!(page("recurring")?.total_count, 1);
+    // A stack with conflicting metadata still counts once but does
+    // not erase an appearance by borrowing an arbitrary camera.
+    db.execute(
+        "UPDATE assets SET stack_group_id='s',capture_at_ms=12000 WHERE id IN ('a6','a7')",
+        [],
+    )?;
+    assert_eq!(page("recurring")?.total_count, 1);
+    let limited = RbacScope::RestrictedFolders(vec!["one".into()]);
+    assert_eq!(
+        people_page(&db, &limited, "recurring", "", 50, None)?.total_count,
+        0
+    );
+    db.execute("UPDATE assets SET deleted_at_ms=2 WHERE id='a7'", [])?;
+    assert_eq!(page("recurring")?.total_count, 0);
+    db.execute("UPDATE people SET is_pinned=1", [])?;
+    assert_eq!(page("people")?.items[0].face_count, 7);
+    db.execute("UPDATE people SET is_pinned=0,name='Ann'", [])?;
+    assert_eq!(page("people")?.total_count, 1);
+    db.execute("UPDATE people SET name=NULL", [])?;
+    db.execute("UPDATE assets SET capture_at_ms=capture_at_ms/2*3", [])?;
+    assert_eq!(page("people")?.total_count, 1);
+    db.execute("UPDATE deterministic_photo_meta SET camera_model='  '", [])?;
+    db.execute("UPDATE assets SET capture_at_ms=1", [])?;
     assert_eq!(page("people")?.total_count, 1);
     Ok(())
 }

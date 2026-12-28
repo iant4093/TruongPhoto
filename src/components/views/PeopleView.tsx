@@ -1524,8 +1524,8 @@ export const PeopleView: React.FC = () => {
       {!mergeMode && section === 'discover' && !query && (
         <div className="discover-choices">
           <p className="view-subtitle">
-            Name or pin a person to move them to People. Each stack counts once. Copies of the same
-            file also count once.
+            Name or pin someone to move them to People. Copies, stacked versions and a continuous
+            camera burst each count as one appearance.
           </p>
           <label>
             <input
@@ -1533,7 +1533,7 @@ export const PeopleView: React.FC = () => {
               checked={showSingleStack}
               onChange={(e) => setShowSingleStack(e.target.checked)}
             />
-            Include groups from just one photo
+            Include groups from just one photo or burst
             {!showSingleStack &&
             !loading &&
             info.total_count != null &&
@@ -1627,7 +1627,7 @@ export const PeopleView: React.FC = () => {
           title={
             section === 'discover'
               ? !showSingleStack && smallGroupCount > 0
-                ? 'Only single-photo groups remain'
+                ? 'Only groups from one appearance remain'
                 : 'No new faces to review'
               : section === 'hidden'
                 ? 'No hidden people'
@@ -1635,9 +1635,9 @@ export const PeopleView: React.FC = () => {
           }
           description={
             section === 'people'
-              ? 'Name someone in Discover to add them here. Groups from six or more photos also appear here.'
+              ? 'Name or pin someone in Discover to add them here. Groups with six separate appearances also show up here.'
               : section === 'discover' && !showSingleStack && smallGroupCount > 0
-                ? 'Include groups from just one photo above to review them.'
+                ? 'Use the checkbox above to include people seen just once.'
                 : 'New groups appear here when available.'
           }
         />
