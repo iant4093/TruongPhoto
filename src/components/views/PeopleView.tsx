@@ -1574,9 +1574,13 @@ export const PeopleView: React.FC = () => {
                   <div
                     key={person.id}
                     className="merge-choice"
-                    onFocus={(e) =>
-                      e.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-                    }
+                    onFocus={(e) => {
+                      // Keep the whole choice visible on keyboard navigation. Moving
+                      // a button between pointer down and up can swallow its click.
+                      if (e.target.matches(':focus-visible')) {
+                        e.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+                      }
+                    }}
                   >
                     <div aria-hidden="true">
                       <PersonAvatar person={person} size={36} />
