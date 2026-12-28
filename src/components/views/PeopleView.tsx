@@ -1065,7 +1065,7 @@ export const PeopleView: React.FC<{ onMergeModeChange?: (active: boolean) => voi
       listRequest.current?.abort();
       window.clearTimeout(timer);
     };
-  }, [load, query, libraryRevision]);
+  }, [load, query, key, libraryRevision]);
   useEffect(() => observeAssetsTrashed(() => void load()), [load]);
 
   // "These look like the same person" suggestions (admins only, since merging is admin-only).
