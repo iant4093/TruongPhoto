@@ -381,6 +381,7 @@ describe('SearchResultsView & SearchFilterBar', () => {
     });
     expect(searchCalls[0]?.mode).toBe('semantic');
 
+    fireEvent.click(screen.getByRole('button', { name: 'Filters' }));
     await act(async () => {
       fireEvent.click(screen.getByLabelText('Favorites only'));
     });
@@ -389,6 +390,88 @@ describe('SearchResultsView & SearchFilterBar', () => {
     fireEvent.click(screen.getByRole('button', { name: /Clear Search/i }));
     expect(useAppStore.getState().searchActive).toBe(false);
     expect(useAppStore.getState().searchResponse).toBeNull();
+  });
+
+  it('loads people on demand, preserves precise dates and removes saved filters without replacing a draft', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    let lookups = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).startsWith('/api/people')) {
+          lookups++;
+          return jsonResponse({ items: samplePeople });
+        }
+        if (String(input) === '/api/search') {
+          calls.push(JSON.parse(String(init?.body)));
+          return jsonResponse(sampleSearchResponse);
+        }
+        throw new Error('Unexpected request');
+      }),
+    );
+    const from = Date.parse('2026-05-06T19:20:30Z');
+    const to = Date.parse('2026-05-06T20:01:02Z');
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      searchActive: true,
+      searchQuery: 'my next query',
+      searchResponse: sampleSearchResponse,
+      searchRequest: {
+        query: 'beach',
+        date_from_ms: from,
+        date_to_ms: to,
+        has_people: false,
+        person_ids: ['private-id'],
+        favorite: true,
+      },
+    });
+    render(<SearchResultsView />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(lookups).toBe(0);
+    expect(screen.queryByText(/private-id/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Without faces' }));
+    });
+    expect(calls[0]).toMatchObject({
+      query: 'beach',
+      has_people: null,
+      date_from_ms: from,
+      date_to_ms: to,
+    });
+    expect(useAppStore.getState().searchQuery).toBe('my next query');
+    const toggle = screen.getByRole('button', { name: 'Filters' });
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(lookups).toBeGreaterThan(0));
+    fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'X-T5' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    });
+    expect(calls[1]).toMatchObject({
+      query: 'beach',
+      camera_model: 'X-T5',
+      date_from_ms: from,
+      date_to_ms: to,
+    });
+    expect(screen.queryByLabelText('Camera')).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    });
+    expect(calls[2]).toMatchObject({
+      query: 'beach',
+      camera_model: null,
+      favorite: null,
+      date_from_ms: null,
+      date_to_ms: null,
+      person_ids: null,
+    });
+    expect(screen.queryByRole('group', { name: 'Applied filters' })).toBeNull();
+    expect(useAppStore.getState().searchQuery).toBe('my next query');
   });
 
   it('wires App Omnibar Enter/Clear and passes lightboxInitialTimestampSec to VideoPlayer', async () => {

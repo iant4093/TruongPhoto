@@ -398,7 +398,7 @@ export const SearchResultsView: React.FC = () => {
             ? `Photos that look like ${searchSimilarTo}`
             : searchQuery.trim()
               ? `Results for "${searchQuery.trim()}"`
-              : 'Filtered hybrid library search'
+              : 'Browse results from your library'
         }
         actions={
           <>

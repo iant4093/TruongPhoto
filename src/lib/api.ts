@@ -1000,8 +1000,8 @@ export const searchLibrary = (req: SearchRequest, signal?: AbortSignal): Promise
     body: JSON.stringify(req),
   });
 
-export const getPerson = (id: string): Promise<PersonSummary> =>
-  request<PersonSummary>(`/api/people/${encodeURIComponent(id)}`, { method: 'GET' });
+export const getPerson = (id: string, signal?: AbortSignal): Promise<PersonSummary> =>
+  request<PersonSummary>(`/api/people/${encodeURIComponent(id)}`, { method: 'GET', signal });
 
 export const listPersonAssets = (
   id: string,

@@ -12,7 +12,7 @@ const SEARCH_MODES: ReadonlyArray<readonly [SearchMode, string]> = [
   ['hybrid', 'Hybrid'],
   ['semantic', 'Semantic'],
   ['ocr', 'OCR'],
-  ['filters', 'Filters'],
+  ['filters', 'Metadata'],
 ];
 
 const KIND_OPTIONS: ReadonlyArray<readonly [AssetKind | '', string]> = [
@@ -51,8 +51,9 @@ const DAY_MS = 86_400_000;
  * a day off.
  */
 export function msToDateInput(ms: number | null | undefined, edge: 'start' | 'end'): string {
-  if (!ms || !Number.isFinite(ms)) return '';
+  if (ms == null || !Number.isFinite(ms)) return '';
   const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return '';
   const intoUtcDay = ((ms % DAY_MS) + DAY_MS) % DAY_MS;
   const savedAsUtc =
     edge === 'start'
@@ -87,15 +88,76 @@ function parseTagsInput(raw: string): string[] | null {
   return tags.length > 0 ? tags : null;
 }
 
+// Ask AI and smart albums can set constraints with no corresponding field.
+type FilterKey = Exclude<keyof SearchRequest, 'mode' | 'query' | 'cursor' | 'limit' | 'offset'>;
+const filterNames: Record<FilterKey, string> = {
+  folder_id: 'Folder',
+  ocr_query: 'Image text',
+  kind: 'Type',
+  exclude_kind: 'Exclude',
+  favorite: 'Favorites',
+  date_from_ms: 'From',
+  date_to_ms: 'Through',
+  geo_query: 'Place',
+  exclude_geo_query: 'Outside',
+  person_ids: 'People',
+  exclude_person_ids: 'Exclude people',
+  has_people: 'Faces',
+  min_faces: 'Min faces',
+  max_faces: 'Max faces',
+  tags: 'Tags',
+  camera_model: 'Camera',
+  lens_model: 'Lens',
+  orientation: 'Orientation',
+  focal_length_min_mm: 'Min mm',
+  focal_length_max_mm: 'Max mm',
+  aperture_min_f: 'Min f/',
+  aperture_max_f: 'Max f/',
+  iso_min: 'Min ISO',
+  iso_max: 'Max ISO',
+  shutter_speed_min_sec: 'Min seconds',
+  shutter_speed_max_sec: 'Max seconds',
+  sort_by: 'Sort',
+};
+const filterKeys = Object.keys(filterNames) as FilterKey[];
+
+function describeFilter(key: FilterKey, request: SearchRequest, folder?: string, person?: string) {
+  const value = request[key];
+  if (value == null || value === '' || (Array.isArray(value) && !value.length)) return null;
+  if (key === 'favorite') return value ? 'Favorites only' : 'Not favorited';
+  if (key === 'has_people') return value ? 'With faces' : 'Without faces';
+  let label: string;
+  if (key === 'folder_id') label = folder ?? 'Selected folder';
+  else if (key === 'person_ids' || key === 'exclude_person_ids') {
+    const count = request[key]!.length;
+    label = key === 'person_ids' && count === 1 && person ? person : String(count);
+  } else if (key === 'date_from_ms' || key === 'date_to_ms') {
+    label = msToDateInput(request[key], key === 'date_from_ms' ? 'start' : 'end');
+  } else if (key === 'kind' || key === 'exclude_kind') {
+    label = KIND_OPTIONS.find(([kind]) => kind === value)?.[1] ?? String(value);
+  } else
+    label = Array.isArray(value)
+      ? value.join(', ')
+      : key === 'sort_by'
+        ? String(value).replaceAll('_', ' ')
+        : String(value);
+  return `${filterNames[key]} · ${label}`;
+}
+
 export const SearchFilterBar: React.FC = () => {
   const searchRequest = useAppStore((s) => s.searchRequest);
   const searchLoading = useAppStore((s) => s.searchLoading);
   const runSearch = useAppStore((s) => s.runSearch);
   const clearSearch = useAppStore((s) => s.clearSearch);
 
-  const [expanded, setExpanded] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
+  const folderName = useAppStore((s) =>
+    searchRequest.folder_id
+      ? s.folders.find((folder) => folder.id === searchRequest.folder_id)?.name
+      : undefined,
   );
+  // Don't fetch a directory of people for a simple text search.
+  const [expanded, setExpanded] = useState(false);
+  const toggle = React.useRef<HTMLButtonElement>(null);
   const [personQuery, setPersonQuery] = useState('');
   const picker = usePeoplePage(expanded, personQuery);
   const selectedId = searchRequest.person_ids?.[0];
@@ -158,73 +220,120 @@ export const SearchFilterBar: React.FC = () => {
 
   useEffect(() => {
     if (!selectedId || !needSelected) return;
-    let active = true;
-    void getPerson(selectedId)
+    const controller = new AbortController();
+    void getPerson(selectedId, controller.signal)
       .then((p) => {
-        if (active) setSelected(p);
+        if (!controller.signal.aborted) setSelected(p);
       })
       .catch(() => {
-        if (active) setSelected(undefined);
+        if (!controller.signal.aborted) setSelected(undefined);
       });
-    return () => {
-      active = false;
-    };
+    return () => controller.abort();
   }, [needSelected, selectedId]);
 
+  const personName =
+    people.find((p) => p.id === selectedId)?.name ??
+    (selected?.id === selectedId ? selected?.name : null);
+  const activeFilters = filterKeys.flatMap((key) => {
+    const name = describeFilter(key, searchRequest, folderName, personName ?? undefined);
+    return name ? [{ key, name }] : [];
+  });
+  const removeFilters = (keys: FilterKey[]) => {
+    const patch = Object.fromEntries(keys.map((key) => [key, null]));
+    void runSearch(
+      { ...patch, query: searchRequest.query ?? '', offset: 0 },
+      { keepInput: true },
+    ).catch((err) => notifyError(err, 'Search failed'));
+    toggle.current?.focus({ preventScroll: true });
+  };
+
   const executeSearch = (patch: Partial<SearchRequest>) => {
-    void runSearch({
-      camera_model: cameraInput.trim() || null,
-      lens_model: lensInput.trim() || null,
-      focal_length_min_mm: parsePositiveNum(focalMinInput),
-      focal_length_max_mm: parsePositiveNum(focalMaxInput),
-      aperture_max_f: parsePositiveNum(apertureMaxInput),
-      iso_min: parsePositiveInt(isoMinInput),
-      geo_query: geoInput.trim() || null,
-      tags: parseTagsInput(tagInput),
-      date_from_ms: parseDateStartMs(dateFromInput),
-      date_to_ms: parseDateEndMs(dateToInput),
-      offset: 0,
-      ...patch,
-    }).catch((err) => notifyError(err, 'Search failed'));
+    void runSearch(
+      {
+        query: searchRequest.query ?? '',
+        camera_model: cameraInput.trim() || null,
+        lens_model: lensInput.trim() || null,
+        focal_length_min_mm: parsePositiveNum(focalMinInput),
+        focal_length_max_mm: parsePositiveNum(focalMaxInput),
+        aperture_max_f: parsePositiveNum(apertureMaxInput),
+        iso_min: parsePositiveInt(isoMinInput),
+        geo_query: geoInput.trim() || null,
+        tags: parseTagsInput(tagInput),
+        // Preserve the exact edges of a saved UTC range or a time-specific
+        // query from Ask AI on unrelated filter changes.
+        ...(dateFromInput !== msToDateInput(searchRequest.date_from_ms, 'start') && {
+          date_from_ms: parseDateStartMs(dateFromInput),
+        }),
+        ...(dateToInput !== msToDateInput(searchRequest.date_to_ms, 'end') && {
+          date_to_ms: parseDateEndMs(dateToInput),
+        }),
+        offset: 0,
+        ...patch,
+      },
+      { keepInput: true },
+    ).catch((err) => notifyError(err, 'Search failed'));
   };
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     executeSearch({});
+    setExpanded(false);
+    toggle.current?.focus();
   };
 
   return (
     <form className="search-filter-bar" onSubmit={handleSubmit} aria-label="Search filters">
-      <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-        <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <SegmentedControl
-            value={searchRequest.mode ?? 'hybrid'}
-            options={SEARCH_MODES}
-            onChange={(mode) => executeSearch({ mode })}
-          />
-          <button
-            type="button"
-            className="button"
-            aria-expanded={expanded}
-            onClick={() => setExpanded((prev) => !prev)}
-          >
-            <SlidersHorizontal size={13} />
-            <span>{expanded ? 'Hide Filters' : 'Filters'}</span>
-          </button>
-        </div>
-
-        <div className="row" style={{ gap: 8 }}>
-          {expanded && (
-            <button type="submit" className="button button-primary" disabled={searchLoading}>
-              Apply
+      <div className="search-filter-toolbar">
+        <SegmentedControl
+          value={searchRequest.mode ?? 'hybrid'}
+          options={SEARCH_MODES}
+          onChange={(mode) => executeSearch({ mode })}
+        />
+        <button
+          ref={toggle}
+          type="button"
+          className="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <SlidersHorizontal size={14} />
+          <span>{expanded ? 'Hide filters' : 'Filters'}</span>
+        </button>
+        <button
+          type="button"
+          className="button button-quiet clear-search-action"
+          onClick={clearSearch}
+        >
+          <X size={13} />
+          <span>Clear Search</span>
+        </button>
+      </div>
+      {activeFilters.length > 0 && (
+        <div className="search-active-filters" role="group" aria-label="Applied filters">
+          {activeFilters.map(({ key, name }) => (
+            <button
+              key={key}
+              type="button"
+              className="button"
+              title={name}
+              aria-label={`Remove ${name}`}
+              onClick={() => removeFilters([key])}
+            >
+              <span>{name}</span>
+              <X size={13} />
+            </button>
+          ))}
+          {activeFilters.length > 1 && (
+            <button
+              type="button"
+              className="button button-quiet"
+              onClick={() => removeFilters(activeFilters.map(({ key }) => key))}
+            >
+              Clear filters
             </button>
           )}
-          <button type="button" className="button button-quiet" onClick={clearSearch}>
-            <X size={13} />
-            <span>Clear Search</span>
-          </button>
         </div>
-      </div>
+      )}
 
       {expanded && (
         <div className="search-filter-grid">
@@ -380,11 +489,12 @@ export const SearchFilterBar: React.FC = () => {
                   .concat(people)
                   .map((person) => [person.id, person.name || 'Unnamed'] as const),
               ]}
-              onChange={(val) =>
+              onChange={(val) => {
+                setSelected(people.find((person) => person.id === val));
                 executeSearch({
                   person_ids: val ? [val] : null,
-                })
-              }
+                });
+              }}
             />
             {picker.more && (
               <button
@@ -446,6 +556,15 @@ export const SearchFilterBar: React.FC = () => {
             <span>Favorites only</span>
           </label>
         </div>
+      )}
+      {expanded && (
+        <button
+          type="submit"
+          className="button button-primary apply-search-filters"
+          disabled={searchLoading}
+        >
+          Apply filters
+        </button>
       )}
     </form>
   );
