@@ -46,9 +46,10 @@ import {
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { Badge, EmptyState, ViewHeader } from '../ui';
 
-import { PersonAvatar, useNameReview } from './NameConflictReview';
+import { useNameReview } from './NameConflictReview';
+import { PersonAvatar } from '../PersonAvatar';
 
-export { PersonAvatar } from './NameConflictReview';
+export { PersonAvatar } from '../PersonAvatar';
 
 interface PersonDetailProps {
   person: PersonSummary;
@@ -1405,6 +1406,16 @@ export const PeopleView: React.FC<{ onMergeModeChange?: (active: boolean) => voi
                   <span>{plural(matchCount, 'match', 'matches')} to check</span>
                 </button>
               )}
+              {!mergeMode && (
+                <button
+                  type="button"
+                  className="button people-merge-shortcut"
+                  onClick={handleToggleMergeMode}
+                >
+                  <GitMerge size={14} aria-hidden="true" />
+                  <span>Merge people</span>
+                </button>
+              )}
               <div className="people-menu-wrap">
                 <button
                   type="button"
@@ -1525,10 +1536,10 @@ export const PeopleView: React.FC<{ onMergeModeChange?: (active: boolean) => voi
             )}
           </div>
           {isAdmin && section === 'people' && !query && (
-            <>
+            <div className="people-maintenance">
               <RebuildPeople key={libraryRevision} items={items} onReview={reviewMatches} />
               <RepeatedAssignments />
-            </>
+            </div>
           )}
         </>
       )}
@@ -1605,7 +1616,15 @@ export const PeopleView: React.FC<{ onMergeModeChange?: (active: boolean) => voi
                         checked={mergeTargetId === person.id}
                         aria-label={`Keep ${name}, profile ${i + 1}`}
                         disabled={merging}
-                        onChange={() => setMergeTargetId(person.id)}
+                        onChange={(e) => {
+                          setMergeTargetId(person.id);
+                          // WebKit can move a radio with the arrow keys without
+                          // matching :focus-visible. Selection follows pointer up.
+                          e.currentTarget.closest('.merge-choice')?.scrollIntoView?.({
+                            block: 'nearest',
+                            inline: 'nearest',
+                          });
+                        }}
                       />
                       <span>
                         <strong title={name}>{name}</strong>

@@ -1395,6 +1395,61 @@ describe('AI resources and browser memory', () => {
     expect(requests).toEqual(['GET', 'GET', 'GET']);
   });
 
+  it('loads repair portraits in batches and never applies skipped or unseen groups', async () => {
+    const groups = Array.from(
+      { length: 27 },
+      (_, i) => [`keep-${i}`, [`other-${i}`]] as [string, string[]],
+    );
+    const reads: string[][] = [];
+    const posted: { groups: typeof groups; expected_versions: Record<string, number> }[] = [];
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      const url = new URL(path, 'https://example.test');
+      if (url.pathname === '/api/people/rebuild') {
+        if (init?.method === 'POST') {
+          posted.push(JSON.parse(String(init.body)));
+          return json(23);
+        }
+        return json(groups);
+      }
+      if (url.pathname === '/api/people') {
+        const ids = url.searchParams.get('ids')!.split(',');
+        reads.push(ids);
+        return json({
+          items: ids.map((id) => ({
+            id,
+            name: id,
+            cover_face_id: 'face-' + id,
+            face_count: 3,
+            updated_at_ms: reads.length,
+          })),
+        });
+      }
+      throw new Error(path);
+    });
+    const { container } = render(<RebuildPeople items={[]} onReview={vi.fn()} />);
+    fireEvent.click(screen.getByText('Repair existing groups'));
+    fireEvent.click(screen.getByRole('button', { name: 'Preview changes' }));
+    await screen.findByRole('button', { name: 'Apply 12 groups' });
+    expect(reads.map((ids) => ids.length)).toEqual([24]);
+    expect(container.querySelectorAll('.repair-cover img')).toHaveLength(24);
+    expect(screen.getAllByText('Keep', { selector: 'summary strong' })).toHaveLength(12);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Skip' })[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Show 12 more groups' }));
+    const apply = await screen.findByRole('button', { name: 'Apply 23 groups' });
+    expect(reads.map((ids) => ids.length)).toEqual([24, 24]);
+    expect(screen.getByRole('button', { name: 'Show 3 more groups' })).toBeTruthy();
+    expect(posted).toHaveLength(0);
+    fireEvent.click(apply);
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0].groups).toEqual(groups.slice(1, 24));
+    const versions = posted[0].expected_versions;
+    expect(Object.keys(versions)).toHaveLength(46);
+    expect(versions['keep-1']).toBe(1);
+    expect(versions['other-23']).toBe(2);
+    expect(versions['keep-0']).toBeUndefined();
+    expect(versions['keep-24']).toBeUndefined();
+  });
+
   it('only applies selected groups and keeps the revisions shown before a grid refresh', async () => {
     const selected: unknown[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {

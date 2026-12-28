@@ -19,6 +19,7 @@ import {
   rebuildPeople,
   type DetectedFace,
 } from '../lib/api';
+import { PersonAvatar } from './PersonAvatar';
 import { usePeoplePage } from './usePeoplePage';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
@@ -384,7 +385,13 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
   );
 }
 
-export function FaceSamples({ person }: { person: PersonSummary }) {
+export function FaceSamples({
+  person,
+  decision,
+}: {
+  person: PersonSummary;
+  decision?: 'Keep' | 'Merge';
+}) {
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -406,7 +413,17 @@ export function FaceSamples({ person }: { person: PersonSummary }) {
   return (
     <details onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
-        {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
+        {decision && (
+          <>
+            <strong>{decision}</strong>
+            <span className="repair-cover" aria-hidden="true">
+              <PersonAvatar person={person} size={64} />
+            </span>
+          </>
+        )}
+        <span>
+          {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
+        </span>
       </summary>
       {failed && (
         <button type="button" className="button" onClick={() => setRetry((n) => n + 1)}>
@@ -427,8 +444,12 @@ export function FaceSamples({ person }: { person: PersonSummary }) {
   );
 }
 
+// Keep the initial profile lookup and thumbnail requests small even on a
+// first repair after years of imports. Only displayed groups may be applied.
+const REPAIR_GROUP_PAGE = 12;
 interface RepairPreview {
   groups: [string, string[]][];
+  remaining: [string, string[]][];
   profiles: Map<string, PersonSummary>;
 }
 
@@ -445,6 +466,8 @@ export function RebuildPeople({
   useEffect(() => () => preview.current?.abort(), []);
   const plan = repair?.groups;
   const names = repair?.profiles;
+  const remaining = repair?.remaining.length ?? 0;
+  const reveal = useRef<string | null>(null);
   const selected = plan?.flatMap(([id, sources]) => [id, ...sources]) ?? [];
   const missing = selected.some((id) => !names?.has(id));
   const skipGroup = (target: string) => {
@@ -453,32 +476,40 @@ export function RebuildPeople({
         current && { ...current, groups: current.groups.filter(([id]) => id !== target) },
     );
   };
-  const run = async () => {
+  const run = async (more = false) => {
     if (busy || missing) return;
     setBusy(true);
-    const pending = plan?.length ? null : new AbortController();
+    const pending = !more && plan?.length ? null : new AbortController();
     preview.current = pending;
+    const trigger = document.activeElement;
     try {
       if (pending) {
-        const groups = await previewPeople(pending.signal);
+        const previous = more ? repair : undefined;
+        const next = previous?.remaining ?? (await previewPeople(pending.signal));
+        const groups = next.slice(0, REPAIR_GROUP_PAGE);
         if (pending.signal.aborted) return;
         // Freeze only the profiles in this preview. A background refresh of
         // the People grid must never silently approve a newer revision.
         const wanted = new Set(groups.flatMap(([id, sources]) => [id, ...sources]));
-        const profiles = new Map<string, PersonSummary>();
+        const profiles = new Map<string, PersonSummary>(previous?.profiles);
         for (const person of items) {
           if (wanted.delete(person.id)) profiles.set(person.id, person);
         }
-        const remaining = Array.from(wanted);
-        for (let i = 0; i < remaining.length; i += 100) {
+        const ids = Array.from(wanted);
+        for (let i = 0; i < ids.length; i += 100) {
           const page = await listPeople({
-            ids: remaining.slice(i, i + 100),
+            ids: ids.slice(i, i + 100),
             signal: pending.signal,
           });
           if (pending.signal.aborted) return;
           for (const person of page.items) profiles.set(person.id, person);
         }
-        setRepair({ groups, profiles });
+        if (trigger === document.activeElement) reveal.current = groups[0]?.[0] ?? null;
+        setRepair({
+          groups: [...(previous?.groups ?? []), ...groups],
+          remaining: next.slice(groups.length),
+          profiles,
+        });
       } else if (repair) {
         const n = await rebuildPeople(
           repair.groups,
@@ -490,8 +521,10 @@ export function RebuildPeople({
       }
     } catch (err) {
       if (!pending?.signal.aborted) {
-        setRepair(undefined);
-        if (err instanceof ApiClientError && err.status === 409) changed();
+        if (err instanceof ApiClientError && err.status === 409) {
+          setRepair(undefined);
+          changed();
+        }
         notifyError(err, 'Could not repair groups');
       }
     } finally {
@@ -508,19 +541,20 @@ export function RebuildPeople({
     >
       <summary>Repair existing groups</summary>
       <p>
-        Compare saved faces without running a model. Expand a person to check sample photos. The
-        first person in each group will be kept. You can undo the batch in People.
+        Compare saved faces without running a model. Select a portrait to see more photos. You can
+        undo a repair in People.
       </p>
       {!!plan?.length && (
         <p>
-          Skip leaves a group out of this repair. Different people keeps that profile apart from the
-          first person in the group in future reviews and automatic merges.
+          Each group keeps the profile marked <strong>Keep</strong>. Skip leaves the group out of
+          this repair. Different people keeps two profiles apart in future reviews and automatic
+          merges.
         </p>
       )}
       {missing && (
         <p role="alert">Some people have changed. Refresh People before applying these merges.</p>
       )}
-      {repair && !repair.groups.length && (
+      {repair && !repair.groups.length && !remaining && (
         <>
           <p role="status">
             {repair.profiles.size
@@ -532,13 +566,31 @@ export function RebuildPeople({
           </button>
         </>
       )}
-      {plan?.map(([target, sources]) => (
-        <div className="row repair-group" key={target}>
+      {remaining > 0 && (
+        <p role="status">
+          Only groups shown here can be applied. {plural(remaining, 'more group', 'more groups')}{' '}
+          available.
+        </p>
+      )}
+      {plan?.map(([target, sources], i) => (
+        <div
+          className="row repair-group"
+          key={target}
+          role="group"
+          aria-label={`Repair group ${i + 1}`}
+          tabIndex={-1}
+          ref={(node) => {
+            if (!node || reveal.current !== target) return;
+            reveal.current = null;
+            node.focus({ preventScroll: true });
+            node.scrollIntoView?.({ block: 'nearest' });
+          }}
+        >
           {[target, ...sources].map((id) => {
             const p = names?.get(id);
             return p ? (
-              <div key={id}>
-                <FaceSamples person={p} />
+              <div className="repair-person" key={id}>
+                <FaceSamples person={p} decision={id === target ? 'Keep' : 'Merge'} />
                 {id !== target && (
                   <button
                     type="button"
@@ -579,20 +631,34 @@ export function RebuildPeople({
           </button>
         </div>
       ))}
-      <button
-        type="button"
-        disabled={busy || missing}
-        className="button"
-        onClick={() => void run()}
-      >
-        {busy
-          ? 'Working…'
-          : plan?.length
-            ? `Apply ${plan.length} ${plan.length === 1 ? 'group' : 'groups'}`
-            : plan
-              ? 'Preview again'
-              : 'Preview changes'}
-      </button>
+      {remaining > 0 && (
+        <button
+          type="button"
+          className="button"
+          disabled={busy || missing}
+          onClick={() => void run(true)}
+        >
+          {busy
+            ? 'Working…'
+            : `Show ${plural(Math.min(remaining, REPAIR_GROUP_PAGE), 'more group', 'more groups')}`}
+        </button>
+      )}
+      {(!!plan?.length || !remaining) && (
+        <button
+          type="button"
+          disabled={busy || missing}
+          className="button"
+          onClick={() => void run()}
+        >
+          {busy
+            ? 'Working…'
+            : plan?.length
+              ? `Apply ${plan.length} ${plan.length === 1 ? 'group' : 'groups'}`
+              : plan
+                ? 'Preview again'
+                : 'Preview changes'}
+        </button>
+      )}
       {plan && (
         <button
           type="button"

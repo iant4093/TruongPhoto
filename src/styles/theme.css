@@ -5483,6 +5483,22 @@ input[type="search"]::-webkit-search-decoration {
   cursor: pointer;
   padding: 5px;
 }
+/* Keep the photo grid near the top until a review is opened. */
+.people-maintenance {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-bottom: 14px;
+}
+.people-maintenance > details {
+  min-width: 0;
+  padding: 0;
+}
+.people-maintenance > details[open] { flex: 1 0 100%; }
+.people-maintenance > details[open] > summary { color: var(--text-primary); }
+@media (max-width: 767px) {
+  .people-view .people-merge-shortcut { display: none; }
+}
 .rebuild-people > .button {
   margin: 0 8px 8px 0;
 }
@@ -5505,8 +5521,25 @@ input[type="search"]::-webkit-search-decoration {
 
 .repair-group {
   content-visibility: auto;
-  contain-intrinsic-size: auto 54px;
+  contain-intrinsic-size: auto 188px;
+  align-items: flex-start;
+  gap: 8px;
 }
+.repair-person {
+  flex: 0 0 min(138px, calc((100% - 8px) / 2));
+  min-width: 0;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.repair-person summary { color: var(--text-primary); }
+.repair-cover {
+  display: flex;
+  justify-content: center;
+  margin: 6px 0;
+}
+.repair-cover .person-avatar img { margin: 0; border-radius: 0; }
+.repair-person .button { max-width: 100%; white-space: normal; }
+.repair-group > .button { align-self: center; }
 .rebuild-people .row {
   flex-wrap: wrap;
   padding: 6px;
