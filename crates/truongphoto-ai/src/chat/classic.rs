@@ -1,3 +1,5 @@
+mod people;
+
 use crate::chat::schema::{merge_router_plan, shift_plan_dates_to_utc};
 use crate::chat::sidecar::{
     has_word, is_meta_library_question, plan_has_any_criteria, season_date_range_ms,
@@ -6,6 +8,7 @@ use crate::chat::sidecar::{
 use crate::chat::{ChatRouterBackend, ChatTurnInput, RerankCandidate, RerankResult};
 use crate::AiError;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
+pub(super) use people::ground_people;
 use std::time::Duration;
 use truongphoto_core::{AssetKind, ChatTier, RouterPlan};
 
@@ -153,10 +156,12 @@ impl ClassicChatRouter {
         }
         text = after_dates;
 
-        // 4. Negations & exclusions (must run BEFORE positive people/location/kind extractors).
-        let (excl_people, after_ep) = extract_excluded_people(&text, &input.known_person_names);
-        turn.exclude_person_names = excl_people;
-        text = after_ep;
+        // Match full names before aliases and consume person exclusions
+        // before the location parser can interpret them as places.
+        let people = people::extract(&text, &input.known_person_names, None);
+        turn.person_names = people.included;
+        turn.exclude_person_names = people.excluded;
+        text = people.rest;
 
         let (excl_loc, after_el) = extract_excluded_location(&text, &input.library.known_folders);
         turn.exclude_location_query = excl_loc;
@@ -195,12 +200,7 @@ impl ClassicChatRouter {
             }
         }
 
-        // 5. Known RBAC-visible person names (positive).
-        let (people, after_people) = extract_known_people(&text, &input.known_person_names);
-        turn.person_names = people;
-        text = after_people;
-
-        // 5b. Face-count cues ("solo", "couple", "group shot").
+        // 5. Face-count cues ("solo", "couple", "group shot").
         let (min_f, max_f, after_fc) = extract_face_counts(&text, !turn.person_names.is_empty());
         turn.min_faces = min_f;
         turn.max_faces = max_f;
@@ -447,7 +447,7 @@ pub fn filter_control(message: &str, prior: &RouterPlan) -> Option<RouterPlan> {
 
 /// Recognize only short, self-contained filter commands. Words left over
 /// after extracting the filters must be request boilerplate. In particular,
-/// never skip the selected model for a subject, a name or an open question.
+/// keep the selected model for free text, uncued names and open questions.
 pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     let text = input.user_message.trim().trim_end_matches(['.', '!', '?']);
     if text.is_empty() || text.len() > 120 {
@@ -467,13 +467,31 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     } else {
         (None, lower)
     };
+    let has_person_cue = rest.split_whitespace().any(|word| {
+        matches!(
+            word,
+            "featuring" | "of" | "with" | "without" | "except" | "excluding" | "not" | "no"
+        )
+    });
+    let (has_person, rest) = if has_person_cue && !input.known_person_names.is_empty() {
+        let people = people::extract(&rest, &input.known_person_names, None);
+        if !people.all_explicit || rest.split_whitespace().any(|w| w == "or") {
+            return false;
+        }
+        (
+            !people.included.is_empty() || !people.excluded.is_empty(),
+            people.rest,
+        )
+    } else {
+        (false, rest)
+    };
     let (sort, rest) = extract_sort_by(&rest);
     if !matches!(sort.as_deref(), None | Some("capture_desc" | "capture_asc")) {
         return false;
     }
     let (kind, rest) = extract_kind(&rest);
     let (favorite, rest) = extract_favorite(&rest);
-    if dates.is_none() && sort.is_none() && kind.is_none() && favorite.is_none() {
+    if !has_person && dates.is_none() && sort.is_none() && kind.is_none() && favorite.is_none() {
         return false;
     }
     rest.split_whitespace().all(|word| {
@@ -1383,44 +1401,6 @@ fn tokenize_with_spans(text: &str) -> Vec<(&str, usize, usize)> {
     out
 }
 
-fn extract_excluded_people(text: &str, known_names: &[String]) -> (Vec<String>, String) {
-    let mut sorted: Vec<&str> = known_names
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-    let mut current = text.to_string();
-    let mut excluded = Vec::new();
-
-    for name in &sorted {
-        let first = name.split_whitespace().next().unwrap_or(name);
-        let candidates: Vec<&str> = if first.len() >= 2 && !first.eq_ignore_ascii_case(name) {
-            vec![*name, first]
-        } else {
-            vec![*name]
-        };
-        for cand in candidates {
-            for neg in ["without", "except", "excluding", "no", "not"] {
-                let phrase = format!("{neg} {cand}");
-                if let Some((s, e)) = find_word_phrase_ci(&current, &phrase) {
-                    if !excluded
-                        .iter()
-                        .any(|m: &String| m.eq_ignore_ascii_case(name))
-                    {
-                        excluded.push((*name).to_string());
-                    }
-                    current = remove_span(&current, s, e);
-                    break;
-                }
-            }
-        }
-    }
-
-    (excluded, current)
-}
-
 fn extract_excluded_location(text: &str, known_folders: &[String]) -> (Option<String>, String) {
     for trigger in [
         "not from",
@@ -1446,80 +1426,6 @@ fn extract_excluded_location(text: &str, known_folders: &[String]) -> (Option<St
         }
     }
     (None, text.to_string())
-}
-
-fn extract_known_people(text: &str, known_names: &[String]) -> (Vec<String>, String) {
-    let mut sorted: Vec<&str> = known_names
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-    let mut current = text.to_string();
-    let mut matched = Vec::new();
-
-    for name in &sorted {
-        if let Some((start, end)) = find_word_phrase_ci(&current, name) {
-            if !matched
-                .iter()
-                .any(|m: &String| m.eq_ignore_ascii_case(name))
-            {
-                matched.push((*name).to_string());
-            }
-            let prefix = current[..start].trim_end();
-            let mut span_start = start;
-            for prep in ["featuring", "with", "of", "by"] {
-                if let Some(stripped) = prefix.strip_suffix_ci_word(prep) {
-                    span_start = stripped.len();
-                    break;
-                }
-            }
-            current = remove_span(&current, span_start, end);
-        }
-    }
-
-    // Fallback: unique first-name match (e.g. "Nate" -> "Nate Higgers").
-    for name in &sorted {
-        let Some(first) = name.split_whitespace().next() else {
-            continue;
-        };
-        if first.len() < 2 || first.eq_ignore_ascii_case(name) {
-            continue;
-        }
-        let is_unique = sorted
-            .iter()
-            .filter(|other| {
-                other
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|w| w.eq_ignore_ascii_case(first))
-            })
-            .count()
-            == 1;
-        if !is_unique {
-            continue;
-        }
-        if let Some((start, end)) = find_word_phrase_ci(&current, first) {
-            if !matched
-                .iter()
-                .any(|m: &String| m.eq_ignore_ascii_case(name))
-            {
-                matched.push((*name).to_string());
-            }
-            let prefix = current[..start].trim_end();
-            let mut span_start = start;
-            for prep in ["featuring", "with", "of", "by"] {
-                if let Some(stripped) = prefix.strip_suffix_ci_word(prep) {
-                    span_start = stripped.len();
-                    break;
-                }
-            }
-            current = remove_span(&current, span_start, end);
-        }
-    }
-
-    (matched, current)
 }
 
 fn extract_face_counts(text: &str, has_named_person: bool) -> (Option<u32>, Option<u32>, String) {
@@ -2950,6 +2856,85 @@ mod tests {
     }
 
     #[test]
+    fn people_match_full_names_first_and_keep_shared_first_names_for_the_picker() {
+        let router = ClassicChatRouter::new();
+        for (prompt, include, exclude) in [
+            (
+                "Find photos of Alex without Morgan",
+                vec!["Alex"],
+                vec!["Morgan Chu"],
+            ),
+            (
+                "Find photos of Morgan without Alex",
+                vec!["Morgan Chu"],
+                vec!["Alex"],
+            ),
+            (
+                "Show photos with Alex Lin except for Alex Robertson",
+                vec!["Alex Lin"],
+                vec!["Alex Robertson"],
+            ),
+            (
+                "Find photos of Alex Robertson without Alex Lin",
+                vec!["Alex Robertson"],
+                vec!["Alex Lin"],
+            ),
+            (
+                "Show photos of ÉLODIE without Morgan and Alex Lin",
+                vec!["Élodie"],
+                vec!["Morgan Chu", "Alex Lin"],
+            ),
+            (
+                "Show photos with 李, Morgan and Élodie",
+                vec!["李", "Morgan Chu", "Élodie"],
+                vec![],
+            ),
+            ("Show photos of Alex   Lin", vec!["Alex Lin"], vec![]),
+        ] {
+            let mut input = test_input(prompt, RouterPlan::default());
+            input.known_person_names = ["Alex Robertson", "Morgan Chu", "Alex Lin", "Élodie", "李"]
+                .map(String::from)
+                .into();
+            for _ in 0..2 {
+                assert!(is_filter_only_request(&input), "{prompt}");
+                let plan = router.parse_turn(&input);
+                assert_eq!(plan.person_names, include, "{prompt}");
+                assert_eq!(plan.exclude_person_names, exclude, "{prompt}");
+                assert_eq!(plan.semantic_query, None, "{prompt}");
+                assert_eq!(plan.location_query, None, "{prompt}");
+                input.known_person_names.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn named_people_are_matched_at_word_boundaries_outside_ocr() {
+        let mut input = test_input(
+            "Show photos of Morganville with text saying \"without Chris\"",
+            RouterPlan::default(),
+        );
+        input.known_person_names = vec!["Morgan".into(), "Chris".into()];
+        assert!(!is_filter_only_request(&input));
+        let plan = ClassicChatRouter::new().parse_turn(&input);
+        assert!(plan.person_names.is_empty() && plan.exclude_person_names.is_empty());
+        assert_eq!(plan.ocr_terms.as_deref(), Some("without Chris"));
+        assert_eq!(plan.semantic_query.as_deref(), Some("Morganville"));
+    }
+
+    #[test]
+    fn short_name_matching_scales_with_the_visible_people_list() {
+        let mut input = test_input(
+            "Show photos of Sam without Person14999",
+            RouterPlan::default(),
+        );
+        input.known_person_names = (0..15_000).map(|i| format!("Person{i} Surname")).collect();
+        input.known_person_names.push("Sam Lee".into());
+        let plan = ClassicChatRouter::new().parse_turn(&input);
+        assert_eq!(plan.person_names, ["Sam Lee"]);
+        assert_eq!(plan.exclude_person_names, ["Person14999 Surname"]);
+    }
+
+    #[test]
     fn direct_filters_are_narrow_and_keep_date_refinements() {
         let router = ClassicChatRouter::new();
         for prompt in [
@@ -2964,6 +2949,10 @@ mod tests {
             "Show me videos",
             "Only show photos",
             "Show videos from yesterday",
+            "Only show favorites with Sebastian",
+            "Find photos of Sebastian without AJ",
+            "Show videos with AJ and Sebastian",
+            "Show photos without Sebastian",
         ] {
             let input = test_input(prompt, RouterPlan::default());
             assert!(is_filter_only_request(&input), "{prompt}");
@@ -2975,7 +2964,9 @@ mod tests {
         for prompt in [
             "Show my newest photos of the lake",
             "Who is in my favorites?",
-            "Only show favorites with Sebastian",
+            "Only show favorites with somebody",
+            "Show photos of Sebastian or AJ",
+            "Show night photos with AJ",
             "How many photos?",
             "Last 5 pictures",
             "Photos from two weeks in Japan",

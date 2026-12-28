@@ -1207,8 +1207,8 @@ pub async fn send_message(
 
     turn.check()?;
     let policy = state.resources.policy.read().clone();
-    // Dates, favorites and sort controls need neither a GPU sample nor a
-    // model launch. Keep Maximum available for testing every model request.
+    // Direct filters, including named people, need neither a GPU sample nor
+    // a model launch. Keep Maximum available for testing every model request.
     let editing_filters = control.is_some();
     let filter_only = editing_filters
         || (policy.mode == crate::ai::resources::Mode::Balanced
@@ -1591,7 +1591,10 @@ pub async fn send_message(
                 &known_people_for_msg,
             )
         } else {
-            format!("Found {} matching item(s).", search_resp.total_count)
+            match search_resp.total_count {
+                1 => "Found 1 matching item.".to_string(),
+                count => format!("Found {count} matching items."),
+            }
         };
     } else if has_any_search_criteria && search_resp.items.is_empty() {
         let lower = plan.assistant_reply.to_ascii_lowercase();

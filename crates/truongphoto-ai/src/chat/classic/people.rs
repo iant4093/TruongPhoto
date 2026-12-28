@@ -1,0 +1,266 @@
+//! Resolve only names present in the message. Index the short message, not
+//! the entire People list. An ambiguous first name stays short so the server
+//! can offer the same identity picker for including and excluding someone.
+use super::{extract_ocr, extract_semantic_query, StripSuffixWord};
+use std::collections::{HashMap, HashSet};
+use truongphoto_core::RouterPlan;
+
+#[derive(Default)]
+pub(super) struct People {
+    pub(super) included: Vec<String>,
+    pub(super) excluded: Vec<String>,
+    pub(super) rest: String,
+    pub(super) all_explicit: bool,
+}
+
+struct Word {
+    key: String,
+    start: usize,
+    end: usize,
+}
+
+fn trim_word(s: &str) -> &str {
+    s.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+}
+
+fn words(text: &str) -> Vec<Word> {
+    let mut pos = 0;
+    text.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '，' | '、'))
+        .filter_map(|piece| {
+            let base = pos;
+            pos += piece.len();
+            let word = trim_word(piece);
+            if word.is_empty() {
+                return None;
+            }
+            let start = base + piece.find(word)?;
+            Some(Word {
+                key: word.to_lowercase(),
+                start,
+                end: start + word.len(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct Hit<'a> {
+    last: usize,
+    label: &'a str,
+    exact: bool,
+}
+
+fn find_names<'a>(
+    text: &'a str,
+    tokens: &[Word],
+    known: &'a [String],
+    proposed: &[&'a str],
+) -> Vec<Option<Hit<'a>>> {
+    let mut starts: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, word) in tokens.iter().enumerate() {
+        starts.entry(&word.key).or_default().push(i);
+    }
+    let mut hits: Vec<Option<Hit<'a>>> = vec![None; tokens.len()];
+    for (name, from_library) in known
+        .iter()
+        .map(|p| (p.as_str(), true))
+        .chain(proposed.iter().map(|p| (*p, false)))
+    {
+        let name = name.trim();
+        let mut parts = name.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let key = trim_word(first).to_lowercase();
+        let Some(positions) = starts.get(key.as_str()) else {
+            continue;
+        };
+        for &i in positions {
+            let mut last = i;
+            let exact = parts.clone().all(|part| {
+                let Some(next) = tokens.get(last + 1) else {
+                    return false;
+                };
+                if !text[tokens[last].end..next.start].trim().is_empty()
+                    || next.key != trim_word(part).to_lowercase()
+                {
+                    return false;
+                }
+                last += 1;
+                true
+            });
+            if exact {
+                // Prefer a full name over any nickname. A model suggestion
+                // cannot override a known identity, including a shared alias.
+                if hits[i].is_none_or(|old| from_library && (!old.exact || last > old.last)) {
+                    hits[i] = Some(Hit {
+                        last,
+                        label: name,
+                        exact: true,
+                    });
+                }
+            } else if from_library && (first.len() > 1 || !first.is_ascii()) {
+                match hits[i] {
+                    None => {
+                        hits[i] = Some(Hit {
+                            last: i,
+                            label: name,
+                            exact: false,
+                        })
+                    }
+                    Some(hit) if !hit.exact && hit.label != name => {
+                        hits[i] = Some(Hit {
+                            label: &text[tokens[i].start..tokens[i].end],
+                            ..hit
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    hits
+}
+
+const NEGATIVE: &[&str] = &[
+    "not with",
+    "except for",
+    "without",
+    "except",
+    "excluding",
+    "not",
+    "no",
+];
+const POSITIVE: &[&str] = &["featuring", "with", "of", "by"];
+
+pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) -> People {
+    let mut result = People {
+        all_explicit: true,
+        ..People::default()
+    };
+    let proposed = model
+        .map(|p| {
+            p.person_names
+                .iter()
+                .chain(&p.exclude_person_names)
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if known.is_empty() && proposed.is_empty() {
+        result.rest = text.to_string();
+        return result;
+    }
+    let tokens = words(text);
+    let hits = find_names(text, &tokens, known, &proposed);
+    let mut cursor = 0;
+    let mut previous = None;
+    let mut seen = HashSet::new();
+    for (word, hit) in tokens.iter().zip(hits) {
+        let Some(hit) = hit else {
+            continue;
+        };
+        if word.start < cursor {
+            continue;
+        }
+        let end = tokens[hit.last].end;
+        let prefix = text[cursor..word.start].trim_end();
+        let connector = prefix
+            .trim()
+            .trim_matches([',', '，', '、'])
+            .trim()
+            .to_ascii_lowercase();
+        let list = !prefix.is_empty() && matches!(connector.as_str(), "" | "and" | "or" | "&");
+        let mut before = prefix;
+        let mut explicit = true;
+        let mut excluded = if let Some(rest) =
+            NEGATIVE.iter().find_map(|p| prefix.strip_suffix_ci_word(p))
+        {
+            before = rest;
+            true
+        } else if let Some(rest) = POSITIVE.iter().find_map(|p| prefix.strip_suffix_ci_word(p)) {
+            before = rest;
+            false
+        } else if let Some(neg) = previous.filter(|_| list) {
+            before = "";
+            neg
+        } else {
+            explicit = false;
+            false
+        };
+        // A location or topic can also be a name. In model mode do not add
+        // a positive filter for an incidental token the model didn't request.
+        if let Some(plan) = model {
+            let typed = &text[word.start..end];
+            let requested = |p: &String| {
+                let p = p.trim().to_lowercase();
+                p == hit.label.to_lowercase()
+                    || p == typed.to_lowercase()
+                    || p.split_whitespace().next() == Some(word.key.as_str())
+            };
+            let negative = plan.exclude_person_names.iter().any(requested);
+            if !excluded && !negative && !plan.person_names.iter().any(requested) {
+                continue;
+            }
+            if !explicit && negative {
+                excluded = true;
+            }
+        }
+        result.all_explicit &= explicit;
+        previous = Some(excluded);
+        if seen.insert(hit.label.to_lowercase()) {
+            let names = if excluded {
+                &mut result.excluded
+            } else {
+                &mut result.included
+            };
+            names.push(hit.label.to_string());
+        }
+        result.rest.push_str(before);
+        result.rest.push(' ');
+        cursor = end;
+    }
+    result.rest.push_str(&text[cursor..]);
+    result.rest = result.rest.trim().to_string();
+    result
+}
+
+/// Only the current turn belongs here. A refinement inherits prior people
+/// later, alongside the other prior filters, in merge_router_plan.
+pub(in crate::chat) fn ground_people(text: &str, known: &[String], plan: &mut RouterPlan) {
+    let (_, message) = extract_ocr(text);
+    let people = extract(&message, known, Some(plan));
+    let changed =
+        plan.person_names != people.included || plan.exclude_person_names != people.excluded;
+    if changed {
+        // A discarded name may also be in the generated reply or suggestions.
+        // Let the server describe the actual matches after search.
+        plan.assistant_reply.clear();
+        plan.follow_up_suggestions.clear();
+    }
+    let mut applied = plan
+        .person_names
+        .iter()
+        .chain(&plan.exclude_person_names)
+        .chain(&people.included)
+        .chain(&people.excluded)
+        .cloned()
+        .collect::<Vec<_>>();
+    plan.person_names = people.included;
+    plan.exclude_person_names = people.excluded;
+
+    // Models often repeat the entire request in the semantic field. A
+    // vector search for "without Chris" can actually favor Chris.
+    if applied.is_empty() || plan.ocr_terms.is_some() {
+        return;
+    }
+    if let Some(subject) = &plan.semantic_query {
+        if let Some(place) = &plan.location_query {
+            applied.push(place.clone());
+        }
+        let leftover = extract(subject, &applied, None);
+        if !leftover.included.is_empty() || !leftover.excluded.is_empty() {
+            plan.semantic_query = extract_semantic_query(&leftover.rest);
+        }
+    }
+}

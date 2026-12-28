@@ -2598,6 +2598,7 @@ fn sanitize_sidecar_plan_with_tz(
     .iter()
     .any(|kw| lower.contains(kw));
 
+    super::classic::ground_people(user_message, known_people, plan);
     let is_meta_info_question = is_meta_library_question(&lower);
 
     let has_specific_count_filter = (plan_has_any_criteria(plan)
@@ -2662,7 +2663,6 @@ fn sanitize_sidecar_plan_with_tz(
             *plan = merged;
         }
     }
-    let _ = known_people;
 
     // Strip speculative tags when the user never asked for a tag ("tagged X" / "#X").
     // If a stripped tag matches a known folder or was the only subject cue (e.g. "highest ISO zoo photos"
@@ -4205,6 +4205,70 @@ mod tests {
         );
         assert_eq!(text.date_from_ms, None);
         assert_eq!(text.date_to_ms, None);
+    }
+
+    #[test]
+    fn model_person_filters_are_grounded_and_exclusions_dont_become_subjects() {
+        let people = [
+            "Morgan".to_string(),
+            "Chris".to_string(),
+            "Alex Lin".to_string(),
+            "Alex Gupta".to_string(),
+        ];
+        let clean = |msg: &str, plan: &mut RouterPlan| {
+            sanitize_sidecar_plan(msg, &RouterPlan::default(), &[], &people, fixed_now(), plan);
+        };
+        let mut camera = RouterPlan {
+            person_names: vec!["Morgan".into(), "Chris".into()],
+            exclude_person_names: vec!["Alex".into()],
+            semantic_query: Some("portraits".into()),
+            assistant_reply: "Searching for Morgan and Chris.".into(),
+            follow_up_suggestions: vec!["Only Morgan".into()],
+            ..Default::default()
+        };
+        clean(
+            "Find portraits taken with the X-T5 at 56mm and f/1.4",
+            &mut camera,
+        );
+        assert!(camera.person_names.is_empty() && camera.exclude_person_names.is_empty());
+        assert!(!camera.assistant_reply.contains("Morgan"));
+        assert!(camera.follow_up_suggestions.is_empty());
+        assert_eq!(camera.semantic_query.as_deref(), Some("portraits"));
+
+        for subject in [
+            "photos of Morgan in Portland excluding Chris",
+            "photos of Morgan in Portland without Chris",
+        ] {
+            let mut plan = RouterPlan {
+                person_names: vec!["Morgan".into()],
+                location_query: Some("Portland".into()),
+                semantic_query: Some(subject.to_string()),
+                ..Default::default()
+            };
+            clean("Find photos of Morgan in Portland without Chris", &mut plan);
+            assert_eq!(plan.person_names, ["Morgan"]);
+            assert_eq!(plan.exclude_person_names, ["Chris"]);
+            assert_eq!(plan.location_query.as_deref(), Some("Portland"));
+            assert_eq!(plan.semantic_query, None);
+        }
+        let mut shared = RouterPlan {
+            person_names: vec!["Alex Lin".into(), "Chris".into()],
+            semantic_query: Some("a blue boat with Alex without Chris".into()),
+            ..Default::default()
+        };
+        clean("Find a blue boat with Alex without Chris", &mut shared);
+        assert_eq!(shared.person_names, ["Alex"]);
+        assert_eq!(shared.exclude_person_names, ["Chris"]);
+        assert_eq!(shared.semantic_query.as_deref(), Some("blue boat"));
+
+        let mut ocr = RouterPlan {
+            person_names: vec!["Chris".into()],
+            ocr_terms: Some("Chris".into()),
+            ..Default::default()
+        };
+        clean("Show a sign with text saying \"Chris\"", &mut ocr);
+        assert!(ocr.person_names.is_empty() && ocr.exclude_person_names.is_empty());
+        assert_eq!(ocr.ocr_terms.as_deref(), Some("Chris"));
     }
 
     #[test]
