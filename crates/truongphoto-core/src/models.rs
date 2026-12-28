@@ -2151,6 +2151,8 @@ pub struct BackupSnapshotView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupListResponse {
     pub items: Vec<BackupSnapshotView>,
+    #[serde(default)]
+    pub directory_missing: bool,
     pub backup_dir: String,
     pub interval_hours: u32,
     pub keep_count: u32,
@@ -2738,6 +2740,7 @@ mod tests {
 
         let backup_list = BackupListResponse {
             items: vec![snapshot],
+            directory_missing: false,
             backup_dir: "/data/backups".to_string(),
             interval_hours: 24,
             keep_count: 7,

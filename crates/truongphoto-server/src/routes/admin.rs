@@ -516,8 +516,6 @@ pub async fn update_settings(
         }
     }
     // The uploads folder is watched and imported: the other storage folders may not be (or be
-    // inside) it, or thumbnails would be imported as photos.
-    // The uploads folder is watched and imported: the other storage folders may not be (or be
     // inside) it, or thumbnails would be imported as photos. Only pairs where something changed
     // are checked, so an older layout never blocks unrelated saves.
     let pick = |new: &Option<String>, old: &String| new.clone().unwrap_or_else(|| old.clone());
@@ -665,12 +663,22 @@ pub async fn list_backups(
         .await?;
 
     let backup_dir_path = PathBuf::from(&settings.backup_dir);
-    let items = tokio::task::spawn_blocking(move || list_backup_snapshots(&backup_dir_path))
+    let scan = tokio::task::spawn_blocking(move || list_backup_snapshots(&backup_dir_path))
         .await
         .map_err(|e| AppError::internal(format!("Failed to scan backup directory: {e}")))?;
 
+    let (items, directory_missing) = match scan {
+        Ok(items) => (items, false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), true),
+        Err(err) => {
+            return Err(AppError::internal(format!(
+                "Could not read the backup directory. Check the drive and permissions. {err}"
+            )))
+        }
+    };
     Ok(Json(BackupListResponse {
         items,
+        directory_missing,
         backup_dir: settings.backup_dir,
         interval_hours: settings.backup_interval_hours,
         keep_count: settings.backup_keep_count,

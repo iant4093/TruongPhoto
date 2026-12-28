@@ -336,7 +336,7 @@ describe('Polished Native UX Features', () => {
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url === '/api/system/info') {
+        if (url === '/api/system/info?compact=true') {
           return jsonResponse({
             version: '0.1.0',
             platform: 'macos',

@@ -26,7 +26,7 @@ const useUploads = (respond: (init: RequestInit) => Promise<Response>) => {
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     if (path === '/api/uploads') return respond(init);
     if (path === '/api/folders') return json({ items: [] });
-    if (path === '/api/system/info') return json({});
+    if (path === '/api/system/info?compact=true') return json({});
     throw new Error('Unexpected path ' + path);
   });
 };

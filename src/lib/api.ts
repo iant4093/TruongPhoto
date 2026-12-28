@@ -236,7 +236,7 @@ export const getHealth = (): Promise<HealthResponse> =>
   request<HealthResponse>('/api/health', { method: 'GET' });
 
 export const getSystemInfo = (signal?: AbortSignal): Promise<SystemInfoResponse> =>
-  request<SystemInfoResponse>('/api/system/info', { method: 'GET', signal });
+  request<SystemInfoResponse>('/api/system/info?compact=true', { method: 'GET', signal });
 
 // First-Run Setup
 export const getSetupStatus = (signal?: AbortSignal): Promise<SetupStatusResponse> =>
@@ -572,7 +572,12 @@ export const listPeople = (opts?: {
 };
 
 export const listTrash = (signal?: AbortSignal): Promise<TrashListResponse> => {
-  return request<TrashListResponse>('/api/trash?preview=true', { method: 'GET', signal });
+  return timedRead(
+    '/api/trash?preview=true',
+    signal,
+    45_000,
+    'Loading Trash timed out. Try again.',
+  );
 };
 
 // Phase 1 Media URL Helpers
@@ -1559,8 +1564,13 @@ export const enableTailscaleServe = (): Promise<TailscaleStatus> =>
 export const disableTailscaleServe = (): Promise<TailscaleStatus> =>
   request<TailscaleStatus>('/api/admin/tailscale/disable', { method: 'POST' });
 
-export const listBackups = (): Promise<BackupListResponse> =>
-  request<BackupListResponse>('/api/admin/backups', { method: 'GET' });
+export const listBackups = (signal?: AbortSignal): Promise<BackupListResponse> =>
+  timedRead(
+    '/api/admin/backups',
+    signal,
+    30_000,
+    'Loading backup history timed out. Check that the drive is connected and try again.',
+  );
 
 export const systemQrUrl = (url: string): string => `/api/system/qr?url=${encodeURIComponent(url)}`;
 

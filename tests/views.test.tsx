@@ -204,7 +204,7 @@ describe('PinGateView', () => {
       if (url === '/api/auth/me') {
         return jsonResponse({ user: sampleViewer, allowed_folder_ids: ['f-1'] });
       }
-      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -316,7 +316,7 @@ describe('SetupWizardView', () => {
       }
       if (url === '/api/auth/me')
         return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
-      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
       if (url === '/api/admin/settings') return jsonResponse(sampleSettings);

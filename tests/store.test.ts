@@ -703,7 +703,7 @@ describe('useAppStore.ts', () => {
         return jsonResponse({ initialized: true, authenticated: true });
       if (url === '/api/auth/me')
         return jsonResponse({ user: sampleViewer, allowed_folder_ids: ['f-1'] });
-      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders' && first) {
         first = false;
         active = init!.signal!;
@@ -787,7 +787,7 @@ describe('useAppStore.ts', () => {
             return jsonResponse({ initialized: true, authenticated: true });
           case '/api/auth/me':
             return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
-          case '/api/system/info':
+          case '/api/system/info?compact=true':
             return jsonResponse(sampleSystemInfo);
           case '/api/folders':
             return jsonResponse({ items: sampleFolders });
@@ -879,7 +879,7 @@ describe('useAppStore.ts', () => {
       }
       if (url === '/api/auth/me')
         return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
-      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
       if (url === '/api/admin/settings') return jsonResponse(sampleSettings);
@@ -928,7 +928,7 @@ describe('useAppStore.ts', () => {
       }
       if (url === '/api/auth/me')
         return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
-      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
       if (url === '/api/admin/settings') return jsonResponse(sampleSettings);
@@ -1005,7 +1005,7 @@ describe('useAppStore.ts', () => {
       if (url === '/api/auth/me') {
         return jsonResponse({ user: sampleViewer, allowed_folder_ids: ['f-1'] });
       }
-      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -1043,7 +1043,7 @@ describe('useAppStore.ts', () => {
       if (url === '/api/auth/status') return jsonResponse(authStatus);
       if (url === '/api/auth/me')
         return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
-      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
       if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
       if (url === '/api/admin/users') return jsonResponse({ items: sampleAdminUsers });
       if (url === '/api/admin/settings') return jsonResponse(sampleSettings);
@@ -1111,7 +1111,7 @@ describe('live library counters', () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         urls.push(url);
-        if (url === '/api/system/info') {
+        if (url === '/api/system/info?compact=true') {
           return jsonResponse({
             ...sampleSystemInfo,
             stats: { ...sampleSystemInfo.stats, asset_count: 9_019 },
@@ -1139,7 +1139,7 @@ describe('live library counters', () => {
     }
 
     await vi.advanceTimersByTimeAsync(0);
-    expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(1);
+    expect(urls.filter((u) => u === '/api/system/info?compact=true')).toHaveLength(1);
     expect(urls.filter((u) => u === '/api/folders')).toHaveLength(1);
     expect(urls.filter((u) => u === '/api/admin/ai/models')).toHaveLength(1);
     expect(useAppStore.getState().systemInfo?.stats.asset_count).toBe(9_019);
@@ -1155,9 +1155,9 @@ describe('live library counters', () => {
       message: null,
     });
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(1);
+    expect(urls.filter((u) => u === '/api/system/info?compact=true')).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(4_000);
-    expect(urls.filter((u) => u === '/api/system/info')).toHaveLength(2);
+    expect(urls.filter((u) => u === '/api/system/info?compact=true')).toHaveLength(2);
   });
 
   it('leaves the AI queue alone while nothing shows it', async () => {

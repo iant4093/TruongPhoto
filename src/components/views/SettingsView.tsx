@@ -27,7 +27,6 @@ import {
   enableTailscaleServe,
   getMapConfig,
   getTailscaleStatus,
-  listBackups,
   scanFolder,
   systemQrUrl,
   triggerBackup,
@@ -47,10 +46,11 @@ import {
 } from '../../lib/tauri';
 import { confirmAction, notifyError, notifyInfo, notifySuccess } from '../../store/feedback';
 import { useAppStore } from '../../store/useAppStore';
+import { profileGeneration } from '../../lib/profileCache';
+import { BackupHistory } from '../BackupHistory';
 import type {
   AdminUserView,
   BackupResult,
-  BackupSnapshotView,
   FolderView,
   MapConfigResponse,
   MapTileMode,
@@ -201,10 +201,15 @@ export const SettingsView: React.FC = () => {
   const [backupIntervalHours, setBackupIntervalHours] = useState(
     String(adminSettings?.backup_interval_hours ?? 24),
   );
-  const [backupHistory, setBackupHistory] = useState<BackupSnapshotView[]>([]);
+  const [savingBackupPolicy, setSavingBackupPolicy] = useState(false);
   const [savingStorage, setSavingStorage] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [lastBackup, setLastBackup] = useState<BackupResult | null>(null);
+  const backupBusy = savingStorage || savingBackupPolicy || backingUp;
+  const unsavedBackup =
+    adminSettings != null &&
+    (backupDir.trim() !== adminSettings.backup_dir ||
+      Number(backupKeepCount) !== adminSettings.backup_keep_count);
 
   // Power & Thermal Throttling state
   const [cpuThrottlePercent, setCpuThrottlePercent] = useState(
@@ -240,6 +245,7 @@ export const SettingsView: React.FC = () => {
   }, [srvCacheLimitGb]);
   useEffect(() => {
     if (srvBackupDir !== undefined) setBackupDir(srvBackupDir);
+    setLastBackup(null);
   }, [srvBackupDir]);
   useEffect(() => {
     if (srvBackupKeepCount !== undefined) setBackupKeepCount(String(srvBackupKeepCount));
@@ -285,11 +291,6 @@ export const SettingsView: React.FC = () => {
     void getTailscaleStatus()
       .then((status) => {
         if (alive) setTailscaleStatus(status);
-      })
-      .catch(() => {});
-    void listBackups()
-      .then((res) => {
-        if (alive) setBackupHistory(res.items);
       })
       .catch(() => {});
     return () => {
@@ -588,10 +589,11 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleBackupIntervalChange = async (value: string) => {
+    const hours = Number(value);
+    if (backupBusy || !Number.isSafeInteger(hours) || hours < 0) return;
     const previous = backupIntervalHours;
     setBackupIntervalHours(value);
-    const hours = Number.parseInt(value, 10);
-    if (!Number.isFinite(hours) || hours < 0) return;
+    setSavingBackupPolicy(true);
     try {
       await updateAdminSettings({ backup_interval_hours: hours });
       await refreshAdminData();
@@ -600,6 +602,8 @@ export const SettingsView: React.FC = () => {
       // Show the schedule that's actually saved.
       setBackupIntervalHours(previous);
       notifyError(err, 'Could not update backup schedule');
+    } finally {
+      setSavingBackupPolicy(false);
     }
   };
 
@@ -666,16 +670,17 @@ export const SettingsView: React.FC = () => {
 
   const handleSaveStorage = async (event: React.FormEvent) => {
     event.preventDefault();
-    const limitGb = Number.parseInt(cacheLimitGb, 10);
-    const keepCount = Number.parseInt(backupKeepCount, 10);
-    if (!Number.isFinite(limitGb) || limitGb < 1 || !Number.isFinite(keepCount) || keepCount < 1) {
+    if (backupBusy || !adminSettings) return;
+    // An HTML number input accepts exponents. parseInt("1e2") would prune all but one backup.
+    const limitGb = Number(cacheLimitGb);
+    const keepCount = Number(backupKeepCount);
+    if (![limitGb, keepCount].every((n) => Number.isSafeInteger(n) && n >= 1 && n <= 0xffff_ffff)) {
       notifyError(new Error('Cache limit and backup retention must be positive integers.'));
       return;
     }
 
     setSavingStorage(true);
     try {
-      const intervalHours = Number.parseInt(backupIntervalHours, 10);
       await updateAdminSettings({
         managed_uploads_dir: uploadsDir.trim(),
         thumbnails_dir: thumbsDir.trim(),
@@ -683,9 +688,6 @@ export const SettingsView: React.FC = () => {
         cache_limit_gb: limitGb,
         backup_dir: backupDir.trim(),
         backup_keep_count: keepCount,
-        ...(Number.isFinite(intervalHours) && intervalHours >= 0
-          ? { backup_interval_hours: intervalHours }
-          : {}),
       });
       await refreshAdminData();
       notifySuccess('Saved storage configuration');
@@ -697,16 +699,16 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleBackupNow = async () => {
+    if (backupBusy || unsavedBackup || !adminSettings) return;
+    const generation = profileGeneration();
     setBackingUp(true);
     try {
       const result = await triggerBackup();
+      if (generation !== profileGeneration()) return;
       setLastBackup(result);
-      void listBackups()
-        .then((res) => setBackupHistory(res.items))
-        .catch(() => {});
       notifySuccess(`Library backup created (${formatBytes(result.size_bytes)})`);
     } catch (err) {
-      notifyError(err, 'Backup failed');
+      if (generation === profileGeneration()) notifyError(err, 'Backup failed');
     } finally {
       setBackingUp(false);
     }
@@ -1559,6 +1561,7 @@ export const SettingsView: React.FC = () => {
                     <span>Backup Interval</span>
                     <Dropdown
                       label="Backup Interval"
+                      disabled={!adminSettings || backupBusy}
                       value={backupIntervalHours}
                       options={[
                         ['0', 'Manual (0h)'],
@@ -1575,24 +1578,40 @@ export const SettingsView: React.FC = () => {
                   label="Include face and image-search data"
                   description="Save analysis files beside each database snapshot. Applies to manual and scheduled backups. Each copy may add several GB. Keep backups private and back up original photos separately."
                   checked={adminSettings?.backup_vectors ?? false}
-                  disabled={!adminSettings || backingUp}
-                  onChange={(next) => void handleToggleSetting('backup_vectors', next)}
+                  disabled={!adminSettings || backupBusy}
+                  onChange={(next) => {
+                    setSavingBackupPolicy(true);
+                    void handleToggleSetting('backup_vectors', next).finally(() =>
+                      setSavingBackupPolicy(false),
+                    );
+                  }}
                 />
                 <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="button"
-                    disabled={backingUp}
+                    disabled={!adminSettings || backupBusy || unsavedBackup}
+                    aria-describedby={unsavedBackup ? 'save-backup-settings' : undefined}
                     onClick={() => void handleBackupNow()}
                   >
                     <DatabaseBackup size={14} />
                     {backingUp ? 'Backing Up…' : 'Back Up Library Now'}
                   </button>
-                  <button type="submit" className="button button-primary" disabled={savingStorage}>
+                  <button
+                    type="submit"
+                    className="button button-primary"
+                    disabled={!adminSettings || backupBusy}
+                  >
                     {savingStorage ? 'Saving…' : 'Save Storage Settings'}
                   </button>
                 </div>
 
+                {unsavedBackup && (
+                  <div id="save-backup-settings" className="view-subtitle" role="status">
+                    Save storage settings before backing up to apply the new folder or retention
+                    count.
+                  </div>
+                )}
                 {lastBackup && (
                   <div className="backup-summary" role="status">
                     Backup saved to <strong>{lastBackup.path}</strong> (
@@ -1618,40 +1637,9 @@ export const SettingsView: React.FC = () => {
                   backup.
                 </div>
 
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
-                  <div className="workspace-label" style={{ marginBottom: 6 }}>
-                    Backup Snapshot History
-                  </div>
-                  {backupHistory.length === 0 ? (
-                    <div className="view-subtitle" style={{ marginTop: 0 }}>
-                      No backup snapshots found yet.
-                    </div>
-                  ) : (
-                    <div style={{ overflowX: 'auto' }}>
-                      <table className="backup-table">
-                        <thead>
-                          <tr>
-                            <th>Filename</th>
-                            <th>Size</th>
-                            <th>Created</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {backupHistory.map((snap) => (
-                            <tr key={snap.filename}>
-                              <td>{snap.filename}</td>
-                              <td>
-                                {formatBytes(snap.size_bytes)}
-                                {snap.includes_vectors ? ' · Includes analysis' : ''}
-                              </td>
-                              <td>{formatDateTime(snap.created_at_ms)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
+                {showAdvancedSettings && (
+                  <BackupHistory key={`${srvBackupDir}:${lastBackup?.created_at_ms ?? 0}`} />
+                )}
               </form>
 
               <SectionTitle>Power &amp; Thermal Throttling</SectionTitle>

@@ -1225,6 +1225,7 @@ export interface BackupSnapshotView {
 }
 
 export interface BackupListResponse {
+  directory_missing?: boolean;
   items: BackupSnapshotView[];
   backup_dir: string;
   interval_hours: number;

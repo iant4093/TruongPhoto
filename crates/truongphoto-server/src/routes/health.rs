@@ -55,10 +55,19 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Result<Json<HealthRes
     }))
 }
 
+#[derive(serde::Deserialize)]
+pub struct SystemInfoQuery {
+    /// The main window and tray do not display snapshot history. An unmounted
+    /// backup drive should never delay their startup or background refreshes.
+    #[serde(default)]
+    compact: bool,
+}
+
 /// `GET /api/system/info` (Authenticated).
 pub async fn system_info(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<SystemInfoQuery>,
 ) -> Result<Json<SystemInfoResponse>, AppError> {
     let is_admin = rbac.auth.user.role == Role::Admin;
     let scope = rbac.scope;
@@ -78,11 +87,13 @@ pub async fn system_info(
         })
         .await?;
 
-    let last_backup = if is_admin {
+    let last_backup = if is_admin && !query.compact {
         let backup_dir = PathBuf::from(&settings.backup_dir);
-        tokio::task::spawn_blocking(move || list_backup_snapshots(&backup_dir).into_iter().next())
-            .await
-            .map_err(|e| AppError::internal(format!("Failed to inspect backups: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            list_backup_snapshots(&backup_dir).ok()?.into_iter().next()
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Failed to inspect backups: {e}")))?
     } else {
         None
     };

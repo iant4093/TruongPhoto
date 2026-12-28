@@ -2,6 +2,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
+import { BackupHistory } from '../src/components/BackupHistory';
 import { FeedbackHost } from '../src/components/Feedback';
 import { PhotoSidebar } from '../src/components/PhotoSidebar';
 import { SettingsView } from '../src/components/views/SettingsView';
@@ -244,7 +245,7 @@ describe('TrayApp Phase 4 polish', () => {
             desktop_pin_lock: status === 'locked',
             user: status === 'admin' ? sampleAdmin : sampleViewer,
           });
-        if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+        if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
         if (url === '/api/admin/ai/models') return jsonResponse(sampleAiDashboard);
         throw new Error(`Unexpected fetch ${url}`);
       }),
@@ -275,7 +276,7 @@ describe('TrayApp Phase 4 polish', () => {
       '/api/auth/status',
       '/api/auth/status',
       '/api/auth/status',
-      '/api/system/info',
+      '/api/system/info?compact=true',
     ]);
     unmount();
     expect(stop).toHaveBeenCalledTimes(1);
@@ -314,7 +315,7 @@ describe('TrayApp Phase 4 polish', () => {
       vi.fn(async (input: RequestInfo | URL) => {
         if (input === '/api/auth/status')
           return jsonResponse({ authenticated: true, user: sampleAdmin });
-        if (input === '/api/system/info') return jsonResponse(sampleSystemInfo);
+        if (input === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
         if (input === '/api/admin/ai/models')
           return offline ? jsonResponse({}, 503) : jsonResponse(sampleAiDashboard);
         throw new Error('Unexpected fetch');
@@ -343,7 +344,7 @@ describe('TrayApp Phase 4 polish', () => {
 
         if (url === '/api/auth/status')
           return jsonResponse({ authenticated: true, user: sampleAdmin });
-        if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+        if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
         if (url === '/api/admin/ai/models') {
           return jsonResponse({
             ...sampleAiDashboard,
@@ -460,7 +461,7 @@ describe('Settings shortcuts', () => {
           return jsonResponse(sampleAiDashboard);
         case '/api/admin/settings':
           return jsonResponse(sampleSettings);
-        case '/api/system/info':
+        case '/api/system/info?compact=true':
           return jsonResponse(sampleSystemInfo);
         default:
           return jsonResponse({ error: 'Unavailable in this test' }, 503);
@@ -524,6 +525,24 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
       expect(screen.queryByAltText('Remote access QR code')).toBeNull();
       view.unmount();
     }
+  });
+
+  it('distinguishes a failed read, a missing backup drive and an empty snapshot list', async () => {
+    const responses = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Drive offline'))
+      .mockResolvedValueOnce(jsonResponse({ ...sampleBackups, items: [], directory_missing: true }))
+      .mockResolvedValueOnce(jsonResponse({ ...sampleBackups, items: [] }));
+    vi.stubGlobal('fetch', responses);
+    render(<BackupHistory />);
+    expect((await screen.findByRole('alert')).textContent).toContain('Drive offline');
+    expect(screen.queryByText(/No backup snapshots/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry backup history' }));
+    expect(await screen.findByText(/Backup folder not found/)).toBeTruthy();
+    expect(screen.getByText(sampleBackups.backup_dir)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh backup history' }));
+    expect(await screen.findByText('No backup snapshots found yet.')).toBeTruthy();
+    expect(responses).toHaveBeenCalledTimes(3);
   });
 
   it('renders Tailscale Remote HTTPS card, remediation, QR code, Backup Schedule + history table, and Throttling controls for admin', async () => {
@@ -594,7 +613,7 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
         if (url === '/api/admin/users' && method === 'GET') {
           return jsonResponse({ items: [] });
         }
-        if (url === '/api/system/info' && method === 'GET') {
+        if (url === '/api/system/info?compact=true' && method === 'GET') {
           return jsonResponse({
             ...sampleSystemInfo,
             tailscale_url: tailscaleState.serve_active ? tailscaleState.https_url : null,
@@ -660,7 +679,10 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
       expect(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' })).toBeTruthy();
     });
 
-    // Backup snapshot history table & Backup Interval selector
+    // A disconnected backup drive must not be touched by opening Settings.
+    expect(calls.some((call) => call.url === '/api/admin/backups')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: /Show Advanced Storage/ }));
+    await screen.findByText('library-20261120T100000Z.db');
     const table = container.querySelector('.backup-table') as HTMLElement;
     expect(table).not.toBeNull();
     expect(within(table).getByText('library-20261120T100000Z.db')).toBeTruthy();
@@ -681,6 +703,23 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
           (c.body as { backup_interval_hours?: number })?.backup_interval_hours === 168,
       ),
     ).toBe(true);
+
+    const now = screen.getByRole('button', { name: 'Back Up Library Now' }) as HTMLButtonElement;
+    expect(now.disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText('Keep Backups'), { target: { value: '1e2' } });
+    expect(now.disabled).toBe(true);
+    expect(screen.getByText(/Save storage settings before backing up/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save Storage Settings' }));
+    });
+    await waitFor(() => expect(now.disabled).toBe(false));
+    const saveStorage = calls.find(
+      (c) =>
+        c.method === 'PATCH' &&
+        (c.body as { backup_keep_count?: number })?.backup_keep_count === 100,
+    );
+    expect(saveStorage).toBeTruthy();
+    expect(saveStorage?.body).not.toHaveProperty('backup_interval_hours');
 
     // Power & Thermal Throttling controls
     expect(screen.getByText('Power & Thermal Throttling')).toBeTruthy();

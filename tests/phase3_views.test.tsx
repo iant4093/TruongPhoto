@@ -516,7 +516,7 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
         if (url === '/api/auth/status') return jsonResponse(authStatus);
         if (url === '/api/auth/me')
           return jsonResponse({ user: sampleViewer, allowed_folder_ids: ['f-1'] });
-        if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+        if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
         if (url === '/api/folders') return jsonResponse({ items: [sampleFolder] });
         if (url.startsWith('/api/assets/buckets')) return jsonResponse({ buckets: [] });
         if (url.startsWith('/api/assets'))

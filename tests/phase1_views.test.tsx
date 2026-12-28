@@ -360,7 +360,7 @@ describe('App Upload button RBAC', () => {
               allowed_folder_ids: user.role === 'admin' ? null : ['f-1'],
             });
           }
-          if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+          if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
           if (url === '/api/folders') return jsonResponse({ items: folders });
           if (url === '/api/admin/users') return jsonResponse({ items: [] });
           if (url === '/api/admin/settings') {

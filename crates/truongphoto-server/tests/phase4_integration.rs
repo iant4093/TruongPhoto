@@ -801,7 +801,8 @@ async fn backup_history_system_info_and_scheduler_check() {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["path"], manual_path);
 
-    let snapshots = list_backup_snapshots(&app.backup_dir);
+    let snapshots = list_backup_snapshots(&app.backup_dir).expect("backup directory readable");
+    assert_eq!(list_body["directory_missing"], false);
     assert_eq!(snapshots.len(), 2);
 
     let (status, _, sys_info) = app
@@ -814,6 +815,20 @@ async fn backup_history_system_info_and_scheduler_check() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sys_info["last_backup"]["path"], manual_path);
+    let (status, _, compact) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/system/info?compact=true",
+            &[&admin_cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(compact["last_backup"].is_null());
+    assert_eq!(
+        compact["stats"]["asset_count"],
+        sys_info["stats"]["asset_count"]
+    );
     assert_eq!(sys_info["throttle"]["active"], false);
     assert!(sys_info["tailscale_url"].is_null());
 

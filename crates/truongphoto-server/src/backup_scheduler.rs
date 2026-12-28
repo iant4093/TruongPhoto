@@ -62,19 +62,10 @@ fn library_unchanged_since(db_path: &Path, covered: bool, latest: &BackupSnapsho
 }
 
 /// Scans `backup_dir` for `library-*.db` snapshots and returns them sorted newest-first.
-pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
-    let Ok(entries) = std::fs::read_dir(backup_dir) else {
-        return Vec::new();
-    };
-
+pub fn list_backup_snapshots(backup_dir: &Path) -> std::io::Result<Vec<BackupSnapshotView>> {
     let mut snapshots = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_file() {
-            continue;
-        }
+    for entry in std::fs::read_dir(backup_dir)? {
+        let entry = entry?;
         let path = entry.path();
         let Some(filename) = path
             .file_name()
@@ -87,8 +78,13 @@ pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
             continue;
         }
 
-        let Ok(meta) = entry.metadata() else {
-            continue;
+        // A concurrent prune may remove one entry. Other I/O errors must not
+        // turn an unreadable drive into an apparently empty, healthy history.
+        let meta = match entry.metadata() {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
         };
         let created_at_ms = meta
             .modified()
@@ -112,7 +108,7 @@ pub fn list_backup_snapshots(backup_dir: &Path) -> Vec<BackupSnapshotView> {
             .cmp(&a.created_at_ms)
             .then_with(|| b.filename.cmp(&a.filename))
     });
-    snapshots
+    Ok(snapshots)
 }
 
 /// Evaluates whether a rolling backup is due according to `backup_interval_hours`
@@ -132,9 +128,19 @@ pub async fn run_scheduled_backup_check(
 
     let backup_dir = PathBuf::from(&settings.backup_dir);
     let scan_dir = backup_dir.clone();
-    let existing = tokio::task::spawn_blocking(move || list_backup_snapshots(&scan_dir))
+    let scan = tokio::task::spawn_blocking(move || list_backup_snapshots(&scan_dir))
         .await
         .map_err(|e| AppError::internal(format!("Backup directory scan failed: {e}")))?;
+    let existing = match scan {
+        Ok(items) => items,
+        // The first backup creates its parent folder.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            return Err(AppError::internal(format!(
+                "Could not read the backup directory: {err}"
+            )))
+        }
+    };
 
     let interval_ms = i64::from(settings.backup_interval_hours)
         .saturating_mul(3_600)
@@ -268,6 +274,19 @@ mod tests {
             includes_vectors: false,
             created_at_ms: ms,
         }
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_backup_folder_is_distinct_from_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(list_backup_snapshots(dir.path()).unwrap().is_empty());
+        let path = dir.path().join("offline");
+        assert_eq!(
+            list_backup_snapshots(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        std::fs::write(&path, b"not a directory").unwrap();
+        assert!(list_backup_snapshots(&path).is_err());
     }
 
     #[test]

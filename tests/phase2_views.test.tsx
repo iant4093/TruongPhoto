@@ -530,7 +530,7 @@ describe('SearchResultsView & SearchFilterBar', () => {
         if (url === '/api/auth/status') return jsonResponse(authStatus);
         if (url === '/api/auth/me')
           return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
-        if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+        if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
         if (url === '/api/folders') return jsonResponse({ items: [sampleFolder] });
         if (url === '/api/admin/users') return jsonResponse({ items: [] });
         if (url === '/api/admin/settings') {
