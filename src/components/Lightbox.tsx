@@ -31,7 +31,11 @@ import {
 } from '../lib/api';
 import { cycleDialogTab, focusDialog } from '../lib/dialogFocus';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { subscribeAssetPatches, publishAssetsTrashed } from '../lib/assetPatches';
+import {
+  subscribeAssetPatches,
+  subscribeFavoriteBatches,
+  publishAssetsTrashed,
+} from '../lib/assetPatches';
 import { pendingFavorite, togglePhotoFavorite } from '../lib/favoriteEdits';
 import { formatDateTime } from '../lib/format';
 import { isTauri } from '../lib/tauri';
@@ -394,17 +398,22 @@ export const Lightbox: React.FC = () => {
       favorite === undefined || favorite === item.summary.is_favorite
         ? item
         : { ...item, summary: { ...item.summary, is_favorite: favorite } };
-    const stop = subscribeAssetPatches((id, patch) => {
-      if (id !== displayedAssetId || patch.is_favorite === undefined) return;
-      favorite = patch.is_favorite;
-      const stored = getCachedDetail(id);
-      if (stored) setCachedDetail(id, withStar(stored));
-      const next = favorite;
+    const showFavorite = (next: boolean) => {
+      favorite = next;
+      const stored = getCachedDetail(displayedAssetId);
+      if (stored) setCachedDetail(displayedAssetId, withStar(stored));
       setDetail((previous) =>
-        previous?.summary.id === id && previous.summary.is_favorite !== next
+        previous?.summary.id === displayedAssetId && previous.summary.is_favorite !== next
           ? { ...previous, summary: { ...previous.summary, is_favorite: next } }
           : previous,
       );
+    };
+    const stop = subscribeAssetPatches((id, patch) => {
+      if (id === displayedAssetId && patch.is_favorite !== undefined)
+        showFavorite(patch.is_favorite);
+    });
+    const stopBatches = subscribeFavoriteBatches((ids, next) => {
+      if (ids.includes(displayedAssetId)) showFavorite(next);
     });
     const cached = getCachedDetail(displayedAssetId);
     const nextPreview = previewUrlFor(cached?.playback.preview_url, displayedAssetId);
@@ -462,6 +471,7 @@ export const Lightbox: React.FC = () => {
     return () => {
       active = false;
       stop();
+      stopBatches();
       controller.abort();
       clearLongPress();
     };

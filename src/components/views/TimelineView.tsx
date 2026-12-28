@@ -32,7 +32,7 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/esc
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, FolderSubfolderView } from '../../types/api';
-import { subscribeAssetPatches } from '../../lib/assetPatches';
+import { subscribeAssetPatches, subscribeFavoriteBatches } from '../../lib/assetPatches';
 import { JustifiedTimeline, type GridBookmark } from '../JustifiedTimeline';
 import { OnThisDay } from '../OnThisDay';
 import { EmptyState, ViewHeader } from '../ui';
@@ -374,9 +374,9 @@ export const TimelineView: React.FC = () => {
 
   const applyChanges = useCallback(
     (ids: string[], patch: Partial<AssetSummary> | 'trash') => {
+      duringLoad.current?.push([ids, patch]);
       const current = itemsRef.current;
       if (!current) return;
-      duringLoad.current?.push([ids, patch]);
       const next = patchTimeline(current, ids, patch, favoritesOnly);
       if (next === 'reload') void loadInitial();
       else if (next !== current) showItems(next);
@@ -393,9 +393,16 @@ export const TimelineView: React.FC = () => {
   // The grid unsubscribes when the last favorite leaves, but the viewer
   // can stay open and a rejected save can still restore the tile.
   useEffect(() => {
-    if (!favoritesOnly || totalCount || !visible) return;
-    return subscribeAssetPatches(handleAssetUpdated);
-  }, [favoritesOnly, totalCount, visible, handleAssetUpdated]);
+    if (totalCount > 0 && visible) return;
+    const stop = subscribeAssetPatches(handleAssetUpdated);
+    const stopBatches = subscribeFavoriteBatches((ids, favorite) =>
+      applyChanges(ids, { is_favorite: favorite }),
+    );
+    return () => {
+      stop();
+      stopBatches();
+    };
+  }, [totalCount, visible, handleAssetUpdated, applyChanges]);
 
   const handleAssetsTrashed = useCallback(
     (ids: string[]) => applyChanges(ids, 'trash'),

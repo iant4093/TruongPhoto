@@ -4,6 +4,7 @@ import { listAssets } from '../../lib/api';
 import {
   patchFavoritesList,
   subscribeAssetPatches,
+  subscribeFavoriteBatches,
   type DroppedFavorite,
 } from '../../lib/assetPatches';
 import { plural } from '../../lib/format';
@@ -117,14 +118,25 @@ export const FavoritesView: React.FC = () => {
     [load],
   );
   useEffect(() => {
-    if (items.length || loading) return;
-    return subscribeAssetPatches(handleAssetUpdated);
-  }, [items.length, loading, handleAssetUpdated]);
+    if (items.length) return;
+    const stop = subscribeAssetPatches(handleAssetUpdated);
+    const stopBatches = subscribeFavoriteBatches((_ids, favorite) => {
+      if (favorite || fetching.current) void load();
+    });
+    return () => {
+      stop();
+      stopBatches();
+    };
+  }, [items.length, load, handleAssetUpdated]);
 
-  // This grid only offers bulk removal from Favorites. A newly added
-  // favorite outside this page is handled by the single-photo reload above.
-  const removeFromList = useCallback(
-    (assetIds: string[]) => {
+  // Additions from a previous view need a fresh sorted page. A removal
+  // from this selection can be applied directly to the visible list.
+  const updateFavorites = useCallback(
+    (assetIds: string[], patch?: Partial<AssetSummary>) => {
+      if (patch?.is_favorite || fetching.current) {
+        void load();
+        return;
+      }
       const removed = new Set(assetIds);
       const current = itemsRef.current;
       const next = current.filter((a) => !removed.has(a.id));
@@ -175,8 +187,8 @@ export const FavoritesView: React.FC = () => {
           onLoadMore={handleLoadMore}
           onAssetUpdated={handleAssetUpdated}
           favoritesOnly
-          onAssetsUpdated={removeFromList}
-          onAssetsTrashed={removeFromList}
+          onAssetsUpdated={updateFavorites}
+          onAssetsTrashed={updateFavorites}
         />
       ) : (
         <EmptyState icon={<Star size={28} strokeWidth={1.3} />} title="No favorite items yet" />

@@ -27,6 +27,7 @@ import type { NavTab } from './types/api';
 import { SkeletonList } from './components/Skeleton';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
 import { rememberPage } from './lib/lastPage';
+import { useBatchEdits } from './store/batchEdits';
 import { useAutoUpdateBusy } from './lib/autoUpdate';
 import { useChatDrafts } from './store/chatDrafts';
 
@@ -216,12 +217,15 @@ export const App: React.FC = () => {
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
   const searchActive = useAppStore((s) => s.searchActive);
   const uploadModalOpen = useAppStore((s) => s.uploadModalOpen);
+  const batchEditing = useBatchEdits((count) => count > 0);
   useAutoUpdateBusy(
     uploadModalOpen
       ? 'Finish or close the upload window'
-      : hasDrafts
-        ? 'Send or clear your unsent drafts in Ask AI'
-        : null,
+      : batchEditing
+        ? 'Wait for the library changes to finish'
+        : hasDrafts
+          ? 'Send or clear your unsent drafts in Ask AI'
+          : null,
   );
   const lightboxAssetId = useAppStore((s) => s.lightboxAssetId);
   const wsConnected = useAppStore((s) => s.wsConnected);

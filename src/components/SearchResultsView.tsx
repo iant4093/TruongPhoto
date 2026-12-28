@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Image as ImageIcon, Play, Search } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { mediaThumbUrl } from '../lib/api';
-import { subscribeAssetPatches } from '../lib/assetPatches';
+import { subscribeAssetPatches, subscribeFavoriteBatches } from '../lib/assetPatches';
 import { formatDateTime } from '../lib/format';
 import { notifyError } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
@@ -264,27 +264,40 @@ export const SearchResultsView: React.FC = () => {
 
   // Edits made in the viewer: re-run the search when they can change which photos match its
   // filters (a favourite under the favourites filter), otherwise update the tiles in place.
-  React.useEffect(
-    () =>
-      subscribeAssetPatches((assetId, patch, optimistic) => {
-        const st = useAppStore.getState();
-        if (!optimistic && !st.searchSimilarTo && patchAffectsSearch(st.searchRequest, patch)) {
-          refreshResults();
-          return;
-        }
-        const res = st.searchResponse;
-        if (!res || !res.items.some((h) => h.asset.id === assetId)) return;
-        useAppStore.setState({
-          searchResponse: {
-            ...res,
-            items: res.items.map((h) =>
-              h.asset.id === assetId ? { ...h, asset: { ...h.asset, ...patch } } : h,
-            ),
-          },
-        });
-      }),
-    [refreshResults],
-  );
+  React.useEffect(() => {
+    const apply = (
+      includes: (id: string) => boolean,
+      patch: Partial<AssetSummary>,
+      optimistic = false,
+    ) => {
+      const st = useAppStore.getState();
+      if (!optimistic && !st.searchSimilarTo && patchAffectsSearch(st.searchRequest, patch)) {
+        refreshResults();
+        return;
+      }
+      const res = st.searchResponse;
+      if (!res || !res.items.some((h) => includes(h.asset.id))) return;
+      useAppStore.setState({
+        searchResponse: {
+          ...res,
+          items: res.items.map((h) =>
+            includes(h.asset.id) ? { ...h, asset: { ...h.asset, ...patch } } : h,
+          ),
+        },
+      });
+    };
+    const stop = subscribeAssetPatches((assetId, patch, optimistic) =>
+      apply((id) => id === assetId, patch, optimistic),
+    );
+    const stopBatches = subscribeFavoriteBatches((ids, favorite) => {
+      const changed = new Set(ids);
+      apply((id) => changed.has(id), { is_favorite: favorite });
+    });
+    return () => {
+      stop();
+      stopBatches();
+    };
+  }, [refreshResults]);
 
   React.useEffect(() => {
     if (searchLoading) setStale(false);

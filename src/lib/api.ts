@@ -1,3 +1,5 @@
+import { withDeadline } from './connection';
+import { duringBatchEdit } from '../store/batchEdits';
 import { groupSuggestions } from './peopleMatches';
 import { profileGeneration } from './profileCache';
 import type {
@@ -554,14 +556,23 @@ export const mediaHlsUrl = (id: string): string =>
 export const getAssetDetail = (id: string, signal?: AbortSignal): Promise<AssetDetail> =>
   request<AssetDetail>(`/api/assets/${encodeURIComponent(id)}`, { method: 'GET', signal });
 
+// A dropped connection must not hold the photo's edit queue forever.
+// A lost response can mean a committed update. Never replay it automatically.
+const saveFavorite = <T>(path: string, body: unknown) =>
+  withDeadline(
+    (signal) => request<T>(path, { method: 'PATCH', body: JSON.stringify(body), signal }),
+    45_000,
+    'The server did not confirm the favorite change. Refresh to check before retrying.',
+  );
+
 export const setAssetFavorite = (
   id: string,
   isFavorite: boolean,
 ): Promise<{ id: string; is_favorite: boolean }> =>
-  request<{ id: string; is_favorite: boolean }>(`/api/assets/${encodeURIComponent(id)}/favorite`, {
-    method: 'PATCH',
-    body: JSON.stringify({ is_favorite: isFavorite }),
-  });
+  saveFavorite<{ id: string; is_favorite: boolean }>(
+    `/api/assets/${encodeURIComponent(id)}/favorite`,
+    { is_favorite: isFavorite },
+  );
 
 export const updateAssetOverrides = (
   id: string,
@@ -602,22 +613,27 @@ async function inChunks<T, R>(
   retryHint = 'Check Trash before retrying.',
 ) {
   const generation = profileGeneration();
-  const parts: R[] = [];
-  for (let i = 0; i < items.length; i += MAX_IDS_PER_REQUEST) {
-    try {
-      const part = await send(items.slice(i, i + MAX_IDS_PER_REQUEST));
-      parts.push(part);
-      if (stopAfter?.(part)) break;
-    } catch (error) {
-      if (generation !== profileGeneration() || !parts.length) throw error;
-      const reason = error instanceof Error ? error.message : 'Request failed.';
-      return {
-        parts,
-        failure: `A later batch could not be confirmed. ${reason} ${retryHint}`,
-      };
+  const sendAll = async () => {
+    const parts: R[] = [];
+    for (let i = 0; i < items.length; i += MAX_IDS_PER_REQUEST) {
+      if (generation !== profileGeneration())
+        throw new DOMException('Profile changed', 'AbortError');
+      try {
+        const part = await send(items.slice(i, i + MAX_IDS_PER_REQUEST));
+        parts.push(part);
+        if (stopAfter?.(part)) break;
+      } catch (error) {
+        if (generation !== profileGeneration() || !parts.length) throw error;
+        const reason = error instanceof Error ? error.message : 'Request failed.';
+        return {
+          parts,
+          failure: `A later batch could not be confirmed. ${reason} ${retryHint}`,
+        };
+      }
     }
-  }
-  return { parts, failure: undefined };
+    return { parts, failure: undefined };
+  };
+  return items.length > MAX_IDS_PER_REQUEST ? duringBatchEdit(sendAll) : sendAll();
 }
 
 // A selection can span the entire library. Keep confirmed successes even if a
@@ -631,11 +647,17 @@ export async function setAssetsFavorite(
   const { parts, failure } = await inChunks(
     ids,
     async (chunk) => {
-      const result = await request<{ asset_ids: string[] }>('/api/assets/favorites', {
-        method: 'PATCH',
-        body: JSON.stringify({ asset_ids: chunk, is_favorite: favorite }),
+      const result = await saveFavorite<{ asset_ids: string[] }>('/api/assets/favorites', {
+        asset_ids: chunk,
+        is_favorite: favorite,
       });
-      if (!Array.isArray(result.asset_ids)) throw new Error('Missing favorites confirmation.');
+      const requested = new Set(chunk);
+      if (
+        !Array.isArray(result.asset_ids) ||
+        !result.asset_ids.every((id) => requested.delete(id))
+      ) {
+        throw new Error('Invalid favorites confirmation. Refresh the selection before retrying.');
+      }
       done += chunk.length;
       if (done < ids.length) onProgress?.(done);
       return result.asset_ids;
@@ -655,34 +677,39 @@ export const trashAssets = async (
   wholeStacks = false,
 ): Promise<TrashResult> => {
   const generation = profileGeneration();
-  const parts: TrashReceipt[] = [];
-  let incomplete = false;
-  for (let i = 0; i < assetIds.length; i += MAX_IDS_PER_REQUEST) {
-    try {
-      parts.push(
-        await request<TrashReceipt>('/api/assets/trash', {
-          method: 'POST',
-          body: JSON.stringify({
-            asset_ids: assetIds.slice(i, i + MAX_IDS_PER_REQUEST),
-            whole_stacks: wholeStacks,
+  const sendAll = async () => {
+    const parts: TrashReceipt[] = [];
+    let incomplete = false;
+    for (let i = 0; i < assetIds.length; i += MAX_IDS_PER_REQUEST) {
+      if (generation !== profileGeneration())
+        throw new DOMException('Profile changed', 'AbortError');
+      try {
+        parts.push(
+          await request<TrashReceipt>('/api/assets/trash', {
+            method: 'POST',
+            body: JSON.stringify({
+              asset_ids: assetIds.slice(i, i + MAX_IDS_PER_REQUEST),
+              whole_stacks: wholeStacks,
+            }),
           }),
-        }),
-      );
-    } catch (error) {
-      // Keep Undo for confirmed batches when a later request fails.
-      if (generation !== profileGeneration() || !parts.some((p) => p.trashed_count > 0))
-        throw error;
-      incomplete = true;
-      break;
+        );
+      } catch (error) {
+        // Keep Undo for confirmed batches when a later request fails.
+        if (generation !== profileGeneration() || !parts.some((p) => p.trashed_count > 0))
+          throw error;
+        incomplete = true;
+        break;
+      }
     }
-  }
-  const receipts = parts.filter((p) => p.trashed_ids?.length && p.deleted_at_ms != null);
-  const trashed_count = parts.reduce((n, p) => n + p.trashed_count, 0);
-  return {
-    trashed_count,
-    ...(receipts.length ? { receipts } : {}),
-    ...(incomplete ? { incomplete } : {}),
+    const receipts = parts.filter((p) => p.trashed_ids?.length && p.deleted_at_ms != null);
+    const trashed_count = parts.reduce((n, p) => n + p.trashed_count, 0);
+    return {
+      trashed_count,
+      ...(receipts.length ? { receipts } : {}),
+      ...(incomplete ? { incomplete } : {}),
+    };
   };
+  return assetIds.length > MAX_IDS_PER_REQUEST ? duringBatchEdit(sendAll) : sendAll();
 };
 
 export interface TrashReceipt {

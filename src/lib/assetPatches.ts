@@ -27,6 +27,20 @@ export function publishAssetPatch(
   for (const listener of Array.from(listeners)) listener(assetId, patch, optimistic);
 }
 
+// Send one receipt to the currently mounted views, even if the user closed
+// the original selection. Don't dispatch thousands of single-photo updates.
+type FavoriteBatchListener = (ids: string[], favorite: boolean) => void;
+const favoriteBatches = new Set<FavoriteBatchListener>();
+export function subscribeFavoriteBatches(listener: FavoriteBatchListener) {
+  favoriteBatches.add(listener);
+  return () => {
+    favoriteBatches.delete(listener);
+  };
+}
+export function publishFavoriteBatch(ids: string[], favorite: boolean) {
+  for (const listener of Array.from(favoriteBatches)) listener(ids, favorite);
+}
+
 /** Returns whether the viewer was opened from this listener's grid. */
 type AssetsTrashedListener = (assetIds: string[]) => boolean;
 

@@ -18,7 +18,6 @@ import {
   createStack,
   listAlbums,
   mediaThumbUrl,
-  setAssetsFavorite,
   trashAssets,
   triggerAssetDownload,
 } from '../lib/api';
@@ -30,7 +29,7 @@ import {
 } from '../lib/justifiedLayout';
 import { timelineTile, type GridSource, type TimelineIndex } from '../lib/timelineIndex';
 import { thumbHashDataUrl } from '../lib/thumbhash';
-import { togglePhotoFavorite } from '../lib/favoriteEdits';
+import { saveFavoriteSelection, togglePhotoFavorite } from '../lib/favoriteEdits';
 import { profileGeneration } from '../lib/profileCache';
 import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
 import { plural } from '../lib/format';
@@ -44,6 +43,7 @@ import { setViewerThumbHint } from './lightbox/lightboxCache';
 import {
   noteAssetsTrashed,
   subscribeAssetPatches,
+  subscribeFavoriteBatches,
   subscribeAssetsTrashed,
 } from '../lib/assetPatches';
 
@@ -334,7 +334,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
   const [loadingAlbums, setLoadingAlbums] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [favoriteProgress, setFavoriteProgress] = useState<number | null>(null);
+  const [favoriteProgress, setFavoriteProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
 
   // Wait for the real width before laying out a large library. A hidden grid or jsdom may report 0.
   useLayoutEffect(() => {
@@ -430,6 +432,16 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       }
     });
   }, [onAssetUpdated]);
+
+  useEffect(
+    () =>
+      subscribeFavoriteBatches((ids, favorite) => {
+        const patch = { is_favorite: favorite };
+        if (onAssetsUpdated) onAssetsUpdated(ids, patch);
+        else if (onAssetUpdated) for (const id of ids) onAssetUpdated(id, patch);
+      }),
+    [onAssetUpdated, onAssetsUpdated],
+  );
 
   // The id list this grid last gave the viewer, so the viewer can follow "load more" pages.
   const viewerIdsRef = useRef<string[] | null>(null);
@@ -797,13 +809,11 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     const generation = profileGeneration();
     const action = favorite ? 'Favorited' : 'Removed from Favorites';
     try {
-      setFavoriteProgress(0);
-      const { confirmed, failure } = await setAssetsFavorite(ids, favorite, setFavoriteProgress);
+      const progress = (done: number) => setFavoriteProgress({ done, total: ids.length });
+      progress(0);
+      const { confirmed, failure } = await saveFavoriteSelection(ids, favorite, progress);
       if (generation !== profileGeneration()) return;
       if (confirmed.length) {
-        const patch = { is_favorite: favorite };
-        if (onAssetsUpdated) onAssetsUpdated(confirmed, patch);
-        else for (const id of confirmed) onAssetUpdated?.(id, patch);
         setSelectedIds((prev) => {
           const next = new Set(prev);
           for (const id of confirmed) next.delete(id);
@@ -1251,7 +1261,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           <span aria-live="polite" style={{ fontSize: 12, fontWeight: 500, padding: '0 6px' }}>
             {favoriteProgress === null
               ? `${selectedIds.size} selected`
-              : `Updating favorites · ${favoriteProgress} of ${selectedIds.size}`}
+              : `Updating favorites · ${favoriteProgress.done} of ${favoriteProgress.total}`}
           </span>
 
           {canMutate && (

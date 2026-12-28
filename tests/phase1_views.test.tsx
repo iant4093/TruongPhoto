@@ -9,6 +9,8 @@ import { Lightbox } from '../src/components/Lightbox';
 import { TimelineScrubber } from '../src/components/TimelineScrubber';
 import { AlbumsView } from '../src/components/views/AlbumsView';
 import { TrashView } from '../src/components/views/TrashView';
+import { useBatchEdits } from '../src/store/batchEdits';
+import { clearProfileMemory } from '../src/lib/profileCache';
 import { purgeTrashAssets, restoreTrashAssets, setAssetsFavorite } from '../src/lib/api';
 import { GB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
@@ -575,6 +577,55 @@ describe('Trash cleanup', () => {
     expect(screen.getByRole('button', { name: 'Restore (0)' }).hasAttribute('disabled')).toBe(true);
   });
 
+  it('holds automatic updates across chunks and never starts another write after a profile change', async () => {
+    const ids = Array.from({ length: 2001 }, (_, i) => String(i));
+    const fetcher = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ asset_ids: ids.slice(0, 2000) }), {
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetcher);
+    const onProgress = vi.fn(() => {
+      expect(useBatchEdits.getState()).toBe(1);
+      clearProfileMemory();
+    });
+    await expect(setAssetsFavorite(ids, true, onProgress)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(onProgress).toHaveBeenCalledWith(2000);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(useBatchEdits.getState()).toBe(0);
+  });
+
+  it('keeps confirmed favorites and releases the update hold when a later write never answers', async () => {
+    vi.useFakeTimers();
+    try {
+      const ids = Array.from({ length: 4001 }, (_, i) => String(i));
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ asset_ids: ids.slice(0, 2000) }), {
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        )
+        .mockImplementation(() => new Promise<Response>(() => {}));
+      vi.stubGlobal('fetch', fetcher);
+      const saving = setAssetsFavorite(ids, false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(useBatchEdits.getState()).toBe(1);
+      await vi.advanceTimersByTimeAsync(45_001);
+      const result = await saving;
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher.mock.calls[1][1].signal.aborted).toBe(true);
+      expect(result.confirmed).toEqual(ids.slice(0, 2000));
+      expect(result.failure).toContain('did not confirm');
+      expect(useBatchEdits.getState()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('sends large favorite selections in batches and preserves receipts on interruption', async () => {
     const ids = Array.from({ length: 4100 }, (_, i) => String(i));
     const progress = vi.fn();
@@ -596,6 +647,23 @@ describe('Trash cleanup', () => {
     expect(saved.failure).toContain('Disk full');
     expect(saved.failure).not.toContain('Trash');
   });
+
+  it.each([['a', 'a'], ['unselected']])(
+    'rejects an invalid favorites receipt starting with %s',
+    async (...asset_ids) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ asset_ids }), {
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        ),
+      );
+      await expect(setAssetsFavorite(['a', 'b'], true)).rejects.toThrow(
+        'Invalid favorites confirmation',
+      );
+    },
+  );
 
   it('stops before the next batch when the server reports interrupted cleanup', async () => {
     const items = Array.from({ length: 2001 }, (_, i) => ({

@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { togglePhotoFavorite, pendingFavorite } from '../src/lib/favoriteEdits';
-import { publishAssetPatch, subscribeAssetPatches } from '../src/lib/assetPatches';
+import {
+  togglePhotoFavorite,
+  pendingFavorite,
+  saveFavoriteSelection,
+} from '../src/lib/favoriteEdits';
+import {
+  publishAssetPatch,
+  subscribeAssetPatches,
+  subscribeFavoriteBatches,
+} from '../src/lib/assetPatches';
 import { clearProfileMemory } from '../src/lib/profileCache';
 import { TimelineView } from '../src/components/views/TimelineView';
 import { FavoritesView } from '../src/components/views/FavoritesView';
@@ -273,6 +281,105 @@ describe('timeline grid updates', () => {
       expect(pendingFavorite('id-0')).toBeUndefined();
     } finally {
       stop();
+    }
+  });
+
+  it('delivers a batch to the current grid when the original selection is gone', async () => {
+    let finish!: (result: { confirmed: string[] }) => void;
+    mockSetAssetsFavorite.mockReturnValueOnce(
+      new Promise((r) => {
+        finish = r;
+      }),
+    );
+    const first = vi.fn();
+    const next = vi.fn();
+    const before = render(<JustifiedTimeline assets={tiles()} onAssetsUpdated={first} />);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);
+    const bar = screen.getByRole('region', { name: 'Bulk selection actions' });
+    fireEvent.click(within(bar).getByRole('button', { name: /Favorite/ }));
+    expect(mockSetAssetsFavorite).toHaveBeenCalledTimes(1);
+    before.unmount();
+    render(<JustifiedTimeline assets={tiles()} onAssetsUpdated={next} />);
+    await act(async () => finish({ confirmed: ['id-0'] }));
+    expect(first).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(['id-0'], { is_favorite: true });
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a later tap visible and rolls back to the actual batch confirmation if the tap fails', async () => {
+    let release!: (result: { confirmed: string[] }) => void;
+    mockSetAssetsFavorite.mockReturnValueOnce(
+      new Promise((r) => {
+        release = r;
+      }),
+    );
+    mockSetAssetFavorite.mockRejectedValueOnce(new Error('Offline'));
+    const singles = vi.fn(),
+      batches = vi.fn();
+    const stop = subscribeAssetPatches(singles);
+    const stopBatch = subscribeFavoriteBatches(batches);
+    try {
+      const save = saveFavoriteSelection(['a', 'b'], true);
+      const toggle = togglePhotoFavorite('a', false);
+      void togglePhotoFavorite('a', true);
+      expect(pendingFavorite('a')).toBe(false);
+      expect(mockSetAssetFavorite).not.toHaveBeenCalled();
+      release({ confirmed: ['a', 'b'] });
+      await Promise.all([save, toggle]);
+      expect(batches.mock.calls).toEqual([[['b'], true]]);
+      expect(singles.mock.calls.map(([, patch]) => patch.is_favorite)).toEqual([true, false, true]);
+      expect(mockSetAssetFavorite.mock.calls).toEqual([['a', false]]);
+      expect(pendingFavorite('a')).toBeUndefined();
+    } finally {
+      stop();
+      stopBatch();
+    }
+  });
+
+  it('orders overlapping selections after an individual save without delaying unrelated photos', async () => {
+    let release!: () => void;
+    mockSetAssetFavorite.mockReturnValueOnce(
+      new Promise<void>((r) => {
+        release = r;
+      }),
+    );
+    const tap = togglePhotoFavorite('a', false);
+    const first = saveFavoriteSelection(['a', 'b'], false);
+    const second = saveFavoriteSelection(['b', 'c'], true);
+    const independent = saveFavoriteSelection(['d'], true);
+    await independent;
+    expect(mockSetAssetsFavorite.mock.calls.map(([ids]) => ids)).toEqual([['d']]);
+    release();
+    await Promise.all([tap, first, second]);
+    expect(mockSetAssetsFavorite.mock.calls.map(([ids]) => ids)).toEqual([
+      ['d'],
+      ['a', 'b'],
+      ['b', 'c'],
+    ]);
+  });
+
+  it('does not start a queued selection or send updates after switching profiles', async () => {
+    let release!: (result: { confirmed: string[] }) => void;
+    mockSetAssetsFavorite.mockReturnValueOnce(
+      new Promise((r) => {
+        release = r;
+      }),
+    );
+    const batches = vi.fn();
+    const stopBatch = subscribeFavoriteBatches(batches);
+    try {
+      const first = saveFavoriteSelection(['a'], true);
+      const second = saveFavoriteSelection(['a', 'b'], false);
+      const next = togglePhotoFavorite('b', false);
+      clearProfileMemory();
+      release({ confirmed: ['a'] });
+      await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+      await Promise.all([first, next]);
+      expect(batches).not.toHaveBeenCalled();
+      expect(mockSetAssetsFavorite).toHaveBeenCalledTimes(1);
+      expect(mockSetAssetFavorite).not.toHaveBeenCalled();
+    } finally {
+      stopBatch();
     }
   });
 
