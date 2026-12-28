@@ -51,7 +51,7 @@ async fn ensure_can_share(
 }
 
 fn link_response(state: &AppState, row: Option<repo::albums::AlbumLinkRow>) -> AlbumLinkResponse {
-    let lan_urls = crate::routes::health::collect_lan_urls(state.bound_port);
+    let lan_urls = crate::routes::health::collect_lan_urls(state);
     match row {
         Some(row) => AlbumLinkResponse {
             token: Some(row.token),

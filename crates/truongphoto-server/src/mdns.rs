@@ -1,4 +1,5 @@
 use mdns_sd::{DaemonStatus, ServiceDaemon, ServiceInfo};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 const SERVICE_TYPE: &str = "_http._tcp.local.";
@@ -11,7 +12,7 @@ pub struct MdnsHandle {
     active: bool,
     enabled: bool,
     hostname: String,
-    port: u16,
+    listener: SocketAddr,
 }
 
 impl MdnsHandle {
@@ -20,13 +21,17 @@ impl MdnsHandle {
     /// Multicast bind failures are logged as warnings and leave `active = false`
     /// without failing server startup.
     pub fn start(hostname: String, port: u16, enabled: bool) -> Self {
+        Self::for_listener(hostname, SocketAddr::from(([0, 0, 0, 0], port)), enabled)
+    }
+
+    pub(crate) fn for_listener(hostname: String, listener: SocketAddr, enabled: bool) -> Self {
         let mut handle = Self {
             daemon: None,
             fullname: None,
             active: false,
             enabled,
             hostname: normalize_hostname(&hostname),
-            port,
+            listener,
         };
         if enabled {
             handle.register_service();
@@ -50,7 +55,11 @@ impl MdnsHandle {
     /// (multicast blocked by a firewall or VPN), phones couldn't reach it.
     pub fn mdns_url(&self) -> Option<String> {
         if self.enabled && self.active {
-            Some(format!("http://{}:{}", self.hostname(), self.port))
+            Some(format!(
+                "http://{}:{}",
+                self.hostname(),
+                self.listener.port()
+            ))
         } else {
             None
         }
@@ -112,7 +121,17 @@ impl MdnsHandle {
         self.active = false;
     }
 
+    pub(crate) fn listener(&self) -> SocketAddr {
+        self.listener
+    }
+
     fn register_service(&mut self) {
+        // Keep the preference intact for the next launch, but never advertise
+        // a loopback-only server to phones, even after a settings change.
+        let ip = self.listener.ip().to_canonical();
+        if ip.is_loopback() {
+            return;
+        }
         let daemon = match ServiceDaemon::new() {
             Ok(d) => d,
             Err(err) => {
@@ -124,15 +143,21 @@ impl MdnsHandle {
 
         let host_fqdn = ensure_trailing_dot(&self.hostname);
         let properties = [("path", "/"), ("version", truongphoto_core::APP_VERSION)];
+        let address = if ip.is_unspecified() {
+            String::new()
+        } else {
+            ip.to_string()
+        };
         let info = match ServiceInfo::new(
             SERVICE_TYPE,
             INSTANCE_NAME,
             &host_fqdn,
-            "",
-            self.port,
+            address.as_str(),
+            self.listener.port(),
             &properties[..],
         ) {
-            Ok(info) => info.enable_addr_auto(),
+            Ok(info) if ip.is_unspecified() => info.enable_addr_auto(),
+            Ok(info) => info,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to construct mDNS ServiceInfo");
                 let _ = daemon.shutdown();
@@ -176,5 +201,25 @@ fn normalize_hostname(host: &str) -> String {
         "truongphoto.local.".to_string()
     } else {
         format!("{trimmed}.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_keeps_the_preference_without_starting_a_bonjour_service() {
+        for address in ["127.0.0.1:8080", "[::1]:8080", "[::ffff:127.0.0.1]:8080"] {
+            let mut mdns =
+                MdnsHandle::for_listener("Photos.local".into(), address.parse().unwrap(), true);
+            assert!(mdns.is_enabled());
+            assert!(mdns.daemon.is_none());
+            mdns.set_enabled(false);
+            mdns.reconfigure("NewName.local".into(), true);
+            assert!(!mdns.is_active());
+            assert_eq!(mdns.mdns_url(), None);
+            assert!(mdns.daemon.is_none());
+        }
     }
 }

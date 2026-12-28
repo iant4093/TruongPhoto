@@ -5,7 +5,7 @@ use crate::state::AppState;
 use axum::{extract::State, Json};
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use sysinfo::System;
@@ -100,7 +100,7 @@ pub async fn system_info(
         String::new()
     };
     let lan_urls = if is_admin {
-        collect_lan_urls(state.bound_port)
+        collect_lan_urls(&state)
     } else {
         Vec::new()
     };
@@ -174,7 +174,27 @@ pub async fn system_info(
     }))
 }
 
-pub(crate) fn collect_lan_urls(port: u16) -> Vec<String> {
+pub(crate) fn collect_lan_urls(state: &AppState) -> Vec<String> {
+    let listener = state.mdns.lock().listener();
+    lan_urls_for_listener(listener)
+}
+
+fn lan_urls_for_listener(listener: SocketAddr) -> Vec<String> {
+    let port = listener.port();
+    let bound = listener.ip().to_canonical();
+    if bound.is_loopback() {
+        return Vec::new();
+    }
+    // A specific bind is already the complete set of reachable addresses.
+    // Do not suggest the PC's other network adapters in Settings or Share.
+    if !bound.is_unspecified() {
+        if matches!(bound, IpAddr::V4(ip) if ip.is_link_local())
+            || matches!(bound, IpAddr::V6(ip) if ip.is_unicast_link_local())
+        {
+            return Vec::new();
+        }
+        return vec![format!("http://{}", SocketAddr::new(bound, port))];
+    }
     let Ok(ifaces) = local_ip_address::list_afinet_netifas() else {
         return Vec::new();
     };
@@ -188,4 +208,20 @@ pub(crate) fn collect_lan_urls(port: u16) -> Vec<String> {
         }
     }
     urls.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_suggestions_honor_the_http_listener() {
+        let urls = |addr: &str| lan_urls_for_listener(addr.parse().unwrap());
+        assert!(urls("127.0.0.1:7441").is_empty());
+        assert!(urls("[::1]:7441").is_empty());
+        assert!(urls("[::ffff:127.0.0.1]:7441").is_empty());
+        assert!(urls("169.254.10.3:7441").is_empty());
+        assert_eq!(urls("192.0.2.4:7441"), ["http://192.0.2.4:7441"]);
+        assert_eq!(urls("[2001:db8::2]:7441"), ["http://[2001:db8::2]:7441"]);
+    }
 }

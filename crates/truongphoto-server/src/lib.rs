@@ -218,7 +218,7 @@ pub async fn start_server(
         (config.mdns_enabled, config.mdns_hostname.clone())
     };
 
-    let mdns = MdnsHandle::start(mdns_hostname, bound_port, mdns_enabled);
+    let mdns = MdnsHandle::for_listener(mdns_hostname, bound_addr, mdns_enabled);
     let hardware = truongphoto_ai::hardware::detect_hardware_info();
     let gate_key = auth::generate_process_key()
         .map_err(|e| anyhow::anyhow!("failed to generate gate key: {}", e.message))?;
