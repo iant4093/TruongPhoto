@@ -3086,7 +3086,7 @@ mod tests {
         };
         let camera = route(
             "Find portraits taken with the X-T5 at 56mm and f/1.4",
-            "portraits",
+            "portraits taken with X-T5 at 56mm and f/1.4",
             None,
         );
         assert_eq!(camera.camera_model.as_deref(), Some("X-T5"));
@@ -3099,8 +3099,9 @@ mod tests {
         let date = route(
             "Find videos of trails with moss covered logs in December 2025",
             "videos of trails with moss covered logs",
-            None,
+            Some("trails with moss covered logs"),
         );
+        assert_eq!(date.location_query, None);
         assert_eq!(date.kind, Some(AssetKind::Video));
         assert_eq!(
             date.date_from_ms,
@@ -3134,8 +3135,15 @@ mod tests {
         let text = route(
             "Look for signs with the exact words Blue Harbor",
             "signs with the text blue harbor",
-            None,
+            Some("Blue Harbor"),
         );
+        assert_eq!(text.location_query, None);
+        let place = route(
+            "Signs in Blue Harbor with the exact words Blue Harbor",
+            "signs",
+            Some("Blue Harbor"),
+        );
+        assert_eq!(place.location_query.as_deref(), Some("Blue Harbor"));
         assert_eq!(text.ocr_terms.as_deref(), Some("Blue Harbor"));
         assert_eq!(text.semantic_query.as_deref(), Some("signs"));
         let sign = route(

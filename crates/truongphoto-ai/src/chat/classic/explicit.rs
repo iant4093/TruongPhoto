@@ -79,6 +79,77 @@ fn ground_camera(text: &str, input: &ChatTurnInput, plan: &mut RouterPlan) {
     }
 }
 
+/// "Signs with the exact words Blue Harbor" is a text search, even if the
+/// model wrote Blue Harbor into both fields. Preserve an explicit place,
+/// a known folder and inherited places.
+fn copied_location(text: &str, input: &ChatTurnInput, plan: &RouterPlan) -> bool {
+    let Some(place) = plan
+        .location_query
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return false;
+    };
+    if (!plan.clear_prior_filters && input.prior_filters.location_query == plan.location_query)
+        || input
+            .library
+            .known_folders
+            .iter()
+            .any(|f| super::strip_folder_count(f).eq_ignore_ascii_case(place))
+        || [
+            "in", "from", "at", "near", "around", "by", "outside", "inside",
+        ]
+        .iter()
+        .any(|p| super::find_word_phrase_ci(text, &format!("{p} {place}")).is_some())
+    {
+        return false;
+    }
+    let key = truongphoto_core::person_lookup_key(place);
+    let same = |s: &String| truongphoto_core::person_lookup_key(s) == key;
+    plan.ocr_terms.as_ref().is_some_and(same)
+        || plan
+            .person_names
+            .iter()
+            .chain(&plan.exclude_person_names)
+            .any(same)
+        || (key.contains(" with ")
+            && plan
+                .semantic_query
+                .as_deref()
+                .is_some_and(|s| super::find_word_phrase_ci(s, place).is_some()))
+}
+
+fn strip_equipment(mut text: String, plan: &RouterPlan) -> String {
+    for item in [plan.camera_model.as_ref(), plan.lens_model.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        text = strip_phrase_ci(&text, item).1;
+    }
+    if text.bytes().any(|c| c.is_ascii_digit()) {
+        let mut repeated = RouterPlan::default();
+        let clean = extract_exif_filters(&text, &mut repeated);
+        // Strip only settings that are also being applied to the results.
+        if [
+            (repeated.focal_length_min_mm, plan.focal_length_min_mm),
+            (repeated.focal_length_max_mm, plan.focal_length_max_mm),
+            (repeated.aperture_min_f, plan.aperture_min_f),
+            (repeated.aperture_max_f, plan.aperture_max_f),
+            (repeated.shutter_speed_min_sec, plan.shutter_speed_min_sec),
+            (repeated.shutter_speed_max_sec, plan.shutter_speed_max_sec),
+        ]
+        .iter()
+        .all(|(a, b)| a.is_none() || a == b)
+            && (repeated.iso_min.is_none() || repeated.iso_min == plan.iso_min)
+            && (repeated.iso_max.is_none() || repeated.iso_max == plan.iso_max)
+        {
+            return clean;
+        }
+    }
+    text
+}
+
 pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPlan) {
     if plan.intent.as_deref() != Some("search") {
         return;
@@ -111,7 +182,11 @@ pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPl
     ]
     .iter()
     .any(|p| lower.contains(p));
-    let mut clean = false;
+    let mut clean = copied_location(&text, input, plan);
+    if clean {
+        plan.location_query = None;
+    }
+    let mut equipment = false;
     if unambiguous {
         let (kind, _) = extract_kind(&text);
         if kind == Some(AssetKind::Video)
@@ -156,9 +231,19 @@ pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPl
             || lower.contains("lens")
         {
             ground_camera(&text, input, plan);
+            equipment = plan.camera_model.is_some()
+                || plan.lens_model.is_some()
+                || plan.focal_length_min_mm.is_some()
+                || plan.focal_length_max_mm.is_some()
+                || plan.aperture_min_f.is_some()
+                || plan.aperture_max_f.is_some()
+                || plan.shutter_speed_min_sec.is_some()
+                || plan.shutter_speed_max_sec.is_some()
+                || plan.iso_min.is_some()
+                || plan.iso_max.is_some();
         }
     }
-    if !clean && plan.ocr_terms.is_none() {
+    if !clean && !equipment && plan.ocr_terms.is_none() {
         return;
     }
     // Remove metadata echoes from the embedding query. Keep actual subjects
@@ -171,6 +256,9 @@ pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPl
             } else {
                 strip_phrase_ci(&subject, ocr).1
             };
+        }
+        if equipment {
+            subject = strip_equipment(subject, plan);
         }
         if plan.date_from_ms.is_some() && has_calendar_date(&subject) {
             subject = extract_date_range(
