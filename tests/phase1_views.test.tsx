@@ -378,6 +378,19 @@ describe('App Upload button RBAC', () => {
               ai_tier_chat: 'tier2',
             });
           }
+          if (url.startsWith('/api/assets/layout'))
+            return jsonResponse({
+              total_count: 0,
+              ids: [],
+              kinds: [],
+              kind_names: [],
+              flags: [],
+              stack_counts: [],
+              aspect_ratios: [],
+              capture_at_ms: [],
+              durations_ms: {},
+              titles: {},
+            });
           if (url.startsWith('/api/assets/buckets')) return jsonResponse({ buckets: [] });
           if (url.startsWith('/api/assets')) {
             return jsonResponse({ items: [], next_cursor: null, total_count: 0 });
@@ -415,6 +428,28 @@ describe('App Upload button RBAC', () => {
     const adminRender = render(<App />);
     expect(await screen.findByRole('button', { name: 'Upload' })).toBeTruthy();
     adminRender.unmount();
+  });
+});
+
+describe('Sign-out feedback', () => {
+  it('keeps private content hidden after a reload and returns to the PIN screen on retry', async () => {
+    sessionStorage.setItem('tp.signOutPending', '1');
+    try {
+      const send = vi.fn(async () => new Response(null, { status: 204 }));
+      vi.stubGlobal('fetch', send);
+      render(<App />);
+      expect((await screen.findByRole('alert')).textContent).toContain(
+        'server may still have you signed in',
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(screen.queryByRole('main')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry sign-out' }));
+      expect(await screen.findByLabelText('Server PIN')).toBeTruthy();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]).toContain('/api/auth/logout');
+    } finally {
+      sessionStorage.removeItem('tp.signOutPending');
+    }
   });
 });
 

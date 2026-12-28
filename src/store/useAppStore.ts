@@ -19,6 +19,7 @@ import {
   listFolders,
   loginWithProfilePin,
   logout as apiLogout,
+  releaseChat,
   searchLibrary,
   sendChatMessage,
   stopChat,
@@ -76,6 +77,7 @@ export interface AppState {
   searchQuery: string;
 
   bootstrapping: boolean;
+  signOutState: 'pending' | 'unconfirmed' | null;
   bootstrapError: string | null;
   initialized: boolean;
   authenticated: boolean;
@@ -212,6 +214,7 @@ const initialDataState = {
   inspectorOpen: false,
   searchQuery: '',
   bootstrapping: true,
+  signOutState: null,
   bootstrapError: null as string | null,
   initialized: false,
   authenticated: false,
@@ -393,6 +396,7 @@ function abortActiveChatRequest(): void {
 }
 
 const signedOutState = () => ({
+  signOutState: null,
   authenticated: false,
   serverGatePassed: false,
   bootstrapError: null as string | null,
@@ -455,6 +459,26 @@ export function errorMessage(err: unknown): string {
   return String(err);
 }
 
+// Remember only the intent to sign out in this window. A reload during an
+// interrupted request should not silently reopen the previous profile.
+const SIGN_OUT_PENDING = 'tp.signOutPending';
+function rememberSignOut(pending: boolean) {
+  try {
+    if (pending) sessionStorage.setItem(SIGN_OUT_PENDING, '1');
+    else sessionStorage.removeItem(SIGN_OUT_PENDING);
+  } catch {
+    // Storage may be unavailable. The current window still clears immediately.
+  }
+}
+
+function signOutInterrupted() {
+  try {
+    return sessionStorage.getItem(SIGN_OUT_PENDING) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export const useAppStore = create<AppState>((set, get) => {
   // Keep the sidebar photo count, watched-folder counts and the AI queue live while a scan or AI
   // analysis is running, without re-fetching on every progress tick.
@@ -489,6 +513,23 @@ export const useAppStore = create<AppState>((set, get) => {
       .catch(() => {});
   }, LIVE_REFRESH_INTERVAL_MS);
 
+  // One teardown path for explicit sign-out, an expired session, a profile
+  // switch or changed access. Stop any active reply before retiring its session.
+  const leaveProfile = () => {
+    clearAiBusy();
+    liveLibraryCounts.cancel();
+    liveAiQueue.cancel();
+    abortActiveChatRequest();
+    get().disconnectWs();
+    cancelChatHistory();
+    clearProfileMemory();
+    void clearCachedLayouts();
+    useSlideshow.getState().stop();
+    useFeedback.getState().clearAll();
+    searchSeq++;
+    chatSeq++;
+  };
+
   const loadAuthenticatedSession = async (): Promise<void> => {
     const [me, sysInfo, folders] = await Promise.all([getMe(), getSystemInfo(), listFolders()]);
 
@@ -505,12 +546,7 @@ export const useAppStore = create<AppState>((set, get) => {
         previous.user.role !== me.user.role ||
         JSON.stringify(previous.allowedFolderIds) !== JSON.stringify(me.allowed_folder_ids))
     ) {
-      cancelChatHistory();
-      clearProfileMemory();
-      void clearCachedLayouts();
-      abortActiveChatRequest();
-      searchSeq++;
-      chatSeq++;
+      leaveProfile();
       set(signedOutState());
     }
     set({
@@ -1103,13 +1139,25 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     bootstrap: async () => {
-      setUnauthorizedHandler(() => {
-        get().handleUnauthorized();
-      });
+      if (get().signOutState === 'pending') return;
+      setUnauthorizedHandler(() => get().handleUnauthorized());
+      if (signOutInterrupted()) {
+        set({
+          ...signedOutState(),
+          initialized: true,
+          bootstrapping: false,
+          signOutState: 'unconfirmed',
+        });
+        return;
+      }
       set({ bootstrapping: true, bootstrapError: null });
 
       try {
         const status = await getAuthStatus();
+        if ((!status.initialized || !status.authenticated) && get().user) {
+          leaveProfile();
+          set(signedOutState());
+        }
         if (!status.initialized) {
           const setupStatus = await getSetupStatus();
           set({
@@ -1197,26 +1245,31 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     logout: async () => {
-      // Stop must still carry the session which owns this request.
-      abortActiveChatRequest();
-      try {
-        await apiLogout();
-      } catch {
-        // Ignore network errors during sign-out cleanup
+      if (get().signOutState === 'pending') return;
+      rememberSignOut(true);
+      if (get().authenticated && (get().activeNav === 'chat' || get().chatSending)) {
+        void releaseChat().catch(() => {});
       }
-      clearAiBusy();
-      liveLibraryCounts.cancel();
-      liveAiQueue.cancel();
-      abortActiveChatRequest();
-      get().disconnectWs();
-      cancelChatHistory();
-      clearProfileMemory();
-      void clearCachedLayouts();
-      useSlideshow.getState().stop();
-      useFeedback.getState().clearAll();
-      searchSeq += 1;
-      chatSeq += 1;
-      set(signedOutState());
+      leaveProfile();
+      const generation = profileGeneration();
+      set({ ...signedOutState(), bootstrapping: false, signOutState: 'pending' });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12_000);
+      try {
+        await apiLogout(controller.signal);
+      } catch (error) {
+        // An expired session is already signed out. If the request could not
+        // be confirmed, leave the library hidden and offer an explicit retry.
+        if (!(error instanceof ApiClientError && error.status === 401)) {
+          if (generation === profileGeneration()) set({ signOutState: 'unconfirmed' });
+          return;
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+      if (generation !== profileGeneration()) return;
+      rememberSignOut(false);
+      set({ signOutState: null });
     },
 
     refreshSystemInfo: async () => {
@@ -1479,6 +1532,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     handleUnauthorized: () => {
+      if (get().signOutState) return;
       // Requests of the lapsed session still finishing while the desktop signs back in.
       if (desktopReloginInFlight) return;
       // The desktop app signs this computer in by itself at start (unless the PIN lock is on):
@@ -1491,20 +1545,7 @@ export const useAppStore = create<AppState>((set, get) => {
         get().authenticated &&
         !get().desktopPinLock &&
         isDesktopAccount(get().user, get().adminUsers);
-      clearAiBusy();
-      liveLibraryCounts.cancel();
-      liveAiQueue.cancel();
-      abortActiveChatRequest();
-      get().disconnectWs();
-      // An expired session is a sign-out too: don't leave this user's timeline cached on the
-      // device or a slideshow waiting to resume for whoever signs in next.
-      cancelChatHistory();
-      clearProfileMemory();
-      void clearCachedLayouts();
-      useSlideshow.getState().stop();
-      useFeedback.getState().clearAll();
-      searchSeq += 1;
-      chatSeq += 1;
+      leaveProfile();
       set(signedOutState());
       if (desktopRelogin) {
         desktopReloginInFlight = true;

@@ -1,3 +1,4 @@
+import { profileGeneration } from '../../lib/profileCache';
 import { observeVisibility, pageHidden } from '../../lib/pageVisibility';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ASK_AI_CHOICES, askAiLabel } from '../../lib/aiCatalog';
@@ -526,6 +527,7 @@ export const ChatView: React.FC = () => {
   );
 
   useEffect(() => {
+    const profile = profileGeneration();
     let needsList = true;
     let trimTimer: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
@@ -555,6 +557,7 @@ export const ChatView: React.FC = () => {
     return () => {
       clearTimeout(trimTimer);
       stopObserving();
+      if (profile !== profileGeneration()) return;
       useAppStore.getState().releaseChatHistory();
       void releaseChat().catch(() => {});
     };

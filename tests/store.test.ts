@@ -20,6 +20,9 @@ import {
   formatRelativeTime,
   formatUptime,
 } from '../src/lib/format';
+import { useSlideshow } from '../src/components/Slideshow';
+import { useChatDrafts, setChatDraft } from '../src/store/chatDrafts';
+import { useFeedback } from '../src/store/feedback';
 import { useAppStore, watchAiDashboard } from '../src/store/useAppStore';
 import type {
   AdminUserView,
@@ -392,6 +395,100 @@ describe('useAppStore.ts', () => {
       role: 'admin',
     });
     expect(useAppStore.getState().libraryRevision).toBe(revision);
+  });
+
+  it('clears a profile immediately and keeps a failed sign-out hidden across reload until retry', async () => {
+    onTestFinished(() => sessionStorage.removeItem('tp.signOutPending'));
+    let fail!: (err: Error) => void;
+    const requests: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        requests.push(path);
+        if (path === '/api/chat/release') return new Response(null, { status: 204 });
+        if (path === '/api/auth/logout' && requests.length === 2)
+          return new Promise<Response>((_, reject) => {
+            fail = reject;
+          });
+        if (path === '/api/auth/logout') return new Response(null, { status: 204 });
+        throw new Error('Unexpected network call');
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      bootstrapping: false,
+      user: sampleAdmin,
+      activeNav: 'chat',
+      searchQuery: 'old query',
+      folders: sampleFolders,
+      lightboxAssetIds: ['old'],
+      lightboxAssetId: 'old',
+    });
+    useSlideshow.getState().start(['old'], 'Private memory');
+    useFeedback.getState().push({ message: 'Old feedback', tone: 'info' });
+    setChatDraft(null, 'Private draft');
+    const pending = useAppStore.getState().logout();
+    expect(useAppStore.getState()).toMatchObject({
+      signOutState: 'pending',
+      authenticated: false,
+      user: null,
+      folders: [],
+      lightboxAssetIds: [],
+      searchQuery: '',
+    });
+    expect(useSlideshow.getState().ids).toHaveLength(0);
+    expect(useFeedback.getState().toasts).toHaveLength(0);
+    expect(useChatDrafts.getState().drafts.size).toBe(0);
+    useAppStore.getState().handleUnauthorized();
+    await useAppStore.getState().logout();
+    expect(requests).toEqual(['/api/chat/release', '/api/auth/logout']);
+    fail(new TypeError('Failed to fetch'));
+    await pending;
+    expect(useAppStore.getState().signOutState).toBe('unconfirmed');
+    useAppStore.getState().resetForTest();
+    await useAppStore.getState().bootstrap();
+    expect(requests).toHaveLength(2);
+    expect(useAppStore.getState()).toMatchObject({
+      signOutState: 'unconfirmed',
+      bootstrapping: false,
+      authenticated: false,
+    });
+    await useAppStore.getState().logout();
+    expect(requests).toHaveLength(3);
+    expect(useAppStore.getState()).toMatchObject({ signOutState: null, authenticated: false });
+    expect(sessionStorage.getItem('tp.signOutPending')).toBeNull();
+  });
+
+  it('offers a retry when logout stalls and accepts an already expired session', async () => {
+    onTestFinished(() => sessionStorage.removeItem('tp.signOutPending'));
+    vi.useFakeTimers();
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      bootstrapping: false,
+      user: sampleViewer,
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockImplementationOnce(
+          (_path: string, init: RequestInit) =>
+            new Promise((_, reject) => {
+              init.signal!.addEventListener('abort', () =>
+                reject(new DOMException('Aborted', 'AbortError')),
+              );
+            }),
+        )
+        .mockResolvedValueOnce(jsonResponse({}, 401)),
+    );
+    const pending = useAppStore.getState().logout();
+    await vi.advanceTimersByTimeAsync(12_001);
+    await pending;
+    expect(useAppStore.getState().signOutState).toBe('unconfirmed');
+    await useAppStore.getState().logout();
+    expect(useAppStore.getState().signOutState).toBeNull();
   });
 
   it('bootstraps uninitialized server into SetupWizard state', async () => {

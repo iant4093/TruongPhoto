@@ -15,6 +15,7 @@ import { Badge } from './components/ui';
 import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
 import { PinGateView } from './components/views/PinGateView';
 import { TimelineView } from './components/views/TimelineView';
+import { profileGeneration } from './lib/profileCache';
 import { lazyPage } from './lib/lazyPage';
 import { unloadAi } from './lib/api';
 import { observeVisibility, pageHidden, trackDesktopVisibility } from './lib/pageVisibility';
@@ -167,6 +168,8 @@ const SearchOmnibar: React.FC<{
 export const App: React.FC = () => {
   const bootstrapping = useAppStore((s) => s.bootstrapping);
   const bootstrapError = useAppStore((s) => s.bootstrapError);
+  const signOutState = useAppStore((s) => s.signOutState);
+  const profile = profileGeneration();
   const initialized = useAppStore((s) => s.initialized);
   const authenticated = useAppStore((s) => s.authenticated);
   const hasDrafts = useChatDrafts((s) =>
@@ -380,15 +383,15 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Clear local UI state (dropped files, context menus) when signed out or session expires.
+  // A profile switch can sign out and back in in a single render.
   useEffect(() => {
-    if (!authenticated) {
-      setDroppedFiles([]);
-      setWindowDragActive(false);
-      dragDepthRef.current = 0;
-      useContextMenuStore.getState().close();
-    }
-  }, [authenticated]);
+    setDroppedFiles([]);
+    setWindowDragActive(false);
+    dragDepthRef.current = 0;
+    lastNonChatNavRef.current = 'timeline';
+    openerRef.current = null;
+    useContextMenuStore.getState().close();
+  }, [profile]);
 
   // Surface a native toast when a desktop "Download Original" transfer finishes.
   useEffect(() => {
@@ -498,7 +501,7 @@ export const App: React.FC = () => {
   const macDesktop = isTauri() && nativeMacTitlebar;
   const winDesktop = isTauri() && windowsCaption;
 
-  if (bootstrapping) {
+  if (bootstrapping || signOutState === 'pending') {
     return (
       <div
         className={`app-window-frame auth-viewport${macDesktop ? ' native-titlebar' : ''}${winDesktop ? ' windows-caption' : ''}`}
@@ -513,14 +516,14 @@ export const App: React.FC = () => {
           <div className="auth-header" role="status">
             <img src="/app-icon.png" width={36} height={36} alt="" />
             <h1>TruongPhoto</h1>
-            <p>Connecting to library server…</p>
+            <p>{signOutState === 'pending' ? 'Signing out…' : 'Connecting to library server…'}</p>
           </div>
         </div>
       </div>
     );
   }
 
-  if (bootstrapError && !authenticated) {
+  if ((bootstrapError || signOutState === 'unconfirmed') && !authenticated) {
     return (
       <div
         className={`app-window-frame auth-viewport${macDesktop ? ' native-titlebar' : ''}${winDesktop ? ' windows-caption' : ''}`}
@@ -535,18 +538,20 @@ export const App: React.FC = () => {
           <div className="auth-header">
             <img src="/app-icon.png" width={36} height={36} alt="" />
             <h1>TruongPhoto</h1>
-            <p>Unable to reach the local server.</p>
+            <p>{signOutState ? 'Sign-out not confirmed' : 'Unable to reach the local server.'}</p>
           </div>
           <div className="card card-body stack">
             <div className="error-banner" role="alert" style={{ marginBottom: 4 }}>
-              {bootstrapError}
+              {signOutState
+                ? 'The library is hidden in this window. The server may still have you signed in. Reconnect and retry before leaving a shared device.'
+                : bootstrapError}
             </div>
             <button
               type="button"
               className="button button-primary"
-              onClick={() => void bootstrap()}
+              onClick={() => void (signOutState ? logout() : bootstrap())}
             >
-              Retry Connection
+              {signOutState ? 'Retry sign-out' : 'Retry Connection'}
             </button>
           </div>
         </div>
@@ -604,6 +609,7 @@ export const App: React.FC = () => {
 
   return (
     <div
+      key={profile}
       data-chat-open={hideWorkspaceHeader && lightboxAssetId === null ? '' : undefined}
       className={`app-window-frame studio-shell${macDesktop ? ' native-titlebar' : ''}${isTauri() && windowsCaption ? ' windows-caption' : ''}`}
       onDragEnter={(e) => {

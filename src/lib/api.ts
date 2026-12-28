@@ -260,9 +260,10 @@ export const desktopBootstrap = (token: string): Promise<AuthLoginResponse> =>
     skipUnauthorizedHandler: true,
   });
 
-export const logout = (): Promise<void> =>
+export const logout = (signal?: AbortSignal): Promise<void> =>
   request<void>('/api/auth/logout', {
     method: 'POST',
+    signal,
     skipUnauthorizedHandler: true,
   });
 
