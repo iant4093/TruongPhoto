@@ -458,11 +458,19 @@ export const MapView: React.FC = () => {
       if (!awaitingInitialFit.current) void loadClusters();
     };
 
+    // A flight interpolates against the old canvas dimensions. Letting it
+    // continue after a resize can move a centered marker out of the viewport.
+    const onResize = () => {
+      if (map.isMoving()) map.stop();
+    };
+
     const markers = markersByIdRef.current;
+    map.on('resize', onResize);
     map.on('movestart', onMoveStart);
     map.on('moveend', onMoveEnd);
 
     return () => {
+      map.off('resize', onResize);
       map.off('movestart', onMoveStart);
       map.off('moveend', onMoveEnd);
       for (const entry of markers.values()) {
