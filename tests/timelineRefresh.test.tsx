@@ -509,6 +509,49 @@ describe('timeline grid updates', () => {
     expect(fav()).toBe('true');
   });
 
+  it('keeps a held photo selected through release and accepts the next real tap', () => {
+    vi.useFakeTimers();
+    try {
+      render(<JustifiedTimeline assets={tiles()} />);
+      const tile = screen.getByRole('button', { name: 'Photo 0' });
+      const touches = [{ clientX: 30, clientY: 60 }];
+      const hold = () => {
+        fireEvent.touchStart(tile, { touches });
+        act(() => vi.advanceTimersByTime(1600));
+        fireEvent.touchEnd(tile, { touches: [] });
+      };
+      hold();
+      fireEvent.click(tile, { detail: 1 });
+      expect(screen.getByText('1 selected')).toBeTruthy();
+      fireEvent.click(tile, { detail: 0 });
+      expect(screen.queryByText('1 selected')).toBeNull();
+      // Other browsers omit the synthesized click after holding a photo.
+      hold();
+      expect(screen.getByText('1 selected')).toBeTruthy();
+      fireEvent.touchStart(tile, { touches });
+      fireEvent.touchEnd(tile, { touches: [] });
+      fireEvent.click(tile, { detail: 1 });
+      expect(screen.queryByText('1 selected')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels a tile hold when a stationary second finger lands outside that photo', () => {
+    vi.useFakeTimers();
+    try {
+      render(<JustifiedTimeline assets={tiles()} />);
+      const tile = screen.getByRole('button', { name: 'Photo 0' });
+      const first = { clientX: 30, clientY: 60 };
+      fireEvent.touchStart(tile, { touches: [first] });
+      fireEvent.touchStart(document.body, { touches: [first, { clientX: 190, clientY: 60 }] });
+      act(() => vi.advanceTimersByTime(750));
+      expect(screen.queryByRole('region', { name: 'Bulk selection actions' })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('favourites a selection with one update', async () => {
     const onAssetUpdated = vi.fn();
     const onAssetsUpdated = vi.fn();

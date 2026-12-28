@@ -726,8 +726,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   clearSelectionRef.current = clearSelection;
   const touchLongPressTimerRef = useRef<number | null>(null);
   const touchLongPressStartRef = useRef<{ x: number; y: number } | null>(null);
-  const suppressNextClickIdRef = useRef<string | null>(null);
-  const suppressClearTimerRef = useRef<number | null>(null);
+  const heldTile = useRef<{ id: string; releasedAt: number | null } | null>(null);
 
   const clearTileLongPress = useCallback(() => {
     if (touchLongPressTimerRef.current !== null) {
@@ -738,12 +737,15 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   }, []);
 
   useEffect(() => {
+    // A second finger can start outside the tile. It must cancel the
+    // pending selection even if neither finger moves before release.
+    const cancelMultiTouch = (event: TouchEvent) => {
+      if (event.touches.length > 1) clearTileLongPress();
+    };
+    document.addEventListener('touchstart', cancelMultiTouch, { capture: true, passive: true });
     return () => {
+      document.removeEventListener('touchstart', cancelMultiTouch, true);
       clearTileLongPress();
-      if (suppressClearTimerRef.current !== null) {
-        window.clearTimeout(suppressClearTimerRef.current);
-        suppressClearTimerRef.current = null;
-      }
     };
   }, [clearTileLongPress]);
 
@@ -969,20 +971,13 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     touchStart: (e, asset) => {
       if (!(canMutate || Boolean(extraBulkActions)) || e.touches.length !== 1) return;
       clearTileLongPress();
+      // Some devices skip the click after a long press. Never consume a new tap.
+      heldTile.current = null;
       const touch = e.touches[0];
       touchLongPressStartRef.current = { x: touch.clientX, y: touch.clientY };
       touchLongPressTimerRef.current = window.setTimeout(() => {
         touchLongPressTimerRef.current = null;
-        suppressNextClickIdRef.current = asset.id;
-        if (suppressClearTimerRef.current !== null) {
-          window.clearTimeout(suppressClearTimerRef.current);
-        }
-        suppressClearTimerRef.current = window.setTimeout(() => {
-          if (suppressNextClickIdRef.current === asset.id) {
-            suppressNextClickIdRef.current = null;
-          }
-          suppressClearTimerRef.current = null;
-        }, 700);
+        heldTile.current = { id: asset.id, releasedAt: null };
         toggleSelect(asset.id, false);
       }, 420);
     },
@@ -997,16 +992,21 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         clearTileLongPress();
       }
     },
-    touchEnd: () => clearTileLongPress(),
+    touchEnd: () => {
+      clearTileLongPress();
+      // The synthesized click comes after the last finger lifts, which
+      // can be several seconds after the selection timer fired.
+      if (heldTile.current) heldTile.current.releasedAt = performance.now();
+    },
     click: (e, asset) => {
-      if (suppressNextClickIdRef.current === asset.id) {
-        suppressNextClickIdRef.current = null;
-        if (suppressClearTimerRef.current !== null) {
-          window.clearTimeout(suppressClearTimerRef.current);
-          suppressClearTimerRef.current = null;
-        }
+      const held = heldTile.current;
+      heldTile.current = null;
+      if (
+        held?.id === asset.id &&
+        e.detail > 0 &&
+        (held.releasedAt === null || performance.now() - held.releasedAt < 700)
+      )
         return;
-      }
       if (
         (canMutate || Boolean(extraBulkActions)) &&
         (e.metaKey || e.ctrlKey || e.shiftKey || selectedIds.size > 0)
