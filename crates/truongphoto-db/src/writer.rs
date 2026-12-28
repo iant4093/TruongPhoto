@@ -301,6 +301,42 @@ fn flush_batch(conn: &mut Connection, batch: Vec<BatchEntry>) {
 }
 
 fn checkpoint_truncate(conn: &Connection) -> DbResult<()> {
-    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    // A reader holding a snapshot produces a busy *row*, not a SQL error.
+    let (busy, frames, checkpointed): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if busy != 0 {
+        return Err(DbError::Transaction(format!(
+            "final WAL checkpoint busy ({checkpointed} of {frames} frames copied)"
+        )));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_a_checkpoint_blocked_by_an_external_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("busy.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=0;
+            CREATE TABLE labels (v INTEGER); INSERT INTO labels VALUES(7)",
+            )
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN; SELECT * FROM labels").unwrap();
+        writer.execute("UPDATE labels SET v=8", []).unwrap();
+        assert!(matches!(
+            checkpoint_truncate(&writer),
+            Err(DbError::Transaction(_))
+        ));
+        drop(other);
+        checkpoint_truncate(&writer).unwrap();
+    }
 }
