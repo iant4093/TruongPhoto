@@ -2,7 +2,7 @@ use crate::error::{ApiJson, AppError};
 use crate::extractors::{AuthSession, RbacContext};
 use crate::state::AppState;
 use axum::{
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::StatusCode,
     Json,
 };
@@ -84,15 +84,30 @@ pub struct SharesResponse {
     pub shares: Vec<AlbumShareView>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct AlbumListQuery {
+    #[serde(default)]
+    writable: bool,
+}
+
 /// `GET /api/albums` (Authenticated + RbacContext).
 pub async fn list_albums(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
+    Query(query): Query<AlbumListQuery>,
 ) -> Result<axum::response::Response, AppError> {
+    if query.writable {
+        ensure_contributor(&rbac)?;
+    }
     // Counting every album's photos takes a while with thousands of albums: a client that
     // already has the current list gets `304 Not Modified`.
-    let etag = super::etag::library_etag(&rbac, "albums", "", state.db.write_generation());
+    let etag = super::etag::library_etag(
+        &rbac,
+        "albums",
+        if query.writable { "writable" } else { "" },
+        state.db.write_generation(),
+    );
     if super::etag::is_fresh(&headers, &etag) {
         return Ok(super::etag::not_modified(&etag));
     }
@@ -100,7 +115,9 @@ pub async fn list_albums(
     let user_id = rbac.auth.user.id;
     let items = state
         .db
-        .read(move |conn| repo::albums::list_albums(conn, &user_id, &scope))
+        .read(move |conn| {
+            repo::albums::list_albums_filtered(conn, &user_id, &scope, query.writable)
+        })
         .await?;
     Ok(super::etag::tagged_json(AlbumListResponse { items }, &etag))
 }

@@ -662,6 +662,13 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
         assert_eq!(repo::albums::list_shareable_users(conn)?.len(), 3);
 
         let viewer_scope = RbacScope::RestrictedFolders(vec!["f1".to_string()]);
+        assert_eq!(repo::albums::list_albums(conn, "u-viewer", &viewer_scope)?.len(), 1);
+        assert!(repo::albums::list_albums_filtered(conn, "u-viewer", &viewer_scope, true)?.is_empty());
+        let targets = repo::albums::list_albums_filtered(conn, "u-contrib", &viewer_scope, true)?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, album.id);
+        assert_eq!(targets[0].asset_count, 1);
+        assert_eq!(repo::albums::list_albums_filtered(conn, "u-admin", &RbacScope::AdminAll, true)?.len(), 1);
         let viewer_detail = repo::albums::get_album_detail(
             conn,
             &album.id,

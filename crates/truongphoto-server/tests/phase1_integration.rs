@@ -1665,6 +1665,28 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(add_sec["added_count"], 1);
 
+    let (status, _, writable) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/albums?writable=true",
+            &[&contrib_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(writable["items"][0]["id"], album_id);
+    let (status, _, _) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            "/api/albums?writable=true",
+            &[&viewer_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Contributor shares (view) with Viewer
     let (s, _, shares_res) = app
         .send(TestHarness::req_json(

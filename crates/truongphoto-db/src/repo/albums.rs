@@ -17,6 +17,22 @@ pub fn list_albums(
     user_id: &str,
     scope: &RbacScope,
 ) -> DbResult<Vec<AlbumSummary>> {
+    list_albums_filtered(conn, user_id, scope, false)
+}
+
+/// The add-to-album dialog has the same scope as the main list, but omits view-only shares.
+/// Each write still checks the current role, share and photo permissions independently.
+pub fn list_albums_filtered(
+    conn: &Connection,
+    user_id: &str,
+    scope: &RbacScope,
+    writable: bool,
+) -> DbResult<Vec<AlbumSummary>> {
+    let share_filter = if writable && !matches!(scope, RbacScope::AdminAll) {
+        "AND s.permission = 'contribute'"
+    } else {
+        ""
+    };
     let mut params: Vec<Value> = vec![Value::Text(user_id.to_string())];
     let cover_clause = rbac_sql::folder_clause("ca", scope, &mut params);
     let count_clause = rbac_sql::folder_clause("a", scope, &mut params);
@@ -70,6 +86,7 @@ pub fn list_albums(
                 FROM album_shares s
                 WHERE s.album_id = al.id
                   AND s.shared_with_user_id = ?1
+                  {share_filter}
             )
          ORDER BY al.updated_at_ms DESC, al.id ASC"
     );

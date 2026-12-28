@@ -31,6 +31,8 @@ import type { TimelineLayoutResponse, UserPublic } from '../src/types/api';
 const mockSetAssetFavorite = vi.fn();
 const mockSetAssetsFavorite = vi.fn();
 const mockTrashAssets = vi.fn();
+const mockListAlbums = vi.fn();
+const mockAddAlbumAssets = vi.fn();
 
 vi.mock('../src/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/api')>();
@@ -39,6 +41,8 @@ vi.mock('../src/lib/api', async (importOriginal) => {
     setAssetFavorite: (...args: unknown[]) => mockSetAssetFavorite(...args),
     setAssetsFavorite: (...args: unknown[]) => mockSetAssetsFavorite(...args),
     trashAssets: (...args: unknown[]) => mockTrashAssets(...args),
+    listAlbums: (...args: unknown[]) => mockListAlbums(...args),
+    addAlbumAssets: (...args: unknown[]) => mockAddAlbumAssets(...args),
   };
 });
 
@@ -228,6 +232,8 @@ describe('timeline grid updates', () => {
     mockSetAssetsFavorite
       .mockReset()
       .mockImplementation(async (ids: string[]) => ({ confirmed: ids }));
+    mockListAlbums.mockReset();
+    mockAddAlbumAssets.mockReset();
     mockTrashAssets.mockReset().mockResolvedValue({ trashed_count: 1 });
     useAppStore.setState({
       user: admin,
@@ -550,6 +556,94 @@ describe('timeline grid updates', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('aborts a closed album picker, restores focus, and keeps the current selection on Escape', async () => {
+    mockListAlbums.mockReturnValueOnce(new Promise(() => {}));
+    render(<JustifiedTimeline assets={tiles()} />);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);
+    const add = screen.getByRole('button', { name: 'Add to Album' });
+    fireEvent.click(add);
+    const [signal, writable] = mockListAlbums.mock.calls[0];
+    expect(writable).toBe(true);
+    expect(signal.aborted).toBe(false);
+    expect(
+      screen.getByRole('dialog', { name: 'Choose album' }).contains(document.activeElement),
+    ).toBe(true);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(signal.aborted).toBe(true);
+    expect(document.activeElement).toBe(add);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText('1 selected')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByText('1 selected')).toBeNull();
+  });
+
+  it('retries unavailable albums, searches beyond the first page and preserves photos picked during a save', async () => {
+    mockListAlbums.mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce({
+      items: Array.from({ length: 71 }, (_, i) => ({
+        id: `a${i}`,
+        title: `Trip ${i}`,
+        asset_count: i,
+      })),
+    });
+    let finish!: (result: { added_count: number }) => void;
+    mockAddAlbumAssets.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<JustifiedTimeline assets={tiles()} />);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Album' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Offline');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    const search = await screen.findByRole('searchbox');
+    expect(screen.queryByText('Trip 70')).toBeNull();
+    expect(screen.getByText('Show more albums')).toBeTruthy();
+    fireEvent.change(search, { target: { value: ' TRIP 70 ' } });
+    fireEvent.click(screen.getByText('Trip 70'));
+    expect(mockAddAlbumAssets).toHaveBeenCalledWith('a70', ['id-0']);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);
+    expect(screen.getByText('2 selected')).toBeTruthy();
+    await act(async () => finish({ added_count: 1 }));
+    expect(screen.getByText('1 selected')).toBeTruthy();
+    expect(
+      screen
+        .getByRole('button', { name: 'Deselect item' })
+        .closest('.timeline-tile')
+        ?.querySelector('.tile-open')
+        ?.getAttribute('aria-label'),
+    ).toBe('Photo 1');
+  });
+
+  it('serializes album removals with other actions and leaves the selection ready for a retry', async () => {
+    let reject!: (err: Error) => void;
+    const remove = vi
+      .fn()
+      .mockReturnValueOnce(
+        new Promise((_, r) => {
+          reject = r;
+        }),
+      )
+      .mockResolvedValueOnce(1);
+    render(<JustifiedTimeline assets={tiles()} onRemoveFromAlbum={remove} />);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Select item' })[0]);
+    const action = screen.getByRole('button', { name: 'Remove from Album' });
+    fireEvent.click(action);
+    fireEvent.click(action);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(
+      (screen.getByRole('button', { name: 'Add to Album' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    await act(async () => reject(new Error('connection lost')));
+    expect(screen.getByText('1 selected')).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(action);
+    });
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('1 selected')).toBeNull();
   });
 
   it('favourites a selection with one update', async () => {

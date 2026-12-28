@@ -540,8 +540,13 @@ export const removeFromStack = (groupId: string, assetId: string): Promise<void>
 export const rebuildStacks = (): Promise<RebuildStacksResponse> =>
   request<RebuildStacksResponse>('/api/admin/stacks/rebuild', { method: 'POST' });
 
-export const listAlbums = (): Promise<AlbumListResponse> =>
-  request<AlbumListResponse>('/api/albums', { method: 'GET' });
+export const listAlbums = (signal?: AbortSignal, writable = false): Promise<AlbumListResponse> =>
+  timedRead(
+    writable ? '/api/albums?writable=true' : '/api/albums',
+    signal,
+    30_000,
+    'Loading albums timed out. Try again.',
+  );
 
 export const listPeople = (opts?: {
   include_hidden?: boolean;
@@ -982,8 +987,13 @@ export const createAlbum = async (req: CreateAlbumRequest): Promise<AlbumSummary
   return data.album;
 };
 
-export const getAlbumDetail = (id: string): Promise<AlbumDetail> =>
-  request<AlbumDetail>(`/api/albums/${encodeURIComponent(id)}`, { method: 'GET' });
+export const getAlbumDetail = (id: string, signal?: AbortSignal): Promise<AlbumDetail> =>
+  timedRead(
+    `/api/albums/${encodeURIComponent(id)}`,
+    signal,
+    45_000,
+    'Loading the album timed out. Try again.',
+  );
 
 export const updateAlbum = async (id: string, req: UpdateAlbumRequest): Promise<AlbumSummary> => {
   const data = await request<{ album: AlbumSummary }>(`/api/albums/${encodeURIComponent(id)}`, {
@@ -1005,7 +1015,9 @@ export const addAlbumAssets = async (
   assetIds: string[],
 ): Promise<{ added_count: number }> => {
   let added = 0;
+  const generation = profileGeneration();
   for (let i = 0; i < assetIds.length; i += ALBUM_BATCH) {
+    if (generation !== profileGeneration()) throw new DOMException('Profile changed', 'AbortError');
     const res = await request<{ added_count: number }>(
       `/api/albums/${encodeURIComponent(id)}/assets`,
       { method: 'POST', body: JSON.stringify({ asset_ids: assetIds.slice(i, i + ALBUM_BATCH) }) },
@@ -1021,7 +1033,9 @@ export const removeAlbumAssets = async (
   assetIds: string[],
 ): Promise<{ removed_count: number }> => {
   let removed = 0;
+  const generation = profileGeneration();
   for (let i = 0; i < assetIds.length; i += ALBUM_BATCH) {
+    if (generation !== profileGeneration()) throw new DOMException('Profile changed', 'AbortError');
     const res = await request<{ removed_count: number }>(
       `/api/albums/${encodeURIComponent(id)}/assets`,
       { method: 'DELETE', body: JSON.stringify({ asset_ids: assetIds.slice(i, i + ALBUM_BATCH) }) },
@@ -1045,10 +1059,13 @@ export const replaceAlbumShares = async (
   return data.shares;
 };
 
-export const listShareableUsers = async (): Promise<ShareableUser[]> => {
-  const data = await request<{ items: ShareableUser[] }>('/api/users/shareable', {
-    method: 'GET',
-  });
+export const listShareableUsers = async (signal?: AbortSignal): Promise<ShareableUser[]> => {
+  const data = await timedRead<{ items: ShareableUser[] }>(
+    '/api/users/shareable',
+    signal,
+    30_000,
+    'Loading users timed out. Try again.',
+  );
   return data.items;
 };
 

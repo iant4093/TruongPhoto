@@ -11,12 +11,10 @@ import {
   Layers,
   Star,
   Trash2,
-  X,
 } from 'lucide-react';
 import {
   addAlbumAssets,
   createStack,
-  listAlbums,
   mediaThumbUrl,
   trashAssets,
   triggerAssetDownload,
@@ -38,6 +36,8 @@ import { notifyTrashed, trashedTiles } from '../lib/trashFeedback';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AlbumSummary, AssetSummary } from '../types/api';
+import { dialogTriggerProps } from '../lib/dialogFocus';
+import { AlbumPicker } from './AlbumPicker';
 import { openContextMenu } from './PhotoMenu';
 import { setViewerThumbHint } from './lightbox/lightboxCache';
 import {
@@ -286,7 +286,7 @@ export interface JustifiedTimelineProps {
   /** The same patch for several photos at once (bulk favourite); falls back to `onAssetUpdated`. */
   onAssetsUpdated?: (assetIds: string[], patch: Partial<AssetSummary>) => void;
   onAssetsTrashed?: (assetIds: string[]) => void;
-  extraBulkActions?: (selectedIds: string[], clearSelection: () => void) => React.ReactNode;
+  onRemoveFromAlbum?: (ids: string[]) => Promise<number>;
   /** Shows a floating "Month Year" label while the user scrolls (full-library timelines). */
   showScrollDate?: boolean;
   /**
@@ -309,7 +309,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   onAssetUpdated,
   onAssetsUpdated,
   onAssetsTrashed,
-  extraBulkActions,
+  onRemoveFromAlbum,
   showScrollDate = false,
   stacksCollapsed = false,
   scrollResetKey = null,
@@ -331,8 +331,8 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const lastSelectedIdRef = useRef<string | null>(null);
 
   const [albumPickerOpen, setAlbumPickerOpen] = useState(false);
-  const [albums, setAlbums] = useState<AlbumSummary[]>([]);
-  const [loadingAlbums, setLoadingAlbums] = useState(false);
+  const closeAlbumPicker = useCallback(() => setAlbumPickerOpen(false), []);
+  const barRef = useRef<HTMLDivElement>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [favoriteProgress, setFavoriteProgress] = useState<{ done: number; total: number } | null>(
     null,
@@ -720,10 +720,40 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   }, []);
 
   const hasSelection = selectedIds.size > 0;
-  const albumPickerOpenRef = useRef(albumPickerOpen);
-  albumPickerOpenRef.current = albumPickerOpen;
-  const clearSelectionRef = useRef(clearSelection);
-  clearSelectionRef.current = clearSelection;
+  // Toolbar height changes with wrapping, rotation, progress text and available actions.
+  // Keep the final row reachable without rerendering a large grid on every measurement.
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    const grid = containerRef.current;
+    if (!hasSelection || !bar || !grid) return;
+    const measure = () => {
+      const height = bar.offsetHeight;
+      if (height > 0) grid.style.setProperty('--bulk-bar-height', `${height}px`);
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(bar);
+    return () => {
+      observer?.disconnect();
+      grid.style.removeProperty('--bulk-bar-height');
+    };
+  }, [hasSelection]);
+
+  useEffect(() => {
+    if (!hasSelection || !canMutate) closeAlbumPicker();
+  }, [hasSelection, canMutate, closeAlbumPicker]);
+
+  // Other photos may have been selected while a batch was saving.
+  const finishSelection = (ids: string[]) => {
+    if (!ids.length) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+    lastSelectedIdRef.current = null;
+  };
+
   const touchLongPressTimerRef = useRef<number | null>(null);
   const touchLongPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const heldTile = useRef<{ id: string; releasedAt: number | null } | null>(null);
@@ -760,18 +790,14 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       if (useAppStore.getState().lightboxAssetId) return;
       event.preventDefault();
       event.stopPropagation();
-      if (albumPickerOpenRef.current) {
-        setAlbumPickerOpen(false);
-        return;
-      }
-      clearSelectionRef.current();
+      clearSelection();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
     };
-  }, [hasSelection]);
+  }, [hasSelection, clearSelection]);
 
   const toggleSelect = useCallback(
     (assetId: string, shiftKey: boolean) => {
@@ -815,15 +841,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       progress(0);
       const { confirmed, failure } = await saveFavoriteSelection(ids, favorite, progress);
       if (generation !== profileGeneration()) return;
-      if (confirmed.length) {
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of confirmed) next.delete(id);
-          return next;
-        });
-        lastSelectedIdRef.current = null;
-        setAlbumPickerOpen(false);
-      }
+      finishSelection(confirmed);
       if (failure || confirmed.length !== ids.length) {
         notifyError(
           new Error(failure ?? 'Some photos are no longer available.'),
@@ -864,11 +882,13 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   };
 
   const handleBulkTrash = async () => {
-    if (!canMutate || selectedIds.size === 0) return;
+    if (!canMutate || selectedIds.size === 0 || bulkBusy) return;
+    const generation = profileGeneration();
     setBulkBusy(true);
     const ids = Array.from(selectedIds);
     try {
       const res = await trashAssets(ids, stacksCollapsed);
+      if (generation !== profileGeneration()) return;
       const changed = trashedTiles(res, ids);
       if (changed.length) takeOutTrashed(changed);
       if (res.incomplete) bumpLibraryRevision();
@@ -876,79 +896,59 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         res,
         `Moved ${res.trashed_count} item${res.trashed_count === 1 ? '' : 's'} to Trash`,
       );
-      if (changed.length === ids.length) clearSelection();
-      else {
-        const remaining = new Set(ids);
-        for (const id of changed) remaining.delete(id);
-        setSelectedIds(remaining);
-      }
+      finishSelection(changed);
     } catch (err) {
-      notifyError(err, 'Failed to move items to Trash');
+      if (generation === profileGeneration()) notifyError(err, 'Failed to move items to Trash');
     } finally {
       setBulkBusy(false);
     }
   };
 
-  const albumPickerRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!albumPickerOpen) return;
-    const onPointerDown = (event: Event) => {
-      const target = event.target as Node | null;
-      if (albumPickerRef.current && target && !albumPickerRef.current.contains(target)) {
-        setAlbumPickerOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [albumPickerOpen]);
-
-  const handleOpenAlbumPicker = async () => {
-    if (!canMutate) return;
-    if (albumPickerOpen) {
-      setAlbumPickerOpen(false);
-      return;
-    }
-    setAlbumPickerOpen(true);
-    setLoadingAlbums(true);
-    try {
-      const res = await listAlbums();
-      setAlbums(res.items);
-    } catch (err) {
-      notifyError(err, 'Could not load albums');
-    } finally {
-      setLoadingAlbums(false);
-    }
-  };
-
-  const handleAddSelectedToAlbum = async (album: AlbumSummary) => {
-    if (!canMutate || selectedIds.size === 0) return;
+  const handleAlbumEdit = async (album?: AlbumSummary) => {
+    if (!canMutate || !selectedIds.size || bulkBusy || (!album && !onRemoveFromAlbum)) return;
+    closeAlbumPicker();
     setBulkBusy(true);
+    const generation = profileGeneration();
     const ids = Array.from(selectedIds);
     try {
-      const res = await addAlbumAssets(album.id, ids);
-      notifySuccess(
-        `Added ${res.added_count} item${res.added_count === 1 ? '' : 's'} to "${album.title}"`,
-      );
-      clearSelection();
+      if (album) {
+        const res = await addAlbumAssets(album.id, ids);
+        if (generation !== profileGeneration()) return;
+        notifySuccess(
+          res.added_count
+            ? `Added ${plural(res.added_count, 'item')} to "${album.title}"`
+            : `No new items added to "${album.title}"`,
+        );
+      } else if (onRemoveFromAlbum) {
+        const count = await onRemoveFromAlbum(ids);
+        if (generation !== profileGeneration()) return;
+        notifySuccess(`Removed ${plural(count, 'item')} from album`);
+      }
+      finishSelection(ids);
     } catch (err) {
-      notifyError(err, 'Could not add items to album');
+      if (generation === profileGeneration())
+        notifyError(
+          err,
+          album ? 'Could not add items to album' : 'Could not remove items from album',
+        );
     } finally {
       setBulkBusy(false);
     }
   };
 
   const handleBulkStack = async () => {
-    if (!canMutate || selectedIds.size < 2) return;
+    if (!canMutate || selectedIds.size < 2 || bulkBusy) return;
+    const generation = profileGeneration();
     setBulkBusy(true);
     const ids = Array.from(selectedIds);
     try {
       await createStack(ids);
+      if (generation !== profileGeneration()) return;
       notifySuccess(`Stacked ${ids.length} photos together`);
-      clearSelection();
+      finishSelection(ids);
       bumpLibraryRevision();
     } catch (err) {
-      notifyError(err, 'Could not stack selected photos');
+      if (generation === profileGeneration()) notifyError(err, 'Could not stack selected photos');
     } finally {
       setBulkBusy(false);
     }
@@ -969,7 +969,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       return mediaThumbUrl(asset.id, asset.thumb_v);
     },
     touchStart: (e, asset) => {
-      if (!(canMutate || Boolean(extraBulkActions)) || e.touches.length !== 1) return;
+      if (!canMutate || e.touches.length !== 1) return;
       clearTileLongPress();
       // Some devices skip the click after a long press. Never consume a new tap.
       heldTile.current = null;
@@ -1007,10 +1007,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         (held.releasedAt === null || performance.now() - held.releasedAt < 700)
       )
         return;
-      if (
-        (canMutate || Boolean(extraBulkActions)) &&
-        (e.metaKey || e.ctrlKey || e.shiftKey || selectedIds.size > 0)
-      ) {
+      if (canMutate && (e.metaKey || e.ctrlKey || e.shiftKey || selectedIds.size > 0)) {
         e.preventDefault();
         toggleSelect(asset.id, e.shiftKey);
         return;
@@ -1121,7 +1118,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     }),
     [],
   );
-  const selectable = canMutate || Boolean(extraBulkActions);
+  const selectable = canMutate;
 
   const renderRow = (row: JustifiedRow) => {
     if (row.type === 'header') {
@@ -1257,7 +1254,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           className="bulk-action-bar"
           role="region"
           aria-label="Bulk selection actions"
-          style={{ position: 'fixed' }}
+          ref={barRef}
         >
           <span aria-live="polite" style={{ fontSize: 12, fontWeight: 500, padding: '0 6px' }}>
             {favoriteProgress === null
@@ -1289,83 +1286,29 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                 </button>
               )}
 
-              <div ref={albumPickerRef}>
+              <button
+                type="button"
+                className="button"
+                disabled={bulkBusy}
+                aria-expanded={albumPickerOpen}
+                {...dialogTriggerProps}
+                onClick={() => setAlbumPickerOpen(true)}
+              >
+                <FolderPlus size={13} />
+                Add to Album
+              </button>
+              {onRemoveFromAlbum && (
                 <button
                   type="button"
                   className="button"
                   disabled={bulkBusy}
-                  aria-expanded={albumPickerOpen}
-                  aria-haspopup="dialog"
-                  onClick={() => void handleOpenAlbumPicker()}
+                  onClick={() => void handleAlbumEdit()}
                 >
-                  <FolderPlus size={13} />
-                  Add to Album
+                  Remove from Album
                 </button>
-
-                {albumPickerOpen && (
-                  <div
-                    className="panel stack"
-                    role="dialog"
-                    aria-label="Choose album"
-                    style={{
-                      position: 'absolute',
-                      bottom: 'calc(100% + 8px)',
-                      left: '50%',
-                      transform: 'translateX(-50%)',
-                      width: 'min(260px, calc(100vw - 32px))',
-                      maxHeight: 240,
-                      overflowY: 'auto',
-                      padding: 8,
-                      zIndex: 1000,
-                      boxShadow: '0 10px 28px #000b',
-                    }}
-                  >
-                    <div className="row" style={{ justifyContent: 'space-between' }}>
-                      <strong style={{ fontSize: 12 }}>Select Album</strong>
-                      <button
-                        type="button"
-                        className="icon-button"
-                        aria-label="Close album picker"
-                        onClick={() => setAlbumPickerOpen(false)}
-                      >
-                        <X size={13} />
-                      </button>
-                    </div>
-                    {loadingAlbums ? (
-                      <div className="view-subtitle">Loading albums…</div>
-                    ) : albums.length === 0 ? (
-                      <div className="view-subtitle">No albums created yet.</div>
-                    ) : (
-                      albums.map((album) => (
-                        <button
-                          key={album.id}
-                          type="button"
-                          className="button button-quiet"
-                          style={{ justifyContent: 'space-between', width: '100%' }}
-                          onClick={() => void handleAddSelectedToAlbum(album)}
-                        >
-                          <span
-                            style={{
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {album.title}
-                          </span>
-                          <span className="view-subtitle" style={{ marginTop: 0 }}>
-                            {album.asset_count}
-                          </span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                )}
-              </div>
+              )}
             </>
           )}
-
-          {extraBulkActions?.(Array.from(selectedIds), clearSelection)}
 
           {canExportToFolder() && (
             <button
@@ -1401,6 +1344,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
             Clear
           </button>
         </div>
+      )}
+      {albumPickerOpen && hasSelection && canMutate && (
+        <AlbumPicker onClose={closeAlbumPicker} onChoose={(album) => void handleAlbumEdit(album)} />
       )}
     </div>
   );

@@ -11,6 +11,7 @@ import {
   Play,
 } from 'lucide-react';
 import {
+  ApiClientError,
   createAlbum,
   deleteAlbum,
   getAlbumDetail,
@@ -96,45 +97,82 @@ export const AlbumsView: React.FC = () => {
   const [savingShares, setSavingShares] = useState(false);
   const [failedCovers, setFailedCovers] = useState<Set<string>>(() => new Set());
 
-  const listSeqRef = useRef(0);
-  const detailSeqRef = useRef(0);
-  const shareSeqRef = useRef(0);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const listRequest = useRef<AbortController | null>(null);
+  const detailRequest = useRef<AbortController | null>(null);
+  const shareRequest = useRef<AbortController | null>(null);
+  const mounted = useRef(false);
+  const activeAlbum = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      listRequest.current?.abort();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    activeAlbum.current = selectedAlbumId;
+    return () => {
+      activeAlbum.current = null;
+      detailRequest.current?.abort();
+      shareRequest.current?.abort();
+    };
+  }, [selectedAlbumId]);
+  useEffect(() => {
+    if (!shareOpen) shareRequest.current?.abort();
+  }, [shareOpen]);
+
   const hasLoadedOnceRef = useRef(false);
 
   const loadList = useCallback(async () => {
-    const seq = ++listSeqRef.current;
+    if (!mounted.current) return;
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
     if (!hasLoadedOnceRef.current) {
       setLoading(true);
     }
     setError(null);
     try {
-      const res = await listAlbums();
-      if (seq !== listSeqRef.current) return;
+      const res = await listAlbums(controller.signal);
+      if (controller.signal.aborted) return;
       hasLoadedOnceRef.current = true;
       setItems(res.items);
     } catch (err) {
-      if (seq !== listSeqRef.current) return;
+      if (controller.signal.aborted) return;
       setError(errorMessage(err));
     } finally {
-      if (seq === listSeqRef.current) {
+      if (!controller.signal.aborted) {
+        listRequest.current = null;
         setLoading(false);
       }
     }
   }, []);
 
   const loadDetail = useCallback(async (albumId: string) => {
-    const seq = ++detailSeqRef.current;
+    if (activeAlbum.current !== albumId) return;
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
     setDetailLoading(true);
     setDetailError(null);
     try {
-      const res = await getAlbumDetail(albumId);
-      if (seq !== detailSeqRef.current) return;
+      const res = await getAlbumDetail(albumId, controller.signal);
+      if (controller.signal.aborted) return;
       setDetail(res);
     } catch (err) {
-      if (seq !== detailSeqRef.current) return;
+      if (controller.signal.aborted) return;
+      if (err instanceof ApiClientError && [401, 403, 404].includes(err.status)) {
+        setDetail(null);
+        setShareOpen(false);
+        setEditOpen(false);
+        setItems((prev) => prev.filter((item) => item.id !== albumId));
+      }
       setDetailError(errorMessage(err));
     } finally {
-      if (seq === detailSeqRef.current) {
+      if (!controller.signal.aborted) {
+        detailRequest.current = null;
         setDetailLoading(false);
       }
     }
@@ -150,7 +188,6 @@ export const AlbumsView: React.FC = () => {
     if (selectedAlbumId) {
       void loadDetail(selectedAlbumId);
     } else {
-      detailSeqRef.current += 1;
       setDetail(null);
       setDetailError(null);
       setDetailLoading(false);
@@ -213,7 +250,8 @@ export const AlbumsView: React.FC = () => {
         title,
         description: newDesc.trim() || null,
       });
-      setItems((prev) => [created, ...prev]);
+      setItems((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      if (listRequest.current) void loadList();
       setCreateOpen(false);
       setNewTitle('');
       setNewDesc('');
@@ -250,11 +288,12 @@ export const AlbumsView: React.FC = () => {
         sort_order: editSort,
       });
       const sortChanged = detail.album.sort_order !== updated.sort_order;
-      setDetail((prev) => (prev ? { ...prev, album: updated } : prev));
+      setDetail((prev) => (prev?.album.id === updated.id ? { ...prev, album: updated } : prev));
+      if (listRequest.current) void loadList();
       setItems((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
       setEditOpen(false);
       // The photos come back in the new order only from the server.
-      if (sortChanged) void loadDetail(updated.id);
+      if (sortChanged || detailRequest.current) void loadDetail(updated.id);
       notifySuccess(`Updated album "${updated.title}"`);
     } catch (err) {
       notifyError(err, 'Could not update album');
@@ -274,8 +313,9 @@ export const AlbumsView: React.FC = () => {
     try {
       await deleteAlbum(detail.album.id);
       setItems((prev) => prev.filter((a) => a.id !== detail.album.id));
+      if (listRequest.current) void loadList();
       notifySuccess(`Deleted album "${detail.album.title}"`);
-      setSelectedAlbumId(null);
+      setSelectedAlbumId((id) => (id === detail.album.id ? null : id));
     } catch (err) {
       notifyError(err, 'Could not delete album');
     }
@@ -284,7 +324,11 @@ export const AlbumsView: React.FC = () => {
   const handleOpenShareModal = async () => {
     if (!detail) return;
     const targetDetail = detail;
-    const seq = ++shareSeqRef.current;
+    shareRequest.current?.abort();
+    const controller = new AbortController();
+    shareRequest.current = controller;
+    setShareError(null);
+    setShareableUsers([]);
     // Start empty: until this album's people load, Save must not send another album's list
     // (or an empty one, which would remove every share).
     setShareMap({});
@@ -292,8 +336,8 @@ export const AlbumsView: React.FC = () => {
     setShareOpen(true);
     setShareLoading(true);
     try {
-      const users = await listShareableUsers();
-      if (seq !== shareSeqRef.current) return;
+      const users = await listShareableUsers(controller.signal);
+      if (controller.signal.aborted) return;
       const filtered = users.filter((u) => u.id !== targetDetail.album.owner_user_id);
       setShareableUsers(filtered);
       const nextMap: Record<string, AlbumSharePermission | 'none'> = {};
@@ -304,10 +348,11 @@ export const AlbumsView: React.FC = () => {
       setShareMap(nextMap);
       setShareLoaded(true);
     } catch (err) {
-      if (seq !== shareSeqRef.current) return;
-      notifyError(err, 'Could not load shareable users');
+      if (controller.signal.aborted) return;
+      setShareError(errorMessage(err));
     } finally {
-      if (seq === shareSeqRef.current) {
+      if (!controller.signal.aborted) {
+        shareRequest.current = null;
         setShareLoading(false);
       }
     }
@@ -323,7 +368,10 @@ export const AlbumsView: React.FC = () => {
 
     try {
       const nextShares = await replaceAlbumShares(detail.album.id, payload);
-      setDetail((prev) => (prev ? { ...prev, shares: nextShares } : prev));
+      setDetail((prev) =>
+        prev?.album.id === detail.album.id ? { ...prev, shares: nextShares } : prev,
+      );
+      if (detailRequest.current) void loadDetail(detail.album.id);
       setShareOpen(false);
       notifySuccess('Updated album sharing');
     } catch (err) {
@@ -333,40 +381,31 @@ export const AlbumsView: React.FC = () => {
     }
   };
 
-  const handleRemoveAssetsFromAlbum = async (assetIds: string[], clearSelection: () => void) => {
-    if (!detail || assetIds.length === 0) return;
+  const handleRemoveAssetsFromAlbum = async (assetIds: string[]) => {
+    if (!detail || !assetIds.length) return 0;
+    const albumId = detail.album.id;
     try {
-      const albumId = detail.album.id;
       const res = await removeAlbumAssets(albumId, assetIds);
-      const removedSet = new Set(assetIds);
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              assets: prev.assets.filter((a) => !removedSet.has(a.id)),
-              album: {
-                ...prev.album,
-                asset_count: Math.max(0, prev.album.asset_count - res.removed_count),
-              },
-            }
-          : prev,
-      );
-      setItems((prev) =>
-        prev.map((a) =>
-          a.id === albumId
-            ? { ...a, asset_count: Math.max(0, a.asset_count - res.removed_count) }
-            : a,
-        ),
-      );
-      clearSelection();
-      notifySuccess(
-        `Removed ${res.removed_count} item${res.removed_count === 1 ? '' : 's'} from album`,
-      );
-      // The server may have picked a new cover, or kept photos it wouldn't remove: reload both.
+      if (res.removed_count === assetIds.length && activeAlbum.current === albumId) {
+        const removed = new Set(assetIds);
+        setDetail((prev) =>
+          prev?.album.id === albumId
+            ? {
+                ...prev,
+                assets: prev.assets.filter((a) => !removed.has(a.id)),
+                album: {
+                  ...prev.album,
+                  asset_count: Math.max(0, prev.album.asset_count - res.removed_count),
+                },
+              }
+            : prev,
+        );
+      }
+      return res.removed_count;
+    } finally {
+      // A later batch can fail after earlier writes. Refresh only the affected view.
       void loadList();
       void loadDetail(albumId);
-    } catch (err) {
-      notifyError(err, 'Could not remove items from album');
     }
   };
 
@@ -407,8 +446,9 @@ export const AlbumsView: React.FC = () => {
 
   // Render Album Detail view
   if (selectedAlbumId) {
-    const canManage = detail?.permission === 'owner' || detail?.permission === 'admin';
-    const canContribute = canManage || detail?.permission === 'contribute';
+    const canManage =
+      canCreate && (detail?.permission === 'owner' || detail?.permission === 'admin');
+    const canContribute = canCreate && (canManage || detail?.permission === 'contribute');
 
     return (
       <div>
@@ -423,11 +463,7 @@ export const AlbumsView: React.FC = () => {
           </button>
         </div>
 
-        {detailLoading && !detail ? (
-          <div className="view-loading" role="status">
-            Loading album…
-          </div>
-        ) : detailError && !detail ? (
+        {detailError && (
           <div className="error-banner error-banner-dismissible" role="alert">
             <span>{detailError}</span>
             <button
@@ -437,6 +473,11 @@ export const AlbumsView: React.FC = () => {
             >
               Retry
             </button>
+          </div>
+        )}
+        {detailLoading && !detail ? (
+          <div className="view-loading" role="status">
+            Loading album…
           </div>
         ) : detail ? (
           <>
@@ -525,21 +566,7 @@ export const AlbumsView: React.FC = () => {
                 onAssetUpdated={handleDetailAssetUpdated}
                 onAssetsUpdated={handleDetailAssetsUpdated}
                 onAssetsTrashed={handleDetailAssetsTrashed}
-                extraBulkActions={
-                  canContribute
-                    ? (selectedIds, clearSelection) => (
-                        <button
-                          type="button"
-                          className="button"
-                          onClick={() =>
-                            void handleRemoveAssetsFromAlbum(selectedIds, clearSelection)
-                          }
-                        >
-                          Remove from Album
-                        </button>
-                      )
-                    : undefined
-                }
+                onRemoveFromAlbum={canContribute ? handleRemoveAssetsFromAlbum : undefined}
               />
             ) : (
               <EmptyState
@@ -665,6 +692,17 @@ export const AlbumsView: React.FC = () => {
               {shareLoading ? (
                 <div className="view-loading" style={{ padding: '20px 0' }} role="status">
                   Loading users…
+                </div>
+              ) : shareError ? (
+                <div role="alert" className="error-banner error-banner-dismissible">
+                  <span>{shareError}</span>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => void handleOpenShareModal()}
+                  >
+                    Retry
+                  </button>
                 </div>
               ) : shareableUsers.length === 0 ? (
                 <div className="view-subtitle">No other users available to share with.</div>
@@ -835,6 +873,7 @@ export const AlbumsView: React.FC = () => {
                             if (!ok) return;
                             try {
                               await deleteAlbum(album.id);
+                              if (listRequest.current) void loadList();
                               setItems((prev) => prev.filter((a) => a.id !== album.id));
                               notifySuccess(`Deleted album "${album.title}"`);
                             } catch (err) {
