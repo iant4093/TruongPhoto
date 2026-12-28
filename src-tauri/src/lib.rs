@@ -701,7 +701,6 @@ mod tests {
 
         let tray_app_cmds = granted_app_commands(tray_text);
         let expected_tray_cmds: BTreeSet<String> = [
-            "get_desktop_bootstrap",
             "get_power_state",
             "show_main_window",
             "quit_app",

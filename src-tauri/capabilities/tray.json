@@ -18,7 +18,6 @@
     "core:window:allow-show",
     "core:window:allow-set-focus",
     "shell:allow-open",
-    "allow-get-desktop-bootstrap",
     "allow-get-power-state",
     "allow-show-main-window",
     "allow-quit-app",

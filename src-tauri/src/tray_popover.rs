@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Rect, WebviewWindow,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Rect, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
 
@@ -119,6 +119,8 @@ fn float_over_full_screen_apps(window: &WebviewWindow) {
 /// Hides the popover and closes it once it remains hidden for [`POPOVER_IDLE_CLOSE`].
 fn hide_popover(popover: &WebviewWindow) {
     let _ = popover.hide();
+    // The taskbar can keep focus, so WebView blur isn't a reliable hide event.
+    let _ = popover.emit("tray-visibility", false);
     let shown = POPOVER_SHOWN.load(Ordering::Acquire);
     let popover = popover.clone();
     tauri::async_runtime::spawn(async move {
@@ -342,16 +344,19 @@ fn show_popover(popover: &WebviewWindow) {
                 let _ = window.show();
                 let _ = window.set_focus();
             }
+            let _ = window.emit("tray-visibility", true);
         });
         if dispatched.is_err() {
             let _ = popover.show();
             let _ = popover.set_focus();
+            let _ = popover.emit("tray-visibility", true);
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = popover.show();
         let _ = popover.set_focus();
+        let _ = popover.emit("tray-visibility", true);
     }
 }
 

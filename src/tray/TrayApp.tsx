@@ -6,7 +6,6 @@ import { Badge, type BadgeTone } from '../components/ui';
 import {
   ApiClientError,
   WsClient,
-  desktopBootstrap,
   getAuthStatus,
   getAiModelsDashboard,
   getSystemInfo,
@@ -14,17 +13,11 @@ import {
   resumeAiIndexing,
   systemQrUrl,
 } from '../lib/api';
+import { withConnectionDeadline } from '../lib/connection';
 import { formatBytes, formatUptime } from '../lib/format';
-import {
-  getDesktopBootstrap,
-  isTauri,
-  openExternalUrl,
-  quitApp,
-  showMainWindow,
-} from '../lib/tauri';
+import { copyToClipboard, isTauri, openExternalUrl, quitApp, showMainWindow } from '../lib/tauri';
 import type {
   AiModelsDashboardResponse,
-  DesktopBootstrapInfo,
   PowerState,
   SystemInfoResponse,
   ThrottleStatus,
@@ -65,16 +58,16 @@ function resolvePowerBadge(
 }
 
 export const TrayApp: React.FC = () => {
-  const [bootstrapInfo, setBootstrapInfo] = useState<DesktopBootstrapInfo | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfoResponse | null>(null);
-  const [focused, setFocused] = useState(true);
   const [aiDashboard, setAiDashboard] = useState<AiModelsDashboardResponse | null>(null);
   const [liveStats, setLiveStats] = useState<LiveTrayStats | null>(null);
   const [powerState, setPowerState] = useState<PowerState | null>(null);
   const [throttleState, setThrottleState] = useState<ThrottleStatus | null>(null);
   const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
-  const [statusLabel, setStatusLabel] = useState<'Online' | 'Starting' | 'PIN Locked'>('Starting');
+  const [statusLabel, setStatusLabel] = useState<
+    'Online' | 'Starting' | 'PIN Locked' | 'Signed out' | 'Offline'
+  >('Starting');
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
@@ -83,6 +76,8 @@ export const TrayApp: React.FC = () => {
   const wsRef = useRef<WsClient | null>(null);
   const qrBoxRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
+  const activeLoad = useRef<AbortController | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
   const mountedRef = useRef(true);
 
   const disconnectLiveSocket = useCallback(() => {
@@ -97,10 +92,10 @@ export const TrayApp: React.FC = () => {
     if (wsRef.current || !mountedRef.current) return;
     const client = new WsClient({
       onConnectionChange: (connected) => {
-        if (mountedRef.current) setWsConnected(connected);
+        if (mountedRef.current && wsRef.current === client) setWsConnected(connected);
       },
       onEvent: (event: WsServerEvent) => {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || wsRef.current !== client) return;
         if (event.type === 'heartbeat') {
           setLiveStats({
             uptimeSecs: event.uptime_secs,
@@ -141,112 +136,128 @@ export const TrayApp: React.FC = () => {
     client.connect();
   }, []);
 
-  const loadTrayState = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
+  const clearTray = useCallback(() => {
+    ++loadSeqRef.current;
+    activeLoad.current?.abort();
+    activeLoad.current = null;
+    disconnectLiveSocket();
+    window.clearTimeout(copyTimer.current);
+    setSystemInfo(null);
+    setAiDashboard(null);
+    setLiveStats(null);
+    setPowerState(null);
+    setThrottleState(null);
+    setTailscaleUrl(null);
+    setQrOpen(false);
+    setSelectedQrUrl(null);
+    setCopiedUrl(null);
+    setTogglingAi(false);
+    setStatusLabel('Starting');
     setError(null);
+  }, [disconnectLiveSocket]);
+
+  const loadTrayState = useCallback(async () => {
+    clearTray();
+    const seq = loadSeqRef.current;
+    const controller = new AbortController();
+    activeLoad.current = controller;
     try {
-      if (isTauri()) {
-        const info = await getDesktopBootstrap();
-        if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        setBootstrapInfo(info);
-        // Reuse the window's session: signing in again would add a new admin session on every
-        // open, switch a PIN-restricted profile back to the admin, and get past the PIN lock.
-        const status = await getAuthStatus();
-        if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        if (!status.authenticated) {
-          if (status.desktop_pin_lock) {
-            setError('Unlock TruongPhoto in the main window to see its status here.');
-            return;
-          }
-          await desktopBootstrap(info.desktop_bootstrap_token);
-          if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        }
+      // Only the main window signs in. Opening a status popover must never
+      // create a desktop session or change the profile selected there.
+      const result = await withConnectionDeadline(async (signal) => {
+        const status = await getAuthStatus(signal);
+        if (!status.authenticated) return { status };
+        const [sys, ai] = await Promise.all([
+          getSystemInfo(signal),
+          status.user?.role === 'admin'
+            ? getAiModelsDashboard(signal).catch((err: unknown) => {
+                if (err instanceof ApiClientError && (err.status === 401 || err.status === 403))
+                  throw err;
+                return null;
+              })
+            : null,
+        ]);
+        return { status, sys, ai };
+      }, controller);
+      if (seq !== loadSeqRef.current) return;
+      if (!result.sys) {
+        const { initialized, desktop_pin_lock } = result.status;
+        setStatusLabel(!initialized ? 'Starting' : desktop_pin_lock ? 'PIN Locked' : 'Signed out');
+        setError(
+          !initialized
+            ? 'Complete setup in the main window.'
+            : 'Sign in to TruongPhoto in the main window to see its status here.',
+        );
+        return;
       }
-      const [sys, ai] = await Promise.all([
-        getSystemInfo(),
-        getAiModelsDashboard().catch(() => null),
-      ]);
-      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      const { sys, ai } = result;
       setSystemInfo(sys);
       setPowerState(sys.power);
       setThrottleState(sys.throttle ?? null);
       setTailscaleUrl(sys.tailscale_url ?? null);
       setAiDashboard(ai);
+      if (!ai && result.status.user?.role === 'admin') setError('Indexing status is unavailable.');
       setStatusLabel('Online');
       connectLiveSocket();
     } catch (err) {
-      if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      if (
-        err instanceof ApiClientError &&
-        (err.code === 'DESKTOP_PIN_LOCKED' || err.code === 'NOT_INITIALIZED')
-      ) {
-        disconnectLiveSocket();
-        setSystemInfo(null);
-        setAiDashboard(null);
-        setLiveStats(null);
-        setTailscaleUrl(null);
-        setQrOpen(false);
-        setSelectedQrUrl(null);
-        if (err.code === 'DESKTOP_PIN_LOCKED') {
-          setStatusLabel('PIN Locked');
-          setError('Desktop PIN lock is enabled. Unlock in the main window.');
-        } else {
-          setStatusLabel('Starting');
-          setError('First-run setup has not been completed yet.');
-        }
+      if (seq !== loadSeqRef.current) return;
+      if (err instanceof ApiClientError && err.status === 401) {
+        setStatusLabel('Signed out');
+        setError('Sign in to TruongPhoto in the main window to see its status here.');
       } else {
-        setStatusLabel('Starting');
+        setStatusLabel('Offline');
         setError(err instanceof Error ? err.message : String(err));
       }
+    } finally {
+      if (activeLoad.current === controller) activeLoad.current = null;
     }
-  }, [connectLiveSocket, disconnectLiveSocket]);
+  }, [clearTray, connectLiveSocket]);
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadTrayState();
-    return () => {
-      mountedRef.current = false;
-      loadSeqRef.current += 1;
-      disconnectLiveSocket();
-    };
-  }, [loadTrayState, disconnectLiveSocket]);
-
-  useEffect(() => {
-    if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    void getCurrentWebviewWindow()
-      .onFocusChanged(({ payload: focused }) => {
-        if (cancelled) return;
-        setFocused(focused);
-        if (focused) {
-          void loadTrayState();
-        } else {
-          loadSeqRef.current++;
-          disconnectLiveSocket();
-        }
-      })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        void getCurrentWebviewWindow()
-          .hide()
-          .catch(() => {});
-      }
+    let disposed = false;
+    let changed = false;
+    const visibility = (visible: boolean) => {
+      if (disposed) return;
+      changed = true;
+      if (visible) void loadTrayState();
+      else clearTray();
     };
-    document.addEventListener('keydown', onKeyDown);
-
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      void getCurrentWebviewWindow()
+        .hide()
+        .then(() => visibility(false))
+        .catch(() => {});
+    };
+    if (isTauri()) {
+      const tray = getCurrentWebviewWindow();
+      document.addEventListener('keydown', onKeyDown);
+      void tray
+        .listen<boolean>('tray-visibility', ({ payload }) => visibility(payload))
+        .then(async (off) => {
+          if (disposed) return off();
+          unlisten = off;
+          // The first show can precede page load. Don't let a slow visibility
+          // read overwrite an event already delivered by the native window.
+          const visible = await tray.isVisible();
+          if (!changed) visibility(visible);
+        })
+        .catch(() => {
+          if (!changed) visibility(true);
+        });
+    } else {
+      visibility(true);
+    }
     return () => {
-      cancelled = true;
+      disposed = true;
+      mountedRef.current = false;
       unlisten?.();
       document.removeEventListener('keydown', onKeyDown);
+      clearTray();
     };
-  }, [loadTrayState, disconnectLiveSocket]);
+  }, [loadTrayState, clearTray]);
 
   // The QR code doesn't fit beside everything else, so the body only scrolls while it (or an
   // error) is shown, and opening it scrolls it into view.
@@ -255,28 +266,38 @@ export const TrayApp: React.FC = () => {
   }, [qrOpen, selectedQrUrl]);
 
   const handleCopy = async (url: string) => {
-    try {
-      await navigator.clipboard?.writeText(url);
-      setCopiedUrl(url);
-      window.setTimeout(() => setCopiedUrl((cur) => (cur === url ? null : cur)), 2000);
-    } catch {
-      // Ignore clipboard failure in constrained environments
+    const seq = loadSeqRef.current;
+    const copied = await copyToClipboard(url);
+    if (seq !== loadSeqRef.current) return;
+    window.clearTimeout(copyTimer.current);
+    setCopiedUrl(copied ? url : null);
+    setError(
+      copied
+        ? null
+        : 'Could not copy the address. Select the address in the QR panel to copy it manually.',
+    );
+    if (copied) copyTimer.current = window.setTimeout(() => setCopiedUrl(null), 2000);
+    else {
+      setSelectedQrUrl(url);
+      setQrOpen(true);
     }
   };
 
   const handleToggleAiPause = async () => {
     if (!aiDashboard || togglingAi) return;
+    const seq = loadSeqRef.current;
     setTogglingAi(true);
     setError(null);
     try {
       const nextState = aiDashboard.state.paused
         ? await resumeAiIndexing()
         : await pauseAiIndexing();
-      setAiDashboard((prev) => (prev ? { ...prev, state: nextState } : prev));
+      if (seq === loadSeqRef.current)
+        setAiDashboard((prev) => (prev ? { ...prev, state: nextState } : prev));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setTogglingAi(false);
+      if (seq === loadSeqRef.current) setTogglingAi(false);
     }
   };
 
@@ -302,7 +323,7 @@ export const TrayApp: React.FC = () => {
   };
 
   const effectiveTailscaleUrl = tailscaleUrl ?? systemInfo?.tailscale_url ?? null;
-  const mdnsUrl = systemInfo?.mdns_url ?? bootstrapInfo?.mdns_url ?? null;
+  const mdnsUrl = systemInfo?.mdns_url ?? null;
   const rawUrls = [
     ...(effectiveTailscaleUrl ? [effectiveTailscaleUrl] : []),
     ...(mdnsUrl ? [mdnsUrl] : []),
@@ -332,55 +353,59 @@ export const TrayApp: React.FC = () => {
 
       <div className="card tray-card" style={{ overflow: 'hidden', minHeight: 0 }}>
         <div className={`tray-card-scroll${qrOpen || error ? ' is-scrollable' : ''}`}>
-          <div className="property-field" style={{ marginBottom: 0 }}>
-            <div className="property-row">
-              <span>Assets</span>
-              <span className="property-value">
-                {(systemInfo?.stats.asset_count ?? 0).toLocaleString()}
-              </span>
-            </div>
-            {aiDashboard && (
+          {systemInfo ? (
+            <div className="property-field" style={{ marginBottom: 0 }}>
               <div className="property-row">
-                <span>AI Index</span>
+                <span>Assets</span>
                 <span className="property-value">
-                  {aiDashboard.queue.indexed_assets.toLocaleString()} indexed ·{' '}
-                  {aiDashboard.queue.pending_assets.toLocaleString()} pending
+                  {(systemInfo?.stats.asset_count ?? 0).toLocaleString()}
                 </span>
               </div>
-            )}
-            <div className="property-row">
-              <span>RAM</span>
-              <span className="property-value">
-                {liveStats ? formatBytes(liveStats.ramBytes) : '—'}
-              </span>
+              {aiDashboard && (
+                <div className="property-row">
+                  <span>AI Index</span>
+                  <span className="property-value">
+                    {aiDashboard.queue.indexed_assets.toLocaleString()} indexed ·{' '}
+                    {aiDashboard.queue.pending_assets.toLocaleString()} pending
+                  </span>
+                </div>
+              )}
+              <div className="property-row">
+                <span>RAM</span>
+                <span className="property-value">
+                  {liveStats ? formatBytes(liveStats.ramBytes) : '—'}
+                </span>
+              </div>
+              <div className="property-row">
+                <span>Database</span>
+                <span className="property-value">
+                  {formatBytes(liveStats?.dbSizeBytes ?? systemInfo?.stats.db_size_bytes ?? 0)}
+                </span>
+              </div>
+              <div className="property-row">
+                <span>Uptime</span>
+                <span className="property-value">
+                  {liveStats ? formatUptime(liveStats.uptimeSecs) : '—'}
+                </span>
+              </div>
+              <div className="property-row">
+                <span>Telemetry</span>
+                <span className="row" style={{ gap: 5 }}>
+                  <span
+                    className={`ws-dot ${wsConnected ? 'is-connected' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span className="property-value">{wsConnected ? 'Live' : 'Offline'}</span>
+                </span>
+              </div>
+              <div className="property-row">
+                <span>Power</span>
+                <Badge tone={powerBadge.tone}>{powerBadge.label}</Badge>
+              </div>
             </div>
-            <div className="property-row">
-              <span>Database</span>
-              <span className="property-value">
-                {formatBytes(liveStats?.dbSizeBytes ?? systemInfo?.stats.db_size_bytes ?? 0)}
-              </span>
-            </div>
-            <div className="property-row">
-              <span>Uptime</span>
-              <span className="property-value">
-                {liveStats ? formatUptime(liveStats.uptimeSecs) : '—'}
-              </span>
-            </div>
-            <div className="property-row">
-              <span>Telemetry</span>
-              <span className="row" style={{ gap: 5 }}>
-                <span
-                  className={`ws-dot ${wsConnected ? 'is-connected' : ''}`}
-                  aria-hidden="true"
-                />
-                <span className="property-value">{wsConnected ? 'Live' : 'Offline'}</span>
-              </span>
-            </div>
-            <div className="property-row">
-              <span>Power</span>
-              <Badge tone={powerBadge.tone}>{powerBadge.label}</Badge>
-            </div>
-          </div>
+          ) : (
+            !error && <div role="status">Checking library status…</div>
+          )}
 
           {uniqueUrls.length > 0 && (
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8 }}>
@@ -459,7 +484,13 @@ export const TrayApp: React.FC = () => {
                   <img className="qr-image" src={systemQrUrl(activeQrUrl)} alt="QR code" />
                   <div
                     className="view-subtitle"
-                    style={{ marginTop: 0, fontSize: 10, textAlign: 'center' }}
+                    style={{
+                      marginTop: 0,
+                      fontSize: 10,
+                      textAlign: 'center',
+                      userSelect: 'text',
+                      overflowWrap: 'anywhere',
+                    }}
                   >
                     {activeQrUrl}
                   </div>
@@ -471,12 +502,17 @@ export const TrayApp: React.FC = () => {
           {error && (
             <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
               {error}
+              {(!systemInfo || !aiDashboard) && (
+                <button type="button" className="button" onClick={() => void loadTrayState()}>
+                  Retry
+                </button>
+              )}
             </div>
           )}
         </div>
 
         <div className="tray-actions" style={{ flexShrink: 0 }}>
-          {aiDashboard && focused && <ResourcePanel variant="tray" />}
+          {aiDashboard && <ResourcePanel variant="tray" />}
           {aiDashboard && (
             <div className="tray-actions-row">
               <button

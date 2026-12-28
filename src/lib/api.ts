@@ -1195,8 +1195,8 @@ export const reassignFace = (
 export const triggerFaceClustering = (): Promise<ClusterFacesResponse> =>
   request<ClusterFacesResponse>('/api/people/cluster', { method: 'POST' });
 
-export const getAiModelsDashboard = (): Promise<AiModelsDashboardResponse> =>
-  request<AiModelsDashboardResponse>('/api/admin/ai/models', { method: 'GET' });
+export const getAiModelsDashboard = (signal?: AbortSignal): Promise<AiModelsDashboardResponse> =>
+  request<AiModelsDashboardResponse>('/api/admin/ai/models', { method: 'GET', signal });
 
 export const downloadAiModel = (modelId: string): Promise<void> =>
   request<void>(`/api/admin/ai/models/${encodeURIComponent(modelId)}/download`, {

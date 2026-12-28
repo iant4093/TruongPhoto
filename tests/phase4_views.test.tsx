@@ -21,6 +21,15 @@ import type {
   UserPublic,
 } from '../src/types/api';
 
+const trayNative = vi.hoisted(() => ({
+  listen: vi.fn(),
+  isVisible: vi.fn(),
+  hide: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  getCurrentWebviewWindow: () => trayNative,
+}));
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -211,6 +220,116 @@ afterEach(() => {
 });
 
 describe('TrayApp Phase 4 polish', () => {
+  it('clears the tray on hide and never signs in or fetches admin data for a locked or viewer session', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    const stop = vi.fn();
+    let visibility!: (event: { payload: boolean }) => void;
+    let status: 'admin' | 'locked' | 'signedOut' | 'guest' = 'admin';
+    trayNative.listen.mockImplementation(async (event: string, listener: typeof visibility) => {
+      expect(event).toBe('tray-visibility');
+      visibility = listener;
+      return stop;
+    });
+    trayNative.isVisible.mockResolvedValue(true);
+    const requests: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requests.push(url);
+        if (url === '/api/auth/status')
+          return jsonResponse({
+            initialized: true,
+            authenticated: status === 'admin' || status === 'guest',
+            desktop_pin_lock: status === 'locked',
+            user: status === 'admin' ? sampleAdmin : sampleViewer,
+          });
+        if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+        if (url === '/api/admin/ai/models') return jsonResponse(sampleAiDashboard);
+        throw new Error(`Unexpected fetch ${url}`);
+      }),
+    );
+    const { unmount } = render(<TrayApp />);
+    expect(await screen.findByText('95 indexed · 5 pending')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'QR' }));
+    expect(screen.getByAltText('QR code')).toBeTruthy();
+    act(() => visibility({ payload: false }));
+    expect(screen.queryByText('95 indexed · 5 pending')).toBeNull();
+    expect(screen.queryByAltText('QR code')).toBeNull();
+    expect(screen.queryByText('https://truongphoto.tailnet.ts.net')).toBeNull();
+    expect(MockWebSocket.instances[0].readyState).toBe(MockWebSocket.CLOSED);
+    requests.length = 0;
+    status = 'locked';
+    act(() => visibility({ payload: true }));
+    expect(await screen.findByText('PIN Locked')).toBeTruthy();
+    expect(screen.queryByText('Assets')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Pause indexing' })).toBeNull();
+    status = 'signedOut';
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Signed out')).toBeTruthy();
+    status = 'guest';
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Assets')).toBeTruthy();
+    expect(screen.queryByText('95 indexed · 5 pending')).toBeNull();
+    expect(requests).toEqual([
+      '/api/auth/status',
+      '/api/auth/status',
+      '/api/auth/status',
+      '/api/system/info',
+    ]);
+    unmount();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('does no work while hidden and aborts a pending tray refresh when the popover closes', async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    let visibility!: (event: { payload: boolean }) => void;
+    trayNative.listen.mockImplementation(async (_event: string, listener: typeof visibility) => {
+      visibility = listener;
+      return vi.fn();
+    });
+    trayNative.isVisible.mockResolvedValue(false);
+    const pending = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(() => {}));
+    vi.stubGlobal('fetch', pending);
+    await act(async () => {
+      render(<TrayApp />);
+    });
+    expect(pending).not.toHaveBeenCalled();
+    act(() => visibility({ payload: true }));
+    expect(pending).toHaveBeenCalledTimes(1);
+    const signal = pending.mock.calls[0][1].signal;
+    expect(signal?.aborted).toBe(false);
+    await act(async () => {
+      visibility({ payload: false });
+    });
+    expect(signal?.aborted).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(MockWebSocket.instances).toHaveLength(0);
+  });
+
+  it('keeps basic tray status and allows retry if indexing status cannot be read', async () => {
+    let offline = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (input === '/api/auth/status')
+          return jsonResponse({ authenticated: true, user: sampleAdmin });
+        if (input === '/api/system/info') return jsonResponse(sampleSystemInfo);
+        if (input === '/api/admin/ai/models')
+          return offline ? jsonResponse({}, 503) : jsonResponse(sampleAiDashboard);
+        throw new Error('Unexpected fetch');
+      }),
+    );
+    render(<TrayApp />);
+    expect(await screen.findByText('Assets')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('Indexing status is unavailable.');
+    offline = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('95 indexed · 5 pending')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(MockWebSocket.instances[0].readyState).toBe(MockWebSocket.CLOSED);
+  });
+
   it('renders Tailscale HTTPS URL, toggles inline QR img, displays Throttle badge, and toggles Pause/Resume AI', async () => {
     let aiPaused = false;
     const calls: Array<{ url: string; method: string }> = [];
@@ -222,6 +341,8 @@ describe('TrayApp Phase 4 polish', () => {
         const method = init?.method ?? 'GET';
         calls.push({ url, method });
 
+        if (url === '/api/auth/status')
+          return jsonResponse({ authenticated: true, user: sampleAdmin });
         if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
         if (url === '/api/admin/ai/models') {
           return jsonResponse({
