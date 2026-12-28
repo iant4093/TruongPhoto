@@ -8,6 +8,7 @@ import type {
   AiModelsDashboardResponse,
   AiTier,
   AlbumDetail,
+  AlbumGrid,
   AlbumListResponse,
   AlbumShareInput,
   AlbumShareView,
@@ -987,9 +988,12 @@ export const createAlbum = async (req: CreateAlbumRequest): Promise<AlbumSummary
   return data.album;
 };
 
-export const getAlbumDetail = (id: string, signal?: AbortSignal): Promise<AlbumDetail> =>
+export const getAlbumDetail = (
+  id: string,
+  signal?: AbortSignal,
+): Promise<AlbumGrid | AlbumDetail> =>
   timedRead(
-    `/api/albums/${encodeURIComponent(id)}`,
+    `/api/albums/${encodeURIComponent(id)}?compact=true`,
     signal,
     45_000,
     'Loading the album timed out. Try again.',

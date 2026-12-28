@@ -759,23 +759,91 @@ pub fn list_timeline_layout(
         });
     };
 
+    collect_layout(
+        conn,
+        scope,
+        params,
+        &where_sql,
+        LayoutSource::Timeline {
+            person_id: query.person_id.as_deref(),
+        },
+    )
+}
+
+/// Albums show every included version and use their own order, including capture overrides.
+pub(super) fn album_layout(
+    conn: &Connection,
+    scope: &RbacScope,
+    album_id: &str,
+    order: &str,
+) -> DbResult<TimelineLayoutResponse> {
+    let mut params = vec![Value::Text(album_id.to_string())];
+    let visible = rbac_sql::folder_clause("a", scope, &mut params);
+    let filter =
+        format!("aa.album_id = ?1 AND a.deleted_at_ms IS NULL AND a.is_hidden = 0 AND {visible}");
+    collect_layout(
+        conn,
+        scope,
+        params,
+        &filter,
+        LayoutSource::Album { album_id, order },
+    )
+}
+
+enum LayoutSource<'a> {
+    Timeline { person_id: Option<&'a str> },
+    Album { album_id: &'a str, order: &'a str },
+}
+
+fn collect_layout(
+    conn: &Connection,
+    scope: &RbacScope,
+    params: Vec<Value>,
+    where_sql: &str,
+    source: LayoutSource<'_>,
+) -> DbResult<TimelineLayoutResponse> {
     // Stack badges for every visible group in one pass (an IN list could exceed SQLite's
     // variable limit on large libraries).
     let mut stack_params: Vec<Value> = Vec::new();
     let mut stack_filter = rbac_sql::folder_clause("a", scope, &mut stack_params);
-    // Avoid scanning the entire library for badges on a person's page.
-    // Include all visible versions of those stacks in the badge count.
-    if let Some(person_id) = &query.person_id {
-        let idx = stack_params.len() + 1;
-        stack_params.push(Value::Text(person_id.clone()));
-        stack_filter.push_str(&format!(
-            " AND a.stack_group_id IN (
-                SELECT m.stack_group_id FROM faces f JOIN assets m ON m.id = f.asset_id
-                WHERE f.person_id = ?{idx} AND f.ignored = 0
-                  AND m.stack_group_id IS NOT NULL AND m.is_hidden = 0 AND m.deleted_at_ms IS NULL
-            )"
-        ));
-    }
+    // Limit badges to relevant stacks, but include all visible versions in each count.
+    let (from, order_by) = match source {
+        LayoutSource::Timeline { person_id } => {
+            if let Some(person_id) = person_id {
+                let idx = stack_params.len() + 1;
+                stack_params.push(Value::Text(person_id.to_owned()));
+                stack_filter.push_str(&format!(
+                    " AND a.stack_group_id IN (
+                        SELECT m.stack_group_id FROM faces f JOIN assets m ON m.id = f.asset_id
+                        WHERE f.person_id = ?{idx} AND f.ignored = 0
+                          AND m.stack_group_id IS NOT NULL AND m.is_hidden = 0 AND m.deleted_at_ms IS NULL
+                    )"
+                ));
+            }
+            ("assets a", "a.capture_at_ms DESC, a.id DESC")
+        }
+        LayoutSource::Album { album_id, order } => {
+            let idx = stack_params.len() + 1;
+            stack_params.push(Value::Text(album_id.to_owned()));
+            stack_filter.push_str(&format!(
+                " AND a.stack_group_id IN (
+                    SELECT m.stack_group_id FROM album_assets x JOIN assets m ON m.id = x.asset_id
+                    WHERE x.album_id = ?{idx}
+                      AND m.stack_group_id IS NOT NULL AND m.is_hidden = 0 AND m.deleted_at_ms IS NULL
+                )"
+            ));
+            let order_by = match order {
+                "capture_asc" => "effective_capture_at_ms ASC, a.id ASC",
+                "added_desc" => "aa.added_at_ms DESC, a.id DESC",
+                "custom" => "aa.position ASC, aa.added_at_ms ASC, a.id ASC",
+                _ => "effective_capture_at_ms DESC, a.id DESC",
+            };
+            (
+                "album_assets aa JOIN assets a ON a.id = aa.asset_id",
+                order_by,
+            )
+        }
+    };
     let stack_sql = format!(
         "SELECT
             a.stack_group_id,
@@ -812,7 +880,7 @@ pub fn list_timeline_layout(
     let sql = format!(
         "SELECT
             a.id,
-            COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms),
+            COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms) AS effective_capture_at_ms,
             a.width,
             a.height,
             a.aspect_ratio,
@@ -824,13 +892,13 @@ pub fn list_timeline_layout(
             a.thumb_rel_path,
             a.avg_rgb,
             COALESCE(length(a.thumbhash), 0) > 0
-         FROM assets a
+         FROM {from}
          LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
          LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
          LEFT JOIN user_overrides o ON o.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
          WHERE {where_sql}
-         ORDER BY a.capture_at_ms DESC, a.id DESC"
+         ORDER BY {order_by}"
     );
 
     let mut out = TimelineLayoutResponse::default();

@@ -821,6 +821,9 @@ export interface AlbumDetail {
   shares: AlbumShareView[];
 }
 
+/** Older servers ignore the compact query and return the original AlbumDetail. */
+export type AlbumGrid = Omit<AlbumDetail, 'assets'> & { layout: TimelineLayoutResponse };
+
 export interface ShareableUser {
   id: string;
   display_name: string;

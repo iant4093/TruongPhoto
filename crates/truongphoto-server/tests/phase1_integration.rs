@@ -1717,6 +1717,21 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert_eq!(v_assets.len(), 1);
     assert_eq!(v_assets[0]["id"], tokyo_id);
 
+    let (status, _, viewer_grid) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/albums/{album_id}?compact=true"),
+            &[&viewer_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(viewer_grid["album"], viewer_alb["album"]);
+    assert_eq!(viewer_grid["layout"]["ids"], json!([&tokyo_id]));
+    assert_eq!(viewer_grid["layout"]["total_count"], 1);
+    assert!(viewer_grid.get("assets").is_none());
+
     // Viewer cannot mutate album assets -> 403
     let (s, _, _) = app
         .send(TestHarness::req_json(

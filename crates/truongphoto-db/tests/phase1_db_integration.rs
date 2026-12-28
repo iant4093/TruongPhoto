@@ -683,6 +683,15 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
         // a2 (the chosen cover) is in f2, hidden from the viewer: they get the photo they can see.
         assert_eq!(viewer_detail.album.cover_asset_id.as_deref(), Some(a1.as_str()));
 
+        let viewer_grid = repo::albums::get_album_grid(
+            conn, &album.id, "u-viewer", Role::Viewer, &viewer_scope,
+        )?.expect("viewer can open shared album grid");
+        assert_eq!(viewer_grid.permission, viewer_detail.permission);
+        assert_eq!(viewer_grid.album, viewer_detail.album);
+        assert_eq!(viewer_grid.shares, viewer_detail.shares);
+        assert_eq!(viewer_grid.layout.ids, vec![a1.clone()]);
+        assert_eq!(viewer_grid.layout.total_count, 1);
+
         // Contributor with contribute permission cannot add an asset from restricted f2
         let added_restricted = repo::albums::add_album_assets(
             conn,
@@ -705,6 +714,23 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
         .expect("updated album");
         assert_eq!(updated_album.title, "Holiday 2026");
         assert_eq!(updated_album.sort_order, "custom");
+
+        // Compact grids must retain the same order and visible rows as full details.
+        for sort in [AlbumSortOrder::CaptureAsc, AlbumSortOrder::CaptureDesc, AlbumSortOrder::AddedDesc, AlbumSortOrder::Custom] {
+            repo::albums::update_album(conn, &album.id, None, None, None, Some(sort), &RbacScope::AdminAll)?;
+            let full = repo::albums::get_album_detail(conn, &album.id, "u-admin", Role::Admin, &RbacScope::AdminAll)?.unwrap();
+            let grid = repo::albums::get_album_grid(conn, &album.id, "u-admin", Role::Admin, &RbacScope::AdminAll)?.unwrap();
+            assert_eq!(grid.album, full.album);
+            assert_eq!(grid.shares, full.shares);
+            assert_eq!(grid.permission, full.permission);
+            assert_eq!(grid.layout.ids.len(), 2);
+            for (i, item) in full.assets.iter().enumerate() {
+                assert_eq!(grid.layout.ids[i], item.id);
+                assert_eq!(grid.layout.capture_at_ms[i], item.capture_at_ms);
+                assert_eq!(grid.layout.kind_names[grid.layout.kinds[i] as usize], item.kind);
+                assert_eq!(grid.layout.flags[i] & 1 != 0, item.is_favorite);
+            }
+        }
 
         // Tags: rejecting AI tag sets state='rejected', removing user tag deletes row
         conn.execute(

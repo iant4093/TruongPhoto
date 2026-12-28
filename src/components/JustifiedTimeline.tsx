@@ -287,6 +287,7 @@ export interface JustifiedTimelineProps {
   onAssetsUpdated?: (assetIds: string[], patch: Partial<AssetSummary>) => void;
   onAssetsTrashed?: (assetIds: string[]) => void;
   onRemoveFromAlbum?: (ids: string[]) => Promise<number>;
+  onAlbumAdded?: () => void;
   /** Shows a floating "Month Year" label while the user scrolls (full-library timelines). */
   showScrollDate?: boolean;
   /**
@@ -310,6 +311,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   onAssetsUpdated,
   onAssetsTrashed,
   onRemoveFromAlbum,
+  onAlbumAdded,
   showScrollDate = false,
   stacksCollapsed = false,
   scrollResetKey = null,
@@ -912,7 +914,10 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     const ids = Array.from(selectedIds);
     try {
       if (album) {
-        const res = await addAlbumAssets(album.id, ids);
+        const res = await addAlbumAssets(album.id, ids).finally(() => {
+          // A late batch may fail after earlier ones were accepted.
+          if (generation === profileGeneration()) onAlbumAdded?.();
+        });
         if (generation !== profileGeneration()) return;
         notifySuccess(
           res.added_count

@@ -4,13 +4,12 @@ use crate::state::AppState;
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::StatusCode,
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use truongphoto_core::{
-    AlbumDetail, AlbumSharePermission, AlbumShareView, AlbumSortOrder, AlbumSummary,
-};
+use truongphoto_core::{AlbumSharePermission, AlbumShareView, AlbumSortOrder, AlbumSummary};
 use truongphoto_db::{repo, DbError};
 
 fn ensure_contributor(rbac: &RbacContext) -> Result<(), AppError> {
@@ -155,12 +154,36 @@ pub async fn create_album(
     Ok((StatusCode::CREATED, Json(AlbumResponse { album })))
 }
 
+#[derive(Deserialize, Default)]
+pub struct AlbumDetailQuery {
+    #[serde(default)]
+    compact: bool,
+}
+
 /// `GET /api/albums/{id}` (Authenticated + album access + RbacContext).
 pub async fn get_album(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     AxumPath(album_id): AxumPath<String>,
-) -> Result<Json<AlbumDetail>, AppError> {
+    Query(query): Query<AlbumDetailQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, AppError> {
+    if query.compact {
+        let etag =
+            super::etag::library_etag(&rbac, "album-grid", &album_id, state.db.write_generation());
+        if super::etag::is_fresh(&headers, &etag) {
+            return Ok(super::etag::not_modified(&etag));
+        }
+        let user_id = rbac.auth.user.id;
+        let role = rbac.auth.user.role;
+        let scope = rbac.scope;
+        let grid = state
+            .db
+            .read(move |conn| repo::albums::get_album_grid(conn, &album_id, &user_id, role, &scope))
+            .await?
+            .ok_or_else(|| AppError::not_found("Album not found."))?;
+        return Ok(super::etag::tagged_json(grid, &etag));
+    }
     let user_id = rbac.auth.user.id;
     let role = rbac.auth.user.role;
     let scope = rbac.scope;
@@ -169,7 +192,7 @@ pub async fn get_album(
         .read(move |conn| repo::albums::get_album_detail(conn, &album_id, &user_id, role, &scope))
         .await?
         .ok_or_else(|| AppError::not_found("Album not found."))?;
-    Ok(Json(detail))
+    Ok(Json(detail).into_response())
 }
 
 /// `PATCH /api/albums/{id}` (Album Owner or Admin, Contributor+ role required).

@@ -5,7 +5,7 @@ use crate::repo::{now_ms, to_sql_err, with_savepoint};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::HashSet;
 use truongphoto_core::models::{
-    AlbumDetail, AlbumPermission, AlbumSharePermission, AlbumShareView, AlbumSortOrder,
+    AlbumDetail, AlbumGrid, AlbumPermission, AlbumSharePermission, AlbumShareView, AlbumSortOrder,
     AlbumSummary, AssetSummary, ShareableUser,
 };
 use truongphoto_core::rbac::{RbacScope, Role};
@@ -290,14 +290,19 @@ fn list_album_shares(conn: &Connection, album_id: &str) -> DbResult<Vec<AlbumSha
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Fetches full album details with assets strictly filtered by caller's `RbacScope`.
-pub fn get_album_detail(
+struct AlbumHeader {
+    album: AlbumSummary,
+    permission: AlbumPermission,
+    shares: Vec<AlbumShareView>,
+}
+
+fn album_header(
     conn: &Connection,
     album_id: &str,
     user_id: &str,
     role: Role,
     scope: &RbacScope,
-) -> DbResult<Option<AlbumDetail>> {
+) -> DbResult<Option<AlbumHeader>> {
     let Some(permission) = get_user_album_permission(conn, album_id, user_id, role)? else {
         return Ok(None);
     };
@@ -341,7 +346,7 @@ pub fn get_album_detail(
          WHERE al.id = ?1"
     );
 
-    let Some(mut album) = conn
+    let Some(album) = conn
         .query_row(&summary_sql, params_from_iter(summary_params), |row| {
             Ok(AlbumSummary {
                 id: row.get(0)?,
@@ -356,6 +361,36 @@ pub fn get_album_detail(
             })
         })
         .optional()?
+    else {
+        return Ok(None);
+    };
+
+    let shares = if permission == AlbumPermission::View {
+        Vec::new()
+    } else {
+        list_album_shares(conn, album_id)?
+    };
+
+    Ok(Some(AlbumHeader {
+        album,
+        permission,
+        shares,
+    }))
+}
+
+/// Fetches full album details with assets strictly filtered by caller's `RbacScope`.
+pub fn get_album_detail(
+    conn: &Connection,
+    album_id: &str,
+    user_id: &str,
+    role: Role,
+    scope: &RbacScope,
+) -> DbResult<Option<AlbumDetail>> {
+    let Some(AlbumHeader {
+        mut album,
+        permission,
+        shares,
+    }) = album_header(conn, album_id, user_id, role, scope)?
     else {
         return Ok(None);
     };
@@ -386,16 +421,37 @@ pub fn get_album_detail(
         .collect::<Result<Vec<_>, _>>()?;
 
     album.asset_count = assets.len() as u64;
-    let shares = if permission == AlbumPermission::View {
-        Vec::new()
-    } else {
-        list_album_shares(conn, album_id)?
-    };
-
     Ok(Some(AlbumDetail {
         album,
         permission,
         assets,
+        shares,
+    }))
+}
+
+/// Same visibility, shares, count and order as the full detail view, without hydrating
+/// complete per-photo metadata just to draw the grid.
+pub fn get_album_grid(
+    conn: &Connection,
+    album_id: &str,
+    user_id: &str,
+    role: Role,
+    scope: &RbacScope,
+) -> DbResult<Option<AlbumGrid>> {
+    let Some(AlbumHeader {
+        mut album,
+        permission,
+        shares,
+    }) = album_header(conn, album_id, user_id, role, scope)?
+    else {
+        return Ok(None);
+    };
+    let layout = super::assets::album_layout(conn, scope, album_id, &album.sort_order)?;
+    album.asset_count = layout.total_count;
+    Ok(Some(AlbumGrid {
+        album,
+        permission,
+        layout,
         shares,
     }))
 }

@@ -1271,6 +1271,15 @@ pub struct AlbumDetail {
     pub shares: Vec<AlbumShareView>,
 }
 
+/// Album metadata and an ordered columnar grid for `GET /api/albums/{id}?compact=true`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlbumGrid {
+    pub album: AlbumSummary,
+    pub permission: AlbumPermission,
+    pub layout: TimelineLayoutResponse,
+    pub shares: Vec<AlbumShareView>,
+}
+
 /// Minimal non-disabled user projection returned by `GET /api/users/shareable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareableUser {
