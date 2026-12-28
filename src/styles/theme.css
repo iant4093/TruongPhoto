@@ -1042,6 +1042,7 @@ input[type='number'].text-input { width: 90px; }
 
 @media (max-width: 767px) {
   .search-filter-bar { padding: 10px; }
+  .search-timing { display: none; }
   .search-filter-bar .button { min-height: 36px; }
   .search-filter-toolbar .segmented-control { width: 100%; }
   .search-filter-toolbar .segmented-control .button {

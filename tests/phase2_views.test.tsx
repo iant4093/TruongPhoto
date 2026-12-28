@@ -686,7 +686,7 @@ describe('PeopleView RBAC & Interactions', () => {
     await screen.findByText('Alice');
 
     fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
-    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /small groups/i }));
+    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /small groups?/i }));
     expect(await screen.findByText('2 faces')).toBeTruthy();
     view.unmount();
   });

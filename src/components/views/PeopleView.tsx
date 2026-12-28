@@ -1451,7 +1451,7 @@ export const PeopleView: React.FC = () => {
                         ) : (
                           <span className="people-menu-check" />
                         )}
-                        <span>Show {smallGroupCount.toLocaleString()} small groups</span>
+                        <span>Show {plural(smallGroupCount, 'small group')}</span>
                       </button>
                     )}
                   </div>

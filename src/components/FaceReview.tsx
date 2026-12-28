@@ -1,3 +1,4 @@
+import { plural } from '../lib/format';
 import { personLookupKey } from '../lib/personNames';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -162,7 +163,7 @@ function MoveFace({ faces, save }: { faces: DetectedFace[]; save: (id: string) =
               />
             )}
             <span>
-              {p.name || 'Unnamed'} · {p.face_count} {p.face_count === 1 ? 'face' : 'faces'}
+              {p.name || 'Unnamed'} · {plural(p.face_count, 'face')}
             </span>
           </button>
         ))}
@@ -328,8 +329,8 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
                               alt=""
                             />
                           )}
-                          {present ? 'Already in this photo' : 'Move to'} {p.name} · {p.face_count}{' '}
-                          faces
+                          {present ? 'Already in this photo' : 'Move to'} {p.name} ·{' '}
+                          {plural(p.face_count, 'face')}
                         </button>
                       );
                     })}
@@ -397,7 +398,7 @@ export function FaceSamples({ person }: { person: PersonSummary }) {
   return (
     <details onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
-        {person.name || 'Unnamed'} · {person.face_count} faces
+        {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
       </summary>
       {failed && (
         <button type="button" className="button" onClick={() => setRetry((n) => n + 1)}>

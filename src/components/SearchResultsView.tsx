@@ -3,7 +3,7 @@ import { Image as ImageIcon, Play, Search } from 'lucide-react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { mediaThumbUrl } from '../lib/api';
 import { subscribeAssetPatches, subscribeFavoriteBatches } from '../lib/assetPatches';
-import { formatDateTime } from '../lib/format';
+import { formatDateTime, plural } from '../lib/format';
 import { notifyError } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AssetSummary, PlannerMode, SearchHit, SearchRequest } from '../types/api';
@@ -310,8 +310,11 @@ export const SearchResultsView: React.FC = () => {
       : !!searchResponse.next_cursor;
   const allHitIds = useMemo(() => Array.from(new Set(hits.map((h) => h.asset.id))), [hits]);
 
-  const telemetryText = searchResponse
-    ? `${searchResponse.total_count.toLocaleString()}${searchResponse.partial ? '+' : ''} results · ${formatPlannerMode(searchResponse.planner_mode)} · ${searchResponse.elapsed_ms} ms`
+  const resultCount = searchResponse?.partial
+    ? `${totalCount.toLocaleString()}+ results`
+    : plural(totalCount, 'result');
+  const searchDetails = searchResponse
+    ? `${formatPlannerMode(searchResponse.planner_mode)} · ${searchResponse.elapsed_ms} ms`
     : null;
 
   // The list the viewer was opened with from these results, so Next can go past the loaded page.
@@ -403,9 +406,16 @@ export const SearchResultsView: React.FC = () => {
         actions={
           <>
             {!searchSimilarTo && <SaveSmartAlbumButton />}
-            {telemetryText && (
-              <span className="search-telemetry-pill" data-testid="search-telemetry-pill">
-                {telemetryText}
+            {searchDetails && (
+              <span
+                className="search-telemetry-pill"
+                data-testid="search-telemetry-pill"
+                title={searchDetails}
+              >
+                <span>
+                  {resultCount}
+                  <span className="search-timing"> · {searchDetails}</span>
+                </span>
               </span>
             )}
           </>
