@@ -16,7 +16,7 @@ Gaming keeps ordinary browsing, metadata filters and searches of previously inde
 
 ## What loads and when
 
-Closing to the tray stops AI status polling, preview preloading and slideshow playback until the window returns. Opening Ask AI fetches status and the newest 50 conversation titles. Use **Earlier conversations** for more. Selecting a past conversation fetches the newest 20 messages and up to eight preview results per reply. Use **Earlier messages** or **Show all results** to see more. A new question uses a six-message history window and saved filters. There is one active chat slot for the server.
+Closing to the tray stops AI status polling, preview preloading and slideshow playback until the window returns. Opening Ask AI checks model status. The conversation list loads the newest 50 titles when visible. On a phone, tap **Show conversations** to load it. Use **Earlier conversations** for more. If history is unavailable, choose **Retry conversations**. A slow history request times out after 15 seconds. This limit does not apply to generating a reply. Selecting a past conversation fetches the newest 20 messages and up to eight preview results per reply. Use **Earlier messages** or **Show all results** to see more. A new question uses a six-message history window and saved filters. There is one active chat slot for the server.
 
 Ask AI keeps up to eight unsent drafts in the current window. Each stays with its conversation when you switch pages. A failed or stopped question stays editable. Desktop updates wait for unsent drafts. Send them, erase the text or use **Discard drafts** in Conversations. Signing out or closing the app completely clears them.
 
@@ -59,6 +59,14 @@ When you open a person, you see one matching photo per stack. If the usual stack
 6. **Undo** restores the latest eligible People edit across the whole server. History keeps up to 20 edits. A repair batch or **Merge all ticked** counts as one edit. Later changes to the affected profiles can block undo. **Skip stale edit** discards only that undo entry. Restored identities stay separate during future automatic merges.
 
 Use **More people options → Run face clustering** to reconsider unassigned detections after changing the sightings threshold. It uses existing data. Gaming mode and active chat take priority. If someone edits People during grouping, the app discards stale proposals. Background grouping can retry later.
+
+## Searching and sharing a library
+
+Open **Filters** in Search to narrow the results. **Metadata** uses the information saved with your photos. **OCR** searches text indexed from images. The person picker loads when the filter panel opens. Each applied filter has a remove button, including filters carried over from Ask AI. **Clear filters** keeps the search text. **Clear Search** leaves search.
+
+A photo copied into a watched folder can take a moment to appear. Large batches trigger an incremental scan. You can browse the existing catalog while the desktop checks connected drives. If a drive is unavailable, reconnect it and use **Check & Scan** to refresh the folder.
+
+Browser tabs at the same address share a sign-in. With browser storage enabled, signing out hides the library in those tabs, including when the server is offline. If you see **Sign-out not confirmed**, reconnect and choose **Retry sign-out** before leaving the device. Closing a tab alone does not end a session. After a different person signs in, existing tabs ask before opening the current library.
 
 ## Emptying Trash
 

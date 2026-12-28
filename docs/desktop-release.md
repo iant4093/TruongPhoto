@@ -59,6 +59,9 @@ For each library, the new app must accept the same login, keep those records and
 - Switch to a viewer profile and reopen the tray. Check that the previous profile’s counts, QR code and admin controls are gone. Sign out while offline, reload and confirm that the library stays hidden until retry.
 - Star more than 2,000 photos, navigate away during the save, and check the result in Favorites. Interrupt an upload after one batch and verify which files are confirmed, unconfirmed or unsent.
 - Change image search quality with an incomplete replacement index. The current search should remain available. Restore the missing media and check that switching completes only after the replacement vectors are readable.
+- Open the same library in two tabs. Disconnect the browser, sign out in one tab and confirm the photo viewer closes in the other. Reconnect, reload and retry sign-out. Both tabs should return to the PIN screen. Sign in again in one tab and verify the other waits for **Open library**.
+- In a separate browser profile with viewer access, open a photo. Remove that viewer’s folder access from the admin window. Verify the viewer returns to the changed-session screen, and reopening shows only the remaining shared folders.
+- Use a disposable watched folder. Rename a starred photo and verify its entry and favorite stay together. Copy at least 160 files at once. Check that each path appears once when the scan finishes. Start the app with a previously registered drive disconnected and check that the catalog opens.
 
 ## Check large libraries
 
