@@ -161,6 +161,7 @@ pub struct Resources {
     pub available: std::sync::atomic::AtomicU64,
     pub gpu_requested: std::sync::atomic::AtomicBool,
     pub gpu: RwLock<Option<super::gpu::Memory>>,
+    gpu_invalidated: AtomicBool,
     gpu_check: tokio::sync::Mutex<GpuCheck>,
     pub usage: Mutex<Option<(std::time::Instant, Option<u32>, crate::state::ProcessUsage)>>,
     pub analysis_epoch: std::sync::atomic::AtomicU64,
@@ -232,12 +233,24 @@ impl Resources {
             || (policy.mode == Mode::Balanced
                 && self.pressure.load(std::sync::atomic::Ordering::Relaxed))
     }
+
+    /// The previous reading can include the just-released model. A driver
+    /// call already in progress must not publish that old result afterwards.
+    /// Avoid waking the GPU during unload or Gaming. The next real demand
+    /// can bypass the usual sampling interval.
+    pub(crate) fn invalidate_gpu_sample(&self) {
+        let mut memory = self.gpu.write();
+        self.gpu_invalidated.store(true, Ordering::Release);
+        *memory = None;
+    }
+
     /// Only active analysis, a server status panel, or an actual prompt
     /// may ask for driver counters. Opening Chat does not wake the GPU.
     pub async fn sample_gpu(&self, demand: bool, min_seconds: u64) {
         let mut check = self.gpu_check.lock().await;
         let gaming = self.gaming();
-        if gaming || check.started.is_some_and(|at| at.elapsed().as_secs() >= 40) {
+        let invalidated = self.gpu_invalidated.swap(false, Ordering::AcqRel);
+        if gaming || invalidated || check.started.is_some_and(|at| at.elapsed().as_secs() >= 40) {
             *self.gpu.write() = None;
             check.started = None;
         }
@@ -272,7 +285,10 @@ impl Resources {
             if let Ok(result) = tokio::time::timeout(limit, task).await {
                 check.pending = None;
                 if !self.gaming() {
-                    *self.gpu.write() = result.ok().flatten();
+                    let mut memory = self.gpu.write();
+                    if !self.gpu_invalidated.load(Ordering::Acquire) {
+                        *memory = result.ok().flatten();
+                    }
                 }
             }
         }
@@ -448,6 +464,7 @@ impl Resources {
             }
             turn.cancel.cancel();
             turn.pipeline.chat.interrupt();
+            self.invalidate_gpu_sample();
             true
         } else {
             false
@@ -524,6 +541,7 @@ impl Resources {
     // exit. Refresh RAM alone before the next cold start is evaluated.
     pub(crate) fn evict_chat(&self, pipeline: &AiPipeline, timeout: std::time::Duration) {
         if pipeline.chat.evict_idle(timeout) > 0 {
+            self.invalidate_gpu_sample();
             self.refresh_available_ram();
         }
     }
@@ -663,6 +681,40 @@ mod tests {
             host.take_idle_text(Duration::ZERO),
             [(AiTier::Tier2, recent)]
         );
+    }
+
+    #[tokio::test]
+    async fn release_discards_a_read_started_while_the_model_was_resident() {
+        let resources = Resources::default();
+        resources.available.store(20 << 30, Ordering::Relaxed);
+        resources.policy.write().gpu_layers = 16;
+        *resources.gpu.write() = Some(crate::ai::gpu::Memory {
+            free: 5 << 30,
+            used: 11 << 30,
+        });
+        let limited = || resources.cold_start_limited(&host(), ChatTier::Tier3, false, false);
+        assert!(limited());
+        let task = tokio::spawn(async {
+            Some(crate::ai::gpu::Memory {
+                free: 5 << 30,
+                used: 11 << 30,
+            })
+        });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        *resources.gpu_check.lock().await = GpuCheck {
+            started: Some(std::time::Instant::now()),
+            pending: Some(task),
+        };
+
+        resources.invalidate_gpu_sample();
+        assert!(!limited());
+        resources.sample_gpu(false, 20).await;
+        assert!(resources.gpu.read().is_none());
+        let check = resources.gpu_check.lock().await;
+        assert!(check.started.is_none());
+        assert!(check.pending.is_none());
     }
 
     #[tokio::test]

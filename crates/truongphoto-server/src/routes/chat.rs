@@ -2037,6 +2037,9 @@ pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<()
         } else {
             let _drained = st.resources.inference.write();
             st.ai.clear_runtime_caches();
+            // Gaming can start and end between two monitor ticks. The
+            // last sample can include both analysis sessions and chat.
+            st.resources.invalidate_gpu_sample();
         }
     })
     .await

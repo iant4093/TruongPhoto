@@ -514,7 +514,8 @@ async fn remove_model(state: Arc<AppState>, model_id: String) -> Result<StatusCo
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let host = state.clone();
     tokio::task::spawn_blocking(move || {
-        host.ai.pipeline().chat.evict_idle(Duration::ZERO);
+        host.resources
+            .evict_chat(host.ai.pipeline(), Duration::ZERO);
         // Drain any text embedding and prevent search from reopening a model
         // between releasing its sessions and deleting the files on Windows.
         let _drained = host.resources.inference.write();
@@ -631,9 +632,10 @@ async fn apply_chat_tier(
     // Evict any previously running llama-server sidecar when switching chat tiers so
     // switching Tier 3 -> Tier 0 (or Tier 2) doesn't strand a 4–15 GB model in memory.
     state.resources.pending_plan.lock().take();
-    let pipeline = Arc::clone(state.ai.pipeline());
+    let host = state.clone();
     tokio::task::spawn_blocking(move || {
-        pipeline.chat.evict_idle(Duration::ZERO);
+        let pipeline = host.ai.pipeline();
+        host.resources.evict_chat(pipeline, Duration::ZERO);
         pipeline.chat.clear_cpu_fallback();
     })
     .await
