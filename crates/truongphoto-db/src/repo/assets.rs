@@ -472,6 +472,7 @@ fn append_stack_collapse_clause(
     folder_id: Option<&str>,
     path_prefix_like: Option<&str>,
     favorite: Option<bool>,
+    mut sub_clauses: Vec<String>,
     params: &mut Vec<Value>,
     clauses: &mut Vec<String>,
 ) {
@@ -481,6 +482,7 @@ fn append_stack_collapse_clause(
         && folder_id.is_none()
         && path_prefix_like.is_none()
         && favorite.is_none()
+        && sub_clauses.is_empty()
     {
         clauses.push(
             "(a.stack_group_id IS NULL OR EXISTS (
@@ -491,10 +493,8 @@ fn append_stack_collapse_clause(
         );
         return;
     }
-    let mut sub_clauses = vec![
-        "a2.stack_group_id = a.stack_group_id".to_string(),
-        "a2.id != a.id".to_string(),
-    ];
+    sub_clauses.push("a2.stack_group_id = a.stack_group_id".to_string());
+    sub_clauses.push("a2.id != a.id".to_string());
     append_scope_clauses(
         "a2",
         scope,
@@ -575,18 +575,31 @@ pub(crate) fn build_asset_list_filter(
         &mut where_clauses,
     );
 
+    // Elect a cover from *matching* versions. The library cover may not
+    // contain this person, or it may fall outside the selected dates.
+    // Reuse each numbered parameter for both sides of the comparison.
+    let mut matching_versions = Vec::new();
     if let Some(before_ms) = query.before_ms {
         let idx = base_params.len() + 1;
         base_params.push(Value::Integer(before_ms));
         where_clauses.push(format!("a.capture_at_ms <= ?{idx}"));
+        if query.collapse_stacks {
+            matching_versions.push(format!("a2.capture_at_ms <= ?{idx}"));
+        }
     }
 
     if let Some(person_id) = &query.person_id {
         let idx = base_params.len() + 1;
         base_params.push(Value::Text(person_id.clone()));
         where_clauses.push(format!(
-            "a.id IN (SELECT f.asset_id FROM faces f WHERE f.person_id = ?{idx})"
+            "a.id IN (SELECT f.asset_id FROM faces f WHERE f.person_id = ?{idx} AND f.ignored = 0)"
         ));
+        if query.collapse_stacks {
+            matching_versions.push(format!(
+                "EXISTS (SELECT 1 FROM faces f2 WHERE f2.person_id = ?{idx}
+                         AND f2.asset_id = a2.id AND f2.ignored = 0)"
+            ));
+        }
     }
 
     if query.collapse_stacks {
@@ -595,6 +608,7 @@ pub(crate) fn build_asset_list_filter(
             query.folder_id.as_deref(),
             path_prefix_like.as_deref(),
             query.favorite,
+            matching_versions,
             &mut base_params,
             &mut where_clauses,
         );
@@ -670,8 +684,8 @@ pub fn list_assets(
                 query.collapse_stacks,
             )?
         } else {
-            // Only the scoped stack comparison needs metadata. In particular,
-            // the People gallery always requests individual matching photos.
+            // Only the scoped stack comparison needs metadata. Expanded
+            // versions can count the matches without joining file details.
             let joins = if query.collapse_stacks {
                 "LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
                  LEFT JOIN asset_files af ON af.id = a.primary_file_id"
@@ -748,7 +762,20 @@ pub fn list_timeline_layout(
     // Stack badges for every visible group in one pass (an IN list could exceed SQLite's
     // variable limit on large libraries).
     let mut stack_params: Vec<Value> = Vec::new();
-    let rbac_clause = rbac_sql::folder_clause("a", scope, &mut stack_params);
+    let mut stack_filter = rbac_sql::folder_clause("a", scope, &mut stack_params);
+    // Avoid scanning the entire library for badges on a person's page.
+    // Include all visible versions of those stacks in the badge count.
+    if let Some(person_id) = &query.person_id {
+        let idx = stack_params.len() + 1;
+        stack_params.push(Value::Text(person_id.clone()));
+        stack_filter.push_str(&format!(
+            " AND a.stack_group_id IN (
+                SELECT m.stack_group_id FROM faces f JOIN assets m ON m.id = f.asset_id
+                WHERE f.person_id = ?{idx} AND f.ignored = 0
+                  AND m.stack_group_id IS NOT NULL AND m.is_hidden = 0 AND m.deleted_at_ms IS NULL
+            )"
+        ));
+    }
     let stack_sql = format!(
         "SELECT
             a.stack_group_id,
@@ -759,7 +786,7 @@ pub fn list_timeline_layout(
          WHERE a.stack_group_id IS NOT NULL
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
-           AND {rbac_clause}
+           AND ({stack_filter})
          GROUP BY a.stack_group_id"
     );
     let mut stack_stats: HashMap<String, (u32, bool, bool)> = HashMap::new();
@@ -1084,6 +1111,7 @@ pub fn list_timeline_buckets_filtered(
             folder_id,
             path_prefix_like.as_deref(),
             None,
+            Vec::new(),
             &mut params,
             &mut clauses,
         );
@@ -1851,6 +1879,52 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn person_layout_selects_one_matching_version_and_preserves_the_other_versions() -> DbResult<()>
+    {
+        let conn = sample_library()?;
+        // The normal cover is c. Only a and b have this person, with a
+        // repeated detection on b and an inaccessible individual photo e.
+        conn.execute_batch(
+            "INSERT INTO people(id,created_at_ms,updated_at_ms) VALUES ('person',1,1);
+             INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,vector_id,created_at_ms,updated_at_ms)
+             SELECT 'face-'||id,id,'person',0,0,0.2,0.2,0.95,0.9,rowid,1,1
+             FROM assets WHERE id IN ('a','b','e','h','t');
+             INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,vector_id,created_at_ms,updated_at_ms)
+             VALUES ('second','b','person',0.4,0.4,0.2,0.2,0.95,0.9,55,1,1);",
+        )?;
+        let family = RbacScope::RestrictedFolders(vec!["f".into()]);
+        let mut query = AssetListQuery {
+            person_id: Some("person".into()),
+            collapse_stacks: true,
+            ..Default::default()
+        };
+        let check =
+            |scope: &RbacScope, q: &AssetListQuery, ids: &[&str], badges: &[u32]| -> DbResult<()> {
+                let layout = list_timeline_layout(&conn, scope, q)?;
+                assert_eq!(layout.ids, ids);
+                assert_eq!(layout.stack_counts, badges);
+                let (fingerprint, hashes) = list_timeline_placeholders(&conn, scope, q)?;
+                assert_eq!(fingerprint, layout.ids_fingerprint);
+                assert_eq!(hashes.len(), ids.len());
+                let (page, _, total) = list_assets(&conn, scope, q)?;
+                assert_eq!(total, ids.len() as i64);
+                assert_eq!(page.into_iter().map(|a| a.id).collect::<Vec<_>>(), ids);
+                Ok(())
+            };
+        check(&RbacScope::AdminAll, &query, &["e", "b"], &[1, 3])?;
+        check(&family, &query, &["b"], &[2])?;
+        query.collapse_stacks = false;
+        check(&family, &query, &["b", "a"], &[2, 2])?;
+        query.collapse_stacks = true;
+        query.before_ms = Some(1);
+        check(&RbacScope::AdminAll, &query, &["a"], &[3])?;
+        query.before_ms = None;
+        query.favorite = Some(false);
+        check(&family, &query, &["a"], &[2])?;
+        Ok(())
     }
 
     #[test]

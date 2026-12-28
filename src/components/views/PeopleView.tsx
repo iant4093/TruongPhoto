@@ -294,8 +294,9 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const seqRef = useRef(0);
-  const loadedPersonIdRef = useRef<string | null>(null);
+  const [showVersions, setShowVersions] = useState(false);
+  const [reload, setReload] = useState(0);
+  const loadedMode = useRef<boolean | null>(null);
   const assetsRef = useRef(assets);
   assetsRef.current = assets;
 
@@ -303,53 +304,49 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
 
   // The whole list's layout comes at once, like the main timeline, so the scroll bar has its
   // final size from the start and can be dragged anywhere; thumbnails still load on screen.
-  const loadAssets = useCallback(async () => {
-    const seq = ++seqRef.current;
-    const samePerson = loadedPersonIdRef.current === person.id;
-    if (!samePerson) {
-      setLoading(true);
-    }
-    setError(null);
-    const params = { person_id: person.id, collapse_stacks: false };
-    try {
-      const layout = await getTimelineLayout(params);
-      if (seq !== seqRef.current) return;
-      loadedPersonIdRef.current = person.id;
-      const onScreen = samePerson ? assetsRef.current : [];
-      const next = layoutMatchesAssets(layout, onScreen)
-        ? onScreen
-        : timelineLayoutToAssets(layout, onScreen);
-      setAssets(next);
-      setTotalCount(layout.total_count);
-      if (next.every((a) => a.placeholder_hash)) return;
-      // Blurred placeholders come separately so the photos can draw first.
-      void getTimelinePlaceholders(params)
-        .then((ph) => {
-          if (
-            seq !== seqRef.current ||
-            !ph ||
-            ph.ids_fingerprint !== layout.ids_fingerprint ||
-            !Array.isArray(ph.hashes) ||
-            ph.hashes.length !== layout.ids.length
-          ) {
-            return;
-          }
-          setAssets((current) => applyTimelinePlaceholders(current, layout.ids, ph.hashes));
-        })
-        .catch(() => {});
-    } catch (err) {
-      if (seq !== seqRef.current) return;
-      setError(errorMessage(err));
-    } finally {
-      if (seq === seqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [person.id]);
-
   useEffect(() => {
+    const request = new AbortController();
+    const { signal } = request;
+    const loadAssets = async () => {
+      if (loadedMode.current !== showVersions) setLoading(true);
+      setError(null);
+      const params = { person_id: person.id, collapse_stacks: !showVersions };
+      try {
+        const layout = await getTimelineLayout(params, signal);
+        if (signal.aborted) return;
+        loadedMode.current = showVersions;
+        const onScreen = assetsRef.current;
+        const next = layoutMatchesAssets(layout, onScreen)
+          ? onScreen
+          : timelineLayoutToAssets(layout, onScreen);
+        setAssets(next);
+        setTotalCount(layout.total_count);
+        if (next.every((a) => a.placeholder_hash)) return;
+        // Blurred placeholders come separately so the photos can draw first.
+        void getTimelinePlaceholders(params, signal)
+          .then((ph) => {
+            if (
+              signal.aborted ||
+              !ph ||
+              ph.ids_fingerprint !== layout.ids_fingerprint ||
+              !Array.isArray(ph.hashes) ||
+              ph.hashes.length !== layout.ids.length
+            )
+              return;
+            setAssets((current) => applyTimelinePlaceholders(current, layout.ids, ph.hashes));
+          })
+          .catch(() => {});
+      } catch (err) {
+        if (!signal.aborted) setError(errorMessage(err));
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    };
     void loadAssets();
-  }, [loadAssets, libraryRevision]);
+    return () => request.abort();
+  }, [person.id, showVersions, reload, libraryRevision]);
+
+  const hasVersions = useMemo(() => assets.some((a) => (a.stack_count ?? 1) > 1), [assets]);
 
   // Stable, so the grid doesn't re-subscribe to viewer edits on every render.
   const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
@@ -426,8 +423,19 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
               {person.is_hidden && <Badge tone="warn">Hidden</Badge>}
             </div>
             <div className="view-subtitle" style={{ marginTop: 4 }}>
-              {plural(person.face_count, 'face')} · {plural(totalCount, 'asset')}
+              {plural(person.face_count, 'face')}
+              {!loading && !error && ` · ${totalCount.toLocaleString()} shown`}
             </div>
+            {(hasVersions || showVersions) && (
+              <label className="person-version-toggle">
+                <input
+                  type="checkbox"
+                  checked={showVersions}
+                  onChange={(event) => setShowVersions(event.target.checked)}
+                />
+                Show all matching versions
+              </label>
+            )}
           </div>
         </div>
 
@@ -468,7 +476,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
           person={person}
           onMerged={(updated) => {
             onPersonUpdated(updated);
-            void loadAssets();
+            setReload((value) => value + 1);
           }}
         />
       )}
@@ -476,7 +484,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
           <span>{error}</span>
-          <button type="button" className="button" onClick={() => void loadAssets()}>
+          <button type="button" className="button" onClick={() => setReload((value) => value + 1)}>
             Retry
           </button>
         </div>
@@ -486,8 +494,11 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
         <div className="view-loading" role="status">
           Loading photos…
         </div>
-      ) : assets.length > 0 ? (
+      ) : error ? null : assets.length > 0 ? (
+        // Grouping versions changes browsing only. Trash must still act
+        // on the selected image, including when another version has no match.
         <JustifiedTimeline
+          stacksCollapsed={false}
           assets={assets}
           hasMore={false}
           onAssetUpdated={handleAssetUpdated}
@@ -1159,6 +1170,7 @@ export const PeopleView: React.FC = () => {
   if (selectedPerson) {
     return (
       <PersonDetail
+        key={selectedPerson.id}
         person={selectedPerson}
         isAdmin={isAdmin}
         onBack={() => {

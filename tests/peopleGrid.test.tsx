@@ -85,6 +85,59 @@ describe('peopleGridColumns', () => {
 });
 
 describe('People grid', () => {
+  it('groups matching versions on a profile and cancels superseded layout requests', async () => {
+    const queries: URL[] = [];
+    const placeholderCalls: AbortSignal[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/people') return jsonResponse({ items: [person(1)] });
+      if (url.pathname === '/api/assets/layout') {
+        queries.push(url);
+        const ids = url.searchParams.get('collapse_stacks') === 'true' ? ['a'] : ['b', 'a'];
+        return jsonResponse({
+          ids,
+          total_count: ids.length,
+          ids_fingerprint: ids.join('-'),
+          aspect_ratios: [1, 1],
+          capture_at_ms: [2, 1],
+          kinds: [0, 0],
+          kind_names: ['photo'],
+          stack_counts: [2, 2],
+          flags: [0, 0],
+          titles: {},
+          durations_ms: {},
+          thumb_versions: [1, 1],
+        });
+      }
+      if (url.pathname === '/api/assets/layout/placeholders') {
+        if (!init?.signal) throw new Error('Placeholders need cancellation');
+        placeholderCalls.push(init.signal);
+        return new Promise<Response>((_, reject) =>
+          init.signal!.addEventListener(
+            'abort',
+            () => reject(new DOMException('Cancelled', 'AbortError')),
+            { once: true },
+          ),
+        );
+      }
+      return jsonResponse({ items: [] });
+    });
+    useAppStore.setState({ initialized: true, authenticated: true, user: admin });
+    render(<PeopleView />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Person 1' }));
+    await screen.findByText(/11 faces · 1 shown/);
+    const toggle = screen.getByRole('checkbox', { name: 'Show all matching versions' });
+    expect((toggle as HTMLInputElement).checked).toBe(false);
+    expect(placeholderCalls).toHaveLength(1);
+    fireEvent.click(toggle);
+    await screen.findByText(/11 faces · 2 shown/);
+    expect(queries.map((u) => u.searchParams.get('person_id'))).toEqual(['p-1', 'p-1']);
+    expect(queries.map((u) => u.searchParams.get('collapse_stacks'))).toEqual(['true', 'false']);
+    expect(placeholderCalls.map((s) => s.aborted)).toEqual([true, false]);
+    fireEvent.click(screen.getByRole('button', { name: 'Back to People' }));
+    expect(placeholderCalls.map((s) => s.aborted)).toEqual([true, true]);
+  });
+
   it('uses a compact cached match count without requesting the full review', async () => {
     const queries: string[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
