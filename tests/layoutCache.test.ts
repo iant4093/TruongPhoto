@@ -21,7 +21,11 @@ function fakeIndexedDb() {
   };
   const db = {
     objectStoreNames: { contains: () => true },
-    transaction: () => ({ objectStore: () => store }),
+    transaction: () => {
+      const tx = { objectStore: () => store, oncomplete: null as null | (() => void) };
+      setTimeout(() => tx.oncomplete?.(), 0);
+      return tx;
+    },
     onclose: null,
   };
   const factory = { open: () => request(() => db) };
@@ -47,7 +51,7 @@ describe('layout cache', () => {
   it('keeps only the most recently used layouts', async () => {
     const { factory, data } = fakeIndexedDb();
     (globalThis as { indexedDB?: unknown }).indexedDB = factory;
-    const { MAX_CACHED_LAYOUTS, readCachedLayout, writeCachedLayout } =
+    const { MAX_CACHED_LAYOUTS, readCachedLayout, writeCachedLayout, cachedLayoutHolds } =
       await import('../src/lib/layoutCache');
     // A layout cached before the limit existed is dropped too.
     data.set('old|{}', layout('old'));
@@ -65,6 +69,33 @@ describe('layout cache', () => {
     expect(layouts.sort()).toEqual(['a', 'c', 'd']);
     expect(layouts).toHaveLength(MAX_CACHED_LAYOUTS);
     expect(await readCachedLayout('b')).toBeNull();
+    for (const invalid of [
+      { ids: ['a'] },
+      { ...layout('old'), flags: [] },
+      { ...layout('old'), titles: { 0: { invalid: true } } },
+      { ...layout('old'), placeholder_hashes: [42] },
+      { ...layout('old'), kinds: [17] },
+    ]) {
+      data.set('damaged', invalid);
+      expect(await readCachedLayout('damaged')).toBeNull();
+      await flush();
+      expect(data.has('damaged')).toBe(false);
+    }
+    const shown = {};
+    await writeCachedLayout('ok', layout('ok'), shown);
+    expect(cachedLayoutHolds('ok', shown)).toBe(false);
+    await flush();
+    expect(cachedLayoutHolds('ok', shown)).toBe(true);
+    const cancelled = new AbortController();
+    const stale = readCachedLayout('ok', cancelled.signal);
+    cancelled.abort();
+    expect(await stale).toBeNull();
+    const nextProfile = {};
+    await writeCachedLayout('old-profile', layout('old-profile'), nextProfile);
+    const { clearProfileMemory } = await import('../src/lib/profileCache');
+    clearProfileMemory();
+    await flush();
+    expect(cachedLayoutHolds('old-profile', nextProfile)).toBe(false);
     delete (globalThis as { indexedDB?: unknown }).indexedDB;
   });
 });

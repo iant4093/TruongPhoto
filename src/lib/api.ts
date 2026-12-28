@@ -418,9 +418,13 @@ export const listAssetBuckets = (
   });
 };
 
-export const listFolderSubfolders = (folderId: string): Promise<FolderSubfolderListResponse> =>
+export const listFolderSubfolders = (
+  folderId: string,
+  signal?: AbortSignal,
+): Promise<FolderSubfolderListResponse> =>
   request<FolderSubfolderListResponse>(`/api/folders/${encodeURIComponent(folderId)}/subfolders`, {
     method: 'GET',
+    signal,
   });
 
 export const createStack = (

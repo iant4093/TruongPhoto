@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Lightbox } from '../src/components/Lightbox';
 import { TimelineView } from '../src/components/views/TimelineView';
+import { clearProfileMemory } from '../src/lib/profileCache';
 import { useAppStore } from '../src/store/useAppStore';
 import type { AssetDetail, AssetSummary } from '../src/types/api';
 
@@ -250,7 +251,12 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     // Open picker again, expand Photo Dump subfolders, drill into 2026 -> hikes -> RAW
     fireEvent.click(screen.getByRole('button', { name: /Folder filter: Edited Photos/i }));
     fireEvent.click(screen.getByRole('button', { name: /Browse subfolders of Photo Dump/i }));
-    await waitFor(() => expect(mockListFolderSubfolders).toHaveBeenCalledWith('f-dump'));
+    await waitFor(() =>
+      expect(mockListFolderSubfolders).toHaveBeenCalledWith(
+        'f-dump',
+        expect.objectContaining({ aborted: false }),
+      ),
+    );
 
     fireEvent.click(screen.getByRole('button', { name: /Expand 2026/i }));
     fireEvent.click(screen.getByRole('button', { name: /Expand hikes/i }));
@@ -284,6 +290,76 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     const latestRequest = mockGetTimelineLayout.mock.calls.at(-1)![1] as AbortSignal;
     view.unmount();
     expect(latestRequest.aborted).toBe(true);
+  });
+
+  it('cancels a closed picker, retries failed reads and refreshes an expanded tree after scanning', async () => {
+    clearProfileMemory();
+    mockGetTimelineLayout.mockResolvedValue({
+      total_count: 0,
+      ids: [],
+      kinds: [],
+      kind_names: [],
+      aspect_ratios: [],
+      capture_at_ms: [],
+      stack_counts: [],
+      flags: [],
+      titles: {},
+      durations_ms: {},
+    });
+    mockListFolderSubfolders
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ items: [] })
+      .mockResolvedValueOnce({
+        items: [{ path: 'New', name: 'New', depth: 1, parent_path: null, asset_count: 5 }],
+      });
+    render(<TimelineView />);
+    const button = screen.getByRole('button', { name: /Folder filter: All Folders/i });
+    fireEvent.click(button);
+    fireEvent.click(screen.getByRole('button', { name: /Browse subfolders of Photo Dump/i }));
+    const pending = mockListFolderSubfolders.mock.calls.at(-1)![1] as AbortSignal;
+    expect(pending.aborted).toBe(false);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(pending.aborted).toBe(true);
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    fireEvent.click(
+      await screen.findByRole('button', { name: /Retry loading subfolders of Photo Dump/i }),
+    );
+    expect(await screen.findByText('No subfolders')).toBeTruthy();
+    act(() => useAppStore.getState().bumpLibraryRevision());
+    expect(await screen.findByRole('button', { name: /^New/i })).toBeTruthy();
+  });
+
+  it('does not show photos or counts from the previous folder after a filter request fails', async () => {
+    clearProfileMemory();
+    const current = {
+      total_count: 1,
+      ids: ['a'],
+      kinds: [0],
+      kind_names: ['photo'],
+      aspect_ratios: [1],
+      capture_at_ms: [1000],
+      stack_counts: [1],
+      flags: [0],
+      titles: { 0: 'Old folder photo' },
+      durations_ms: {},
+      ids_fingerprint: 'a',
+    };
+    mockGetTimelineLayout
+      .mockResolvedValueOnce(current)
+      .mockRejectedValueOnce(new Error('Folder temporarily unavailable'))
+      .mockResolvedValueOnce({ ...current, ids: ['b'], titles: { 0: 'New folder photo' } });
+    render(<TimelineView />);
+    await screen.findByRole('button', { name: 'Old folder photo' });
+    fireEvent.click(screen.getByRole('button', { name: /Folder filter: All Folders/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Edited Photos/i }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Old folder photo' })).toBeNull();
+    expect(screen.queryByText('No photos in this folder')).toBeNull();
+    expect(screen.queryByText('1 photo in Edited Photos')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('button', { name: 'New folder photo' })).toBeTruthy();
   });
 
   it('renders Lightbox stack version switcher and toggles Edited <-> RAW with backslash shortcut', async () => {

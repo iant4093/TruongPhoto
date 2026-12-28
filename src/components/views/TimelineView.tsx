@@ -10,7 +10,7 @@ import {
   Layers,
   Upload,
   X,
-  Heart,
+  Star,
 } from 'lucide-react';
 import { getTimelineLayout, getTimelinePlaceholders, listFolderSubfolders } from '../../lib/api';
 import { onProfileReset, profileGeneration } from '../../lib/profileCache';
@@ -62,6 +62,50 @@ onProfileReset(() => {
 const timelineCacheKey = (userId: string | null, params: object) =>
   `${userId ?? 'anon'}|${JSON.stringify(params)}`;
 
+// Only mounted while its folder is expanded and the picker is open. Successful
+// results stay in the picker cache, closing it cancels outstanding reads.
+const SubfolderRequest: React.FC<{
+  folderId: string;
+  name: string;
+  onLoaded: (id: string, items: FolderSubfolderView[]) => void;
+}> = ({ folderId, name, onLoaded }) => {
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void listFolderSubfolders(folderId, signal)
+      .then((res) => {
+        if (!signal.aborted) onLoaded(folderId, res.items);
+      })
+      .catch(() => {
+        if (!signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [folderId, attempt, onLoaded]);
+
+  return failed ? (
+    <div className="folder-picker-empty" role="alert">
+      Couldn’t load subfolders.{' '}
+      <button
+        type="button"
+        className="button"
+        aria-label={`Retry loading subfolders of ${name}`}
+        onClick={() => {
+          setFailed(false);
+          setAttempt((n) => n + 1);
+        }}
+      >
+        Retry
+      </button>
+    </div>
+  ) : (
+    <div className="folder-picker-empty" role="status">
+      Loading subfolders…
+    </div>
+  );
+};
+
 export const TimelineView: React.FC = () => {
   const folders = useAppStore((s) => s.folders);
   const user = useAppStore((s) => s.user);
@@ -84,7 +128,6 @@ export const TimelineView: React.FC = () => {
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(prior?.folder ?? null);
   const [selectedPathPrefix, setSelectedPathPrefix] = useState<string | null>(prior?.path ?? null);
   const [collapseStacks, setCollapseStacks] = useState<boolean>(prior?.collapsed ?? true);
-  // Heart filter: show only favourites (replaces the separate Favorites page in the sidebar).
   const [favoritesOnly, setFavoritesOnly] = useState(prior?.favorites ?? false);
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   const [subfoldersByFolder, setSubfoldersByFolder] = useState<
@@ -92,7 +135,6 @@ export const TimelineView: React.FC = () => {
   >({});
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [expandedSubpaths, setExpandedSubpaths] = useState<Record<string, boolean>>({});
-  const [loadingSubfoldersFor, setLoadingSubfoldersFor] = useState<string | null>(null);
 
   const params = useMemo(
     () => ({
@@ -131,7 +173,7 @@ export const TimelineView: React.FC = () => {
 
   // If a previously selected folder was deleted in Settings, reset cleanly to All Folders.
   useEffect(() => {
-    if (selectedFolderId && folders.length > 0 && !folders.some((f) => f.id === selectedFolderId)) {
+    if (selectedFolderId && !folders.some((f) => f.id === selectedFolderId)) {
       setSelectedFolderId(null);
       setSelectedPathPrefix(null);
     }
@@ -140,7 +182,14 @@ export const TimelineView: React.FC = () => {
   // Clear cached subfolder trees whenever library content changes so new directories appear.
   useEffect(() => {
     setSubfoldersByFolder({});
-  }, [libraryRevision]);
+  }, [libraryRevision, userId]);
+
+  const closePicker = useCallback(() => {
+    setFolderPickerOpen(false);
+    pickerRef.current
+      ?.querySelector<HTMLButtonElement>('.folder-picker-trigger')
+      ?.focus({ preventScroll: true });
+  }, []);
 
   // Close folder picker on outside click or Escape.
   useEffect(() => {
@@ -155,7 +204,7 @@ export const TimelineView: React.FC = () => {
       if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
         event.preventDefault();
         event.stopPropagation();
-        setFolderPickerOpen(false);
+        closePicker();
       }
     };
     document.addEventListener('mousedown', onMouseDown);
@@ -165,42 +214,26 @@ export const TimelineView: React.FC = () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
     };
-  }, [folderPickerOpen]);
+  }, [folderPickerOpen, closePicker]);
 
-  const ensureSubfoldersLoaded = useCallback(
-    async (folderId: string) => {
-      if (subfoldersByFolder[folderId] !== undefined) return;
-      setLoadingSubfoldersFor(folderId);
-      try {
-        const res = await listFolderSubfolders(folderId);
-        setSubfoldersByFolder((prev) => ({ ...prev, [folderId]: res.items }));
-      } catch {
-        setSubfoldersByFolder((prev) => ({ ...prev, [folderId]: [] }));
-      } finally {
-        setLoadingSubfoldersFor((cur) => (cur === folderId ? null : cur));
-      }
-    },
-    [subfoldersByFolder],
-  );
+  const onSubfoldersLoaded = useCallback((folderId: string, items: FolderSubfolderView[]) => {
+    setSubfoldersByFolder((prev) => ({ ...prev, [folderId]: items }));
+  }, []);
 
   const toggleExpandFolder = (folderId: string) => {
-    const next = !expandedFolders[folderId];
-    setExpandedFolders((prev) => ({ ...prev, [folderId]: next }));
-    if (next) {
-      void ensureSubfoldersLoaded(folderId);
-    }
+    setExpandedFolders((prev) => ({ ...prev, [folderId]: !prev[folderId] }));
   };
 
   const selectAllFolders = () => {
     setSelectedFolderId(null);
     setSelectedPathPrefix(null);
-    setFolderPickerOpen(false);
+    closePicker();
   };
 
   const selectFolder = (folderId: string, pathPrefix: string | null = null) => {
     setSelectedFolderId(folderId);
     setSelectedPathPrefix(pathPrefix);
-    setFolderPickerOpen(false);
+    closePicker();
   };
 
   // Load the whole timeline's layout index at once so the scrollbar spans the full library and
@@ -227,7 +260,7 @@ export const TimelineView: React.FC = () => {
     // On first open the disk copy and the authoritative server response can race.
     // Only accept a disk result for the current request, never over a server result.
     if (!hasLoadedOnceRef.current) {
-      void readCachedLayout(cacheKey).then((cached) => {
+      void readCachedLayout(cacheKey, controller.signal).then((cached) => {
         if (!cached || !isCurrent() || hasLoadedOnceRef.current) return;
         const index = timelineIndex(cached);
         noteCachedLayout(cacheKey, index);
@@ -462,9 +495,19 @@ export const TimelineView: React.FC = () => {
                 title={favoritesOnly ? 'Showing favorites only' : 'Show only favorites'}
                 onClick={() => setFavoritesOnly((v) => !v)}
               >
-                <Heart size={14} fill={favoritesOnly ? 'currentColor' : 'none'} />
+                <Star size={14} fill={favoritesOnly ? 'currentColor' : 'none'} />
               </button>
-              <div className="folder-picker-wrap" ref={pickerRef}>
+              <div
+                className="folder-picker-wrap"
+                ref={pickerRef}
+                onBlur={(event) => {
+                  if (
+                    event.relatedTarget instanceof Node &&
+                    !event.currentTarget.contains(event.relatedTarget)
+                  )
+                    setFolderPickerOpen(false);
+                }}
+              >
                 <button
                   type="button"
                   className={`button folder-picker-trigger${selectedFolderId ? ' is-filtered' : ''}`}
@@ -510,7 +553,6 @@ export const TimelineView: React.FC = () => {
                         const isFolderSelected =
                           selectedFolderId === folder.id && selectedPathPrefix === null;
                         const subs = subfoldersByFolder[folder.id];
-                        const isLoadingSubs = loadingSubfoldersFor === folder.id;
                         return (
                           <React.Fragment key={folder.id}>
                             <div
@@ -550,11 +592,16 @@ export const TimelineView: React.FC = () => {
                               </button>
                             </div>
                             {isExpanded &&
-                              (isLoadingSubs ? (
-                                <div className="folder-picker-empty">Loading subfolders…</div>
-                              ) : subs ? (
+                              (subs ? (
                                 renderSubfolderTree(folder.id, subs)
-                              ) : null)}
+                              ) : (
+                                <SubfolderRequest
+                                  key={libraryRevision}
+                                  folderId={folder.id}
+                                  name={folder.name}
+                                  onLoaded={onSubfoldersLoaded}
+                                />
+                              ))}
                           </React.Fragment>
                         );
                       })}
@@ -642,7 +689,7 @@ export const TimelineView: React.FC = () => {
         />
       ) : error ? null : favoritesOnly ? (
         <EmptyState
-          icon={<Heart size={28} strokeWidth={1.3} />}
+          icon={<Star size={28} strokeWidth={1.3} />}
           title="No favorites yet"
           description="Tap the star on a photo to add it to your favorites."
           actions={
