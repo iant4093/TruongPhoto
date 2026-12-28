@@ -174,6 +174,8 @@ pub struct Resources {
     active: Mutex<Weak<Lease>>,
     // The regular two-second sweep consumes this hint. No per-tab timers or tasks.
     left_chat: AtomicBool,
+    // A desktop hide during generation applies to just that turn.
+    hidden_release: AtomicBool,
 }
 
 pub struct Lease {
@@ -466,6 +468,7 @@ impl Resources {
             cancel: CancellationToken::new(),
         });
         self.left_chat.store(false, Ordering::Release);
+        self.hidden_release.store(false, Ordering::Release);
         *active = Arc::downgrade(&lease);
         Ok(Turn {
             lease,
@@ -513,6 +516,26 @@ impl Resources {
     pub fn left_chat(&self) {
         if self.policy.read().release_on_hide {
             self.left_chat.store(true, Ordering::Release);
+        }
+    }
+
+    /// Called under the configuration lock. Hiding the desktop should
+    /// never interrupt an in-flight answer, including another user's.
+    pub(crate) fn defer_hidden_release(&self) {
+        self.hidden_release.store(true, Ordering::Release);
+    }
+
+    /// Consume at most once, on the ordinary idle sweep. Retain the lock
+    /// through eviction so a new request cannot start in between.
+    pub(super) fn take_hidden_release(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if !self.hidden_release.load(Ordering::Acquire) || self.busy() {
+            return None;
+        }
+        let guard = self.config_lock.try_lock().ok()?;
+        if self.hidden_release.swap(false, Ordering::AcqRel) && self.policy.read().release_on_hide {
+            Some(guard)
+        } else {
+            None
         }
     }
 
@@ -576,6 +599,12 @@ impl Resources {
         let available = sys.available_memory();
         if available != 0 {
             self.available.store(available, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn release_chat_text(&self, pipeline: &AiPipeline) {
+        for (tier, used) in self.take_idle_text(std::time::Duration::ZERO) {
+            pipeline.ort.evict_text_if_unchanged(tier, used);
         }
     }
 
@@ -709,6 +738,45 @@ mod tests {
         assert!(turn.check().is_ok());
         assert!(host.stop_session("alice", "thread"));
         assert!(turn.check().is_err());
+    }
+
+    #[test]
+    fn desktop_hide_releases_after_the_last_lease_unless_superseded() {
+        let host = Resources::default();
+        let pipeline = Arc::new(AiPipeline::deterministic_test());
+        let begin = || {
+            host.begin(&pipeline, "alice".into(), "request".into(), "thread".into())
+                .unwrap()
+        };
+        let mut turn = begin();
+        let worker = turn.lease.clone();
+        host.defer_hidden_release();
+        host.left_chat();
+        assert!(host.take_hidden_release().is_none());
+        assert!(turn.check().is_ok());
+        turn.finish();
+        drop(turn);
+        assert!(host.take_hidden_release().is_none());
+        drop(worker);
+        let configuring = host.config_lock.try_lock().unwrap();
+        assert!(host.take_hidden_release().is_none());
+        drop(configuring);
+        let releasing = host.take_hidden_release().unwrap();
+        assert!(host.config_lock.try_lock().is_err());
+        drop(releasing);
+        assert!(host.take_hidden_release().is_none());
+
+        // A new turn or opting out before the sweep cancels the old hint.
+        host.defer_hidden_release();
+        let mut next = begin();
+        next.finish();
+        drop(next);
+        assert!(host.take_hidden_release().is_none());
+        host.defer_hidden_release();
+        host.policy.write().release_on_hide = false;
+        assert!(host.take_hidden_release().is_none());
+        host.policy.write().release_on_hide = true;
+        assert!(host.take_hidden_release().is_none());
     }
 
     #[test]

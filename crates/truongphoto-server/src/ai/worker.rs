@@ -2137,6 +2137,12 @@ pub fn spawn_ai_background_tasks(state: Arc<AppState>) -> Vec<JoinHandle<()>> {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
             state.resources.expire_previews();
+            if let Some(_guard) = state.resources.take_hidden_release() {
+                if let Err(err) = crate::routes::chat::release(&state, true).await {
+                    tracing::warn!(error = ?err, "deferred desktop model release failed");
+                }
+                continue;
+            }
             let fullscreen = fullscreen_active(&state);
             if (state.ai.pipeline().chat.is_loaded()
                 || state.resources.text_release_due(fullscreen)

@@ -2055,7 +2055,7 @@ pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<()
         state.resources.pending_plan.lock().take();
     }
     if idle_only && state.resources.busy() {
-        state.resources.left_chat();
+        state.resources.defer_hidden_release();
         return Ok(());
     }
     if !idle_only {
@@ -2072,6 +2072,9 @@ pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<()
         st.resources
             .evict_chat(st.ai.pipeline(), std::time::Duration::ZERO);
         if idle_only {
+            // Recent chat embeddings can still be younger than the regular
+            // five-second analysis grace period. Leave reused sessions alone.
+            st.resources.release_chat_text(st.ai.pipeline());
             // Do not tear down sessions being used by an indexing batch.
             let Ok(_batch) = st.ai.worker_lock.try_lock() else {
                 return;
