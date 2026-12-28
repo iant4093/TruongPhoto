@@ -395,7 +395,10 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .title("TruongPhoto")
         .visible(false)
         .inner_size(1280.0, 820.0)
-        .min_inner_size(980.0, 640.0)
+        .min_inner_size(
+            main_window::DEFAULT_MIN_SIZE.0,
+            main_window::DEFAULT_MIN_SIZE.1,
+        )
         .decorations(cfg!(target_os = "macos"))
         // On Windows, frameless rounded corners require a transparent WebView2 + Win32 window
         // without an opaque background_color (which fills WM_ERASEBKGND/softbuffer with solid RGB).

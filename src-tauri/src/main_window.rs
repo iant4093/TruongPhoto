@@ -80,6 +80,78 @@ where
         )
 }
 
+pub const DEFAULT_MIN_SIZE: (f64, f64) = (980., 640.);
+
+fn fit_axis(origin: i32, length: u32, position: i32, size: u32) -> (i32, u32) {
+    let size = size.min(length);
+    let last = origin.saturating_add_unsigned(length - size);
+    (position.clamp(origin, last), size)
+}
+
+/// Window state can come from a larger monitor or a different DPI. Fit
+/// the restored frame into the work area, leaving taskbars and docks usable.
+fn fit_to_screen<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+    if window.is_maximized()? || window.is_fullscreen()? || window.is_minimized()? {
+        return Ok(());
+    }
+    let monitor = match window.current_monitor()? {
+        Some(monitor) => monitor,
+        None => match window.primary_monitor()? {
+            Some(monitor) => monitor,
+            None => return Ok(()),
+        },
+    };
+    let area = monitor.work_area();
+    if area.size.width == 0 || area.size.height == 0 {
+        return Ok(());
+    }
+
+    let physical = window.outer_size()?;
+    let pos = window.outer_position()?;
+    let (x, width) = fit_axis(area.position.x, area.size.width, pos.x, physical.width);
+    let (y, height) = fit_axis(area.position.y, area.size.height, pos.y, physical.height);
+    let target = tauri::PhysicalPosition::new(x, y);
+    if target != pos {
+        window.set_position(target)?;
+    }
+    if (width, height) != (physical.width, physical.height) {
+        // set_size expects the content size. The macOS overlay includes
+        // the title bar in inner_size, but not in the restorable size.
+        #[cfg(target_os = "macos")]
+        let frame = (
+            0,
+            window
+                .inner_position()?
+                .y
+                .saturating_sub(window.outer_position()?.y)
+                .max(0) as u32,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let frame = {
+            let inner = window.inner_size()?;
+            (
+                physical.width.saturating_sub(inner.width),
+                physical.height.saturating_sub(inner.height),
+            )
+        };
+        let client = tauri::PhysicalSize::new(
+            width.saturating_sub(frame.0).max(1),
+            height.saturating_sub(frame.1).max(1),
+        );
+        let normal = tauri::LogicalSize::new(DEFAULT_MIN_SIZE.0, DEFAULT_MIN_SIZE.1)
+            .to_physical::<u32>(monitor.scale_factor());
+        if normal.width > client.width || normal.height > client.height {
+            window.set_min_size(Some(tauri::PhysicalSize::new(
+                normal.width.min(client.width),
+                normal.height.min(client.height),
+            )))?;
+        }
+        window.set_size(client)?;
+        window.set_position(target)?;
+    }
+    Ok(())
+}
+
 /// Shows and focuses the main window (and, on Mac, brings the app forward).
 pub fn show<R: Runtime>(app: &AppHandle<R>) {
     #[cfg(target_os = "macos")]
@@ -87,7 +159,12 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
         let _ = app.show();
     }
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        if !window.is_visible().unwrap_or(false) {
+            let _ = fit_to_screen(&window);
+        }
         let _ = window.show();
         let _ = window.set_focus();
         let _ = window.emit("main-window-shown", ());
@@ -162,6 +239,7 @@ pub fn open_on_start(window: &WebviewWindow, relaunch: Option<Relaunch>) {
     if starts_hidden(relaunch) {
         let _ = window.hide();
     } else if relaunch == Some(Relaunch::Background) {
+        let _ = fit_to_screen(window);
         let _ = window.show();
     } else {
         show(window.app_handle());
@@ -187,6 +265,16 @@ pub fn on_run_event(app: &AppHandle, event: &RunEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_positions_respect_the_work_area_and_negative_coordinates() {
+        assert_eq!(fit_axis(40, 720, 120, 820), (40, 720));
+        assert_eq!(fit_axis(-1440, 1440, -64, 1100), (-1100, 1100));
+        assert_eq!(fit_axis(-1440, 1440, -1500, 1100), (-1440, 1100));
+        assert_eq!(fit_axis(-1440, 1440, -1360, 1100), (-1360, 1100));
+        assert_eq!(fit_axis(0, 1920, 180, 1280), (180, 1280));
+        assert_eq!(fit_axis(0, 1920, i32::MAX, u32::MAX), (0, 1920));
+    }
 
     #[test]
     fn update_relaunch_decides_over_login_start() {
