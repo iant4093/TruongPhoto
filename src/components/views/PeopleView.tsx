@@ -34,6 +34,7 @@ import { useCleanupTab } from '../../store/cleanupTab';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../types/api';
 import { openContextMenu } from '../PhotoMenu';
+import { useActionMenu } from '../useActionMenu';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { Dropdown } from '../Dropdown';
 import {
@@ -688,45 +689,43 @@ const PersonCard = React.memo(function PersonCard({
       </div>
 
       {isAdmin && !mergeMode && !isRenaming && (
-        <div
-          className="row person-actions"
-          style={{ gap: 4, marginTop: 2, flexWrap: 'wrap', justifyContent: 'center' }}
-        >
+        <div className="row person-actions">
           <button
             type="button"
             className="button button-quiet"
-            style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
+            aria-label="Rename"
+            title={`Rename ${label}`}
             onClick={(e) => {
               e.stopPropagation();
               handlers.startRename(person);
             }}
           >
-            <Pencil size={11} />
+            <Pencil size={14} />
             <span>Rename</span>
           </button>
           <button
             type="button"
             className="button button-quiet"
-            style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
+            title={person.is_pinned ? 'Unpin' : 'Pin'}
             aria-label={person.is_pinned ? `Unpin ${label}` : `Pin ${label}`}
             onClick={(e) => {
               e.stopPropagation();
               void handlers.toggleFlag(person, 'is_pinned');
             }}
           >
-            <Pin size={11} />
+            <Pin size={14} />
           </button>
           <button
             type="button"
             className="button button-quiet"
-            style={{ minHeight: 26, padding: '2px 7px', fontSize: 11 }}
+            title={person.is_hidden ? 'Unhide' : 'Hide'}
             aria-label={person.is_hidden ? `Unhide ${label}` : `Hide ${label}`}
             onClick={(e) => {
               e.stopPropagation();
               void handlers.toggleFlag(person, 'is_hidden');
             }}
           >
-            {person.is_hidden ? <Eye size={11} /> : <EyeOff size={11} />}
+            {person.is_hidden ? <Eye size={14} /> : <EyeOff size={14} />}
           </button>
         </div>
       )}
@@ -1057,29 +1056,7 @@ export const PeopleView: React.FC = () => {
 
   // "These look like the same person" suggestions (admins only, since merging is admin-only).
   const [matchCount, setMatchCount] = useState(0);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onDown = (e: Event) => {
-      if (e.target instanceof Node && !menuRef.current?.contains(e.target)) setMenuOpen(false);
-    };
-    // Escape layers: with the menu open over merge mode, Escape closes only the menu.
-    const layer = pushEscapeLayer();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isTopEscapeLayer(layer)) {
-        e.preventDefault();
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
-      popEscapeLayer(layer);
-    };
-  }, [menuOpen]);
+  const menu = useActionMenu();
   const suggestionRequest = useRef<AbortController | null>(null);
   const loadSuggestions = useCallback(async () => {
     if (!isAdmin) return;
@@ -1377,7 +1354,7 @@ export const PeopleView: React.FC = () => {
     setError(null);
   };
   return (
-    <div>
+    <div className="people-view">
       {nameDialog}
       <ViewHeader
         title="People"
@@ -1402,24 +1379,28 @@ export const PeopleView: React.FC = () => {
                   <span>{plural(matchCount, 'match', 'matches')} to check</span>
                 </button>
               )}
-              <div className="people-menu-wrap" ref={menuRef}>
+              <div className="people-menu-wrap">
                 <button
                   type="button"
                   className="button"
                   aria-label="More people options"
-                  aria-haspopup="menu"
-                  aria-expanded={menuOpen}
-                  onClick={() => setMenuOpen((v) => !v)}
+                  {...menu.triggerProps}
                 >
                   <MoreHorizontal size={15} />
                 </button>
-                {menuOpen && (
-                  <div className="people-menu" role="menu" aria-label="People options">
+                {menu.open && (
+                  <div
+                    className="people-menu"
+                    id={menu.menuId}
+                    role="menu"
+                    aria-label="People options"
+                  >
                     <button
                       type="button"
                       role="menuitem"
+                      tabIndex={-1}
                       onClick={() => {
-                        setMenuOpen(false);
+                        menu.close();
                         handleToggleMergeMode();
                       }}
                     >
@@ -1429,9 +1410,10 @@ export const PeopleView: React.FC = () => {
                     <button
                       type="button"
                       role="menuitem"
+                      tabIndex={-1}
                       disabled={clustering}
                       onClick={() => {
-                        setMenuOpen(false);
+                        menu.close();
                         void handleRunClustering();
                       }}
                     >
@@ -1442,9 +1424,10 @@ export const PeopleView: React.FC = () => {
                     <button
                       type="button"
                       role="menuitemcheckbox"
+                      tabIndex={-1}
                       aria-checked={showHidden}
                       onClick={() => {
-                        setMenuOpen(false);
+                        menu.close();
                         switchTo(showHidden ? 'people' : 'hidden');
                       }}
                     >
@@ -1455,10 +1438,11 @@ export const PeopleView: React.FC = () => {
                       <button
                         type="button"
                         role="menuitemcheckbox"
+                        tabIndex={-1}
                         aria-checked={showSmallGroups}
                         title="Include groups from Discover in People"
                         onClick={() => {
-                          setMenuOpen(false);
+                          menu.close();
                           setShowSmallGroups((v) => !v);
                         }}
                       >

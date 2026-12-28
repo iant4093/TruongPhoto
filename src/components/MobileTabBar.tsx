@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React from 'react';
 import {
   CalendarHeart,
   Copy,
@@ -11,7 +11,7 @@ import {
   Sparkles,
   Users,
 } from 'lucide-react';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { useActionMenu } from './useActionMenu';
 import { useAppStore } from '../store/useAppStore';
 import type { NavTab } from '../types/api';
 
@@ -50,42 +50,17 @@ export const MobileTabBar: React.FC<{
   const storeSetActiveNav = useAppStore((s) => s.setActiveNav);
   const logout = useAppStore((s) => s.logout);
   const user = useAppStore((s) => s.user);
-  const [moreOpen, setMoreOpen] = useState(false);
-  const barRef = useRef<HTMLElement | null>(null);
+  const more = useActionMenu();
 
   const hasLocations = useAppStore((s) => s.systemInfo?.stats.has_locations === true);
   const currentNav = activeNavProp ?? storeActiveNav;
   const selectNav = onSelect ?? storeSetActiveNav;
   const moreActive = MORE_TAB_KEYS.has(currentNav);
 
-  useEffect(() => {
-    if (!moreOpen) return;
-    const layer = pushEscapeLayer();
-    const onPointerDown = (e: Event) => {
-      if (e.target instanceof Node && !barRef.current?.contains(e.target)) {
-        setMoreOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isTopEscapeLayer(layer)) {
-        e.preventDefault();
-        e.stopPropagation();
-        setMoreOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-      popEscapeLayer(layer);
-    };
-  }, [moreOpen]);
-
   return (
-    <nav ref={barRef} aria-label="Mobile navigation" className="mobile-tabbar">
-      {moreOpen && (
-        <div className="mobile-more-sheet" role="menu" aria-label="More views">
+    <nav aria-label="Mobile navigation" className="mobile-tabbar">
+      {more.open && (
+        <div className="mobile-more-sheet" id={more.menuId} role="menu" aria-label="More views">
           {MORE_TABS.filter(([key]) => key !== 'map' || hasLocations).map(([key, label, Icon]) => {
             const active = currentNav === key;
             return (
@@ -93,11 +68,12 @@ export const MobileTabBar: React.FC<{
                 key={key}
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className={`mobile-more-item${active ? ' is-active' : ''}`}
                 aria-current={active ? 'page' : undefined}
                 onClick={() => {
                   selectNav(key);
-                  setMoreOpen(false);
+                  more.close();
                 }}
               >
                 <Icon size={16} strokeWidth={1.6} />
@@ -109,9 +85,10 @@ export const MobileTabBar: React.FC<{
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="mobile-more-item mobile-more-signout"
               onClick={() => {
-                setMoreOpen(false);
+                more.close();
                 void logout();
               }}
             >
@@ -131,7 +108,7 @@ export const MobileTabBar: React.FC<{
             className={`mobile-tabbar-item ${active ? 'is-active' : ''}`}
             aria-current={active ? 'page' : undefined}
             onClick={() => {
-              setMoreOpen(false);
+              more.dismiss();
               selectNav(key);
             }}
           >
@@ -143,10 +120,8 @@ export const MobileTabBar: React.FC<{
 
       <button
         type="button"
-        className={`mobile-tabbar-item ${moreActive || moreOpen ? 'is-active' : ''}`}
-        aria-expanded={moreOpen}
-        aria-haspopup="menu"
-        onClick={() => setMoreOpen((prev) => !prev)}
+        className={`mobile-tabbar-item ${moreActive || more.open ? 'is-active' : ''}`}
+        {...more.triggerProps}
       >
         <MoreHorizontal size={18} strokeWidth={1.6} />
         <span>More</span>

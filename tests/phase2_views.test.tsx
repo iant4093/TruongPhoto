@@ -853,8 +853,19 @@ describe('PeopleView RBAC & Interactions', () => {
 
     await screen.findByText('Alice');
     expect(screen.getAllByRole('button', { name: /Rename/i }).length).toBeGreaterThan(0);
-    // Less common tools live in the "⋯" menu.
-    fireEvent.click(screen.getByRole('button', { name: 'More people options' }));
+    // A menu opened with the keyboard keeps arrows and Escape local.
+    const more = screen.getByRole('button', { name: 'More people options' });
+    fireEvent.keyDown(more, { key: 'ArrowDown' });
+    const first = screen.getByRole('menuitem', { name: /Merge people/i });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(
+      screen.getByRole('menuitem', { name: /Run face clustering/i }),
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(more);
+    fireEvent.click(more);
     expect(screen.getByRole('menuitem', { name: /Merge people/i })).toBeTruthy();
     expect(screen.getByRole('menuitem', { name: /Run face clustering/i })).toBeTruthy();
     expect(screen.getByRole('menuitemcheckbox', { name: /Show hidden people/i })).toBeTruthy();

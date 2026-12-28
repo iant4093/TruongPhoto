@@ -313,6 +313,11 @@ input[type='number'].text-input { width: 90px; }
 }
 @media (max-width: 850px) {
   .view-header { flex-direction: column; }
+  /* Align the popover's right edge with the viewport even after wrapping. */
+  .people-view > .view-header { flex-direction: row; flex-wrap: wrap; gap: 10px; }
+  .people-view > .view-header .view-actions { margin-inline-start: auto; }
+  .people-grid-row .person-card { padding-inline: 9px; }
+  .people-menu-wrap > .button { min-height: 38px; }
 }
 @media (max-width: 800px) and (min-width: 768px) {
   /* Narrow tablet icon-only sidebar */
@@ -439,7 +444,24 @@ input[type='number'].text-input { width: 90px; }
   inset: 0;
   border-radius: inherit;
 }
-.person-actions button { position: relative; }
+.person-actions {
+  margin-top: auto;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+}
+.person-actions .button {
+  position: relative;
+  min-height: 30px;
+  min-width: 30px;
+  padding: 3px 5px;
+  font-size: 12px;
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .person-actions .button { min-width: 36px; min-height: 38px; }
+  .person-actions .button span { display: none; }
+  .person-actions .button svg { width: 16px; height: 16px; }
+}
 .person-open:focus-visible, .tile-open:focus-visible { outline-offset: -2px; }
 @supports selector(:has(*)) {
   .person-open:focus-visible, .tile-open:focus-visible { outline: 0; }
@@ -5189,6 +5211,11 @@ input[type="search"]::-webkit-search-decoration {
   text-align: left;
   cursor: pointer;
 }
+@media (max-width: 767px), (pointer: coarse) {
+  .people-menu > button,
+  .lightbox-menu > button { min-height: 42px; }
+}
+.people-menu { max-height: 60vh; overflow-y: auto; }
 .people-menu > button:hover:not(:disabled),
 .lightbox-menu > button:hover:not(:disabled) {
   background: var(--surface-input);

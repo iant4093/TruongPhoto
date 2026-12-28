@@ -60,6 +60,7 @@ import {
   viewerThumbUrl,
 } from './lightbox/lightboxCache';
 import { AssetInspector } from './AssetInspector';
+import { useActionMenu } from './useActionMenu';
 import { LightboxActionsMenu } from './lightbox/LightboxActionsMenu';
 import { openContextMenu, useContextMenuStore } from './PhotoMenu';
 import { VideoPlayer } from './VideoPlayer';
@@ -750,6 +751,7 @@ export const Lightbox: React.FC = () => {
         return;
       }
 
+      if (event.target instanceof Element && event.target.closest('[role="menu"]')) return;
       // Never steal shortcuts while a context menu or confirmation modal is open above Lightbox
       if (useContextMenuStore.getState().open || useFeedback.getState().confirm) {
         return;
@@ -1038,34 +1040,16 @@ export const Lightbox: React.FC = () => {
   // show the stretched screen-sized bitmap instead of the full-resolution original (#12).
   const [zoomMoving, setZoomMoving] = useState(false);
   // "⋯" menu holding the less common photo actions (Find similar, Move to Trash).
-  const [actionsOpen, setActionsOpen] = useState(false);
+  const {
+    open: actionsOpen,
+    triggerProps,
+    menuId,
+    close: closeActions,
+    dismiss: dismissActions,
+  } = useActionMenu();
   useEffect(() => {
-    if (!actionsOpen) return;
-    const onDown = (e: Event) => {
-      if (e.target instanceof Element && !e.target.closest('.lightbox-menu-wrap')) {
-        setActionsOpen(false);
-      }
-    };
-    // Escape closes just the menu (its own layer above the viewer's).
-    const layer = pushEscapeLayer();
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
-        event.preventDefault();
-        event.stopPropagation();
-        setActionsOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onEscape);
-    return () => {
-      document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onEscape);
-      popEscapeLayer(layer);
-    };
-  }, [actionsOpen]);
-  useEffect(() => {
-    setActionsOpen(false);
-  }, [lightboxAssetId]);
+    dismissActions();
+  }, [lightboxAssetId, isMobileViewport, dismissActions]);
   useEffect(() => {
     setZoomMoving(true);
     const t = window.setTimeout(() => setZoomMoving(false), 250);
@@ -1757,9 +1741,7 @@ export const Lightbox: React.FC = () => {
                   className="icon-button"
                   aria-label="More photo actions"
                   title="More"
-                  aria-haspopup="menu"
-                  aria-expanded={actionsOpen}
-                  onClick={() => setActionsOpen((v) => !v)}
+                  {...triggerProps}
                 >
                   <MoreHorizontal size={16} />
                 </button>
@@ -1767,7 +1749,8 @@ export const Lightbox: React.FC = () => {
                   <LightboxActionsMenu
                     canMutate={canMutate}
                     trashing={trashing}
-                    onClose={() => setActionsOpen(false)}
+                    id={menuId}
+                    onClose={closeActions}
                     onFindSimilar={handleFindSimilar}
                     onTrash={() => void handleMoveToTrash()}
                   />
@@ -2181,9 +2164,7 @@ export const Lightbox: React.FC = () => {
               type="button"
               className={`lightbox-mobile-action${actionsOpen ? ' is-active' : ''}`}
               aria-label="More photo actions"
-              aria-haspopup="menu"
-              aria-expanded={actionsOpen}
-              onClick={() => setActionsOpen((v) => !v)}
+              {...triggerProps}
             >
               <MoreHorizontal size={19} />
               <span>More</span>
@@ -2192,7 +2173,8 @@ export const Lightbox: React.FC = () => {
               <LightboxActionsMenu
                 canMutate={canMutate}
                 trashing={trashing}
-                onClose={() => setActionsOpen(false)}
+                id={menuId}
+                onClose={closeActions}
                 onFindSimilar={handleFindSimilar}
                 onTrash={() => void handleMoveToTrash()}
               />

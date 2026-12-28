@@ -497,6 +497,15 @@ describe('MobileTabBar', () => {
     for (const label of ['Memories', 'Clean up', 'Settings']) {
       expect(screen.getByRole('menuitem', { name: label })).toBeTruthy();
     }
+    fireEvent.keyDown(document, { key: 'Home' });
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Memories' }));
+    fireEvent.keyDown(document, { key: 'ArrowUp' });
+    const entries = screen.getAllByRole('menuitem');
+    expect(document.activeElement).toBe(entries[entries.length - 1]);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'More' }));
+    expect(screen.queryByRole('menu')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
     expect(screen.queryByRole('menuitem', { name: 'Map' })).toBeNull();
     fireEvent.click(screen.getByRole('menuitem', { name: 'Memories' }));
     expect(useAppStore.getState().activeNav).toBe('memories');
