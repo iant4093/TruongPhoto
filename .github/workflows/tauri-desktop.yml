@@ -1,0 +1,422 @@
+name: Tauri desktop app
+
+# Shared CI for the Tauri desktop apps: checks, macOS and Windows builds, launch check, release.
+# Each app's ci.yml keeps its own triggers and calls this workflow pinned to a commit of this repo:
+#
+#   jobs:
+#     ci:
+#       uses: iant4093/TruongTemplate/.github/workflows/tauri-desktop.yml@<commit> # <tag or date>
+#       with:
+#         app_name: TruongExample
+#         publish: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+#       secrets: inherit
+#
+# App-specific steps live in optional composite actions in the app repo, run when present:
+#   .github/actions/ci-prepare      after the frontend build, before Rust lint (sidecars, test tools)
+#   .github/actions/ci-after-tests  after Rust tests
+#   .github/actions/ci-before-build before the installers are built
+#   .github/actions/ci-after-build  after the launch check (BUNDLE_DIR is set)
+# Each one can read APP_VERSION, the version being built.
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: Product name used for installer file names and the release title
+        type: string
+        required: true
+      publish:
+        description: Publish a release (only on a manual run on main)
+        type: boolean
+        default: false
+      tauri_conf:
+        description: Path to tauri.conf.json
+        type: string
+        default: src-tauri/tauri.conf.json
+      npm_dir:
+        description: Folder with the frontend's package.json
+        type: string
+        default: "."
+      cargo_dir:
+        description: Folder to run cargo fmt, clippy and tests in
+        type: string
+        default: "."
+      rust_cache_workspaces:
+        description: Swatinem/rust-cache workspaces value
+        type: string
+        default: ". -> target"
+      version_env:
+        description: Extra environment variable the app reads its build version from, if any
+        type: string
+        default: ""
+      updater_pubkey:
+        description: Updater public key to build in, when it isn't in tauri.conf.json
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Type-check & frontend build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ inputs.npm_dir }}/package-lock.json
+      - run: npm ci
+        working-directory: ${{ inputs.npm_dir }}
+      - run: npm test
+        working-directory: ${{ inputs.npm_dir }}
+      - run: npm run build
+        working-directory: ${{ inputs.npm_dir }}
+      - name: Rust format
+        # Fails a formatting slip in a minute, before the Mac and Windows builds.
+        working-directory: ${{ inputs.cargo_dir }}
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal -c rustfmt
+          cargo +1.94.0 fmt --all -- --check
+
+  find-build:
+    name: Find main build to publish
+    # Publishing reuses the signed installers from the push build of this commit instead of rebuilding.
+    if: inputs.publish && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 160
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run_id: ${{ steps.find.outputs.run_id }}
+      sha: ${{ steps.find.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/find-main-build.sh
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: [checks, find-build]
+    # Skipped when publishing found a finished main build to reuse.
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.find-build.outputs.run_id == '' }}
+    strategy:
+      # On PRs, a failed build stops the other one (often a Mac job still waiting for a runner).
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15
+            bundles: app,dmg
+          - name: Windows
+            os: windows-latest
+            bundles: nsis
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ inputs.npm_dir }}/package-lock.json
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # v1
+        with:
+          # Same version as rust-toolchain.toml.
+          toolchain: "1.94.0"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ inputs.rust_cache_workspaces }}
+          cache-on-failure: true
+
+      - name: Version
+        id: version
+        shell: bash
+        env:
+          TAURI_CONF: ${{ inputs.tauri_conf }}
+          VERSION_ENV: ${{ inputs.version_env }}
+        run: |
+          base=$(node -p "require('./' + process.env.TAURI_CONF).version.split('.').slice(0,2).join('.')")
+          version="${base}.${GITHUB_RUN_NUMBER}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          if [ -n "$VERSION_ENV" ]; then echo "$VERSION_ENV=$version" >> "$GITHUB_ENV"; fi
+
+      - run: npm ci
+        working-directory: ${{ inputs.npm_dir }}
+      - run: npm run build
+        working-directory: ${{ inputs.npm_dir }}
+
+      - name: App setup
+        if: hashFiles('.github/actions/ci-prepare/action.yml') != ''
+        uses: ./.github/actions/ci-prepare
+
+      - name: Rust lint
+        # Runs on both OSes so platform-specific cfg(windows) / cfg(target_os = "macos") code is linted.
+        # Pinned so a new stable release cannot add lints that fail unrelated changes.
+        shell: bash
+        working-directory: ${{ inputs.cargo_dir }}
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal -c clippy
+          cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Rust tests
+        shell: bash
+        working-directory: ${{ inputs.cargo_dir }}
+        run: cargo test --workspace --locked
+
+      - name: App checks after tests
+        if: hashFiles('.github/actions/ci-after-tests/action.yml') != ''
+        uses: ./.github/actions/ci-after-tests
+
+      - name: App steps before packaging
+        if: hashFiles('.github/actions/ci-before-build/action.yml') != ''
+        uses: ./.github/actions/ci-before-build
+
+      - name: Build installers
+        shell: bash
+        working-directory: ${{ inputs.npm_dir }}
+        env:
+          # Signed updater archives need the private key (absent on fork PRs).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          UPDATER_PUBKEY: ${{ inputs.updater_pubkey }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
+          # The frontend was built above, so tauri build skips beforeBuildCommand.
+          config=$(node -e '
+            const c = { version: process.env.VERSION, build: { beforeBuildCommand: "" },
+                        bundle: { createUpdaterArtifacts: process.argv[1] === "true" } };
+            const key = (process.env.UPDATER_PUBKEY || "").trim();
+            if (key) c.plugins = { updater: { pubkey: key } };
+            process.stdout.write(JSON.stringify(c));
+          ' "$updater")
+          npx tauri build --bundles "$BUNDLES" --config "$config" -- --locked
+
+      - name: Collect installers
+        shell: bash
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          shopt -s nullglob
+          mkdir -p release-assets
+          if [ -d "target/release/bundle" ]; then
+            b=target/release/bundle
+          else
+            b="$(dirname "${{ inputs.tauri_conf }}")/target/release/bundle"
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            dmgs=("$b"/dmg/*.dmg)
+            [ "${#dmgs[@]}" -eq 1 ] || { echo "Expected 1 macOS DMG, found ${#dmgs[@]}" >&2; exit 1; }
+            cp "${dmgs[0]}" "release-assets/$APP_NAME-macOS.dmg"
+            if [ -f "$b/macos/$APP_NAME.app.tar.gz.sig" ]; then
+              cp "$b/macos/$APP_NAME.app.tar.gz" "release-assets/$APP_NAME-macOS.app.tar.gz"
+              cp "$b/macos/$APP_NAME.app.tar.gz.sig" "release-assets/$APP_NAME-macOS.app.tar.gz.sig"
+            fi
+          else
+            installers=("$b"/nsis/*-setup.exe)
+            [ "${#installers[@]}" -eq 1 ] || { echo "Expected 1 Windows installer, found ${#installers[@]}" >&2; exit 1; }
+            setup="${installers[0]}"
+            cp "$setup" "release-assets/$APP_NAME-Windows-Setup.exe"
+            if [ -f "$setup.sig" ]; then cp "$setup.sig" "release-assets/$APP_NAME-Windows-Setup.exe.sig"; fi
+          fi
+          echo "$VERSION" > release-assets/version.txt
+          echo "BUNDLE_DIR=$b" >> "$GITHUB_ENV"
+          ls -la release-assets
+
+      - name: Launch check
+        # Installs (Windows) or opens (macOS) the built app, checks its bundled helpers and that it starts.
+        shell: bash
+        run: node .github/scripts/smoke-installer.mjs "${{ inputs.tauri_conf }}" "$BUNDLE_DIR"
+
+      - name: App checks after build
+        if: hashFiles('.github/actions/ci-after-build/action.yml') != ''
+        uses: ./.github/actions/ci-after-build
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers-${{ matrix.name }}
+          path: release-assets/
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [find-build, build]
+    if: >-
+      ${{ !cancelled() && inputs.publish && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && needs.find-build.result == 'success'
+      && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.find-build.outputs.run_id != '')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      # The commit being published: this one, or a newer main commit whose build replaced its build.
+      RELEASE_SHA: ${{ needs.find-build.outputs.sha || github.sha }}
+      APP_NAME: ${{ inputs.app_name }}
+      UPDATER_PUBKEY: ${{ inputs.updater_pubkey }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_SHA }}
+          fetch-depth: 0 # full history + tags, for release notes since the previous release
+      - name: Download installers from the main build
+        if: needs.find-build.outputs.run_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: release-assets
+          run-id: ${{ needs.find-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download installers built in this run
+        if: needs.find-build.outputs.run_id == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat release-assets/version.txt)
+          rm release-assets/version.txt
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          latest="${latest#v}"
+          # A docs-only commit can reuse a build that is already released; publish nothing then.
+          if [ -n "$latest" ]; then
+            newest=$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -n1)
+            if [ "$latest" = "$version" ] || [ "$newest" != "$version" ]; then
+              echo "Nothing new to publish: v$latest already includes this build (v$version)."
+              echo "SKIP=1" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Release notes from commit messages
+        if: env.SKIP != '1'
+        shell: bash
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          range="${prev:+$prev..}HEAD"
+          git log "$range" --no-merges --pretty='- %s' -n 60 \
+            | grep -viE '^- (merge|wip|bump version)\b' > release-notes.txt || true
+          [ -s release-notes.txt ] || echo "- Maintenance release" > release-notes.txt
+          {
+            echo "## What's new"
+            echo
+            cat release-notes.txt
+            echo
+            if [ -n "$prev" ]; then
+              echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${RELEASE_SHA::7}"
+            else
+              echo "Built from ${RELEASE_SHA::7}."
+            fi
+          } > release-body.md
+          cat release-body.md
+
+      - name: Check update signatures
+        # A release signed with another key would be refused by every installed copy.
+        if: env.SKIP != '1'
+        run: node .github/scripts/verify-updater-sigs.mjs "${{ inputs.tauri_conf }}" release-assets
+
+      - name: Compose updater manifest and checksums
+        if: env.SKIP != '1'
+        shell: bash
+        run: |
+          node <<'NODE'
+            const fs = require("fs");
+            const v = process.env.VERSION;
+            const app = process.env.APP_NAME;
+            const url = (f) => `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/download/v${v}/${f}`;
+            const entries = [
+              ["darwin-aarch64", `${app}-macOS.app.tar.gz`],
+              ["windows-x86_64", `${app}-Windows-Setup.exe`],
+            ];
+            const missing = entries
+              .filter(([, file]) => !fs.existsSync(`release-assets/${file}`) || !fs.existsSync(`release-assets/${file}.sig`))
+              .map(([p, f]) => `${p} (${f})`);
+            if (missing.length) {
+              console.error("Refusing to publish release with missing updater artifacts/signatures:", missing.join(", "));
+              process.exit(1);
+            }
+            const platforms = Object.fromEntries(
+              entries.map(([platform, file]) => {
+                const signature = fs.readFileSync(`release-assets/${file}.sig`, "utf8").trim();
+                if (!signature) throw new Error(`Empty updater signature for ${platform}`);
+                return [platform, { signature, url: url(file) }];
+              })
+            );
+            const notes = fs.readFileSync("release-notes.txt", "utf8").trim() || `${app} ${v}`;
+            const manifest = { version: v, notes, pub_date: new Date().toISOString(), platforms };
+            fs.writeFileSync("release-assets/latest.json", JSON.stringify(manifest, null, 2));
+            console.log("Generated latest.json for:", Object.keys(platforms));
+          NODE
+          rm -f release-assets/*.sig
+          (cd release-assets && sha256sum -- * > SHA256SUMS)
+          ls -la release-assets
+
+      - name: Publish GitHub release
+        if: env.SKIP != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${VERSION}" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$RELEASE_SHA" \
+            --title "$APP_NAME ${VERSION}" \
+            --notes-file release-body.md \
+            --latest
+
+  automerge:
+    name: Merge passing grouped Dependabot update
+    needs: [checks, build]
+    # !cancelled() and explicit results: find-build is always skipped on pull requests, and a
+    # skipped job earlier in the chain would otherwise skip this one too.
+    if: >-
+      !cancelled() && needs.checks.result == 'success' && needs.build.result == 'success'
+      && github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          # Only the grouped updates (monthly minor/patch, security fixes, GitHub Actions).
+          case "$BRANCH" in
+            dependabot/*monthly*|dependabot/*security*|dependabot/github_actions/actions-*) ;;
+            *) echo "Not a grouped update; leaving it open."; exit 0 ;;
+          esac
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" -f merge_method=squash -f sha="$HEAD_SHA"
