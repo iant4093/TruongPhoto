@@ -421,9 +421,16 @@ export function FaceSamples({
             </span>
           </>
         )}
-        <span>
-          {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
-        </span>
+        {decision ? (
+          <>
+            <span>{person.name || 'Unnamed'}</span>
+            <span className="repair-count">{plural(person.face_count, 'face')}</span>
+          </>
+        ) : (
+          <span>
+            {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
+          </span>
+        )}
       </summary>
       {failed && (
         <button type="button" className="button" onClick={() => setRetry((n) => n + 1)}>
@@ -468,9 +475,14 @@ export function RebuildPeople({
   const names = repair?.profiles;
   const remaining = repair?.remaining.length ?? 0;
   const reveal = useRef<string | null>(null);
+  const summary = useRef<HTMLElement>(null);
   const selected = plan?.flatMap(([id, sources]) => [id, ...sources]) ?? [];
   const missing = selected.some((id) => !names?.has(id));
   const skipGroup = (target: string) => {
+    const at = plan?.findIndex(([id]) => id === target) ?? -1;
+    const neighbor = at >= 0 && (plan?.[at + 1] ?? plan?.[at - 1]);
+    if (neighbor) reveal.current = neighbor[0];
+    else summary.current?.focus({ preventScroll: true });
     setRepair(
       (current) =>
         current && { ...current, groups: current.groups.filter(([id]) => id !== target) },
@@ -504,7 +516,11 @@ export function RebuildPeople({
           if (pending.signal.aborted) return;
           for (const person of page.items) profiles.set(person.id, person);
         }
-        if (trigger === document.activeElement) reveal.current = groups[0]?.[0] ?? null;
+        // A disabled Preview button may blur to the body during the request.
+        // Follow its results unless the user has moved focus elsewhere.
+        if (trigger === document.activeElement || document.activeElement === document.body) {
+          reveal.current = groups[0]?.[0] ?? null;
+        }
         setRepair({
           groups: [...(previous?.groups ?? []), ...groups],
           remaining: next.slice(groups.length),
@@ -539,17 +555,15 @@ export function RebuildPeople({
         if (!e.currentTarget.open) preview.current?.abort();
       }}
     >
-      <summary>Repair existing groups</summary>
-      <p>
-        Compare saved faces without running a model. Select a portrait to see more photos. You can
-        undo a repair in People.
-      </p>
-      {!!plan?.length && (
+      <summary ref={summary}>Repair existing groups</summary>
+      {plan?.length ? (
         <p>
-          Each group keeps the profile marked <strong>Keep</strong>. Skip leaves the group out of
-          this repair. Different people keeps two profiles apart in future reviews and automatic
-          merges.
+          Select a portrait to compare photos. <strong>Skip</strong> leaves out the whole group.
+          <strong> Different people</strong> also keeps that pair apart in future reviews and
+          automatic merges.
         </p>
+      ) : (
+        <p>Compare saved faces without running a model. You can undo a repair in People.</p>
       )}
       {missing && (
         <p role="alert">Some people have changed. Refresh People before applying these merges.</p>

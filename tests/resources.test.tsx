@@ -1430,12 +1430,14 @@ describe('AI resources and browser memory', () => {
     fireEvent.click(screen.getByText('Repair existing groups'));
     fireEvent.click(screen.getByRole('button', { name: 'Preview changes' }));
     await screen.findByRole('button', { name: 'Apply 12 groups' });
+    expect(document.activeElement).toBe(container.querySelector('.repair-group'));
     expect(reads.map((ids) => ids.length)).toEqual([24]);
     expect(container.querySelectorAll('.repair-cover img')).toHaveLength(24);
     expect(screen.getAllByText('Keep', { selector: 'summary strong' })).toHaveLength(12);
     fireEvent.click(screen.getAllByRole('button', { name: 'Skip' })[0]);
     fireEvent.click(screen.getByRole('button', { name: 'Show 12 more groups' }));
     const apply = await screen.findByRole('button', { name: 'Apply 23 groups' });
+    expect(document.activeElement).toBe(container.querySelectorAll('.repair-group')[11]);
     expect(reads.map((ids) => ids.length)).toEqual([24, 24]);
     expect(screen.getByRole('button', { name: 'Show 3 more groups' })).toBeTruthy();
     expect(posted).toHaveLength(0);

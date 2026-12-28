@@ -5526,12 +5526,13 @@ input[type="search"]::-webkit-search-decoration {
   gap: 8px;
 }
 .repair-person {
-  flex: 0 0 min(138px, calc((100% - 8px) / 2));
+  flex: 0 0 min(176px, calc((100% - 8px) / 2));
   min-width: 0;
   text-align: center;
   overflow-wrap: anywhere;
 }
 .repair-person summary { color: var(--text-primary); }
+.repair-count { display: block; font-size: 11px; color: var(--text-secondary); }
 .repair-cover {
   display: flex;
   justify-content: center;
