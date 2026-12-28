@@ -14,7 +14,7 @@ import { useEffect, useRef, useState } from 'react';
 export const MOTION_FAST_MS = 120;
 export const MOTION_NORMAL_MS = 180;
 
-const prefersReducedMotion = () =>
+export const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
   typeof window.matchMedia === 'function' &&
   window.matchMedia('(prefers-reduced-motion: reduce)').matches;

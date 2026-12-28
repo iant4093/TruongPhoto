@@ -1,5 +1,6 @@
 import { profileGeneration } from '../../lib/profileCache';
 import { observeVisibility, pageHidden } from '../../lib/pageVisibility';
+import { prefersReducedMotion } from '../../lib/motion';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { cycleDialogTab, dialogTriggerProps, focusDialog } from '../../lib/dialogFocus';
@@ -471,7 +472,11 @@ export const ChatView: React.FC = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const sessionEpochRef = useRef(0);
-  const skipNextAutoScrollRef = useRef(false);
+  const pendingPage = useRef<{
+    before: ChatMessageView[];
+    anchor: Element | null;
+    top: number;
+  } | null>(null);
   const lastScrollSession = useRef<string | null | undefined>(undefined);
 
   const focusComposerIfFinePointer = () => {
@@ -603,20 +608,19 @@ export const ChatView: React.FC = () => {
 
   const showOlder = async () => {
     const el = scrollContainerRef.current;
-    const height = el?.scrollHeight ?? 0;
+    if (paging || !el) return;
     const epoch = sessionEpochRef.current;
-    skipNextAutoScrollRef.current = true;
+    const anchor = el.querySelector('.chat-bubble-row');
+    const page = { before: chatMessages, anchor, top: anchor?.getBoundingClientRect().top ?? 0 };
+    pendingPage.current = page;
     setPaging(true);
     try {
       await loadOlderMessages();
-      if (el)
-        requestAnimationFrame(() => {
-          if (epoch === sessionEpochRef.current) el.scrollTop += el.scrollHeight - height;
-        });
     } catch (err) {
-      skipNextAutoScrollRef.current = false;
-      notifyError(err, 'Could not load earlier messages');
+      if (epoch === sessionEpochRef.current) notifyError(err, 'Could not load earlier messages');
     } finally {
+      if (pendingPage.current === page && useAppStore.getState().chatMessages === page.before)
+        pendingPage.current = null;
       setPaging(false);
     }
   };
@@ -630,27 +634,39 @@ export const ChatView: React.FC = () => {
       (!chatSending && !chatMessages.length)
     ) {
       lastScrollSession.current = activeChatSessionId;
-      skipNextAutoScrollRef.current = false;
+      pendingPage.current = null;
       stickToBottomRef.current = true;
       const scroller = scrollContainerRef.current;
       if (scroller)
         scroller.scrollTop = chatMessages.length || chatSending ? scroller.scrollHeight : 0;
       return;
     }
-    if (skipNextAutoScrollRef.current) {
-      skipNextAutoScrollRef.current = false;
-      return;
+    const page = pendingPage.current;
+    if (page) {
+      pendingPage.current = null;
+      const added = chatMessages.length - page.before.length;
+      if (added > 0 && chatMessages[added]?.id === page.before[0]?.id) {
+        // Chromium may have already anchored the reader. Correct only the remaining
+        // distance before paint, even if they scrolled while waiting for the page.
+        const el = scrollContainerRef.current;
+        if (el && page.anchor?.isConnected) {
+          const delta = page.anchor.getBoundingClientRect().top - page.top;
+          if (Math.abs(delta) > 0.5) el.scrollTop += delta;
+        }
+        return;
+      }
     }
     if (!stickToBottomRef.current && !chatSending) return;
+    const behavior = pageHidden() || prefersReducedMotion() ? 'auto' : 'smooth';
     if (chatSending) {
-      messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+      messagesEndRef.current?.scrollIntoView?.({ behavior, block: 'end' });
       return;
     }
     const lastMsg = chatMessages[chatMessages.length - 1];
     if (lastMsg?.role === 'assistant' && lastMsg.hits.length > 0 && lastAssistantRef.current) {
-      lastAssistantRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      lastAssistantRef.current.scrollIntoView?.({ behavior, block: 'start' });
     } else {
-      messagesEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+      messagesEndRef.current?.scrollIntoView?.({ behavior, block: 'end' });
     }
   }, [activeChatSessionId, chatMessages, chatSending]);
 
@@ -1217,6 +1233,10 @@ export const ChatView: React.FC = () => {
           className="chat-stream-scroll"
           onScroll={(e) => {
             const el = e.currentTarget;
+            const page = pendingPage.current;
+            if (page?.anchor && page.before === useAppStore.getState().chatMessages) {
+              page.top = page.anchor.getBoundingClientRect().top;
+            }
             stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
           }}
         >

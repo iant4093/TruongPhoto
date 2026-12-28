@@ -168,6 +168,33 @@ describe('Polished Native UX Features', () => {
     expect(stream.scrollTop).toBe(0);
   });
 
+  it('follows new replies without animation when reduced motion is requested', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ items: [] })),
+    );
+    const { container } = render(<ChatView />);
+    await screen.findByLabelText('Ask AI prompt');
+    const tail = container.querySelector('.chat-stream-inner')!.lastElementChild!;
+    const follow = vi.fn();
+    tail.scrollIntoView = follow;
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn((media: string) => ({
+        matches: media === '(prefers-reduced-motion: reduce)',
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+    await act(async () => {
+      useAppStore.setState({ chatSending: true, chatPendingStartedAt: Date.now() });
+    });
+    expect(follow).toHaveBeenCalledWith({ behavior: 'auto', block: 'end' });
+    await act(async () => {
+      useAppStore.setState({ chatSending: false, chatPendingStartedAt: null });
+    });
+  });
+
   it('opens and revisits Ask AI without warming a model and releases it when hidden or left', async () => {
     const calls: string[] = [];
     vi.stubGlobal(
