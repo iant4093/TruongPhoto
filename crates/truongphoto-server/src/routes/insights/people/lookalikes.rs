@@ -17,7 +17,7 @@ pub async fn person_lookalikes(
 ) -> Result<Json<PersonMergeSuggestionsResponse>, AppError> {
     let memo = &state.resources.insights.lookalikes;
     let _building = memo.building.lock().await;
-    let generation = state.db.any_generation();
+    let generation = state.db.people_generation();
     if let Some(hit) = memo.get(&person_id, generation) {
         return Ok(Json(hit));
     }
@@ -49,7 +49,7 @@ pub async fn person_lookalikes(
         return Ok(Json(PersonMergeSuggestionsResponse::default()));
     };
     let response = PersonMergeSuggestionsResponse { items };
-    if generation == state.db.any_generation()
+    if generation == state.db.people_generation()
         && !state.resources.constrained()
         && epoch == state.resources.release_epoch.load(Ordering::Acquire)
     {

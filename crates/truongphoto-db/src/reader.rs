@@ -3,7 +3,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::Semaphore;
 
 const READ_PRAGMAS: &str = "
@@ -15,11 +15,18 @@ const READ_PRAGMAS: &str = "
     PRAGMA mmap_size = 1073741824;
 ";
 
-/// Custom leak-proof read-only SQLite WAL connection pool.
+/// Install one callback per connection. The callback can only observe the
+/// caller currently borrowing this connection, never a later user of it.
+struct Reader {
+    db: Connection,
+    current: Arc<Mutex<Option<Weak<()>>>>,
+}
+
+/// Bounded read-only SQLite WAL connection pool.
 #[derive(Clone)]
 pub struct ReadPool {
     sem: Arc<Semaphore>,
-    conns: Arc<Mutex<Vec<Connection>>>,
+    conns: Arc<Mutex<Vec<Reader>>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -31,9 +38,22 @@ impl ReadPool {
         let mut conns = Vec::with_capacity(pool_size);
 
         for _ in 0..pool_size {
-            let conn = Connection::open_with_flags(db_path, flags)?;
-            conn.execute_batch(READ_PRAGMAS)?;
-            conns.push(conn);
+            let mut db = Connection::open_with_flags(db_path, flags)?;
+            db.execute_batch(READ_PRAGMAS)?;
+            let current = Arc::new(Mutex::new(None::<Weak<()>>));
+            let running = current.clone();
+            // Skip callbacks on small lookups. Dropping an HTTP request or
+            // timing out a search interrupts long reads, including SQL sorts.
+            db.progress_handler(
+                16_384,
+                Some(move || {
+                    running
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|request| request.strong_count() == 0)
+                }),
+            )?;
+            conns.push(Reader { db, current });
         }
 
         Ok(Self {
@@ -70,17 +90,22 @@ impl ReadPool {
         let conns = self.conns.clone();
         let closed = self.closed.clone();
 
-        tokio::task::spawn_blocking(move || {
+        // spawn_blocking keeps running if its future is dropped. Only this
+        // async caller holds the strong reference. Writers are independent.
+        let request = Arc::new(());
+        let waiting = Arc::downgrade(&request);
+        let result = tokio::task::spawn_blocking(move || {
             // Keep `_permit` before `guard` so `guard` always drops and returns the
             // connection to `conns` before `_permit` releases the semaphore slot.
             let _permit = permit;
-            if closed.load(Ordering::Acquire) {
+            if closed.load(Ordering::Acquire) || waiting.strong_count() == 0 {
                 return Err(DbError::SemaphoreClosed);
             }
             let conn = conns
                 .lock()
                 .pop()
                 .ok_or_else(|| DbError::TaskJoin("read pool connection missing".to_string()))?;
+            *conn.current.lock() = Some(waiting);
             let guard = ConnGuard {
                 conn: Some(conn),
                 pool: conns,
@@ -90,28 +115,40 @@ impl ReadPool {
             drop(guard);
             res
         })
-        .await
-        .map_err(|e| DbError::TaskJoin(e.to_string()))?
+        .await;
+        drop(request);
+        result.map_err(|e| DbError::TaskJoin(e.to_string()))?
     }
 }
 
 struct ConnGuard {
-    conn: Option<Connection>,
-    pool: Arc<Mutex<Vec<Connection>>>,
+    conn: Option<Reader>,
+    pool: Arc<Mutex<Vec<Reader>>>,
     closed: Arc<AtomicBool>,
 }
 
 impl ConnGuard {
     fn conn_ref(&self) -> &Connection {
-        self.conn
+        &self
+            .conn
             .as_ref()
             .expect("ConnGuard connection present before Drop")
+            .db
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            *conn.current.lock() = None;
+            // A raw BEGIN left open on cancellation or panic would otherwise
+            // pin the old WAL snapshot for the next borrower.
+            if !conn.db.is_autocommit() {
+                if let Err(err) = conn.db.execute_batch("ROLLBACK") {
+                    tracing::error!(error=%err, "could not release a read snapshot");
+                    return;
+                }
+            }
             if !self.closed.load(Ordering::Acquire) {
                 let mut guard = self.pool.lock();
                 if !self.closed.load(Ordering::Acquire) {
@@ -119,5 +156,64 @@ impl Drop for ConnGuard {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn dropping_a_read_stops_its_sql_but_not_the_next_borrower() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.db");
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE labels (v INTEGER); INSERT INTO labels VALUES(7)").unwrap();
+        let pool = ReadPool::open(&path, 1).unwrap();
+        let (began, started) = oneshot::channel();
+        let (go, resume) = std::sync::mpsc::channel();
+        let (done, finished) = oneshot::channel();
+        const LONG_QUERY: &str = "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL
+            SELECT n+1 FROM numbers WHERE n<25000) SELECT sum(n) FROM numbers";
+        let borrowed = pool.clone();
+        let task = tokio::spawn(async move {
+            borrowed
+                .read(move |conn| {
+                    conn.execute_batch("BEGIN; SELECT * FROM labels")?;
+                    began.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let result = conn.query_row(LONG_QUERY, [], |r| r.get::<_, i64>(0));
+                    done.send(result).unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        writer.execute("UPDATE labels SET v=8", []).unwrap();
+        go.send(()).unwrap();
+        let err = finished.await.unwrap().unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        pool.read(|conn| {
+            assert!(conn.is_autocommit());
+            assert_eq!(
+                conn.query_row("SELECT v FROM labels", [], |r| r.get::<_, i64>(0))?,
+                8
+            );
+            assert_eq!(
+                conn.query_row(LONG_QUERY, [], |r| r.get::<_, i64>(0))?,
+                312_512_500
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        pool.close().await;
     }
 }

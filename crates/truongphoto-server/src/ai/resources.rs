@@ -164,6 +164,7 @@ pub struct Resources {
     gpu_invalidated: AtomicBool,
     gpu_check: tokio::sync::Mutex<GpuCheck>,
     pub usage: Mutex<Option<(std::time::Instant, Option<u32>, crate::state::ProcessUsage)>>,
+    analysis_paused: tokio::sync::Notify,
     pub analysis_epoch: std::sync::atomic::AtomicU64,
     pub last_reply_ms: std::sync::atomic::AtomicU64,
     pub pressure: std::sync::atomic::AtomicBool,
@@ -416,7 +417,28 @@ impl Resources {
     pub fn interrupt_analysis(&self) {
         self.analysis_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.analysis_paused.notify_waiters();
     }
+
+    /// Stop optional reads promptly when Ask AI needs the machine. Register
+    /// before checking the epoch to cover both queued and in-flight reads.
+    /// Never wrap a write or the user's explicit operations in this helper.
+    pub(crate) async fn background_read<F: std::future::Future>(
+        &self,
+        epoch: u64,
+        work: F,
+    ) -> Option<F::Output> {
+        let paused = self.analysis_paused.notified();
+        if self.analysis_epoch.load(Ordering::Acquire) != epoch {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = paused => None,
+            result = work => Some(result),
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.active.lock().strong_count() > 0
     }
@@ -645,6 +667,36 @@ mod tests {
             recommended_chat_tier: ChatTier::Tier2,
         }
     }
+    #[tokio::test]
+    async fn chat_retires_in_flight_and_queued_background_reads() {
+        let resources = Resources::default();
+        let previous = resources.analysis_epoch.load(Ordering::Acquire);
+        let pipeline = Arc::new(AiPipeline::deterministic_test());
+        let read = resources.background_read(previous, std::future::pending::<i32>());
+        let start = async {
+            tokio::task::yield_now().await;
+            resources
+                .begin(&pipeline, "user".into(), "reply".into(), "thread".into())
+                .unwrap()
+        };
+        let (retired, turn) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(read, start)
+        })
+        .await
+        .unwrap();
+        assert!(retired.is_none());
+        assert_eq!(
+            resources.background_read(previous, async { 42 }).await,
+            None
+        );
+        drop(turn);
+        let fresh = resources.analysis_epoch.load(Ordering::Acquire);
+        assert_eq!(
+            resources.background_read(fresh, async { 42 }).await,
+            Some(42)
+        );
+    }
+
     #[test]
     fn deleting_a_conversation_only_interrupts_its_own_active_request() {
         let host = Resources::default();

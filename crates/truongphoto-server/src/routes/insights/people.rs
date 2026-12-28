@@ -145,6 +145,7 @@ fn rank_pairs(pairs: &mut Vec<Pair>) {
 
 /// Everything the people matchers need, read once: unhidden people with an average face, a
 /// sample of each person's faces, who appears together in photos, and "not the same" answers.
+#[derive(Default)]
 struct PeopleGraph {
     neighbors: std::sync::OnceLock<Option<truongphoto_ai::clustering::FaceNeighbors>>,
     people: Vec<PersonSummary>,
@@ -169,8 +170,16 @@ impl PeopleGraph {
     }
 
     fn from_db(conn: &truongphoto_db::rusqlite::Connection) -> truongphoto_db::DbResult<Self> {
-        let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
+        // A library without two average faces cannot have a candidate
+        // pair. Do not scan all photos for samples and co-appearances.
         let centroids = repo::ai::list_person_centroids(conn)?;
+        if centroids.len() < 2 {
+            return Ok(Self::default());
+        }
+        let people = repo::people::list_people_filtered(conn, &RbacScope::AdminAll, false)?;
+        if people.len() < 2 {
+            return Ok(Self::default());
+        }
         let samples = repo::people::sample_face_vector_ids_by_person(conn, AGREEMENT_SAMPLE_FACES)?;
         let dismissed = repo::insights::list_person_merge_dismissals(conn)?;
         let mut photos = repo::people::merge_veto_photos(conn)?;
@@ -494,7 +503,7 @@ pub async fn list_merge_suggestions(
     let memo = &state.resources.insights.suggestions;
     if query.count_only {
         let count = memo
-            .project(&(), state.db.any_generation(), |response| {
+            .project(&(), state.db.people_generation(), |response| {
                 suggested_cards(&response.items)
             })
             .unwrap_or(0);
@@ -502,12 +511,14 @@ pub async fn list_merge_suggestions(
     }
     // The optional People header hint must never wait for a full review.
     if query.cached_only {
-        return Ok(
-            Json(memo.get(&(), state.db.any_generation()).unwrap_or_default()).into_response(),
-        );
+        return Ok(Json(
+            memo.get(&(), state.db.people_generation())
+                .unwrap_or_default(),
+        )
+        .into_response());
     }
     let _building = memo.building.lock().await;
-    let generation = state.db.any_generation();
+    let generation = state.db.people_generation();
     if let Some(hit) = memo.get(&(), generation) {
         return Ok(Json(hit).into_response());
     }
@@ -538,7 +549,7 @@ pub async fn list_merge_suggestions(
 
     let response = PersonMergeSuggestionsResponse { items };
     if !state.resources.constrained()
-        && generation == state.db.any_generation()
+        && generation == state.db.people_generation()
         && epoch
             == state
                 .resources
@@ -588,7 +599,16 @@ async fn build_plan(
     // Face corrections can run concurrently with planning. Recheck this
     // revision inside the writer before applying the computed matches.
     let revision = state.db.read(repo::people_history::revision).await?;
-    let graph = PeopleGraph::load(state).await?;
+    let load = PeopleGraph::load(state);
+    let graph = if background {
+        state
+            .resources
+            .background_read(epoch, load)
+            .await
+            .ok_or_else(|| AppError::conflict("Background face matching paused."))??
+    } else {
+        load.await?
+    };
     let faces = Arc::clone(state.ai.faces_index());
     let sensitivity = state.resources.policy.read().sensitivity;
     let disconnected = tokio_util::sync::CancellationToken::new();

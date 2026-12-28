@@ -304,18 +304,23 @@ async fn preview_prewarm_pass(
     state: &Arc<AppState>,
     failed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
+    let epoch = state
+        .resources
+        .analysis_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     if prewarm_paused(state) {
         return Ok(0);
     }
     let default_paths = state.default_paths.clone();
-    let (ids, settings) = state
-        .db
-        .read(move |conn| {
-            let ids = repo::insights::list_preview_prewarm_candidates(conn, PREVIEW_PREWARM_COUNT)?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((ids, settings))
-        })
-        .await?;
+    let candidates = state.db.read(move |conn| {
+        let ids = repo::insights::list_preview_prewarm_candidates(conn, PREVIEW_PREWARM_COUNT)?;
+        let settings = repo::settings::load_app_settings(conn, &default_paths)?;
+        Ok((ids, settings))
+    });
+    let Some(result) = state.resources.background_read(epoch, candidates).await else {
+        return Ok(0);
+    };
+    let (ids, settings) = result?;
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let mut built = 0usize;
     for (id, revision) in ids {
@@ -362,19 +367,25 @@ async fn face_cover_prewarm_pass(
     state: &Arc<AppState>,
     failed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
+    let epoch = state
+        .resources
+        .analysis_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     if prewarm_paused(state) {
         return Ok(0);
     }
-    let page = crate::routes::insights::ordered_people_page(
+    let candidates = crate::routes::insights::ordered_people_page(
         state,
         RbacScope::AdminAll,
         "people".into(),
         String::new(),
         AVATAR_PREWARM_COUNT,
         None,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("could not read People page: {err:?}"))?;
+    );
+    let Some(result) = state.resources.background_read(epoch, candidates).await else {
+        return Ok(0);
+    };
+    let page = result.map_err(|err| anyhow::anyhow!("could not read People page: {err:?}"))?;
     let default_paths = state.default_paths.clone();
     let settings = state
         .db
