@@ -5228,7 +5228,6 @@ input[type="search"]::-webkit-search-decoration {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
-.slideshow-name:not(:empty) + .slideshow-counter::before { content: '· '; }
 @media (hover: none), (pointer: coarse), (max-width: 767px) {
   .slideshow-bar {
     opacity: 1;
@@ -5246,7 +5245,7 @@ input[type="search"]::-webkit-search-decoration {
     gap: 1px;
   }
   .slideshow-counter { font-size: 12px; }
-  .slideshow-name:not(:empty) + .slideshow-counter::before { content: none; }
+  .slideshow-separator { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .slideshow-image.is-entering,

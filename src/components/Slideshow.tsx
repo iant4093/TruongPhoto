@@ -231,6 +231,7 @@ function Player({ ids, title, stop }: SlideshowState) {
           <span className="slideshow-name">{title}</span>
           {count > 1 && (
             <span className="slideshow-counter">
+              {title && <span className="slideshow-separator"> · </span>}
               {index + 1} / {count}
             </span>
           )}
