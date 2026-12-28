@@ -25,18 +25,26 @@ import { fileDigest } from '../../scripts/runtime-cache.mjs';
 import { verifyWebApp } from '../../scripts/verify-package.mjs';
 
 const windows = process.platform === 'win32';
-const origin = 'https://github.com/iant4093/TruongPhoto/releases/download/v1.0.234';
-const baseline = windows
-  ? {
-      platform: 'windows-x86_64',
-      file: 'TruongPhoto-Windows-Setup.exe',
-      digest: 'f006cf150d99e759c3e1c2eef413c197aa3377236acbcc74378a0fdc3da7c4e4',
-    }
-  : {
-      platform: 'darwin-aarch64',
-      file: 'TruongPhoto-macOS.app.tar.gz',
-      digest: '6a7ef464b86b13dc0d190ac26909abea9aaeccbeb6c5bc6083699a02691da99a',
-    };
+const platform = windows ? 'windows-x86_64' : 'darwin-aarch64';
+const installer = windows ? 'TruongPhoto-Windows-Setup.exe' : 'TruongPhoto-macOS.app.tar.gz';
+// A legacy migration and a current-layout library. Keep the order so
+// each Windows setup is a forward upgrade of the preceding installation.
+const baselines = [
+  {
+    version: '1.0.234',
+    schema: 18,
+    digest: windows
+      ? 'f006cf150d99e759c3e1c2eef413c197aa3377236acbcc74378a0fdc3da7c4e4'
+      : '6a7ef464b86b13dc0d190ac26909abea9aaeccbeb6c5bc6083699a02691da99a',
+  },
+  {
+    version: '1.0.309',
+    schema: 21,
+    digest: windows
+      ? '03d1d6eb6d2ab06e5ba70650a832095e1151627a41b48c4c60f791aeeaf5716b'
+      : 'a65f37922b631a5a3ecf2a4a9ba66c28fee7387d4cc461b9f4a6499b73c0fb23',
+  },
+];
 
 export function macExecutable(app) {
   const plist = join(app, 'Contents', 'Info.plist');
@@ -120,7 +128,7 @@ async function launch(exe, root, port, settle, exercise) {
   }
 }
 
-function download(root, name) {
+function download(root, origin, name) {
   const dest = join(root, name);
   execFileSync(
     'curl',
@@ -130,15 +138,16 @@ function download(root, name) {
   return dest;
 }
 
-async function baselineApp(root, conf) {
-  const manifest = JSON.parse(readFileSync(download(root, 'latest.json'), 'utf8'));
-  assert.equal(manifest.version, '1.0.234');
-  const entry = manifest.platforms[baseline.platform];
-  assert.equal(entry.url, `${origin}/${baseline.file}`);
-  const archive = download(root, baseline.file);
-  assert.equal(await fileDigest(archive), baseline.digest, 'Unexpected 1.0.234 installer');
+async function baselineApp(root, conf, { version, digest }) {
+  const origin = `https://github.com/iant4093/TruongPhoto/releases/download/v${version}`;
+  const manifest = JSON.parse(readFileSync(download(root, origin, 'latest.json'), 'utf8'));
+  assert.equal(manifest.version, version);
+  const entry = manifest.platforms[platform];
+  assert.equal(entry.url, `${origin}/${installer}`);
+  const archive = download(root, origin, installer);
+  assert.equal(await fileDigest(archive), digest, `Unexpected ${version} installer`);
   await verifyArtifactSignature(archive, entry.signature, conf.plugins.updater.pubkey);
-  console.log(`Verified baseline ${baseline.platform} package`);
+  console.log(`Verified ${version} ${platform} package`);
   if (windows) return installWindows(archive, conf);
   execFileSync('tar', ['-xzf', archive, '-C', root], { stdio: 'inherit' });
   return macExecutable(join(root, `${conf.productName}.app`));
@@ -279,7 +288,7 @@ function checkFixtureVector(root, seed) {
   }
 }
 
-async function checkProfile(root, stage) {
+async function checkProfile(root, stage, schema) {
   const { DatabaseSync } = await import('node:sqlite');
   const path = join(root, 'profile', 'data', 'library.db');
   assert.ok(existsSync(path), 'The desktop app did not create its isolated library');
@@ -290,7 +299,7 @@ async function checkProfile(root, stage) {
       .prepare('SELECT MAX(version) AS current FROM schema_migrations')
       .get().current;
     if (stage === 'seed') {
-      assert.equal(version, 18);
+      assert.equal(version, schema);
       // The previous app created an empty preallocated face store. Give
       // the placeholder face a synthetic 512-dimensional unit vector.
       checkFixtureVector(root, true);
@@ -305,7 +314,11 @@ async function checkProfile(root, stage) {
       `);
     } else {
       if (stage === 'restore') {
-        assert.equal(version, 18, 'The original executable did not open the pre-upgrade database');
+        assert.equal(
+          version,
+          schema,
+          'The original executable did not open the pre-upgrade database',
+        );
       } else {
         assert.equal(stage, 'upgrade');
         assert.ok(version >= 21, `The new desktop app left the library at schema ${version}`);
@@ -330,51 +343,57 @@ async function checkProfile(root, stage) {
   }
 }
 
+async function prepareBaseline(conf, baseline, settle) {
+  const { version, schema } = baseline;
+  const root = mkdtempSync(join(tmpdir(), `truongphoto-upgrade-${version}-`));
+  const exercise = upgradeLibrary(root);
+  const restore = join(root, 'restore');
+  const previous = await baselineApp(root, conf, baseline);
+  mkdirSync(restore);
+  let previousExe = previous;
+  // The next Windows installer will replace this installation. Preserve
+  // the verified application alongside its own untouched data snapshot.
+  if (windows) {
+    const oldApp = join(restore, 'app');
+    cpSync(dirname(previous), oldApp, { recursive: true, errorOnExist: true, force: false });
+    previousExe = join(oldApp, basename(previous));
+    assert.equal(await fileDigest(previousExe), await fileDigest(previous));
+  }
+  await launch(previous, root, 38421, settle, exercise);
+  await checkProfile(root, 'seed', schema);
+  cpSync(join(root, 'profile'), join(restore, 'profile'), {
+    recursive: true,
+    errorOnExist: true,
+    force: false,
+  });
+  return async (exe) => {
+    await launch(exe, root, 38420, settle, exercise);
+    await checkProfile(root, 'upgrade', schema);
+    await launch(exe, root, 38422, settle, exercise);
+    await checkProfile(root, 'upgrade', schema);
+    console.log(`${version} upgrade and second launch passed`);
+    // Never open an upgraded database with an older binary.
+    await launch(previousExe, restore, 38423, settle, (address) => exercise(address, true));
+    await checkProfile(restore, 'restore', schema);
+    await checkProfile(root, 'upgrade', schema);
+    console.log(`${version} rollback with matching pre-upgrade data passed`);
+  };
+}
+
 export async function prepareLaunchCheck(conf) {
-  const root = mkdtempSync(join(tmpdir(), 'truongphoto-desktop-check-'));
   const upgrade =
     process.env.GITHUB_ACTIONS === 'true' &&
     process.env.GITHUB_REPOSITORY === 'iant4093/TruongPhoto' &&
     process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
     ['push', 'workflow_dispatch'].includes(process.env.GITHUB_EVENT_NAME);
   const settle = Number(process.env.SMOKE_SECONDS || 20);
-  const exercise = upgrade ? upgradeLibrary(root) : undefined;
-  const restore = join(root, 'restore');
-  let previousExe;
-  if (upgrade) {
-    const previous = await baselineApp(root, conf);
-    mkdirSync(restore);
-    // Windows setup will replace the original installation. Preserve the
-    // verified app before first launch, alongside its matching data copy.
-    if (windows) {
-      const oldApp = join(restore, 'app');
-      cpSync(dirname(previous), oldApp, { recursive: true, errorOnExist: true, force: false });
-      previousExe = join(oldApp, basename(previous));
-      assert.equal(await fileDigest(previousExe), await fileDigest(previous));
-    } else {
-      previousExe = previous;
-    }
-    await launch(previous, root, 38421, settle, exercise);
-    await checkProfile(root, 'seed');
-    cpSync(join(root, 'profile'), join(restore, 'profile'), {
-      recursive: true,
-      errorOnExist: true,
-      force: false,
-    });
+  if (!upgrade) {
+    const root = mkdtempSync(join(tmpdir(), 'truongphoto-desktop-check-'));
+    return (exe) => launch(exe, root, 38420, settle);
   }
+  const checks = [];
+  for (const baseline of baselines) checks.push(await prepareBaseline(conf, baseline, settle));
   return async (exe) => {
-    await launch(exe, root, 38420, settle, exercise);
-    if (upgrade) {
-      await checkProfile(root, 'upgrade');
-      await launch(exe, root, 38422, settle, exercise);
-      await checkProfile(root, 'upgrade');
-      console.log('1.0.234 upgrade and second launch passed');
-      // Never open an upgraded database with the old binary. Exercise
-      // the separately saved copy and verify that both libraries survive.
-      await launch(previousExe, restore, 38423, settle, (address) => exercise(address, true));
-      await checkProfile(restore, 'restore');
-      await checkProfile(root, 'upgrade');
-      console.log('1.0.234 rollback with matching pre-upgrade data passed');
-    }
+    for (const check of checks) await check(exe);
   };
 }
