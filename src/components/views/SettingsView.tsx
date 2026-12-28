@@ -820,24 +820,24 @@ export const SettingsView: React.FC = () => {
       {/* Admin-only sections — strictly omitted for viewer and contributor */}
       {isAdmin && (
         <>
-          <h3
+          <h2
             className="section-title"
             ref={settingsTarget === 'ai' ? sectionRef : null}
             tabIndex={-1}
             style={{ scrollMarginTop: 16 }}
           >
             Local AI &amp; Models
-          </h3>
+          </h2>
           <LocalAiSettings />
 
-          <h3
+          <h2
             className="section-title"
             ref={settingsTarget === 'folders' ? sectionRef : null}
             tabIndex={-1}
             style={{ scrollMarginTop: 16 }}
           >
             Watched Folders
-          </h3>
+          </h2>
           <div className="card">
             {Object.values(activeJobs).length > 0 && (
               <div
@@ -1767,14 +1767,14 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
 
-          <h3
+          <h2
             className="section-title"
             ref={settingsTarget === 'updates' ? sectionRef : null}
             tabIndex={-1}
             style={{ scrollMarginTop: 16 }}
           >
             Updates
-          </h3>
+          </h2>
           {isTauri() ? (
             <UpdateSettingsCard
               appName="TruongPhoto"

@@ -855,6 +855,52 @@ describe('AI resources and browser memory', () => {
     expect(store().chatSessions.map((item) => item.id)).toEqual(['new', 'old']);
   });
 
+  it('keeps saved conversation rows stable while typing and updates the draft marker', async () => {
+    const reads = vi.fn(() => 'Saved thread');
+    const saved = {
+      id: 's',
+      get title() {
+        return reads();
+      },
+      created_at_ms: 0,
+      updated_at_ms: 0,
+    };
+    vi.stubGlobal('fetch', async (url: string) =>
+      json(url.includes('/runtime') ? status : { items: [] }),
+    );
+    render(<ChatView />);
+    await screen.findByText('Model loads when needed');
+    act(() => useAppStore.setState({ activeChatSessionId: 's', chatSessions: [saved] }));
+    const box = screen.getByLabelText('Ask AI prompt');
+    fireEvent.change(box, { target: { value: 'a' } });
+    const row = screen.getByRole('button', { name: /Saved thread Draft/ });
+    expect(row.getAttribute('aria-current')).toBe('true');
+    // The heading also references the current title, but the list should not format it again.
+    reads.mockClear();
+    fireEvent.change(box, { target: { value: 'a much longer draft' } });
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(1);
+    fireEvent.change(box, { target: { value: '' } });
+    expect(screen.queryByRole('button', { name: /Saved thread Draft/ })).toBeNull();
+  });
+
+  it('keeps keyboard focus in the mobile conversation drawer and returns it on Escape', async () => {
+    vi.stubGlobal('innerWidth', 360);
+    vi.stubGlobal('fetch', async (url: string) =>
+      json(url.includes('/runtime') ? status : { items: [] }),
+    );
+    render(<ChatView />);
+    const open = screen.getByRole('button', { name: 'Show conversations' });
+    open.focus();
+    fireEvent.click(open);
+    const dialog = screen.getByRole('dialog', { name: 'Conversations' });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.activeElement).toBe(open);
+    await screen.findByText('Model loads when needed');
+  });
+
   it('uses a stable conversation cursor and releases extra pages on exit', async () => {
     const sessions = Array.from({ length: 50 }, (_, i) => ({
       id: `s-${i}`,

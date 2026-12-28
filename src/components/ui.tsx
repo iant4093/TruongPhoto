@@ -21,7 +21,7 @@ export const ViewHeader: React.FC<{
 
 /** A group heading inside a page or Settings ("Theme", "Updates", "About"). */
 export const SectionTitle: React.FC<{ children: React.ReactNode }> = ({ children }) => (
-  <div className="section-title">{children}</div>
+  <h2 className="section-title">{children}</h2>
 );
 
 export type BadgeTone = 'muted' | 'warn' | 'ok' | 'danger' | 'info';

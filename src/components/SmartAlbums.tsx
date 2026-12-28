@@ -114,7 +114,7 @@ export const SmartAlbumsSection: React.FC = () => {
   return (
     <section className="memories-section" aria-label="Smart albums">
       <div className="memories-section-head">
-        <h3>Smart albums</h3>
+        <h2>Smart albums</h2>
       </div>
       <div className="smart-album-list">
         {items.map((album) => (

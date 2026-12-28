@@ -1,6 +1,8 @@
 import { profileGeneration } from '../../lib/profileCache';
 import { observeVisibility, pageHidden } from '../../lib/pageVisibility';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { cycleDialogTab, focusDialog } from '../../lib/dialogFocus';
 import { ASK_AI_CHOICES, askAiLabel } from '../../lib/aiCatalog';
 import {
   ArrowUp,
@@ -118,13 +120,14 @@ function formatTimestamp(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+const threadDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 function formatShortTime(ms: number): string {
   if (!Number.isFinite(ms)) return '';
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 60) return 'Just now';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return Math.abs(ms) <= 8.64e15 ? threadDate.format(ms) : '';
 }
 
 function buildFilterChips(plan: RouterPlan | null, includeSemantic = false): string[] {
@@ -494,12 +497,15 @@ export const ChatView: React.FC = () => {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Escape closes mobile threads drawer cleanly.
+  const drawerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!threadsOpen || !isNarrowViewport) return;
+    const restoreFocus = focusDialog(drawerRef.current, '.chat-threads-close-mobile');
     const layer = pushEscapeLayer();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
+      if (!isTopEscapeLayer(layer)) return;
+      cycleDialogTab(event, drawerRef.current);
+      if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         setThreadsOpen(false);
@@ -509,6 +515,7 @@ export const ChatView: React.FC = () => {
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
+      restoreFocus();
     };
   }, [isNarrowViewport, threadsOpen]);
 
@@ -520,7 +527,10 @@ export const ChatView: React.FC = () => {
   const basicStarters = activeTier === 'tier0' || runtime?.phase === 'fallback';
   const tierLabel = resolvedTier ? `Ask AI · ${askAiLabel(resolvedTier)}` : null;
   const tierTooltip = resolvedTier ? chatTierChoice(resolvedTier)?.summary : undefined;
-  const activeSession = chatSessions.find((s) => s.id === activeChatSessionId) ?? null;
+  const activeSession = React.useMemo(
+    () => chatSessions.find((s) => s.id === activeChatSessionId),
+    [chatSessions, activeChatSessionId],
+  );
   const activeFilterBarChips = React.useMemo(
     () => buildFilterChips(chatActiveFilters, true),
     [chatActiveFilters],
@@ -907,33 +917,121 @@ export const ChatView: React.FC = () => {
     if (ok && useChatDrafts.getState().drafts === drafts) clearChatDrafts();
   };
 
-  const handleDeleteSession = async (sessionId: string) => {
-    const title = chatSessions.find((session) => session.id === sessionId)?.title;
-    if (
-      !(await confirmAction(
-        'Delete conversation?',
-        'Delete',
-        `All messages and any unsent draft in “${title || 'New Conversation'}” will be permanently deleted. Your photos will stay in the library.`,
-      ))
-    )
-      return;
-    const current = useAppStore.getState();
-    if (current.chatSending || current.chatOpeningId) return;
-    setDeleting(true);
-    try {
-      await removeChatSession(sessionId);
-      notifySuccess('Deleted conversation');
-    } catch (err) {
-      notifyError(err, 'Could not delete conversation');
-    } finally {
-      setDeleting(false);
-    }
-  };
+  const handleDeleteSession = React.useCallback(
+    async (sessionId: string) => {
+      const title = chatSessions.find((session) => session.id === sessionId)?.title;
+      if (
+        !(await confirmAction(
+          'Delete conversation?',
+          'Delete',
+          `All messages and any unsent draft in “${title || 'New Conversation'}” will be permanently deleted. Your photos will stay in the library.`,
+        ))
+      )
+        return;
+      const current = useAppStore.getState();
+      if (current.chatSending || current.chatOpeningId) return;
+      setDeleting(true);
+      try {
+        await removeChatSession(sessionId);
+        notifySuccess('Deleted conversation');
+      } catch (err) {
+        notifyError(err, 'Could not delete conversation');
+      } finally {
+        setDeleting(false);
+      }
+    },
+    [chatSessions, removeChatSession],
+  );
+
+  // Typing only changes a row when a draft is created or removed. Avoid
+  // formatting dates and reconciling the saved history for every keypress.
+  const draftIds = useChatDrafts(useShallow((s) => Array.from(s.drafts.keys())));
+  const threadRows = React.useMemo(() => {
+    if (!threadsOpen) return null;
+    const open = (id: string) => {
+      void selectChatSession(id).catch((err) => notifyError(err, 'Could not load conversation'));
+      if (isNarrowViewport) setThreadsOpen(false);
+    };
+    return chatSessions.map((session) => {
+      const isActive = session.id === activeChatSessionId;
+      return (
+        <div
+          key={session.id}
+          className={`chat-thread-row${isActive ? ' is-active' : ''}`}
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              {
+                id: 'thread-open',
+                label: 'Open Conversation',
+                icon: <MessageSquare size={14} />,
+                disabled: busy,
+                onSelect: () => open(session.id),
+              },
+              { type: 'separator', id: 'thread-sep' },
+              {
+                id: 'thread-del',
+                label: 'Delete Conversation',
+                icon: <Trash2 size={14} />,
+                danger: true,
+                disabled: composerDisabled,
+                onSelect: () => handleDeleteSession(session.id),
+              },
+            ])
+          }
+        >
+          <button
+            type="button"
+            className="chat-thread-btn"
+            aria-current={isActive || undefined}
+            disabled={busy}
+            onClick={() => open(session.id)}
+          >
+            <span className="chat-thread-title">{session.title}</span>
+            <span className="chat-thread-time">
+              {draftIds.includes(session.id) && !(isActive && chatSending) ? 'Draft · ' : ''}
+              {formatShortTime(session.updated_at_ms)}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="icon-button chat-thread-delete"
+            aria-label={`Delete ${session.title}`}
+            title="Delete conversation"
+            disabled={composerDisabled}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleDeleteSession(session.id);
+            }}
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      );
+    });
+  }, [
+    activeChatSessionId,
+    busy,
+    chatSending,
+    chatSessions,
+    composerDisabled,
+    draftIds,
+    handleDeleteSession,
+    isNarrowViewport,
+    selectChatSession,
+    threadsOpen,
+  ]);
 
   return (
     <div className="chat-workspace" aria-label="Ask AI Assistant">
       {threadsOpen && (
-        <aside className="chat-threads-rail" aria-label="Conversations">
+        <div
+          ref={drawerRef}
+          className="chat-threads-rail"
+          aria-label="Conversations"
+          role={isNarrowViewport ? 'dialog' : 'complementary'}
+          aria-modal={isNarrowViewport || undefined}
+          tabIndex={-1}
+        >
           <div className="chat-threads-header">
             <button
               type="button"
@@ -962,70 +1060,7 @@ export const ChatView: React.FC = () => {
                 No conversations yet. Ask a question to start one.
               </div>
             ) : (
-              chatSessions.map((session) => {
-                const isActive = session.id === activeChatSessionId;
-                return (
-                  <div
-                    key={session.id}
-                    className={`chat-thread-row${isActive ? ' is-active' : ''}`}
-                    onContextMenu={(e) =>
-                      openContextMenu(e, [
-                        {
-                          id: 'thread-open',
-                          label: 'Open Conversation',
-                          icon: <MessageSquare size={14} />,
-                          disabled: busy,
-                          onSelect: () => {
-                            void selectChatSession(session.id).catch((err) =>
-                              notifyError(err, 'Could not load conversation'),
-                            );
-                          },
-                        },
-                        { type: 'separator', id: 'thread-sep' },
-                        {
-                          id: 'thread-del',
-                          label: 'Delete Conversation',
-                          icon: <Trash2 size={14} />,
-                          danger: true,
-                          disabled: composerDisabled,
-                          onSelect: () => handleDeleteSession(session.id),
-                        },
-                      ])
-                    }
-                  >
-                    <button
-                      type="button"
-                      className="chat-thread-btn"
-                      disabled={busy}
-                      onClick={() => {
-                        void selectChatSession(session.id).catch((err) =>
-                          notifyError(err, 'Could not load conversation'),
-                        );
-                        if (isNarrowViewport) setThreadsOpen(false);
-                      }}
-                    >
-                      <span className="chat-thread-title">{session.title}</span>
-                      <span className="chat-thread-time">
-                        {drafts.has(session.id) && !(isActive && chatSending) ? 'Draft · ' : ''}
-                        {formatShortTime(session.updated_at_ms)}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-button chat-thread-delete"
-                      aria-label={`Delete ${session.title}`}
-                      title="Delete conversation"
-                      disabled={composerDisabled}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDeleteSession(session.id);
-                      }}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                );
-              })
+              threadRows
             )}
             {olderSessionsBefore && (
               <button
@@ -1076,7 +1111,7 @@ export const ChatView: React.FC = () => {
               )}
             </div>
           </div>
-        </aside>
+        </div>
       )}
 
       {threadsOpen && isNarrowViewport && (
@@ -1099,13 +1134,13 @@ export const ChatView: React.FC = () => {
             >
               <PanelLeft size={16} />
             </button>
-            <div className="chat-main-title" data-tauri-drag-region>
+            <h1 className="chat-main-title" data-tauri-drag-region>
               {openingId ? (
                 <span role="status">Opening conversation…</span>
               ) : (
                 activeSession?.title || 'New Conversation'
               )}
-            </div>
+            </h1>
             {tierLabel && (
               <span className="badge badge-info" title={tierTooltip}>
                 {tierLabel}
@@ -1168,7 +1203,7 @@ export const ChatView: React.FC = () => {
                 <div className="chat-welcome-icon" aria-hidden="true">
                   <Sparkles size={22} strokeWidth={1.6} />
                 </div>
-                <h1 className="chat-welcome-title">Ask anything about your photos</h1>
+                <h2 className="chat-welcome-title">Ask anything about your photos</h2>
                 <p className="chat-welcome-subtitle">
                   {basicStarters
                     ? 'These searches use saved dates, favorites and media types. You can also search text already indexed in your photos.'

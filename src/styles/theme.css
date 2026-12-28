@@ -58,7 +58,7 @@ input[type='checkbox'] { accent-color: var(--accent, #dedede); width: 14px; heig
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-thumb { background: var(--n-49, #494949); border: 2px solid transparent; background-clip: padding-box; border-radius: 9px; }
 ::-webkit-scrollbar-track { background: transparent; }
-h2, h3, h4, p { overflow-wrap: anywhere; }
+h1, h2, h3, h4, p { overflow-wrap: anywhere; }
 button svg { flex-shrink: 0; }
 
 .app-window-frame { width: 100%; height: 100vh; height: 100dvh; background: var(--surface-main); border: 0; border-radius: 0; overflow: hidden; }
@@ -2514,6 +2514,7 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .chat-main-title {
+  margin: 0;
   font-size: 13.5px;
   font-weight: 600;
   overflow: hidden;
@@ -4676,7 +4677,7 @@ input[type="search"]::-webkit-search-decoration {
   gap: 10px;
   margin-bottom: 12px;
 }
-.memories-section-head h3 {
+.memories-section-head h2 {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
@@ -4762,7 +4763,7 @@ input[type="search"]::-webkit-search-decoration {
 .review-block {
   margin-bottom: 14px;
 }
-.review-block h4 {
+.review-block h3 {
   display: flex;
   align-items: center;
   gap: 5px;

@@ -263,7 +263,7 @@ export const MemoriesView: React.FC = () => {
         <>
           <section className="memories-section" aria-label="Year in review">
             <div className="memories-section-head">
-              <h3>{review.year} in review</h3>
+              <h2>{review.year} in review</h2>
               <div className="year-chips" role="tablist" aria-label="Year">
                 {review.years.map((y) => (
                   <button
@@ -318,7 +318,7 @@ export const MemoriesView: React.FC = () => {
 
             {review.top_people.length > 0 && (
               <div className="review-block">
-                <h4>Most photographed</h4>
+                <h3>Most photographed</h3>
                 <div className="review-people">
                   {review.top_people.map(({ person, photos }) => (
                     <div key={person.id} className="review-person">
@@ -339,7 +339,7 @@ export const MemoriesView: React.FC = () => {
               <div className="review-lists">
                 {review.top_cameras.length > 0 && (
                   <div className="review-block">
-                    <h4>Cameras</h4>
+                    <h3>Cameras</h3>
                     <ul className="review-list">
                       {review.top_cameras.map((c) => (
                         <li key={c.name}>
@@ -352,9 +352,9 @@ export const MemoriesView: React.FC = () => {
                 )}
                 {review.top_places.length > 0 && (
                   <div className="review-block">
-                    <h4>
+                    <h3>
                       <MapPin size={13} /> Places
-                    </h4>
+                    </h3>
                     <ul className="review-list">
                       {review.top_places.map((c) => (
                         <li key={c.name}>
@@ -370,7 +370,7 @@ export const MemoriesView: React.FC = () => {
 
             {review.highlights.length > 0 && (
               <div className="review-block">
-                <h4 style={{ justifyContent: 'space-between' }}>
+                <h3 style={{ justifyContent: 'space-between' }}>
                   <span>Highlights</span>
                   <button
                     type="button"
@@ -380,7 +380,7 @@ export const MemoriesView: React.FC = () => {
                     <Play size={13} />
                     <span>Play</span>
                   </button>
-                </h4>
+                </h3>
                 <div className="review-highlights">
                   {review.highlights.map((a) => (
                     <button
@@ -401,7 +401,7 @@ export const MemoriesView: React.FC = () => {
           {trips.length > 0 && (
             <section className="memories-section" aria-label="Trips and days out">
               <div className="memories-section-head">
-                <h3>Trips and days out</h3>
+                <h2>Trips and days out</h2>
                 {trips.length > 12 && (
                   <button
                     type="button"
