@@ -804,7 +804,8 @@ describe('AlbumsView CRUD & Share', () => {
           albums.push(created);
           return jsonResponse({ album: created }, 201);
         }
-        if (url === '/api/albums/alb-1' && (!init?.method || init.method === 'GET')) {
+        // Old servers return a full detail even when a compact grid is requested.
+        if (url === '/api/albums/alb-1?compact=true' && (!init?.method || init.method === 'GET')) {
           const detail: AlbumDetail = {
             album: albums[0],
             permission: 'owner',
