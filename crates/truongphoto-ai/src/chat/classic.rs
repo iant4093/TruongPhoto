@@ -215,19 +215,7 @@ impl ClassicChatRouter {
 
         // 6. Known library lenses & known cameras FIRST so focal/aperture tokens inside lens/camera
         // names (e.g., "FE 24-70mm F2.8 GM II") are matched intact before numeric EXIF extraction runs!
-        let (lens, after_lens) = extract_known_lens(&text, &input.known_lenses);
-        turn.lens_model = lens;
-        text = after_lens;
-
-        let (known_camera, after_known_cam) = extract_known_camera(&text, &input.known_cameras);
-        turn.camera_model = known_camera;
-        text = after_known_cam;
-
-        // 7. EXIF filters (focal length, aperture, ISO, shutter speed) — run BEFORE generic
-        // camera phrasing & location so `"shot with over 100mm"`, `"shot with high ISO"`,
-        // `"shot at f/1.4"`, or `"at 2s"` are never misparsed as camera or location!
-        text = extract_exif_filters(&text, &mut turn);
-
+        text = extract_equipment(&text, input, &mut turn);
         if turn.camera_model.is_none() {
             let (fallback_cam, after_cam) = extract_camera_fallback(&text);
             turn.camera_model = fallback_cam;
@@ -501,6 +489,18 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     } else {
         (false, rest)
     };
+    let (has_gear, rest) = if rest.bytes().any(|b| b.is_ascii_digit()) {
+        let mut filters = RouterPlan::default();
+        let remaining = extract_equipment(&rest, input, &mut filters);
+        if (filters.shutter_speed_min_sec.is_some() || filters.shutter_speed_max_sec.is_some())
+            && (has_word(&rest, "videos") || has_word(&rest, "video"))
+        {
+            return false;
+        }
+        (plan_has_any_criteria(&filters), remaining)
+    } else {
+        (false, rest)
+    };
     let (orientation, rest) = extract_orientation(&rest);
     let (sort, rest) = extract_sort_by(&rest);
     if !matches!(sort.as_deref(), None | Some("capture_desc" | "capture_asc")) {
@@ -508,8 +508,11 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     }
     let (kind, rest) = extract_kind(&rest);
     let (favorite, rest) = extract_favorite(&rest);
+    let (has_place, rest) = direct_place(rest, text, &input.library.known_folders);
     if !has_person
         && !has_count
+        && !has_place
+        && !has_gear
         && orientation.is_none()
         && dates.is_none()
         && sort.is_none()
@@ -519,7 +522,8 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
         return false;
     }
     rest.split_whitespace().all(|word| {
-        (has_count && word == "with")
+        (has_count && matches!(word, "with" | "featuring" | "containing"))
+            || (has_gear && matches!(word, "and" | "at" | "with" | "a" | "an"))
             || matches!(
                 word,
                 "please"
@@ -544,8 +548,45 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
                     | "those"
                     | "ones"
                     | "taken"
+                    | "shot"
+                    | "shots"
             )
     })
+}
+
+/// A location shortcut needs an explicit place clause and the real spelling
+/// in the request. Keep ordinary scene descriptions on the model path.
+fn direct_place(rest: String, original: &str, folders: &[String]) -> (bool, String) {
+    if !rest
+        .split_whitespace()
+        .any(|w| matches!(w, "in" | "from" | "at"))
+    {
+        return (false, rest);
+    }
+    let (Some(place), remaining) = extract_location(&rest, folders) else {
+        return (false, rest);
+    };
+    let Some((start, end)) = find_word_phrase_ci(original, &place) else {
+        return (false, rest);
+    };
+    let prep = original[..start].trim_end();
+    if !["in", "from", "at"]
+        .iter()
+        .any(|p| prep.strip_suffix_ci_word(p).is_some())
+    {
+        return (false, rest);
+    }
+    let named = original[start..end].split_whitespace().all(|part| {
+        part.chars().next().is_some_and(char::is_uppercase) && part.chars().any(char::is_lowercase)
+    });
+    if !named
+        && !folders
+            .iter()
+            .any(|f| strip_folder_count(f).eq_ignore_ascii_case(&place))
+    {
+        return (false, rest);
+    }
+    (true, remaining)
 }
 
 fn is_word_char(ch: char) -> bool {
@@ -1986,8 +2027,16 @@ fn extract_exif_filters(text: &str, turn: &mut RouterPlan) -> String {
                 turn.shutter_speed_min_sec = Some(sec);
                 turn.shutter_speed_max_sec = Some(sec);
             }
-            if tail.starts_with("shutter") {
-                end = current.len() - tail.len() + "shutter".len();
+            for suffix in ["shutter speed", "shutter", "exposures", "exposure"] {
+                if tail.starts_with(suffix)
+                    && tail[suffix.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !is_word_char(c))
+                {
+                    end = current.len() - tail.len() + suffix.len();
+                    break;
+                }
             }
             current = remove_span(&current, strip_optional_leading_prep(&current, start), end);
             sh_found = true;
@@ -2214,6 +2263,16 @@ fn take_clause_tokens(after: &str, max_tokens: usize, stop_words: &[&str]) -> (S
     (parts.join(" "), consumed)
 }
 
+// Consume complete camera and lens names before looking for apertures or
+// focal lengths. Shared with the shortcut check so the two routes agree.
+fn extract_equipment(text: &str, input: &ChatTurnInput, turn: &mut RouterPlan) -> String {
+    let (lens, rest) = extract_known_lens(text, &input.known_lenses);
+    let (camera, rest) = extract_known_camera(&rest, &input.known_cameras);
+    turn.lens_model = lens;
+    turn.camera_model = camera;
+    extract_exif_filters(&rest, turn)
+}
+
 fn extract_known_lens(text: &str, known_lenses: &[String]) -> (Option<String>, String) {
     let mut sorted: Vec<&str> = known_lenses
         .iter()
@@ -2243,8 +2302,21 @@ fn extract_known_camera(text: &str, known_cameras: &[String]) -> (Option<String>
     for cam in &sorted {
         if let Some((start, end)) = find_word_phrase_ci(text, cam) {
             let prefix = text[..start].trim_end();
+            let prefix = ["the", "my", "a", "an"]
+                .iter()
+                .find_map(|article| prefix.strip_suffix_ci_word(article))
+                .unwrap_or(prefix)
+                .trim_end();
             let mut span_start = start;
-            for trig in ["shot on", "taken on", "taken with", "with", "on", "camera"] {
+            for trig in [
+                "shot on",
+                "shot with",
+                "taken on",
+                "taken with",
+                "with",
+                "on",
+                "camera",
+            ] {
                 if let Some(stripped) = prefix.strip_suffix_ci_word(trig) {
                     span_start = stripped.len();
                     break;
@@ -2277,7 +2349,10 @@ fn extract_camera_fallback(text: &str) -> (Option<String>, String) {
             let (raw_cam, consumed) = take_clause_tokens(after, 4, CLAUSE_STOP_BOUNDARIES);
             let mut cam = raw_cam.trim();
             for prefix in ["my ", "the ", "a ", "an ", "our ", "this "] {
-                if cam.len() > prefix.len() && cam[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                if cam
+                    .get(..prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+                {
                     cam = cam[prefix.len()..].trim_start();
                     break;
                 }
@@ -2307,6 +2382,16 @@ fn extract_camera_fallback(text: &str) -> (Option<String>, String) {
                             | "fast"
                             | "long"
                             | "short"
+                            | "a"
+                            | "an"
+                            | "the"
+                            | "my"
+                            | "our"
+                            | "this"
+                            | "exposure"
+                            | "shutter"
+                            | "at"
+                            | "and"
                             | "telephoto"
                             | "ultrawide"
                             | "macro"
@@ -2471,7 +2556,12 @@ fn clean_location_candidate(raw: &str) -> String {
 
 fn is_plausible_location(place: &str, known_folders: &[String]) -> bool {
     let low = place.trim().to_ascii_lowercase();
-    if low.is_empty() {
+    // Connectors left between adjacent metadata filters are never places.
+    // In particular "and" also occurs inside "Portland".
+    if matches!(
+        low.as_str(),
+        "" | "and" | "or" | "but" | "with" | "of" | "at" | "in" | "from"
+    ) {
         return false;
     }
 
@@ -2590,6 +2680,7 @@ fn is_plausible_location(place: &str, known_folders: &[String]) -> bool {
         "valley",
         "field",
         "meadow",
+        "reeds",
         "backyard",
         "patio",
     ];
@@ -3229,6 +3320,66 @@ mod tests {
         assert_eq!(plan.focal_length_max_mm, Some(70.0));
         let rest = extract_exif_filters("月56mm", &mut RouterPlan::default());
         assert_eq!(rest, "月");
+    }
+
+    #[test]
+    fn direct_gear_and_place_filters_need_no_visual_description() {
+        let router = ClassicChatRouter::new();
+        let input = |prompt: &str| {
+            let mut input = test_input(prompt, RouterPlan::default());
+            input.known_cameras.push("X-T5".into());
+            input
+        };
+        let direct = |prompt: &str| {
+            let request = input(prompt);
+            assert!(is_filter_only_request(&request), "not direct: {prompt}");
+            let plan = router.parse_turn(&request);
+            assert_eq!(plan.semantic_query, None, "{prompt}: {plan:?}");
+            plan
+        };
+        let camera = direct("Find photos taken with the X-T5 at 56mm and f/1.4");
+        assert_eq!(camera.camera_model.as_deref(), Some("X-T5"));
+        assert_eq!(camera.focal_length_min_mm, Some(56.0));
+        assert_eq!(camera.aperture_min_f, Some(1.4));
+        assert_eq!(camera.location_query, None);
+        assert_eq!(
+            direct("Show photos taken at 56mm").focal_length_max_mm,
+            Some(56.0)
+        );
+        assert_eq!(direct("Photos shot at f/1.4").aperture_max_f, Some(1.4));
+        assert_eq!(direct("Photos at ISO 400").iso_min, Some(400));
+        let shutter = direct("Show photos taken with a 0.5s exposure");
+        assert_eq!(shutter.shutter_speed_min_sec, Some(0.5));
+        assert!(shutter.camera_model.is_none());
+        let city = direct("Find photos of Sebastian in Portland without AJ");
+        assert_eq!(city.location_query.as_deref(), Some("Portland"));
+        assert_eq!(city.person_names, ["Sebastian"]);
+        assert_eq!(city.exclude_person_names, ["AJ"]);
+        assert_eq!(
+            direct("Show shots in San Francisco")
+                .location_query
+                .as_deref(),
+            Some("San Francisco")
+        );
+        let camera = router.parse_turn(&input("Photos taken with 富士フイルム"));
+        assert_eq!(camera.camera_model.as_deref(), Some("富士フイルム"));
+        let scene = router.parse_turn(&input("Find photos of blue herons in the reeds at sunset"));
+        assert_eq!(scene.location_query, None);
+        assert!(scene.semantic_query.unwrap().contains("reeds"));
+        for prompt in [
+            "Show photos of the northern lights in Portland",
+            "Show photos from two weeks in Japan",
+            "Photos in the rain",
+            "Photos in my library",
+            "Find portraits taken with the X-T5 at 56mm and f/1.4",
+            "Show videos with 5s exposure",
+            "Show photos in the mountains",
+            "Show pictures at ISO 400 or 800",
+            "Find photos taken with the X-T5 at blue hour",
+            "Show photos from a trip to New York",
+        ] {
+            assert!(!is_filter_only_request(&input(prompt)), "{prompt}");
+        }
     }
 
     #[test]
