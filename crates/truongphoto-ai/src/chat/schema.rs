@@ -496,6 +496,7 @@ pub fn merge_router_plan(prior: &RouterPlan, next: &RouterPlan) -> RouterPlan {
             semantic_query: normalize_opt_string(next.semantic_query.clone()),
             ocr_terms: normalize_opt_string(next.ocr_terms.clone()),
             person_choices: Default::default(),
+            match_any_person: next.match_any_person && next.person_names.len() > 1,
             person_names: normalize_entity_vec(next.person_names.clone()),
             exclude_person_names: normalize_entity_vec(next.exclude_person_names.clone()),
             location_query: normalize_entity_opt_string(next.location_query.clone()),
@@ -672,6 +673,14 @@ pub fn merge_router_plan(prior: &RouterPlan, next: &RouterPlan) -> RouterPlan {
         ocr_terms: normalize_opt_string(next.ocr_terms.clone())
             .or_else(|| normalize_opt_string(prior.ocr_terms.clone())),
         person_choices: Default::default(),
+        // Keep "A or B" when applying a date, favorite or other refinement.
+        // A fresh positive list specifies its own relationship.
+        match_any_person: merged_people.len() > 1
+            && if next.person_names.is_empty() {
+                prior.match_any_person
+            } else {
+                next.match_any_person
+            },
         person_names: merged_people,
         exclude_person_names: merged_exclude_people,
         location_query: merged_loc,

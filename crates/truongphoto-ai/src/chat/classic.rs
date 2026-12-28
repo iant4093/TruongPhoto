@@ -162,6 +162,7 @@ impl ClassicChatRouter {
         // Match full names before aliases and consume person exclusions
         // before the location parser can interpret them as places.
         let people = people::extract(&text, &input.known_person_names, None);
+        turn.match_any_person = people.any;
         turn.person_names = people.included;
         turn.exclude_person_names = people.excluded;
         text = people.rest;
@@ -196,6 +197,9 @@ impl ClassicChatRouter {
             "unpeopled",
             "nobody",
         ] {
+            if neg_phrase == "nobody" && has_word(&text.to_ascii_lowercase(), "nobody else") {
+                continue;
+            }
             let (found, next) = strip_phrase_ci(&text, neg_phrase);
             if found {
                 turn.has_people = Some(false);
@@ -407,7 +411,10 @@ pub fn filter_control(message: &str, prior: &RouterPlan) -> Option<RouterPlan> {
                     "exclude" => next.exclude_kind = None,
                     "location" => next.location_query = None,
                     "not in" => next.exclude_location_query = None,
-                    "person" => next.person_names.retain(keep),
+                    "person" | "or person" => {
+                        next.person_names.retain(keep);
+                        next.match_any_person &= next.person_names.len() > 1;
+                    }
                     "without" => next.exclude_person_names.retain(keep),
                     "people" => next.has_people = None,
                     "faces" => (next.min_faces, next.max_faces) = (None, None),
@@ -479,7 +486,7 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     });
     let (has_person, rest) = if has_person_cue && !input.known_person_names.is_empty() {
         let people = people::extract(&rest, &input.known_person_names, None);
-        if !people.all_explicit || rest.split_whitespace().any(|w| w == "or") {
+        if !people.all_explicit || people.rest.split_whitespace().any(|w| w == "or") {
             return false;
         }
         (
@@ -1531,9 +1538,17 @@ fn extract_face_counts(text: &str, has_named_person: bool) -> (Option<u32>, Opti
         }
     }
     if has_named_person {
-        let (found, next) = strip_phrase_ci(&current, "alone");
-        if found {
-            return (None, Some(1), next);
+        for phrase in [
+            "alone",
+            "and no one else",
+            "and nobody else",
+            "with no one else",
+            "no one else",
+        ] {
+            let (found, next) = strip_phrase_ci(&current, phrase);
+            if found {
+                return (None, Some(1), next);
+            }
         }
     }
     if let Some(bounds) = numbered_faces(&current) {
@@ -2711,6 +2726,7 @@ fn extract_semantic_query(text: &str) -> Option<String> {
         "capture",
         "captured",
         "containing",
+        "featuring",
         "during",
         "how",
         "many",
@@ -2789,7 +2805,12 @@ fn build_assistant_reply(plan: &RouterPlan) -> String {
         parts.push(format!("with text \"{ocr}\""));
     }
     if !plan.person_names.is_empty() {
-        parts.push(format!("featuring {}", plan.person_names.join(", ")));
+        let join = if plan.match_any_person {
+            " or "
+        } else {
+            " and "
+        };
+        parts.push(format!("featuring {}", plan.person_names.join(join)));
     }
     if !plan.exclude_person_names.is_empty() {
         parts.push(format!("without {}", plan.exclude_person_names.join(", ")));
@@ -3211,6 +3232,40 @@ mod tests {
     }
 
     #[test]
+    fn alternatives_do_not_require_every_person_in_one_photo() {
+        let router = ClassicChatRouter::new();
+        let make = |prompt| router.parse_turn(&test_input(prompt, RouterPlan::default()));
+        let either = make("Show photos of Sebastian or AJ");
+        assert!(either.match_any_person);
+        assert!(either.assistant_reply.contains("Sebastian or AJ"));
+        let favorites = router.parse_turn(&test_input("Only favorites", either.clone()));
+        assert!(favorites.match_any_person);
+        let first = filter_control("Remove the Or person: AJ filter", &favorites).unwrap();
+        assert_eq!(first.person_names, ["Sebastian"]);
+        assert!(!first.match_any_person && first.favorite == Some(true));
+        assert!(!make("Show photos of Sebastian and AJ").match_any_person);
+        let neither = make("Show photos without Sebastian or AJ");
+        assert!(!neither.match_any_person);
+        assert_eq!(neither.exclude_person_names, ["Sebastian", "AJ"]);
+        let mixed = make("Show photos of Sebastian, but not AJ");
+        assert_eq!(mixed.person_names, ["Sebastian"]);
+        assert_eq!(mixed.exclude_person_names, ["AJ"]);
+        assert_eq!(mixed.semantic_query, None);
+        for prompt in [
+            "Show pictures of Sebastian and no one else",
+            "Show pictures of Sebastian and nobody else",
+        ] {
+            let alone = make(prompt);
+            assert_eq!(alone.max_faces, Some(1), "{prompt}");
+            assert_ne!(alone.has_people, Some(false));
+            assert_eq!(alone.semantic_query, None);
+        }
+        let one = make("Show pictures featuring exactly one person");
+        assert_eq!((one.min_faces, one.max_faces), (Some(1), Some(1)));
+        assert_eq!(one.semantic_query, None);
+    }
+
+    #[test]
     fn direct_filters_are_narrow_and_keep_date_refinements() {
         let router = ClassicChatRouter::new();
         for prompt in [
@@ -3230,6 +3285,7 @@ mod tests {
             "Only show favorites with Sebastian",
             "Find photos of Sebastian without AJ",
             "Show videos with AJ and Sebastian",
+            "Show photos of Sebastian or AJ",
             "Show photos without Sebastian",
         ] {
             let input = test_input(prompt, RouterPlan::default());
@@ -3243,7 +3299,7 @@ mod tests {
             "Show my newest photos of the lake",
             "Who is in my favorites?",
             "Only show favorites with somebody",
-            "Show photos of Sebastian or AJ",
+            "Show photos of Sebastian and AJ or Morgan",
             "Show night photos with AJ",
             "How many photos?",
             "Last 5 pictures",

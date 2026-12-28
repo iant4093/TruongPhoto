@@ -880,6 +880,7 @@ export interface SearchRequest {
   mode?: SearchMode;
   folder_id?: string | null;
   person_ids?: string[] | null;
+  match_any_person?: boolean;
   exclude_person_ids?: string[] | null;
   has_people?: boolean | null;
   min_faces?: number | null;
@@ -1065,6 +1066,7 @@ export interface RouterPlan {
   semantic_query: string | null;
   ocr_terms: string | null;
   person_names: string[];
+  match_any_person?: boolean;
   exclude_person_names?: string[];
   location_query: string | null;
   exclude_location_query?: string | null;

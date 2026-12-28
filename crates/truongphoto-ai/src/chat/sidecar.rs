@@ -1843,6 +1843,7 @@ fn clear_all_search_filters(plan: &mut RouterPlan) {
     plan.semantic_query = None;
     plan.ocr_terms = None;
     plan.person_names.clear();
+    plan.match_any_person = false;
     plan.exclude_person_names.clear();
     plan.location_query = None;
     plan.exclude_location_query = None;
@@ -2342,6 +2343,7 @@ pub(crate) fn try_apply_filter_removal(
     }
 
     if removed_any {
+        updated.match_any_person &= updated.person_names.len() > 1;
         *plan = updated;
         true
     } else {

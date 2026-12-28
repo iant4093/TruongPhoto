@@ -292,6 +292,7 @@ fn build_search_request_from_plan(
         mode,
         folder_id: None,
         person_ids,
+        match_any_person: plan.match_any_person,
         exclude_person_ids,
         has_people: plan.has_people,
         min_faces: plan.min_faces,
@@ -865,7 +866,12 @@ fn describe_zero_hit_filters(
         parts.push(format!("excluding location \"{ex_loc}\""));
     }
     if !plan.person_names.is_empty() {
-        parts.push(format!("person {}", plan.person_names.join(" + ")));
+        let join = if plan.match_any_person {
+            " or "
+        } else {
+            " and "
+        };
+        parts.push(format!("featuring {}", plan.person_names.join(join)));
     }
     if !plan.exclude_person_names.is_empty() {
         parts.push(format!(
@@ -1708,6 +1714,7 @@ pub async fn send_message(
         persisted_filters
             .person_names
             .retain(|name| !bad_names.contains(&name.trim().to_ascii_lowercase()));
+        persisted_filters.match_any_person &= persisted_filters.person_names.len() > 1;
         persisted_filters
             .person_choices
             .retain(|name, _| !bad_names.contains(&name.to_ascii_lowercase()));

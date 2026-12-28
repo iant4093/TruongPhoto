@@ -2073,6 +2073,31 @@ async fn chat_disambiguates_same_names_and_reuses_the_choice_in_search() {
         })
         .await
         .unwrap();
+    let search = |content: &str| {
+        TestHarness::req_json(
+            Method::POST,
+            &path,
+            &[&cookie],
+            Some(json!({"content": content})),
+        )
+    };
+    for (content, expected) in [
+        ("Show photos of Alex Lin or Alex Robertson", 2),
+        ("Remove the Or person: Alex Robertson filter", 1),
+        ("Show photos of Alex Lin and Alex Robertson", 0),
+    ] {
+        let (status, _, result) = app.send(search(content)).await;
+        assert_eq!(status, StatusCode::OK, "{content}: {result}");
+        assert_eq!(result["total_count"], expected, "{content}: {result}");
+        assert_eq!(
+            result["active_filters"]["match_any_person"]
+                .as_bool()
+                .unwrap_or(false),
+            expected == 2
+        );
+    }
+    let (status, _, _) = app.send(search("Clear filters")).await;
+    assert_eq!(status, StatusCode::OK);
     let without = |choices: Value| {
         TestHarness::req_json(
             Method::POST,

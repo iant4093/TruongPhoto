@@ -1435,6 +1435,10 @@ pub struct SearchRequest {
     pub mode: SearchMode,
     pub folder_id: Option<String>,
     pub person_ids: Option<Vec<String>>,
+    /// Accept any included person for an explicit alternative. Existing
+    /// requests and saved filters continue to require all included people.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub match_any_person: bool,
     #[serde(default)]
     pub exclude_person_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -1911,6 +1915,10 @@ pub struct RouterPlan {
     pub person_names: Vec<String>,
     #[serde(default)]
     pub exclude_person_names: Vec<String>,
+    /// Accept any included person for an explicit alternative. Existing
+    /// requests and saved filters continue to require all included people.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub match_any_person: bool,
     pub location_query: Option<String>,
     #[serde(default)]
     pub exclude_location_query: Option<String>,

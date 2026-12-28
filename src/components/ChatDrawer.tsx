@@ -1,3 +1,4 @@
+import { personFilterChips } from '../lib/chatPeople';
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageSquare, Play, Plus, Send, Sparkles, Trash2, X } from 'lucide-react';
 import { mediaThumbUrl } from '../lib/api';
@@ -38,11 +39,7 @@ function buildFilterChips(plan: RouterPlan | null): string[] {
   if (plan.location_query) {
     chips.push(`Location: ${plan.location_query}`);
   }
-  for (const person of plan.person_names ?? []) {
-    if (person.trim()) {
-      chips.push(`Person: ${person.trim()}`);
-    }
-  }
+  chips.push(...personFilterChips(plan));
   if (plan.camera_model) {
     chips.push(`Camera: ${plan.camera_model}`);
   }

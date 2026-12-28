@@ -224,21 +224,30 @@ fn append_deterministic_filters(
     let is_admin = matches!(scope, RbacScope::AdminAll);
     if let Some(person_ids) = req.person_ids.as_ref() {
         let mut seen = HashSet::new();
+        let mut ids = Vec::new();
         for pid in person_ids {
             let trimmed = pid.trim();
             if trimmed.is_empty() || !seen.insert(trimmed) {
                 continue;
             }
-            let idx = params.len() + 1;
             params.push(Value::Text(trimmed.to_string()));
-            if is_admin {
-                where_clauses.push(format!(
-                    "v.id IN (SELECT f.asset_id FROM faces f WHERE f.person_id = ?{idx})"
-                ));
+            ids.push(format!("?{}", params.len()));
+        }
+        // The same visibility rules apply to both forms. Alternatives can
+        // share a single indexed lookup. An intersection needs one per ID.
+        let mut restrict = |predicate: &str| {
+            let sql = if is_admin {
+                format!("v.id IN (SELECT f.asset_id FROM faces f WHERE f.person_id {predicate})")
             } else {
-                where_clauses.push(format!(
-                    "v.id IN (SELECT f.asset_id FROM faces f JOIN people p ON p.id = f.person_id WHERE f.person_id = ?{idx} AND p.is_hidden = 0)"
-                ));
+                format!("v.id IN (SELECT f.asset_id FROM faces f JOIN people p ON p.id = f.person_id WHERE f.person_id {predicate} AND p.is_hidden = 0)")
+            };
+            where_clauses.push(sql);
+        };
+        if req.match_any_person && ids.len() > 1 {
+            restrict(&format!("IN ({})", ids.join(", ")));
+        } else {
+            for id in ids {
+                restrict(&format!("= {id}"));
             }
         }
     }

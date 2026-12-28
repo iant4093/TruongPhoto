@@ -8,6 +8,7 @@ use truongphoto_core::{person_lookup_key, RouterPlan};
 #[derive(Default)]
 pub(super) struct People {
     pub(super) included: Vec<String>,
+    pub(super) any: bool,
     pub(super) excluded: Vec<String>,
     pub(super) rest: String,
     pub(super) all_explicit: bool,
@@ -135,6 +136,9 @@ fn find_names<'a>(
 }
 
 const NEGATIVE: &[&str] = &[
+    "but not with",
+    "but without",
+    "but not",
     "not with",
     "except for",
     "without",
@@ -143,7 +147,15 @@ const NEGATIVE: &[&str] = &[
     "not",
     "no",
 ];
-const POSITIVE: &[&str] = &["featuring", "with", "of", "by"];
+const POSITIVE: &[&str] = &[
+    "of either",
+    "with either",
+    "either",
+    "featuring",
+    "with",
+    "of",
+    "by",
+];
 
 pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) -> People {
     let mut result = People {
@@ -167,6 +179,7 @@ pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) 
     let hits = find_names(text, &tokens, known, &proposed);
     let mut cursor = 0;
     let mut previous = None;
+    let mut conjunction = false;
     let mut seen = HashSet::new();
     for (word, hit) in tokens.iter().zip(hits) {
         let Some(hit) = hit else {
@@ -218,18 +231,29 @@ pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) 
             }
         }
         result.all_explicit &= explicit;
-        previous = Some(excluded);
         if seen.insert(person_lookup_key(hit.label)) {
             let names = if excluded {
                 &mut result.excluded
             } else {
                 &mut result.included
             };
+            if !excluded && !names.is_empty() {
+                // Only a connector between two positive names changes the
+                // search. "Without Alex or Sam" still excludes both people.
+                result.any |= previous == Some(false) && connector == "or";
+                conjunction |= matches!(connector.as_str(), "and" | "&");
+            }
             names.push(hit.label.to_string());
         }
+        previous = Some(excluded);
         result.rest.push_str(before);
         result.rest.push(' ');
         cursor = end;
+    }
+    if result.any && conjunction {
+        // Do not broaden a mixed "and/or" expression into an all-OR list.
+        result.any = false;
+        result.all_explicit = false;
     }
     result.rest.push_str(&text[cursor..]);
     result.rest = result.rest.trim().to_string();
@@ -241,8 +265,9 @@ pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) 
 pub(in crate::chat) fn ground_people(text: &str, known: &[String], plan: &mut RouterPlan) {
     let (_, message) = extract_ocr(text);
     let people = extract(&message, known, Some(plan));
-    let changed =
-        plan.person_names != people.included || plan.exclude_person_names != people.excluded;
+    let changed = plan.person_names != people.included
+        || plan.exclude_person_names != people.excluded
+        || plan.match_any_person != people.any;
     if changed {
         // A discarded name may also be in the generated reply or suggestions.
         // Let the server describe the actual matches after search.
@@ -257,6 +282,7 @@ pub(in crate::chat) fn ground_people(text: &str, known: &[String], plan: &mut Ro
         .chain(&people.excluded)
         .cloned()
         .collect::<Vec<_>>();
+    plan.match_any_person = people.any;
     plan.person_names = people.included;
     plan.exclude_person_names = people.excluded;
 

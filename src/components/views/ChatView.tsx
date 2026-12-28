@@ -1,3 +1,4 @@
+import { personFilterChips } from '../../lib/chatPeople';
 import { profileGeneration } from '../../lib/profileCache';
 import { observeVisibility, pageHidden } from '../../lib/pageVisibility';
 import { prefersReducedMotion } from '../../lib/motion';
@@ -150,16 +151,7 @@ function buildFilterChips(plan: RouterPlan | null, includeSemantic = false): str
   if (plan.exclude_location_query) {
     chips.push(`Not in: ${plan.exclude_location_query}`);
   }
-  for (const person of plan.person_names ?? []) {
-    if (person.trim()) {
-      chips.push(`Person: ${person.trim()}`);
-    }
-  }
-  for (const person of plan.exclude_person_names ?? []) {
-    if (person.trim()) {
-      chips.push(`Without: ${person.trim()}`);
-    }
-  }
+  chips.push(...personFilterChips(plan));
   if (plan.camera_model) {
     chips.push(`Camera: ${plan.camera_model}`);
   }

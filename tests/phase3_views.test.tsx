@@ -311,7 +311,9 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
     const fullPlan1: RouterPlan = {
       semantic_query: 'ramen',
       ocr_terms: 'RAMEN',
-      person_names: ['Mom'],
+      person_names: ['Mom', 'Avery'],
+      match_any_person: true,
+      exclude_person_names: ['Jo'],
       location_query: 'Tokyo',
       camera_model: 'X100VI',
       tags: ['street'],
@@ -473,6 +475,8 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
     expect(screen.getByText('Kind: Video')).toBeTruthy();
     expect(screen.getByText('Location: Tokyo')).toBeTruthy();
     expect(screen.getByText('Person: Mom')).toBeTruthy();
+    expect(screen.getByText('Or person: Avery')).toBeTruthy();
+    expect(screen.getByText('Without: Jo')).toBeTruthy();
     expect(screen.getByText('Camera: X100VI')).toBeTruthy();
     expect(screen.getByText('Tag: street')).toBeTruthy();
     expect(screen.getByText('OCR: RAMEN')).toBeTruthy();
