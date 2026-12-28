@@ -24,7 +24,11 @@ use truongphoto_core::{
     CreateChatSessionRequest, RouterPlan, SearchHit, SearchMode, SearchRequest,
     SendChatMessageRequest, SendChatMessageResponse,
 };
-use truongphoto_db::{repo, repo::people::NamedPerson, DbError};
+use truongphoto_db::{
+    repo,
+    repo::people::{person_lookup_key, NamedPerson},
+    DbError,
+};
 
 /// One recent overview per host. A library change or a different folder
 /// scope invalidates it, while sending another chat message leaves it usable.
@@ -116,18 +120,48 @@ struct ResolvedPeopleOutcome {
 
 type Choices = std::collections::BTreeMap<String, String>;
 
+#[test]
+fn equivalent_name_spellings_leave_both_matches_for_the_user() {
+    let people = [
+        NamedPerson {
+            id: "first".into(),
+            name: "Đức Anh".into(),
+        },
+        NamedPerson {
+            id: "second".into(),
+            name: "ĐU\u{031B}\u{0301}C  ANH".into(),
+        },
+        NamedPerson {
+            id: "third".into(),
+            name: "Đuc Anh".into(),
+        },
+    ];
+    let matches = candidates("Đức Anh", &people);
+    assert_eq!(
+        matches
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+}
+
 fn candidates<'a>(query: &str, people: &'a [NamedPerson]) -> Vec<&'a NamedPerson> {
-    let query = query.trim().to_lowercase();
+    let query = person_lookup_key(query);
     let exact = people
         .iter()
-        .filter(|p| p.name.trim().to_lowercase() == query)
+        .filter(|p| person_lookup_key(&p.name) == query)
         .collect::<Vec<_>>();
     if !exact.is_empty() {
         return exact;
     }
     let tokens = people
         .iter()
-        .filter(|p| p.name.split_whitespace().any(|w| w.to_lowercase() == query))
+        .filter(|p| {
+            p.name
+                .split_whitespace()
+                .any(|w| person_lookup_key(w) == query)
+        })
         .collect::<Vec<_>>();
     let len = query.chars().count();
     if !tokens.is_empty() || len < 3 {
@@ -143,7 +177,7 @@ fn candidates<'a>(query: &str, people: &'a [NamedPerson]) -> Vec<&'a NamedPerson
     let mut best = Vec::new();
     let mut lowest = max_distance;
     for person in people {
-        let name = person.name.to_lowercase();
+        let name = person_lookup_key(&person.name);
         let distance = if name.split_whitespace().any(|word| word.starts_with(&query)) {
             0
         } else if max_distance == 0 {

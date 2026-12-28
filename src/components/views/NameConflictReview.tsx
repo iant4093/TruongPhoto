@@ -1,3 +1,4 @@
+import { personLookupKey } from '../../lib/personNames';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { User } from 'lucide-react';
 import { faceThumbUrl, listPeople, mergePeople } from '../../lib/api';
@@ -150,8 +151,8 @@ export function useNameReview(context: string | null) {
 
   async function reviewName(source: PersonSummary, name: string): Promise<Decision> {
     pending.current?.abort();
-    const key = name.trim().toLowerCase();
-    if (!key || key === source.name?.trim().toLowerCase()) return 'separate';
+    const key = personLookupKey(name);
+    if (!key || key === personLookupKey(source.name)) return 'separate';
     const request = new AbortController();
     pending.current = request;
     const { signal } = request;
@@ -165,7 +166,7 @@ export function useNameReview(context: string | null) {
       });
       if (signal.aborted) return 'cancel';
       const matches = page.items.filter(
-        (p) => p.id !== source.id && p.name?.trim().toLowerCase() === key,
+        (p) => p.id !== source.id && personLookupKey(p.name) === key,
       );
       if (!matches.length) return 'separate';
       const choice = await new Promise<Decision>((resolve) => {

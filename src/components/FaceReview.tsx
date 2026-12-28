@@ -1,3 +1,4 @@
+import { personLookupKey } from '../lib/personNames';
 import { useEffect, useRef, useState } from 'react';
 import {
   ApiClientError,
@@ -123,10 +124,10 @@ function MoveFace({ faces, save }: { faces: DetectedFace[]; save: (id: string) =
   const [limit, setLimit] = useState(12);
   const [open, setOpen] = useState(false);
   const page = usePeoplePage(open, query);
-  const key = query.trim().toLocaleLowerCase();
+  const key = personLookupKey(query);
   const assigned = new Set(faces.map((f) => f.person_id));
   const matches = (page.people ?? []).filter(
-    (p) => !assigned.has(p.id) && (p.name || 'Unnamed').toLocaleLowerCase().includes(key),
+    (p) => !assigned.has(p.id) && personLookupKey(p.name || 'Unnamed').includes(key),
   );
   return (
     <details className="move-face" onToggle={(e) => setOpen(e.currentTarget.open)}>
@@ -221,6 +222,9 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
     people,
     failed: peopleError,
     retry: retryNames,
+    more: moreNames,
+    busy: loadingNames,
+    loadMore: loadMoreNames,
   } = usePeoplePage(!!edit && !!name.trim(), name, true);
   const [edited, setEdited] = useState(false);
   if (failed && admin)
@@ -230,11 +234,9 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
       </button>
     );
   if (!faces.length) return admin && edited ? <UndoPeople /> : null;
-  const sameName = name.trim()
-    ? (people ?? []).filter(
-        (p) => p.name?.trim().toLocaleLowerCase() === name.trim().toLocaleLowerCase(),
-      )
-    : [];
+  const nameKey = personLookupKey(name);
+  const sameName = nameKey ? (people ?? []).filter((p) => personLookupKey(p.name) === nameKey) : [];
+  const hiddenMatch = sameName.some((p) => p.is_hidden);
   const save = async (
     f: DetectedFace,
     kind: 'cover' | 'name' | 'move' | 'remove' | 'ignore',
@@ -302,33 +304,51 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
               {sameName.length > 0 && (
                 <>
                   <small role="status">
-                    That name is already in People. Choose an existing person or create a separate
-                    profile.
+                    {hiddenMatch
+                      ? 'A hidden profile has this name. To review it, open People and choose Show hidden people.'
+                      : 'That name is already in People. Choose an existing person or create a separate profile.'}
                   </small>
-                  {sameName.map((p) => {
-                    const present = faces.some((face) => face.person_id === p.id);
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        disabled={present}
-                        className="button"
-                        onClick={() => void save(f, 'move', p.id)}
-                      >
-                        {p.cover_face_id && (
-                          <img width={36} height={36} src={faceThumbUrl(p.cover_face_id)} alt="" />
-                        )}
-                        {present ? 'Already in this photo' : 'Move to'} {p.name} · {p.face_count}{' '}
-                        faces
-                      </button>
-                    );
-                  })}
+                  {sameName
+                    .filter((p) => !p.is_hidden)
+                    .map((p) => {
+                      const present = faces.some((face) => face.person_id === p.id);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          disabled={present}
+                          className="button"
+                          onClick={() => void save(f, 'move', p.id)}
+                        >
+                          {p.cover_face_id && (
+                            <img
+                              width={36}
+                              height={36}
+                              src={faceThumbUrl(p.cover_face_id)}
+                              alt=""
+                            />
+                          )}
+                          {present ? 'Already in this photo' : 'Move to'} {p.name} · {p.face_count}{' '}
+                          faces
+                        </button>
+                      );
+                    })}
+                  {moreNames && (
+                    <button
+                      type="button"
+                      className="button"
+                      onClick={loadMoreNames}
+                      disabled={loadingNames}
+                    >
+                      More people with this name
+                    </button>
+                  )}
                 </>
               )}
               <button
                 type="button"
                 className="button"
-                disabled={!name.trim() || !people}
+                disabled={!nameKey || !people}
                 onClick={() => void save(f, 'name')}
               >
                 {sameName.length ? 'Create a different person with this name' : 'Create new person'}

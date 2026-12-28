@@ -415,7 +415,7 @@ pub fn people_page(
     // Normal paging uses 100. A refresh of an already expanded grid can
     // fetch up to five pages from one scoped count and sort.
     let limit = limit.clamp(1, 500);
-    let q = query.trim().to_lowercase();
+    let q = person_lookup_key(query);
     let visibility = match section {
         "hidden" => 1,
         "exact_all" if matches!(scope, RbacScope::AdminAll) && !q.is_empty() => 2,
@@ -438,12 +438,9 @@ pub fn people_page(
         while let Some(r) = rows.next()? {
             let name = r.get::<_, Option<String>>(1)?;
             let yes = if matches!(section, "exact" | "exact_all") {
-                name.is_some_and(|n| n.trim().to_lowercase() == q)
+                name.is_some_and(|n| person_lookup_key(&n) == q)
             } else {
-                name.as_deref()
-                    .unwrap_or("Unnamed")
-                    .to_lowercase()
-                    .contains(&q)
+                person_lookup_key(name.as_deref().unwrap_or("Unnamed")).contains(&q)
             };
             if yes {
                 matched.push(r.get::<_, String>(0)?);
@@ -718,8 +715,28 @@ pub fn update_person(
     get_person_admin_unfiltered(conn, person_id)
 }
 
-/// Normalize names exactly as in review and chat, including non-ASCII
-/// letters that SQLite's built-in lower() would leave unchanged.
+/// Match spelling across keyboards and pasted whitespace in pickers and
+/// chat. Preserve accents and the original display name. Never use the
+/// broader lookup comparison as permission to merge two profiles.
+pub fn person_lookup_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len());
+    for word in name.split_whitespace() {
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        key.push_str(word);
+    }
+    if key.is_ascii() {
+        key.make_ascii_lowercase();
+        key
+    } else {
+        icu_normalizer::ComposingNormalizer::new_nfc()
+            .normalize(&key)
+            .to_lowercase()
+    }
+}
+
+/// Merge protection stays strict even when two names match a search.
 pub fn name_key(name: Option<&str>) -> Option<String> {
     let name = name?.trim();
     (!name.is_empty()).then(|| name.to_lowercase())
@@ -1343,6 +1360,14 @@ fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbRes
     db.execute("UPDATE assets SET primary_file_id=NULL", [])?;
     assert_eq!(page("people")?.total_count, 1);
     Ok(())
+}
+
+#[test]
+fn name_lookup_accepts_combining_marks_but_keeps_merge_protection() {
+    let input = " ĐU\u{31b}\u{301}C  \t Anh ";
+    assert_eq!(person_lookup_key(input), person_lookup_key("Đức Anh"));
+    assert_ne!(person_lookup_key("Đức"), person_lookup_key("Đuc"));
+    assert_ne!(name_key(Some(input)), name_key(Some("Đức Anh")));
 }
 
 #[test]

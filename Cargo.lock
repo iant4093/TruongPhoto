@@ -7228,6 +7228,7 @@ version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
+ "icu_normalizer",
  "parking_lot",
  "roaring",
  "rusqlite",

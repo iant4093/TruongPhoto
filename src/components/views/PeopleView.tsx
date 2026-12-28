@@ -1,3 +1,4 @@
+import { personLookupKey } from '../../lib/personNames';
 import { onProfileReset } from '../../lib/profileCache';
 import { FaceSamples, RebuildPeople, UndoPeople, RepeatedAssignments } from '../FaceReview';
 import React, { useCallback, useLayoutEffect, useMemo, useEffect, useRef, useState } from 'react';
@@ -958,7 +959,7 @@ export const PeopleView: React.FC = () => {
   // Admin clustering state
   const [clustering, setClustering] = useState(false);
   const listRequest = useRef<AbortController | null>(null);
-  const query = searchQuery.trim().toLowerCase();
+  const query = personLookupKey(searchQuery);
   const requestedSection =
     section === 'hidden'
       ? 'hidden'
@@ -1329,7 +1330,7 @@ export const PeopleView: React.FC = () => {
     info.small_count ?? items.filter((p) => !p.is_hidden && isSmallGroup(p)).length;
   const visible = items.filter((p) => {
     if (section === 'hidden' ? !p.is_hidden : p.is_hidden) return false;
-    if (query) return (p.name ?? 'Unnamed').toLowerCase().includes(query);
+    if (query) return personLookupKey(p.name ?? 'Unnamed').includes(query);
     if (mergeMode || section === 'hidden') return true;
     if (section === 'discover') {
       // A single stack can have many faces. Only the server knows how

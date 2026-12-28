@@ -1666,6 +1666,16 @@ async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
         .send(people("/api/people?section=exact&q=%C4%91%E1%BB%A9c"))
         .await;
     assert_eq!(exact["items"][0]["name"], "ĐỨC");
+    // U + combining horn + combining acute, as sent by a decomposing keyboard.
+    for section in ["all", "exact"] {
+        let (_, _, combined) = app
+            .send(people(&format!(
+                "/api/people?section={section}&q=%C4%91u%CC%9B%CC%81c"
+            )))
+            .await;
+        assert_eq!(combined["total_count"], 1);
+        assert_eq!(combined["items"][0]["name"], "ĐỨC");
+    }
     let exact_path = "/api/people?section=exact&include_hidden=true&q=Alex&limit=5";
     let (_, _, visible) = app.send(people(exact_path)).await;
     assert_eq!(visible["total_count"], 558);

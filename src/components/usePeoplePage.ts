@@ -29,6 +29,7 @@ export function usePeoplePage(active: boolean, raw: string, exact = false) {
           limit: 48,
           q,
           section: exact ? 'exact' : 'all',
+          ...(exact && { include_hidden: true }),
           cursor,
           signal,
         });

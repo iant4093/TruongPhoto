@@ -1152,6 +1152,49 @@ describe('AI resources and browser memory', () => {
     await waitFor(() => expect(changes).toEqual([{ target_person_id: 'ann' }]));
   });
 
+  it('recognizes equivalent accents and spacing without exposing or assigning hidden matches', async () => {
+    const requests: URL[] = [];
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') writes.push(url);
+      if (url === '/api/assets/photo/faces') return json([{ id: 'face', person_id: null }]);
+      if (url === '/api/people/history') return json(null);
+      if (url.startsWith('/api/people?')) {
+        const params = new URL(url, 'http://localhost');
+        requests.push(params);
+        const hiddenMatch = {
+          id: 'hidden',
+          name: 'Đức Anh',
+          is_hidden: true,
+          face_count: 20,
+          cover_face_id: 'private',
+        };
+        const match = { id: 'visible', name: 'Đức Anh', face_count: 7 };
+        return json(
+          params.searchParams.get('cursor')
+            ? { items: [match] }
+            : { items: [hiddenMatch], next_cursor: 'next-page' },
+        );
+      }
+      throw new Error(url);
+    });
+    render(<FaceReview assetId="photo" admin />);
+    fireEvent.click(await screen.findByRole('button', { name: /Unassigned/ }));
+    fireEvent.change(screen.getByLabelText('New person’s name'), {
+      target: { value: '  ĐỨC  Anh '.normalize('NFD') },
+    });
+    expect(await screen.findByText(/A hidden profile has this name/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Move to/ })).toBeNull();
+    expect(document.querySelector('img[src*="private"]')).toBeNull();
+    expect(requests[0].searchParams.get('include_hidden')).toBe('true');
+    fireEvent.click(screen.getByRole('button', { name: 'More people with this name' }));
+    expect(await screen.findByRole('button', { name: /Move to Đức Anh/ })).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Create a different person with this name' }),
+    ).toBeTruthy();
+    expect(writes).toEqual([]);
+  });
+
   it('leaves named and pinned identities unticked even with perfect similarity', async () => {
     vi.stubGlobal('fetch', async (url: string) => {
       if (url === '/api/people/history') return json(null);
