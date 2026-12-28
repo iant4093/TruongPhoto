@@ -398,49 +398,72 @@ export function FaceSamples({ person }: { person: PersonSummary }) {
   );
 }
 
-export function RebuildPeople({ items }: { items: PersonSummary[] }) {
-  const [plan, setPlan] = useState<[string, string[]][]>();
+interface RepairPreview {
+  groups: [string, string[]][];
+  profiles: Map<string, PersonSummary>;
+}
+
+export function RebuildPeople({
+  items,
+  onReview,
+}: {
+  items: PersonSummary[];
+  onReview: () => void;
+}) {
+  const [repair, setRepair] = useState<RepairPreview>();
   const [busy, setBusy] = useState(false);
-  const [extra, setExtra] = useState<PersonSummary[]>([]);
   const preview = useRef<AbortController | null>(null);
   useEffect(() => () => preview.current?.abort(), []);
-  const names = new Map(plan ? [...items, ...extra].map((p) => [p.id, p] as const) : []);
-  const missing = plan?.some(([id, sources]) =>
-    [id, ...sources].some((person) => !names.has(person)),
-  );
+  const plan = repair?.groups;
+  const names = repair?.profiles;
+  const selected = plan?.flatMap(([id, sources]) => [id, ...sources]) ?? [];
+  const missing = selected.some((id) => !names?.has(id));
+  const skipGroup = (target: string) => {
+    setRepair(
+      (current) =>
+        current && { ...current, groups: current.groups.filter(([id]) => id !== target) },
+    );
+  };
   const run = async () => {
+    if (busy || missing) return;
     setBusy(true);
-    const pending = plan ? null : new AbortController();
+    const pending = plan?.length ? null : new AbortController();
     preview.current = pending;
     try {
-      if (!plan) {
-        const res = await previewPeople(pending?.signal);
-        if (pending?.signal.aborted) return;
-        const loaded = new Set(items.map((p) => p.id));
-        const missing = Array.from(
-          new Set(res.flatMap(([id, sources]) => [id, ...sources])),
-        ).filter((id) => !loaded.has(id));
-        const rest: PersonSummary[] = [];
-        for (let i = 0; i < missing.length; i += 100) {
-          const page = await listPeople({
-            ids: missing.slice(i, i + 100),
-            signal: pending?.signal,
-          });
-          if (pending?.signal.aborted) return;
-          rest.push(...page.items);
+      if (pending) {
+        const groups = await previewPeople(pending.signal);
+        if (pending.signal.aborted) return;
+        // Freeze only the profiles in this preview. A background refresh of
+        // the People grid must never silently approve a newer revision.
+        const wanted = new Set(groups.flatMap(([id, sources]) => [id, ...sources]));
+        const profiles = new Map<string, PersonSummary>();
+        for (const person of items) {
+          if (wanted.delete(person.id)) profiles.set(person.id, person);
         }
-        setExtra(rest);
-        setPlan(res);
-      } else {
-        const n = await rebuildPeople(plan);
-        setPlan(undefined);
+        const remaining = Array.from(wanted);
+        for (let i = 0; i < remaining.length; i += 100) {
+          const page = await listPeople({
+            ids: remaining.slice(i, i + 100),
+            signal: pending.signal,
+          });
+          if (pending.signal.aborted) return;
+          for (const person of page.items) profiles.set(person.id, person);
+        }
+        setRepair({ groups, profiles });
+      } else if (repair) {
+        const n = await rebuildPeople(
+          repair.groups,
+          selected.map((id) => repair.profiles.get(id)!),
+        );
+        setRepair(undefined);
         changed();
-        notifySuccess(`Merged ${n} duplicate ${n === 1 ? 'group' : 'groups'}`);
+        notifySuccess(`Merged ${n} duplicate ${n === 1 ? 'profile' : 'profiles'}`);
       }
     } catch (err) {
       if (!pending?.signal.aborted) {
-        setPlan(undefined);
-        notifyError(err, 'Could not rebuild people');
+        setRepair(undefined);
+        if (err instanceof ApiClientError && err.status === 409) changed();
+        notifyError(err, 'Could not repair groups');
       }
     } finally {
       preview.current = null;
@@ -468,11 +491,22 @@ export function RebuildPeople({ items }: { items: PersonSummary[] }) {
       {missing && (
         <p role="alert">Some people have changed. Refresh People before applying these merges.</p>
       )}
-      {plan?.length === 0 && <p>No high-confidence duplicates found.</p>}
+      {repair && !repair.groups.length && (
+        <>
+          <p role="status">
+            {repair.profiles.size
+              ? 'No groups selected. Preview again to include skipped groups.'
+              : 'No groups meet the repair threshold. Review can still show possible matches.'}
+          </p>
+          <button type="button" className="button" disabled={busy} onClick={onReview}>
+            Review possible matches
+          </button>
+        </>
+      )}
       {plan?.map(([target, sources]) => (
         <div className="row repair-group" key={target}>
           {[target, ...sources].map((id) => {
-            const p = names.get(id);
+            const p = names?.get(id);
             return p ? (
               <div key={id}>
                 <FaceSamples person={p} />
@@ -484,13 +518,13 @@ export function RebuildPeople({ items }: { items: PersonSummary[] }) {
                     onClick={async () => {
                       setBusy(true);
                       try {
-                        const keep = names.get(target);
+                        const keep = names?.get(target);
                         if (!keep) throw new Error('Refresh the review to see both profiles.');
                         await dismissMergeSuggestion(target, id, {
                           [target]: keep.updated_at_ms,
                           [id]: p.updated_at_ms,
                         });
-                        setPlan(plan.filter(([keep]) => keep !== target));
+                        skipGroup(target);
                         notifySuccess('Kept these people apart. Undo is available in People.');
                         changed();
                       } catch (err) {
@@ -510,7 +544,7 @@ export function RebuildPeople({ items }: { items: PersonSummary[] }) {
             type="button"
             className="button"
             disabled={busy}
-            onClick={() => setPlan(plan.filter(([id]) => id !== target))}
+            onClick={() => skipGroup(target)}
           >
             Skip
           </button>
@@ -518,18 +552,25 @@ export function RebuildPeople({ items }: { items: PersonSummary[] }) {
       ))}
       <button
         type="button"
-        disabled={busy || missing || plan?.length === 0}
+        disabled={busy || missing}
         className="button"
         onClick={() => void run()}
       >
         {busy
           ? 'Working…'
-          : plan
+          : plan?.length
             ? `Apply ${plan.length} ${plan.length === 1 ? 'group' : 'groups'}`
-            : 'Preview changes'}
+            : plan
+              ? 'Preview again'
+              : 'Preview changes'}
       </button>
       {plan && (
-        <button type="button" className="button" disabled={busy} onClick={() => setPlan(undefined)}>
+        <button
+          type="button"
+          className="button"
+          disabled={busy}
+          onClick={() => setRepair(undefined)}
+        >
           Cancel
         </button>
       )}

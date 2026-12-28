@@ -875,6 +875,10 @@ export const PeopleView: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const searchQuery = useAppStore((s) => s.searchQuery);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
+  const reviewMatches = () => {
+    useCleanupTab.getState().setTab('people');
+    setActiveNav('duplicates');
+  };
   const libraryRevision = useAppStore((s) => s.libraryRevision);
   const isAdmin = user?.role === 'admin';
 
@@ -1361,10 +1365,7 @@ export const PeopleView: React.FC = () => {
                   type="button"
                   className="button"
                   title="Some people may also appear under another group"
-                  onClick={() => {
-                    useCleanupTab.getState().setTab('people');
-                    setActiveNav('duplicates');
-                  }}
+                  onClick={reviewMatches}
                 >
                   <Users size={14} />
                   <span>{plural(matchCount, 'match', 'matches')} to check</span>
@@ -1468,13 +1469,7 @@ export const PeopleView: React.FC = () => {
             </button>
             {isAdmin && (
               <>
-                <button
-                  className="button"
-                  onClick={() => {
-                    useCleanupTab.getState().setTab('people');
-                    setActiveNav('duplicates');
-                  }}
-                >
+                <button className="button" onClick={reviewMatches}>
                   Review
                 </button>
                 <button
@@ -1490,7 +1485,7 @@ export const PeopleView: React.FC = () => {
           </div>
           {isAdmin && section === 'people' && (
             <>
-              <RebuildPeople key={libraryRevision} items={items} />
+              <RebuildPeople key={libraryRevision} items={items} onReview={reviewMatches} />
               <RepeatedAssignments />
             </>
           )}

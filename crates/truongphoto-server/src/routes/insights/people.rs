@@ -577,8 +577,9 @@ pub async fn preview_rebuild(
 pub async fn apply_rebuild(
     RequireAdmin(_): RequireAdmin,
     State(state): State<Arc<AppState>>,
-    ApiJson(selected): ApiJson<MergePlan>,
+    ApiJson(request): ApiJson<ReviewedBatch>,
 ) -> Result<Json<u64>, AppError> {
+    let (selected, versions) = request.into_parts();
     let _guard = state.ai.worker_lock.lock().await;
     let (mut plan, revision) = build_plan(&state, false).await?;
     let n = selected.len();
@@ -589,7 +590,14 @@ pub async fn apply_rebuild(
             "People changed. Preview the repair again.",
         ));
     }
-    Ok(Json(apply_plan(&state, plan, true, Some(revision)).await?))
+    // The same pair can still qualify after someone changes the name,
+    // cover or membership. Check the profiles the reviewer actually saw,
+    // in addition to rechecking eligibility and the plan's revision.
+    Ok(Json(
+        apply_checked_plan(&state, plan, true, Some(revision), versions)
+            .await?
+            .merged,
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -601,6 +609,18 @@ pub enum ReviewedBatch {
     },
     // A previously opened web client still sends the list alone.
     Legacy(MergePlan),
+}
+
+impl ReviewedBatch {
+    fn into_parts(self) -> (MergePlan, Option<std::collections::BTreeMap<String, i64>>) {
+        match self {
+            Self::Checked {
+                groups,
+                expected_versions,
+            } => (groups, Some(expected_versions)),
+            Self::Legacy(groups) => (groups, None),
+        }
+    }
 }
 
 #[derive(Default, serde::Serialize)]
@@ -616,13 +636,7 @@ pub async fn merge_reviewed(
     State(state): State<Arc<AppState>>,
     ApiJson(request): ApiJson<ReviewedBatch>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let (groups, versions) = match request {
-        ReviewedBatch::Checked {
-            groups,
-            expected_versions,
-        } => (groups, Some(expected_versions)),
-        ReviewedBatch::Legacy(groups) => (groups, None),
-    };
+    let (groups, versions) = request.into_parts();
     if groups.len() > MAX_MERGE_SUGGESTIONS
         || groups.iter().map(|(_, ids)| ids.len()).sum::<usize>() > MAX_MERGE_SUGGESTIONS
     {

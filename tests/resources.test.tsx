@@ -1152,7 +1152,33 @@ describe('AI resources and browser memory', () => {
     useFeedback.getState().clearAll();
   });
 
-  it('only applies proposed groups left in the repair preview', async () => {
+  it('offers manual review for uncertain matches and lets the user retry skipped groups', async () => {
+    const review = vi.fn();
+    const people = ['a', 'b'].map(
+      (id) => ({ id, name: id, face_count: 3, updated_at_ms: 4 }) as PersonSummary,
+    );
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url !== '/api/people/rebuild') throw new Error(url);
+      requests.push(init?.method ?? 'GET');
+      return json(requests.length === 1 ? [] : [['a', ['b']]]);
+    });
+    render(<RebuildPeople items={people} onReview={review} />);
+    fireEvent.click(screen.getByText('Repair existing groups'));
+    fireEvent.click(screen.getByRole('button', { name: 'Preview changes' }));
+    expect(await screen.findByText(/No groups meet the repair threshold/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Review possible matches' }));
+    expect(review).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Preview again' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Skip' }));
+    expect(screen.getByText(/No groups selected/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Apply/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Preview again' }));
+    expect(await screen.findByRole('button', { name: 'Apply 1 group' })).toBeTruthy();
+    expect(requests).toEqual(['GET', 'GET', 'GET']);
+  });
+
+  it('only applies selected groups and keeps the revisions shown before a grid refresh', async () => {
     const selected: unknown[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (url !== '/api/people/rebuild') throw new Error(url);
@@ -1166,14 +1192,24 @@ describe('AI resources and browser memory', () => {
       ]);
     });
     const people = ['a', 'b', 'c', 'd'].map(
-      (id) => ({ id, name: id, face_count: 4 }) as PersonSummary,
+      (id, i) => ({ id, name: id, face_count: 4, updated_at_ms: i + 1 }) as PersonSummary,
     );
-    render(<RebuildPeople items={people} />);
+    const { rerender } = render(<RebuildPeople items={people} onReview={vi.fn()} />);
     fireEvent.click(screen.getByText('Repair existing groups'));
     fireEvent.click(screen.getByRole('button', { name: 'Preview changes' }));
     fireEvent.click((await screen.findAllByRole('button', { name: 'Skip' }))[0]);
     expect(selected).toHaveLength(0);
+    rerender(
+      <RebuildPeople items={people.map((p) => ({ ...p, updated_at_ms: 10 }))} onReview={vi.fn()} />,
+    );
     fireEvent.click(screen.getByRole('button', { name: /Apply 1 group/ }));
-    await waitFor(() => expect(selected).toEqual([[['c', ['d']]]]));
+    await waitFor(() =>
+      expect(selected).toEqual([
+        {
+          groups: [['c', ['d']]],
+          expected_versions: { c: 3, d: 4 },
+        },
+      ]),
+    );
   });
 });

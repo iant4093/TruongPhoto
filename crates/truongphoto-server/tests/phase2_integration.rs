@@ -1549,6 +1549,77 @@ async fn restore_repairs_missing_vectors_in_place_without_losing_review_decision
 }
 
 #[tokio::test]
+async fn a_renamed_profile_invalidates_a_repair_even_when_the_same_pair_qualifies() {
+    let app = TestHarness::new_deterministic();
+    let (_, admin) = app.initialize_admin().await;
+    let folder = app
+        .create_folder(&admin, "Portraits", &app._tmp.path().join("portraits"))
+        .await;
+    // Four independent sightings per group qualify on the conservative preset.
+    let mut unit = [0.0; 512];
+    unit[0] = 1.0;
+    for slot in 1..=8 {
+        app.state.ai.faces_index().add(slot, &unit).unwrap();
+    }
+    let centroid = truongphoto_ai::clustering::encode_centroid_le(&unit);
+    app.db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8)
+             INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+             SELECT 'p'||i,?1,'photo',5000*i,1,1 FROM n",
+                [folder],
+            )?;
+            tx.execute_batch(
+                "INSERT INTO people(id,name,created_at_ms,updated_at_ms)
+             VALUES ('known','Sam',1,1), ('other',NULL,1,1);
+             INSERT INTO faces(id,asset_id,person_id,vector_id,bbox_x,bbox_y,bbox_w,bbox_h,
+                               det_score,quality,created_at_ms,updated_at_ms)
+             SELECT id,id,CASE WHEN capture_at_ms<=20000 THEN 'known' ELSE 'other' END,
+                    capture_at_ms/5000,0,0,0.5,0.5,0.97,0.94,1,1 FROM assets;",
+            )?;
+            for id in ["known", "other"] {
+                truongphoto_db::repo::ai::upsert_person_centroid(&tx, id, 4, &centroid, 1)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let request =
+        |method, payload| TestHarness::req_json(method, "/api/people/rebuild", &[&admin], payload);
+    let (status, _, plan) = app.send(request(Method::GET, None)).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan, json!([["known", ["other"]]]));
+    let (status, _, person) = app
+        .send(TestHarness::req_json(
+            Method::PATCH,
+            "/api/people/known",
+            &[&admin],
+            Some(json!({"name":"Samuel"})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{person}");
+    let rev = person["updated_at_ms"].as_i64().unwrap();
+    assert!(rev > 1);
+    let checked = |version| {
+        request(
+            Method::POST,
+            Some(json!({
+                "groups": plan, "expected_versions": {"known":version,"other":1}
+            })),
+        )
+    };
+    let (status, _, error) = app.send(checked(1)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(app.send(request(Method::GET, None)).await.2, plan);
+    let (status, _, merged) = app.send(checked(rev)).await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(merged, 1);
+}
+
+#[tokio::test]
 async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
     let app = TestHarness::new_deterministic();
     let (_, admin) = app.initialize_admin().await;

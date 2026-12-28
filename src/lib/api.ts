@@ -1816,19 +1816,26 @@ export const skipPeopleUndo = (id: number) =>
   request<void>(`/api/people/history/${id}/skip`, { method: 'POST' });
 export const undoPeople = (id: number) =>
   request<void>(`/api/people/undo/${id}`, { method: 'POST' });
+function reviewedBatch(groups: [string, string[]][], profiles: PersonSummary[]) {
+  return JSON.stringify({
+    groups,
+    expected_versions: Object.fromEntries(profiles.map((p) => [p.id, p.updated_at_ms])),
+  });
+}
+
 export const mergeReviewedPeople = (groups: [string, string[]][], profiles: PersonSummary[]) =>
   request<{ merged: number; people: PersonSummary[] }>('/api/people/merge-batch', {
     method: 'POST',
-    body: JSON.stringify({
-      groups,
-      expected_versions: Object.fromEntries(profiles.map((p) => [p.id, p.updated_at_ms])),
-    }),
+    body: reviewedBatch(groups, profiles),
   });
 
 export const previewPeople = (signal?: AbortSignal) =>
   request<[string, string[]][]>('/api/people/rebuild', { signal });
-export const rebuildPeople = (groups: [string, string[]][]) =>
-  request<number>('/api/people/rebuild', { method: 'POST', body: JSON.stringify(groups) });
+export const rebuildPeople = (groups: [string, string[]][], profiles: PersonSummary[]) =>
+  request<number>('/api/people/rebuild', {
+    method: 'POST',
+    body: reviewedBatch(groups, profiles),
+  });
 
 export interface EngineProgress {
   total: number;
