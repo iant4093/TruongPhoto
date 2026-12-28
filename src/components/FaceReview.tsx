@@ -27,6 +27,11 @@ import type { PersonSummary } from '../types/api';
 function changed() {
   useAppStore.getState().bumpLibraryRevision();
 }
+
+function staleAssignment(err: unknown) {
+  return err instanceof ApiClientError && (err.status === 404 || err.status === 409);
+}
+
 export function UndoPeople({ onUndo, disabled }: { onUndo?: () => void; disabled?: boolean } = {}) {
   const [stale, setStale] = useState<number>();
   const [last, setLast] = useState<[number, string] | null>(null);
@@ -34,17 +39,15 @@ export function UndoPeople({ onUndo, disabled }: { onUndo?: () => void; disabled
   const revision = useAppStore((s) => s.libraryRevision);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    let alive = true;
-    void getPeopleHistory()
+    const request = new AbortController();
+    void getPeopleHistory(request.signal)
       .then((res) => {
-        if (alive) setLast(Array.isArray(res) ? res : null);
+        if (!request.signal.aborted) setLast(Array.isArray(res) ? res : null);
       })
       .catch(() => {
-        if (alive) setLast(null);
+        if (!request.signal.aborted) setLast(null);
       });
-    return () => {
-      alive = false;
-    };
+    return () => request.abort();
   }, [revision, retry]);
   if (!last) return null;
   if (stale === last[0]) {
@@ -203,21 +206,21 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
   const [name, setName] = useState('');
   const revision = useAppStore((s) => s.libraryRevision);
   useEffect(() => {
-    let alive = true;
+    const request = new AbortController();
     setFailed(false);
-    void getFaces(assetId)
+    void getFaces(assetId, request.signal)
       .then((rows) => {
-        if (alive && Array.isArray(rows)) setFaces(rows);
+        if (request.signal.aborted) return;
+        if (!Array.isArray(rows)) throw new Error('Invalid face list');
+        setFaces(rows);
       })
       .catch(() => {
-        if (alive) {
+        if (!request.signal.aborted) {
           setFaces([]);
           setFailed(true);
         }
       });
-    return () => {
-      alive = false;
-    };
+    return () => request.abort();
   }, [assetId, revision, retry]);
   const {
     people,
@@ -262,6 +265,11 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
       changed();
       notifySuccess('Face corrected');
     } catch (err) {
+      if (staleAssignment(err)) {
+        setEdit(undefined);
+        setName('');
+        changed();
+      }
       notifyError(err, 'Could not update this face');
     } finally {
       setBusy(false);
@@ -611,12 +619,13 @@ export function RepeatedAssignments() {
   const openPhoto = useAppStore((s) => s.openLightbox);
   useEffect(() => {
     if (!open) return;
-    let alive = true;
+    const request = new AbortController();
     setData(undefined);
     setError(false);
-    void getAssignmentConflicts(offset)
+    void getAssignmentConflicts(offset, request.signal)
       .then((res) => {
-        if (!alive) return;
+        if (request.signal.aborted) return;
+        if (!Array.isArray(res)) throw new Error('Invalid assignment list');
         if (!res.length && offset > 0) {
           setSkip(offset - 1);
           return;
@@ -625,11 +634,9 @@ export function RepeatedAssignments() {
         setSkip((index) => Math.min(offset + Math.max(0, res.length - 1), index));
       })
       .catch(() => {
-        if (alive) setError(true);
+        if (!request.signal.aborted) setError(true);
       });
-    return () => {
-      alive = false;
-    };
+    return () => request.abort();
   }, [open, retry, revision, offset]);
   const row = data?.[skip - offset];
   const unassign = async (face: string) => {
@@ -640,6 +647,7 @@ export function RepeatedAssignments() {
       changed();
       notifySuccess('Face unassigned. Undo is available in People.');
     } catch (err) {
+      if (staleAssignment(err)) changed();
       notifyError(err, 'Could not unassign this face');
     } finally {
       setBusy(false);

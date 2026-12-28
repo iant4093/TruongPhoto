@@ -1249,6 +1249,18 @@ async fn people_rbac_face_thumbnails_clustering_merge_and_reassign() {
     let bob_id = split_res["person_id"].as_str().unwrap().to_string();
     assert_ne!(bob_id, person_a_id);
 
+    // A second device is still showing Alice. It must not create another
+    // person or remove the face that just moved to Bob.
+    let (status, _, _) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            &format!("/api/people/{person_a_id}/faces/{face_a_id}/reassign"),
+            &[&admin_cookie],
+            Some(json!({ "new_person_name": "Bob" })),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
     let (status, _, merge_res) = app
         .send(TestHarness::req_json(
             Method::POST,
@@ -1811,6 +1823,15 @@ async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
         app.send(admin_req(Method::GET, conflicts, None)).await.2[0]["total"],
         100
     );
+    // The original version of this page now refers to a stale assignment.
+    let (status, _, _) = app
+        .send(admin_req(
+            Method::POST,
+            "/api/people/a0001/faces/other-a0001/reassign",
+            Some(json!({})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     let entry = app
         .send(admin_req(Method::GET, "/api/people/history", None))
         .await
@@ -1829,6 +1850,24 @@ async fn paged_people_and_search_stay_scoped_and_advance_without_repeats() {
         app.send(admin_req(Method::GET, conflicts, None)).await.2[0]["total"],
         101
     );
+    // After ignoring a detection, a stale "Unassigned" screen must not
+    // bring it back. Both states have NULL person_id.
+    let (status, _, _) = app
+        .send(admin_req(
+            Method::POST,
+            "/api/people/a0001/faces/other-a0001/reassign?ignore=true",
+            Some(json!({})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = app
+        .send(admin_req(
+            Method::POST,
+            "/api/people/unassigned/faces/other-a0001/reassign",
+            Some(json!({"new_person_name": "Stale"})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     for mode in ["filters", "ocr"] {
         let mut cursor = Value::Null;
         let mut seen = std::collections::HashSet::new();

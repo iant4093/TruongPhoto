@@ -562,10 +562,7 @@ export const listPeople = (opts?: {
   if (opts?.cursor) query.set('cursor', opts.cursor);
   if (opts?.ids) query.set('ids', opts.ids.join(','));
   const qs = query.toString();
-  return request<PersonListResponse>(qs ? `/api/people?${qs}` : '/api/people', {
-    method: 'GET',
-    signal: opts?.signal,
-  });
+  return readPeople<PersonListResponse>(qs ? `/api/people?${qs}` : '/api/people', opts?.signal);
 };
 
 export const listTrash = (signal?: AbortSignal): Promise<TrashListResponse> => {
@@ -1328,29 +1325,48 @@ export const updateAiSettings = (req: UpdateAiSettingsRequest): Promise<AiIndexS
   });
 
 // Phase 3 Conversational Search & Offline-First Map
-// Bound reads of saved messages and thumbnails independently of generation.
-// Keep the caller's signal distinct so a timeout is visible as a retryable
-// failure and switching threads stays a silent cancellation.
-async function readHistory<T>(path: string, parent?: AbortSignal, preview = true): Promise<T> {
+// Keep the caller's signal separate so a timeout can offer a retry and
+// closing a view stays silent. Never time out generation or edits here.
+async function timedRead<T>(
+  path: string,
+  parent: AbortSignal | undefined,
+  timeout: number,
+  message: string,
+  headers?: HeadersInit,
+): Promise<T> {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (parent?.aborted) cancel();
   else parent?.addEventListener('abort', cancel, { once: true });
   try {
     return await withDeadline(
-      (signal) =>
-        request<T>(path, {
-          method: 'GET',
-          ...(preview && { headers: { 'X-Chat-Preview': '1' } }),
-          signal,
-        }),
-      15_000,
-      'Reading this conversation timed out. Check your connection and try again.',
+      (signal) => request<T>(path, { method: 'GET', headers, signal }),
+      timeout,
+      message,
       controller,
     );
   } finally {
     parent?.removeEventListener('abort', cancel);
   }
+}
+
+function readHistory<T>(path: string, parent?: AbortSignal, preview = true): Promise<T> {
+  return timedRead<T>(
+    path,
+    parent,
+    15_000,
+    'Reading this conversation timed out. Check your connection and try again.',
+    preview ? { 'X-Chat-Preview': '1' } : undefined,
+  );
+}
+
+function readPeople<T>(path: string, parent?: AbortSignal): Promise<T> {
+  return timedRead<T>(
+    path,
+    parent,
+    30_000,
+    'Loading people timed out. Check your connection and try again.',
+  );
 }
 
 export const listChatSessions = (before?: ChatSessionSummary | null, signal?: AbortSignal) =>
@@ -1828,12 +1844,13 @@ export interface DetectedFace {
   person_name: string | null;
   assigned_by: string;
 }
-export const getFaces = (asset: string) =>
-  request<DetectedFace[]>(`/api/assets/${encodeURIComponent(asset)}/faces`);
+export const getFaces = (asset: string, signal?: AbortSignal) =>
+  readPeople<DetectedFace[]>(`/api/assets/${encodeURIComponent(asset)}/faces`, signal);
 export async function getSampleFaces(id: string, signal?: AbortSignal): Promise<string[]> {
-  const samples = await request<unknown>(`/api/people/${encodeURIComponent(id)}/samples`, {
+  const samples = await readPeople<unknown>(
+    `/api/people/${encodeURIComponent(id)}/samples`,
     signal,
-  });
+  );
   if (
     !Array.isArray(samples) ||
     !samples.every((item) => typeof item === 'string' && item.length > 0)
@@ -1842,7 +1859,8 @@ export async function getSampleFaces(id: string, signal?: AbortSignal): Promise<
   }
   return samples;
 }
-export const getPeopleHistory = () => request<[number, string] | null>('/api/people/history');
+export const getPeopleHistory = (signal?: AbortSignal) =>
+  readPeople<[number, string] | null>('/api/people/history', signal);
 export const skipPeopleUndo = (id: number) =>
   request<void>(`/api/people/history/${id}/skip`, { method: 'POST' });
 export const undoPeople = (id: number) =>
@@ -1906,5 +1924,5 @@ export interface AssignmentConflict {
   face_ids: string[];
   total: number;
 }
-export const getAssignmentConflicts = (offset = 0) =>
-  request<AssignmentConflict[]>(`/api/people/assignment-conflicts?offset=${offset}`);
+export const getAssignmentConflicts = (offset = 0, signal?: AbortSignal) =>
+  readPeople<AssignmentConflict[]>(`/api/people/assignment-conflicts?offset=${offset}`, signal);

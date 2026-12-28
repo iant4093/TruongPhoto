@@ -26,7 +26,11 @@ use truongphoto_core::{
     ReassignFaceRequest, ReassignFaceResponse, UpdatePersonRequest,
 };
 use truongphoto_db::repo::people_history::{self, Scope};
-use truongphoto_db::{repo, rusqlite::Connection, DbError};
+use truongphoto_db::{
+    repo,
+    rusqlite::{Connection, OptionalExtension},
+    DbError,
+};
 use truongphoto_media::decode::decode_image_to_srgb;
 
 #[derive(Debug, Deserialize, Default)]
@@ -553,12 +557,24 @@ pub async fn reassign_face(
     let res = state
         .db
         .write(move |conn| {
-            let old:Option<String>=conn.query_row("SELECT person_id FROM faces WHERE id=?1",[&face_id],|r|r.get(0)).map_err(|_|DbError::NotFound("Face not found.".to_string()))?;
-            if old.as_deref().unwrap_or("unassigned")!=person_id {return Err(DbError::InvalidArgument("Face has changed. Refresh and try again.".into()));}
+            // Recheck on the writer before recording undo. A face ignored
+            // elsewhere also has a NULL person_id, just like an unassigned face.
+            let current = conn.query_row(
+                "SELECT f.person_id, f.ignored OR a.is_hidden OR a.deleted_at_ms IS NOT NULL
+                 FROM faces f JOIN assets a ON a.id=f.asset_id WHERE f.id=?1",
+                [&face_id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
+            ).optional()?;
+            let Some((old, false)) = current else {
+                return Err(DbError::Conflict("This face is no longer available.".into()));
+            };
+            if old.as_deref().unwrap_or("unassigned") != person_id {
+                return Err(DbError::Conflict("This face has changed. Review its latest assignment.".into()));
+            }
             if let Some(pid)=req.target_person_id.as_deref() {
                 if conn.query_row("SELECT EXISTS(SELECT 1 FROM faces f JOIN faces other ON other.asset_id=f.asset_id
                         WHERE f.id=?1 AND other.id!=f.id AND other.person_id=?2)",[face_id.as_str(),pid],|r|r.get::<_,bool>(0))? {
-                    return Err(DbError::InvalidArgument("That person is already assigned in this photo.".into()));
+                    return Err(DbError::Conflict("That person is already assigned in this photo.".into()));
                 }
             }
             let people=old.into_iter().chain(req.target_person_id.clone()).collect();

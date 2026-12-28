@@ -481,6 +481,55 @@ describe('AI resources and browser memory', () => {
     expect(creates).toBe(1);
   });
 
+  it('cancels open photo, undo and repeated assignment reads when leaving People', async () => {
+    const signals = new Map<string, AbortSignal>();
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      signals.set(url, init.signal!);
+      return new Promise<Response>(() => {});
+    });
+    const view = render(
+      <>
+        <FaceReview assetId="photo" admin />
+        <UndoPeople />
+        <RepeatedAssignments />
+      </>,
+    );
+    fireEvent.click(screen.getByText('Check repeated assignments in one photo'));
+    await waitFor(() => expect(signals.size).toBe(3));
+    const conflicts = signals.get('/api/people/assignment-conflicts?offset=0')!;
+    expect(conflicts.aborted).toBe(false);
+    fireEvent.click(screen.getByText('Check repeated assignments in one photo'));
+    await waitFor(() => expect(conflicts.aborted).toBe(true));
+    expect(signals.get('/api/assets/photo/faces')?.aborted).toBe(false);
+    view.unmount();
+    expect([...signals.values()].every((s) => s.aborted)).toBe(true);
+  });
+
+  it('refreshes a face changed on another device without resubmitting a correction', async () => {
+    let edits = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/assets/photo/faces') {
+        return json([
+          { id: 'f', person_id: edits ? 'updated' : 'p', person_name: edits ? 'Ann' : 'Lin' },
+        ]);
+      }
+      if (url.endsWith('/reassign')) {
+        edits++;
+        return new Response('Face changed', { status: 409 });
+      }
+      if (url === '/api/people/history') return json(null);
+      if (url.startsWith('/api/people?')) return json({ items: [] });
+      throw new Error(url);
+    });
+    render(<FaceReview assetId="photo" admin />);
+    fireEvent.click(await screen.findByRole('button', { name: /Lin/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Not this person' }));
+    expect(await screen.findByRole('button', { name: /Ann/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Not this person' })).toBeNull();
+    expect(edits).toBe(1);
+    useFeedback.getState().clearAll();
+  });
+
   it('paginates a repeated assignment, unassigns only the chosen face and refreshes', async () => {
     const pages: number[] = [];
     const edits: string[] = [];
