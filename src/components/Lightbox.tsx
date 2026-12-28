@@ -25,14 +25,14 @@ import {
   mediaOriginalUrl,
   mediaThumbUrl,
   removeFromStack,
-  setAssetFavorite,
   setStackCover,
   trashAssets,
   triggerAssetDownload,
 } from '../lib/api';
 import { cycleDialogTab, focusDialog } from '../lib/dialogFocus';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { publishAssetPatch, publishAssetsTrashed } from '../lib/assetPatches';
+import { subscribeAssetPatches, publishAssetsTrashed } from '../lib/assetPatches';
+import { pendingFavorite, togglePhotoFavorite } from '../lib/favoriteEdits';
 import { formatDateTime } from '../lib/format';
 import { isTauri } from '../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess, useFeedback } from '../store/feedback';
@@ -118,6 +118,8 @@ export const Lightbox: React.FC = () => {
   // Active version inside a multi-version stack (null = use the timeline slot's `lightboxAssetId`).
   const [activeVersionId, setActiveVersionId] = useState<string | null>(null);
   const displayedAssetId = lightboxAssetId ? (activeVersionId ?? lightboxAssetId) : null;
+  const displayedRef = useRef(displayedAssetId);
+  displayedRef.current = displayedAssetId;
 
   useEffect(() => {
     setActiveVersionId(null);
@@ -386,6 +388,24 @@ export const Lightbox: React.FC = () => {
       return;
     }
 
+    // Merge changes made while details were loading without replacing newer metadata.
+    let favorite = pendingFavorite(displayedAssetId);
+    const withStar = (item: AssetDetail): AssetDetail =>
+      favorite === undefined || favorite === item.summary.is_favorite
+        ? item
+        : { ...item, summary: { ...item.summary, is_favorite: favorite } };
+    const stop = subscribeAssetPatches((id, patch) => {
+      if (id !== displayedAssetId || patch.is_favorite === undefined) return;
+      favorite = patch.is_favorite;
+      const stored = getCachedDetail(id);
+      if (stored) setCachedDetail(id, withStar(stored));
+      const next = favorite;
+      setDetail((previous) =>
+        previous?.summary.id === id && previous.summary.is_favorite !== next
+          ? { ...previous, summary: { ...previous.summary, is_favorite: next } }
+          : previous,
+      );
+    });
     const cached = getCachedDetail(displayedAssetId);
     const nextPreview = previewUrlFor(cached?.playback.preview_url, displayedAssetId);
     prevAssetRef.current = { id: displayedAssetId, previewUrl: nextPreview };
@@ -408,7 +428,7 @@ export const Lightbox: React.FC = () => {
     setUnderlayDismissedUrl(alreadyDecoded ? nextPreview : null);
 
     if (cached) {
-      setDetail(cached);
+      setDetail(withStar(cached));
       setDetailLoading(false);
     } else {
       setDetailLoading(true);
@@ -418,8 +438,9 @@ export const Lightbox: React.FC = () => {
     void getAssetDetail(displayedAssetId, controller.signal)
       .then((res) => {
         if (!active) return;
-        setCachedDetail(displayedAssetId, res);
-        setDetail(res);
+        const updated = withStar(res);
+        setCachedDetail(displayedAssetId, updated);
+        setDetail(updated);
         prevAssetRef.current = {
           id: displayedAssetId,
           previewUrl: previewUrlFor(res.playback.preview_url, displayedAssetId),
@@ -440,6 +461,7 @@ export const Lightbox: React.FC = () => {
 
     return () => {
       active = false;
+      stop();
       controller.abort();
       clearLongPress();
     };
@@ -609,37 +631,22 @@ export const Lightbox: React.FC = () => {
     };
   }, []);
 
-  const handleToggleFavorite = useCallback(async () => {
-    if (!canMutate || !displayedAssetId || !activeDetail) return;
-    const generation = profileGeneration();
-    const nextFav = !activeDetail.summary.is_favorite;
-    const optimistic: AssetDetail = {
-      ...activeDetail,
-      summary: { ...activeDetail.summary, is_favorite: nextFav },
-    };
-    setCachedDetail(displayedAssetId, optimistic);
-    setDetail(optimistic);
-    try {
-      await setAssetFavorite(displayedAssetId, nextFav);
-      // Update the grid's tile in place: reloading the whole library for one star is slow.
-      publishAssetPatch(displayedAssetId, { is_favorite: nextFav });
-    } catch (err) {
-      if (generation !== profileGeneration()) return;
-      setCachedDetail(displayedAssetId, activeDetail);
-      setDetail((prev) => (prev && prev.summary.id === displayedAssetId ? activeDetail : prev));
-      notifyError(err, 'Could not update favorite');
-    }
+  const handleToggleFavorite = useCallback(() => {
+    if (canMutate && displayedAssetId && activeDetail)
+      void togglePhotoFavorite(displayedAssetId, activeDetail.summary.is_favorite);
   }, [activeDetail, canMutate, displayedAssetId]);
 
   const handleMoveToTrash = useCallback(async () => {
     // Wait for this photo's own details: the previous photo's stack must never decide what
     // is shown next.
     if (!canMutate || !displayedAssetId || trashing || !activeDetail) return;
+    const generation = profileGeneration();
     const trashedId = displayedAssetId;
     const ownStack = activeDetail.stack_members ?? [];
     setTrashing(true);
     try {
       const res = await trashAssets([trashedId]);
+      if (generation !== profileGeneration()) return;
       notifyTrashed(res, 'Moved item to Trash');
       if (!res.trashed_count) {
         bumpLibraryRevision();
@@ -658,12 +665,16 @@ export const Lightbox: React.FC = () => {
         bumpLibraryRevision();
       }
       if (remainingSibling) {
-        switchStackVersion(remainingSibling.asset_id);
+        if (
+          displayedRef.current === trashedId &&
+          useAppStore.getState().lightboxAssetId === lightboxAssetId
+        )
+          switchStackVersion(remainingSibling.asset_id);
       } else if (lightboxAssetId) {
         removeLightboxAsset(lightboxAssetId);
       }
     } catch (err) {
-      notifyError(err, 'Could not move item to Trash');
+      if (generation === profileGeneration()) notifyError(err, 'Could not move item to Trash');
     } finally {
       setTrashing(false);
     }

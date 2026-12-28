@@ -32,6 +32,7 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/esc
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, FolderSubfolderView } from '../../types/api';
+import { subscribeAssetPatches } from '../../lib/assetPatches';
 import { JustifiedTimeline, type GridBookmark } from '../JustifiedTimeline';
 import { OnThisDay } from '../OnThisDay';
 import { EmptyState, ViewHeader } from '../ui';
@@ -238,11 +239,17 @@ export const TimelineView: React.FC = () => {
 
   // Load the whole timeline's layout index at once so the scrollbar spans the full library and
   // can be dragged from top to bottom; thumbnails still load only for tiles on screen.
+  // On a cold open tiles from disk may already be editable while the server is
+  // still sending an older snapshot. Replay only the intervening edits on screen.
+  type Change = [ids: string[], patch: Partial<AssetSummary> | 'trash'];
+  const duringLoad = useRef<Change[] | null>(null);
   const layoutRequest = useRef<AbortController | null>(null);
   const loadInitial = useCallback(async () => {
     layoutRequest.current?.abort();
     const controller = new AbortController();
     layoutRequest.current = controller;
+    const changes: Change[] = [];
+    duringLoad.current = changes;
     if (!hasLoadedOnceRef.current) {
       setLoading(true);
     }
@@ -273,9 +280,20 @@ export const TimelineView: React.FC = () => {
       const layout = await getTimelineLayout(params, controller.signal);
       if (!isCurrent()) return;
       const next = refreshTimeline(itemsRef.current, layout);
+      duringLoad.current = null;
+      let shown = next;
+      for (const [ids, patch] of changes) {
+        const revised = patchTimeline(shown, ids, patch, favoritesOnly);
+        // An item added to this filter after the snapshot may have no row in it.
+        if (revised === 'reload') {
+          void loadInitial();
+          return;
+        }
+        shown = revised;
+      }
       rendered.current = { key: cacheKey, revision: libraryRevision };
       hasLoadedOnceRef.current = true;
-      if (next !== itemsRef.current) showItems(next);
+      if (shown !== itemsRef.current) showItems(shown);
       setShownKey(cacheKey);
       // Persist the server result, never an optimistic edit that could still fail.
       const saveLayout = (index: TimelineIndex) => {
@@ -303,11 +321,12 @@ export const TimelineView: React.FC = () => {
       if (!isCurrent()) return;
       setError(errorMessage(err));
     } finally {
+      if (duringLoad.current === changes) duringLoad.current = null;
       if (isCurrent()) {
         setLoading(false);
       }
     }
-  }, [params, viewKey, libraryRevision, showItems]);
+  }, [params, viewKey, libraryRevision, favoritesOnly, showItems]);
 
   useEffect(() => {
     void loadInitial();
@@ -357,6 +376,7 @@ export const TimelineView: React.FC = () => {
     (ids: string[], patch: Partial<AssetSummary> | 'trash') => {
       const current = itemsRef.current;
       if (!current) return;
+      duringLoad.current?.push([ids, patch]);
       const next = patchTimeline(current, ids, patch, favoritesOnly);
       if (next === 'reload') void loadInitial();
       else if (next !== current) showItems(next);
@@ -370,6 +390,13 @@ export const TimelineView: React.FC = () => {
     },
     [applyChanges],
   );
+  // The grid unsubscribes when the last favorite leaves, but the viewer
+  // can stay open and a rejected save can still restore the tile.
+  useEffect(() => {
+    if (!favoritesOnly || totalCount || !visible) return;
+    return subscribeAssetPatches(handleAssetUpdated);
+  }, [favoritesOnly, totalCount, visible, handleAssetUpdated]);
+
   const handleAssetsTrashed = useCallback(
     (ids: string[]) => applyChanges(ids, 'trash'),
     [applyChanges],

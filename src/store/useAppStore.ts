@@ -651,7 +651,11 @@ export const useAppStore = create<AppState>((set, get) => {
     removeLightboxAsset: (assetId) =>
       set((state) => {
         const idx = state.lightboxAssetIds.indexOf(assetId);
+        // Trash can finish after the user has advanced, closed the viewer or opened
+        // another list. Remove a stale entry without stealing the current position.
+        if (idx < 0 && state.lightboxAssetId !== assetId) return state;
         const nextIds = state.lightboxAssetIds.filter((id) => id !== assetId);
+        if (state.lightboxAssetId !== assetId) return { lightboxAssetIds: nextIds };
         if (nextIds.length === 0) {
           return {
             lightboxAssetId: null,

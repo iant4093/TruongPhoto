@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Star } from 'lucide-react';
 import { listAssets } from '../../lib/api';
-import { patchFavoritesList, type DroppedFavorite } from '../../lib/assetPatches';
+import {
+  patchFavoritesList,
+  subscribeAssetPatches,
+  type DroppedFavorite,
+} from '../../lib/assetPatches';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary } from '../../types/api';
@@ -18,11 +22,16 @@ export const FavoritesView: React.FC = () => {
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const seqRef = useRef(0);
+  const fetching = useRef(false);
   const hasLoadedOnceRef = useRef(false);
+  const droppedRef = useRef(new Map<string, DroppedFavorite>());
+  const request = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
-    const seq = ++seqRef.current;
+    fetching.current = true;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     if (!hasLoadedOnceRef.current) {
       setLoading(true);
     }
@@ -30,17 +39,19 @@ export const FavoritesView: React.FC = () => {
     setError(null);
     setLoadMoreError(false);
     try {
-      const res = await listAssets({ favorite: true, limit: 120 });
-      if (seq !== seqRef.current) return;
+      const res = await listAssets({ favorite: true, limit: 120 }, controller.signal);
+      if (controller.signal.aborted) return;
       hasLoadedOnceRef.current = true;
+      droppedRef.current.clear();
       setItems(res.items);
       setNextCursor(res.next_cursor);
       setTotalCount(res.total_count);
     } catch (err) {
-      if (seq !== seqRef.current) return;
+      if (controller.signal.aborted) return;
       setError(errorMessage(err));
     } finally {
-      if (seq === seqRef.current) {
+      if (!controller.signal.aborted) {
+        fetching.current = false;
         setLoading(false);
       }
     }
@@ -48,29 +59,39 @@ export const FavoritesView: React.FC = () => {
 
   useEffect(() => {
     void load();
+    return () => {
+      request.current?.abort();
+    };
   }, [load, libraryRevision]);
 
   const handleLoadMore = useCallback(async () => {
-    if (!nextCursor || loadingMore) return;
-    const seq = seqRef.current;
+    const controller = request.current;
+    if (!nextCursor || loadingMore || fetching.current || !controller || controller.signal.aborted)
+      return;
+    fetching.current = true;
     setLoadingMore(true);
+    setError(null);
     setLoadMoreError(false);
     try {
-      const res = await listAssets({ favorite: true, limit: 120, cursor: nextCursor });
-      if (seq !== seqRef.current) return;
+      const res = await listAssets(
+        { favorite: true, limit: 120, cursor: nextCursor },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       setItems((prev) => {
         const seen = new Set(prev.map((a) => a.id));
         const appended = res.items.filter((a) => !seen.has(a.id));
         return [...prev, ...appended];
       });
-      setNextCursor(res.next_cursor);
+      setNextCursor(res.next_cursor === nextCursor ? null : res.next_cursor);
       setTotalCount(res.total_count);
     } catch (err) {
-      if (seq !== seqRef.current) return;
+      if (controller.signal.aborted) return;
       setLoadMoreError(true);
       setError(errorMessage(err));
     } finally {
-      if (seq === seqRef.current) {
+      if (!controller.signal.aborted) {
+        fetching.current = false;
         setLoadingMore(false);
       }
     }
@@ -79,7 +100,6 @@ export const FavoritesView: React.FC = () => {
   // Unfavourited photos leave the list; favouriting one again puts it back.
   const itemsRef = useRef(items);
   itemsRef.current = items;
-  const droppedRef = useRef(new Map<string, DroppedFavorite>());
   const handleAssetUpdated = useCallback(
     (assetId: string, patch: Partial<AssetSummary>) => {
       const result = patchFavoritesList(itemsRef.current, droppedRef.current, assetId, patch);
@@ -96,6 +116,10 @@ export const FavoritesView: React.FC = () => {
     },
     [load],
   );
+  useEffect(() => {
+    if (items.length || loading) return;
+    return subscribeAssetPatches(handleAssetUpdated);
+  }, [items.length, loading, handleAssetUpdated]);
 
   // This grid only offers bulk removal from Favorites. A newly added
   // favorite outside this page is handled by the single-photo reload above.
@@ -128,7 +152,11 @@ export const FavoritesView: React.FC = () => {
       {error && (
         <div className="error-banner error-banner-dismissible" role="alert">
           <span>{error}</span>
-          <button type="button" className="button" onClick={() => void load()}>
+          <button
+            type="button"
+            className="button"
+            onClick={() => void (loadMoreError ? handleLoadMore() : load())}
+          >
             Retry
           </button>
         </div>

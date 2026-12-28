@@ -266,9 +266,9 @@ export const SearchResultsView: React.FC = () => {
   // filters (a favourite under the favourites filter), otherwise update the tiles in place.
   React.useEffect(
     () =>
-      subscribeAssetPatches((assetId, patch) => {
+      subscribeAssetPatches((assetId, patch, optimistic) => {
         const st = useAppStore.getState();
-        if (!st.searchSimilarTo && patchAffectsSearch(st.searchRequest, patch)) {
+        if (!optimistic && !st.searchSimilarTo && patchAffectsSearch(st.searchRequest, patch)) {
           refreshResults();
           return;
         }

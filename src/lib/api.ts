@@ -347,7 +347,10 @@ export const triggerBackup = (): Promise<BackupResult> =>
   request<BackupResult>('/api/admin/backup', { method: 'POST' });
 
 // Library Shell Endpoints
-export const listAssets = (params: ListAssetsParams = {}): Promise<AssetListResponse> => {
+export const listAssets = (
+  params: ListAssetsParams = {},
+  signal?: AbortSignal,
+): Promise<AssetListResponse> => {
   const query = new URLSearchParams();
   if (params.folder_id) query.set('folder_id', params.folder_id);
   if (params.path_prefix) query.set('path_prefix', params.path_prefix);
@@ -359,7 +362,10 @@ export const listAssets = (params: ListAssetsParams = {}): Promise<AssetListResp
     query.set('collapse_stacks', String(params.collapse_stacks));
   }
   const qs = query.toString();
-  return request<AssetListResponse>(qs ? `/api/assets?${qs}` : '/api/assets', { method: 'GET' });
+  return request<AssetListResponse>(qs ? `/api/assets?${qs}` : '/api/assets', {
+    method: 'GET',
+    signal,
+  });
 };
 
 /** Fetches the compact layout index for the whole timeline (same filters as `listAssets`). */

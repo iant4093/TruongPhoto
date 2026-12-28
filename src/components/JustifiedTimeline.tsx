@@ -18,7 +18,6 @@ import {
   createStack,
   listAlbums,
   mediaThumbUrl,
-  setAssetFavorite,
   setAssetsFavorite,
   trashAssets,
   triggerAssetDownload,
@@ -31,6 +30,8 @@ import {
 } from '../lib/justifiedLayout';
 import { timelineTile, type GridSource, type TimelineIndex } from '../lib/timelineIndex';
 import { thumbHashDataUrl } from '../lib/thumbhash';
+import { togglePhotoFavorite } from '../lib/favoriteEdits';
+import { profileGeneration } from '../lib/profileCache';
 import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
 import { plural } from '../lib/format';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
@@ -784,16 +785,8 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     [allAssetIds],
   );
 
-  const handleToggleFavorite = async (asset: AssetSummary) => {
-    if (!canMutate) return;
-    const nextFav = !asset.is_favorite;
-    onAssetUpdated?.(asset.id, { is_favorite: nextFav });
-    try {
-      await setAssetFavorite(asset.id, nextFav);
-    } catch (err) {
-      onAssetUpdated?.(asset.id, { is_favorite: asset.is_favorite });
-      notifyError(err, 'Could not update favorite');
-    }
+  const handleToggleFavorite = (asset: AssetSummary) => {
+    if (canMutate) void togglePhotoFavorite(asset.id, asset.is_favorite);
   };
 
   const handleBulkFavorite = async () => {
@@ -801,10 +794,12 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     setBulkBusy(true);
     const ids = Array.from(selectedIds);
     const favorite = !favoritesOnly;
+    const generation = profileGeneration();
     const action = favorite ? 'Favorited' : 'Removed from Favorites';
     try {
       setFavoriteProgress(0);
       const { confirmed, failure } = await setAssetsFavorite(ids, favorite, setFavoriteProgress);
+      if (generation !== profileGeneration()) return;
       if (confirmed.length) {
         const patch = { is_favorite: favorite };
         if (onAssetsUpdated) onAssetsUpdated(confirmed, patch);
@@ -830,7 +825,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         );
       }
     } catch (err) {
-      notifyError(err, 'Could not update favorites');
+      if (generation === profileGeneration()) notifyError(err, 'Could not update favorites');
     } finally {
       setFavoriteProgress(null);
       setBulkBusy(false);

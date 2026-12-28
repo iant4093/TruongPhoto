@@ -1,6 +1,10 @@
 import type { AssetSummary } from '../types/api';
 
-type AssetPatchListener = (assetId: string, patch: Partial<AssetSummary>) => void;
+type AssetPatchListener = (
+  assetId: string,
+  patch: Partial<AssetSummary>,
+  optimistic?: boolean,
+) => void;
 
 const listeners = new Set<AssetPatchListener>();
 
@@ -15,8 +19,12 @@ export function subscribeAssetPatches(listener: AssetPatchListener): () => void 
   };
 }
 
-export function publishAssetPatch(assetId: string, patch: Partial<AssetSummary>): void {
-  for (const listener of Array.from(listeners)) listener(assetId, patch);
+export function publishAssetPatch(
+  assetId: string,
+  patch: Partial<AssetSummary>,
+  optimistic = false,
+): void {
+  for (const listener of Array.from(listeners)) listener(assetId, patch, optimistic);
 }
 
 /** Returns whether the viewer was opened from this listener's grid. */

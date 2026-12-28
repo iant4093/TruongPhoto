@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { togglePhotoFavorite, pendingFavorite } from '../src/lib/favoriteEdits';
+import { publishAssetPatch, subscribeAssetPatches } from '../src/lib/assetPatches';
+import { clearProfileMemory } from '../src/lib/profileCache';
+import { TimelineView } from '../src/components/views/TimelineView';
+import { FavoritesView } from '../src/components/views/FavoritesView';
 import { JustifiedTimeline } from '../src/components/JustifiedTimeline';
 import {
   needsTimelinePreviews,
@@ -227,6 +232,135 @@ describe('timeline grid updates', () => {
 
   const tiles = () =>
     expand(timelineIndex(layout(3))).map((a, i) => ({ ...a, title: `Photo ${i}` }));
+
+  it('does not move the viewer when an earlier trash request finishes', () => {
+    const store = useAppStore.getState;
+    store().openLightbox('c', ['a', 'b', 'c'], 42);
+    store().removeLightboxAsset('a');
+    expect(store().lightboxAssetIds).toEqual(['b', 'c']);
+    expect(store().lightboxAssetId).toBe('c');
+    expect(store().lightboxInitialTimestampSec).toBe(42);
+    store().removeLightboxAsset('other');
+    expect(store().lightboxAssetId).toBe('c');
+    store().removeLightboxAsset('c');
+    expect(store().lightboxAssetId).toBe('b');
+    store().closeLightbox();
+  });
+
+  it('serializes rapid favorite taps and rolls back only to a confirmed state', async () => {
+    let finish!: () => void;
+    mockSetAssetFavorite
+      .mockReturnValueOnce(
+        new Promise<void>((r) => {
+          finish = r;
+        }),
+      )
+      .mockRejectedValueOnce(new Error('Offline'));
+    const changes: boolean[] = [];
+    const stop = subscribeAssetPatches((_id, patch) => changes.push(patch.is_favorite!));
+    try {
+      const first = togglePhotoFavorite('id-0', false);
+      void togglePhotoFavorite('id-0', true);
+      expect(mockSetAssetFavorite).toHaveBeenCalledTimes(1);
+      expect(pendingFavorite('id-0')).toBe(false);
+      finish();
+      await first;
+      expect(mockSetAssetFavorite.mock.calls).toEqual([
+        ['id-0', true],
+        ['id-0', false],
+      ]);
+      expect(changes).toEqual([true, false, true]);
+      expect(pendingFavorite('id-0')).toBeUndefined();
+    } finally {
+      stop();
+    }
+  });
+
+  it('does not send queued taps or post confirmation after a profile switch', async () => {
+    let finish!: () => void;
+    mockSetAssetFavorite.mockReturnValueOnce(
+      new Promise<void>((r) => {
+        finish = r;
+      }),
+    );
+    const listener = vi.fn();
+    const stop = subscribeAssetPatches(listener);
+    try {
+      const saving = togglePhotoFavorite('a', false);
+      void togglePhotoFavorite('a', true);
+      clearProfileMemory();
+      finish();
+      await saving;
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(mockSetAssetFavorite).toHaveBeenCalledTimes(1);
+      expect(pendingFavorite('a')).toBeUndefined();
+    } finally {
+      stop();
+    }
+  });
+
+  it.each(['timeline', 'favorites'])(
+    'puts back the final star when the grid has gone empty in %s',
+    async (view) => {
+      const single = { ...layout(1), titles: { '0': 'Solo' }, durations_ms: {}, flags: [1] };
+      vi.stubGlobal('fetch', async (path: string) =>
+        Response.json(
+          path.startsWith('/api/assets/layout')
+            ? single
+            : path.startsWith('/api/assets?')
+              ? { items: expand(timelineIndex(single)), next_cursor: null, total_count: 1 }
+              : { years: [] },
+        ),
+      );
+      useAppStore.setState({
+        user: { ...admin, id: 'last-' + view },
+        folders: [{ id: 'x', name: 'Test' }] as ReturnType<typeof useAppStore.getState>['folders'],
+      });
+      try {
+        render(view === 'timeline' ? <TimelineView /> : <FavoritesView />);
+        if (view === 'timeline') {
+          await screen.findByRole('button', { name: 'Solo' });
+          fireEvent.click(screen.getByRole('button', { name: 'Show only favorites' }));
+        }
+        const open = await screen.findByRole('button', { name: 'Solo' });
+        fireEvent.click(open);
+        act(() => publishAssetPatch('id-0', { is_favorite: false }));
+        expect(screen.queryByRole('button', { name: 'Solo' })).toBeNull();
+        act(() => publishAssetPatch('id-0', { is_favorite: true }));
+        expect(await screen.findByRole('button', { name: 'Solo' })).toBeTruthy();
+        act(() => useAppStore.getState().closeLightbox());
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('keeps an edit made while a timeline refresh was in flight', async () => {
+    let resolve!: (response: Response) => void;
+    let count = 0;
+    vi.stubGlobal('fetch', async (path: string) => {
+      if (!path.startsWith('/api/assets/layout')) return Response.json({ years: [] });
+      if (!count++) return Response.json(layout(4));
+      return new Promise<Response>((r) => {
+        resolve = r;
+      });
+    });
+    useAppStore.setState({ user: { ...admin, id: 'pending-refresh' } });
+    try {
+      render(<TimelineView />);
+      await screen.findByRole('button', { name: 'Beach' });
+      act(() => useAppStore.getState().bumpLibraryRevision());
+      await waitFor(() => expect(count).toBe(2));
+      act(() => publishAssetPatch('id-3', { is_favorite: true, title: 'Lagoon' }));
+      await act(async () => {
+        resolve(Response.json(layout(4)));
+      });
+      const tile = screen.getByRole('button', { name: 'Lagoon' }).closest('.timeline-tile')!;
+      expect(tile.querySelector('.tile-fav-btn')?.getAttribute('aria-pressed')).toBe('true');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it('renders compact columns and gives the viewer the visible IDs', () => {
     const initial = timelineIndex(layout(5));
