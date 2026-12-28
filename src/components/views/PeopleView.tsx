@@ -1216,7 +1216,6 @@ export const PeopleView: React.FC = () => {
     const target = mergeSelection.find((p) => p.id === mergeTargetId);
     if (!target) return;
     const names = new Set(mergeSelection.map((p) => personLookupKey(p.name ?? '')).filter(Boolean));
-    setMerging(true);
     try {
       if (names.size > 1) {
         const label = target.name?.trim();
@@ -1231,6 +1230,8 @@ export const PeopleView: React.FC = () => {
         );
         if (!confirmed) return;
       }
+      // Keep the trigger focusable until the confirmation returns.
+      setMerging(true);
       const res = await mergePeople({
         source_person_ids: mergeSelection.filter((p) => p.id !== target.id).map((p) => p.id),
         target_person_id: target.id,
@@ -1566,11 +1567,17 @@ export const PeopleView: React.FC = () => {
             </button>
           </div>
           {mergeSelection.length > 0 && (
-            <div className="merge-choices" role="group" aria-label="Selected profiles">
+            <div className="merge-choices" role="group" aria-label="Selected profiles" tabIndex={0}>
               {mergeSelection.map((person, i) => {
                 const name = person.name || 'Unnamed';
                 return (
-                  <div key={person.id} className="merge-choice">
+                  <div
+                    key={person.id}
+                    className="merge-choice"
+                    onFocus={(e) =>
+                      e.currentTarget.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+                    }
+                  >
                     <div aria-hidden="true">
                       <PersonAvatar person={person} size={36} />
                     </div>
