@@ -103,7 +103,8 @@ button svg { flex-shrink: 0; }
 .omnibar { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; flex: 1; min-width: 0; max-width: 460px; }
 .omnibar-field { display: flex; align-items: center; gap: 10px; background: var(--surface-omnibar); border: 1px solid var(--n-38, #383838); border-radius: 7px; padding: 0 12px; flex: 1; min-width: 0; color: var(--text-muted); }
 .omnibar-field:focus-within, .field-box:focus-within { border-color: var(--n-bb, #bbb); box-shadow: 0 0 0 2px #bbb4; }
-.omnibar-field input { border: 0; outline: none; box-shadow: none; flex: 1; background: transparent; color: var(--text-primary); font-size: 12px; height: 33px; padding: 0; }
+.omnibar-entry { display: flex; align-items: center; gap: inherit; flex: 1; min-width: 0; cursor: text; }
+.omnibar-field input { min-width: 0; border: 0; outline: none; box-shadow: none; flex: 1; background: transparent; color: var(--text-primary); font-size: 12px; height: 33px; padding: 0; }
 .omnibar-field input:focus-visible { outline: none; }
 .omnibar-shortcut { font: 11px var(--font-mono); color: var(--text-muted); border: 1px solid var(--n-3c, #3c3c3c); border-radius: 4px; padding: 1px 5px; background: var(--n-1e, #1e1e1e); flex-shrink: 0; }
 .omnibar-status { flex-basis: 100%; font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }

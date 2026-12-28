@@ -901,7 +901,9 @@ onProfileReset(() => {
   lastPeople = null;
 });
 
-export const PeopleView: React.FC = () => {
+export const PeopleView: React.FC<{ onMergeModeChange?: (active: boolean) => void }> = ({
+  onMergeModeChange,
+}) => {
   const user = useAppStore((s) => s.user);
   const searchQuery = useAppStore((s) => s.searchQuery);
   const setActiveNav = useAppStore((s) => s.setActiveNav);
@@ -926,6 +928,7 @@ export const PeopleView: React.FC = () => {
   const [error, setError] = useState<{ message: string; cursor?: string } | null>(null);
   const [section, setSection] = useState<'people' | 'discover' | 'hidden'>('people');
   const [info, setInfo] = useState<PageInfo>(remembered?.info ?? {});
+  const [loadedQuery, setLoadedQuery] = useState('');
   const [paging, setPaging] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [showSingleStack, setShowSingleStack] = useState(false);
@@ -942,6 +945,11 @@ export const PeopleView: React.FC = () => {
 
   // Admin merge mode state
   const [mergeMode, setMergeMode] = useState(false);
+  useLayoutEffect(() => {
+    if (!mergeMode || !onMergeModeChange) return;
+    onMergeModeChange(true);
+    return () => onMergeModeChange(false);
+  }, [mergeMode, onMergeModeChange]);
   // Keep the exact version reviewed, even when a search hides its card.
   const [mergeSelection, setMergeSelection] = useState<PersonSummary[]>([]);
   const mergeSelectedSet = useMemo(
@@ -1022,6 +1030,7 @@ export const PeopleView: React.FC = () => {
           next = counts.next_cursor ?? undefined;
         } while (next && page.length < target);
         loaded.current = key;
+        setLoadedQuery(query);
         setInfo(metadata);
         setItems((prev) => {
           if (!cursor) return reuseUnchangedPeople(prev, page);
@@ -1049,6 +1058,7 @@ export const PeopleView: React.FC = () => {
     [isAdmin, key, query, requestedSection, user?.id],
   );
   useEffect(() => {
+    if (query && loaded.current !== key) setError(null);
     const timer = query ? window.setTimeout(() => void load(), 180) : undefined;
     if (!query) void load();
     return () => {
@@ -1359,6 +1369,9 @@ export const PeopleView: React.FC = () => {
     );
   };
 
+  // During the search debounce we can show local name matches, but a count,
+  // empty result or pagination cursor still belongs to the previous query.
+  const pendingNames = !!query && loadedQuery !== query && !error;
   const switchTo = (next: typeof section) => {
     useAppStore.getState().setSearchQuery('');
     setSection(next);
@@ -1372,7 +1385,7 @@ export const PeopleView: React.FC = () => {
       <ViewHeader
         title="People"
         subtitle={
-          (loading || error) && items.length === 0
+          pendingNames || ((loading || error) && items.length === 0)
             ? '\u00A0'
             : `${plural(info.total_count ?? visible.length, 'person', 'people')} visible in your allowed folders`
         }
@@ -1511,7 +1524,7 @@ export const PeopleView: React.FC = () => {
               </>
             )}
           </div>
-          {isAdmin && section === 'people' && (
+          {isAdmin && section === 'people' && !query && (
             <>
               <RebuildPeople key={libraryRevision} items={items} onReview={reviewMatches} />
               <RepeatedAssignments />
@@ -1625,7 +1638,7 @@ export const PeopleView: React.FC = () => {
         </div>
       )}
 
-      {loading ? (
+      {loading || (pendingNames && !visible.length) ? (
         <div className="view-loading" role="status">
           Loading people…
         </div>
@@ -1636,7 +1649,7 @@ export const PeopleView: React.FC = () => {
             withActions={isAdmin && !mergeMode}
             renderCard={renderCard}
           />
-          {info.next_cursor && !error?.cursor && (
+          {info.next_cursor && !pendingNames && !error?.cursor && (
             <button
               type="button"
               className="button"

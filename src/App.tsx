@@ -97,7 +97,9 @@ const NAV_TITLES: Record<NavTab, string> = {
 
 const SearchOmnibar: React.FC<{
   inputRef: React.RefObject<HTMLInputElement | null>;
-}> = ({ inputRef }) => {
+  pickingPeople: boolean;
+}> = ({ inputRef, pickingPeople }) => {
+  const label = pickingPeople ? 'Find people' : 'Search library';
   const searchQuery = useAppStore((s) => s.searchQuery);
   const searchActive = useAppStore((s) => s.searchActive);
   const setSearchQuery = useAppStore((s) => s.setSearchQuery);
@@ -109,6 +111,12 @@ const SearchOmnibar: React.FC<{
       className="omnibar"
       onSubmit={(e) => {
         e.preventDefault();
+        // The People picker already filters as the user types. Leaving the
+        // workspace on Enter would discard every profile selected so far.
+        if (pickingPeople) {
+          inputRef.current?.blur();
+          return;
+        }
         void runSearch({
           query: searchQuery.trim() || null,
           // Reset chat-only filters not exposed in SearchFilterBar while preserving
@@ -129,31 +137,38 @@ const SearchOmnibar: React.FC<{
         }).catch((err) => notifyError(err, 'Search failed'));
       }}
     >
-      <label className="omnibar-field" aria-label="Search library">
-        <Search size={14} aria-hidden="true" />
-        <input
-          ref={inputRef}
-          type="search"
-          placeholder="Search library…"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              e.stopPropagation();
-              e.nativeEvent.stopImmediatePropagation();
-              if (searchActive || searchQuery) clearSearch();
-              else inputRef.current?.blur();
-            }
-          }}
-        />
+      <div className="omnibar-field">
+        <label className="omnibar-entry">
+          <Search size={14} aria-hidden="true" />
+          <input
+            ref={inputRef}
+            type="search"
+            aria-label={label}
+            placeholder={`${label}…`}
+            enterKeyHint={pickingPeople ? 'done' : 'search'}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                e.nativeEvent.stopImmediatePropagation();
+                if (searchActive || searchQuery) clearSearch();
+                else inputRef.current?.blur();
+              }
+            }}
+          />
+        </label>
         {(searchQuery || searchActive) && (
           <button
             type="button"
             className="icon-button"
-            style={{ width: 22, height: 22 }}
+            style={{ width: 28, height: 28 }}
             aria-label="Clear search"
-            onClick={clearSearch}
+            onClick={(e) => {
+              clearSearch();
+              if (pickingPeople || e.detail === 0) inputRef.current?.focus();
+            }}
           >
             <X size={13} />
           </button>
@@ -161,7 +176,7 @@ const SearchOmnibar: React.FC<{
         <span className="omnibar-shortcut" aria-hidden="true">
           /
         </span>
-      </label>
+      </div>
     </form>
   );
 };
@@ -255,6 +270,7 @@ export const App: React.FC = () => {
   const showUploadControl = canUpload && (searchActive || UPLOAD_TABS.has(activeNav));
   const hideWorkspaceHeader = !searchActive && activeNav === 'chat';
 
+  const [pickingPeople, setPickingPeople] = useState(false);
   const [windowDragActive, setWindowDragActive] = useState(false);
   const [droppedFiles, setDroppedFiles] = useState<File[]>([]);
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
@@ -621,7 +637,7 @@ export const App: React.FC = () => {
       case 'chat':
         return <ChatView />;
       case 'people':
-        return <PeopleView />;
+        return <PeopleView onMergeModeChange={setPickingPeople} />;
       case 'albums':
         return <AlbumsView />;
       case 'favorites':
@@ -708,7 +724,10 @@ export const App: React.FC = () => {
         {!hideWorkspaceHeader && (
           <header className="workspace-header" data-tauri-drag-region="deep">
             {showSearchOmnibar ? (
-              <SearchOmnibar inputRef={searchInputRef} />
+              <SearchOmnibar
+                inputRef={searchInputRef}
+                pickingPeople={pickingPeople && activeNav === 'people' && !searchActive}
+              />
             ) : (
               <div className="workspace-header-title" data-tauri-drag-region>
                 {NAV_TITLES[activeNav]}
