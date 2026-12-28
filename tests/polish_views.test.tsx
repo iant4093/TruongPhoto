@@ -422,6 +422,23 @@ describe('Slideshow', () => {
     return images;
   }
 
+  it('offers close and recovery without playback controls for a single photo', () => {
+    const images = controlledSlides();
+    render(<SlideshowHost />);
+    act(() => playSlideshow(['a'], 'Trip'));
+    const dialog = screen.getByRole('dialog');
+    expect(screen.queryByLabelText('Previous photo')).toBeNull();
+    expect(screen.queryByLabelText('Next photo')).toBeNull();
+    expect(screen.queryByLabelText('Pause slideshow')).toBeNull();
+    act(() => images[0].onerror?.());
+    fireEvent.keyDown(dialog, { key: 'ArrowRight' });
+    expect(images).toHaveLength(1);
+    fireEvent.click(screen.getByText('Retry photo'));
+    expect(images).toHaveLength(2);
+    fireEvent.click(screen.getByLabelText('Close slideshow'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
   it('retains the keyboard in the show and restores focus when it closes', () => {
     controlledSlides();
     render(

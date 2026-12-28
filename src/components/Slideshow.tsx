@@ -91,6 +91,7 @@ function Player({ ids, title, stop }: SlideshowState) {
         return;
       }
       if (event.key === 'Escape') close();
+      else if (count < 2) return;
       else if (event.key === 'ArrowRight') step(1);
       else if (event.key === 'ArrowLeft') step(-1);
       else if (event.key === ' ') {
@@ -109,7 +110,7 @@ function Player({ ids, title, stop }: SlideshowState) {
       document.removeEventListener('fullscreenchange', onChange);
       restoreFocus();
     };
-  }, [close, step, stop]);
+  }, [close, count, step, stop]);
 
   const fail = useCallback(
     (url: string) => {
@@ -228,36 +229,41 @@ function Player({ ids, title, stop }: SlideshowState) {
       <div className="slideshow-bar">
         <span className="slideshow-title">
           <span className="slideshow-name">{title}</span>
-          <span>
-            {' '}
-            · {index + 1} / {count}
-          </span>
+          {count > 1 && (
+            <span className="slideshow-counter">
+              {index + 1} / {count}
+            </span>
+          )}
         </span>
-        <div className="row" style={{ gap: 4 }}>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Previous photo"
-            onClick={() => step(-1)}
-          >
-            <ChevronLeft size={20} />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label={playing ? 'Pause slideshow' : 'Play slideshow'}
-            onClick={() => setPlaying((p) => !p)}
-          >
-            {playing ? <Pause size={18} /> : <Play size={18} />}
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Next photo"
-            onClick={() => step(1)}
-          >
-            <ChevronRight size={20} />
-          </button>
+        <div className="slideshow-controls">
+          {count > 1 && (
+            <>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Previous photo"
+                onClick={() => step(-1)}
+              >
+                <ChevronLeft size={20} />
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={playing ? 'Pause slideshow' : 'Play slideshow'}
+                onClick={() => setPlaying((p) => !p)}
+              >
+                {playing ? <Pause size={18} /> : <Play size={18} />}
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Next photo"
+                onClick={() => step(1)}
+              >
+                <ChevronRight size={20} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="icon-button"
