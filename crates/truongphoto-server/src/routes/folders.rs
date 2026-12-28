@@ -192,7 +192,8 @@ pub async fn create_folder(
 
     state
         .watcher
-        .watch_folder(&state, folder_id.clone(), root_path_for_watch);
+        .ensure_watched(&state, folder_id.clone(), root_path_for_watch)
+        .await;
     // Bring in the photos already there, without waiting for a Scan Now press.
     if let Err(err) = state
         .scanner
@@ -349,6 +350,10 @@ pub async fn delete_folder(
             ))
         })
         .await?;
+
+    // A startup registration may have reserved this folder while its
+    // removal was waiting for a running scan to finish.
+    state.watcher.unwatch_folder(&folder_id);
 
     crate::ingest::trash_gc::reap_cleanup_artifacts(
         Arc::clone(&state.ai),

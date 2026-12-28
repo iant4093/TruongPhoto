@@ -352,7 +352,15 @@ pub async fn start_server(
         .db
         .write_bookkeeping(|conn| repo::assets::clear_stale_purge_claims(conn))
         .await;
-    state.watcher.start_existing_folders(&state).await;
+    // Registering recursive watchers can involve disconnected shares or
+    // slow disks. The server can serve the existing catalog in the meantime.
+    let watchers_state = state.clone();
+    bg_tasks.push(tokio::spawn(async move {
+        watchers_state
+            .watcher
+            .start_existing_folders(&watchers_state)
+            .await;
+    }));
     bg_tasks.push(ingest::scanner::spawn_offline_folder_recheck(state.clone()));
     {
         // Make sure the shared uploads folder exists, so an administrator can give contributors

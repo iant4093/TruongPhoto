@@ -374,7 +374,8 @@ pub(crate) async fn ensure_managed_uploads_folder(
 
     state
         .watcher
-        .ensure_watched(state, folder.id.clone(), PathBuf::from(&folder.root_path));
+        .ensure_watched(state, folder.id.clone(), PathBuf::from(&folder.root_path))
+        .await;
 
     Ok(folder)
 }

@@ -33,6 +33,9 @@ struct CandidateFile {
 /// Coordinates incremental folder scans with per-folder concurrency guards and power-aware throttling.
 pub struct ScanCoordinator {
     folder_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    // Keep the check and insertion together across the asynchronous job
+    // write. This gate never waits for a scan or a disk walk.
+    enqueuing: tokio::sync::Mutex<()>,
     /// Scans queued but not started yet, by folder: one waiting scan already covers any later
     /// change, so bursts of file events don't pile up full rescans.
     waiting: Mutex<HashMap<String, i64>>,
@@ -53,6 +56,7 @@ impl ScanCoordinator {
     pub fn new() -> Self {
         Self {
             folder_locks: Mutex::new(HashMap::new()),
+            enqueuing: tokio::sync::Mutex::new(()),
             waiting: Mutex::new(HashMap::new()),
             one_at_a_time: Arc::new(tokio::sync::Semaphore::new(1)),
             cancels: Mutex::new(HashMap::new()),
@@ -107,6 +111,7 @@ impl ScanCoordinator {
         if exists.is_none() {
             return Err(AppError::not_found("Watched folder not found."));
         }
+        let _enqueue = self.enqueuing.lock().await;
         if let Some(job_id) = self.waiting.lock().get(&folder_id) {
             return Ok(*job_id);
         }
@@ -366,7 +371,8 @@ pub(crate) async fn verify_volume_online(
         state.ai.notify_work();
         state
             .watcher
-            .ensure_watched(state, folder.id.clone(), PathBuf::from(&folder.root_path));
+            .ensure_watched(state, folder.id.clone(), PathBuf::from(&folder.root_path))
+            .await;
         let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
             folder_id: folder.id.clone(),
             action: "online".to_string(),
@@ -464,6 +470,13 @@ async fn run_folder_scan(
         anyhow::bail!("Watched folder volume is offline or mismatched");
     }
 
+    // Retry a registration that failed at launch (for example, a share
+    // that only just became available). Already watched folders are a no-op.
+    state
+        .watcher
+        .ensure_watched(state, folder.id.clone(), PathBuf::from(&folder.root_path))
+        .await;
+
     let fid = folder.id.clone();
     let existing_index = state
         .db
@@ -471,7 +484,7 @@ async fn run_folder_scan(
         .await?;
 
     let root_path = PathBuf::from(&folder.root_path);
-    let skip_dirs = app_owned_dirs_inside(state, &root_path).await;
+    let skip_dirs = app_owned_dirs_inside(state, &root_path).await?;
     // The index moves into the walk and back (no copy of a possibly 100k-entry map).
     let walk_cancel = cancel.clone();
     let walk_shutdown = state.shutdown_token.clone();
@@ -898,47 +911,48 @@ async fn purge_folder_if_online(state: &Arc<AppState>, folder: &FolderRecord, cu
 /// The app's own folders (data, thumbnails, cache, backups, maps) that sit inside `root`, as
 /// paths relative to it. A library folder placed around them (for example a whole drive) must
 /// never import the app's thumbnails as photos, which would make more thumbnails, and so on.
-pub(crate) async fn app_owned_dirs_inside(state: &AppState, root: &Path) -> Vec<PathBuf> {
+pub(crate) async fn app_owned_dirs_inside(
+    state: &AppState,
+    root: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    // A transient read failure must not make a scan import the app's own
+    // thumbnails or a second copy of its managed uploads.
     let default_paths = state.default_paths.clone();
-    let settings = state
+    let dirs = state
         .db
-        .read(move |conn| repo::settings::load_app_settings(conn, &default_paths))
-        .await;
-    let mut dirs = vec![state.default_paths.data_dir.clone()];
-    // Every uploads folder the app has used (the setting may have changed since): their
-    // files have their own records, so a library scan must never import them again.
-    if let Ok(folders) = state
-        .db
-        .read(|conn| repo::folders::list_folders(conn, &truongphoto_core::RbacScope::AdminAll))
-        .await
-    {
-        dirs.extend(
-            folders
+        .read(move |conn| {
+            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
+            let mut dirs = vec![default_paths.data_dir];
+            dirs.extend(
+                repo::folders::managed_upload_roots(conn)?
+                    .into_iter()
+                    .map(PathBuf::from),
+            );
+            dirs.extend(
+                [
+                    settings.thumbnails_dir,
+                    settings.cache_dir,
+                    settings.backup_dir,
+                    settings.map_pmtiles_dir,
+                    settings.managed_uploads_dir,
+                ]
                 .into_iter()
-                .filter(|f| f.is_managed_uploads)
-                .map(|f| PathBuf::from(f.root_path)),
-        );
-    }
-    if let Ok(s) = settings {
-        dirs.extend(
-            [
-                s.thumbnails_dir,
-                s.cache_dir,
-                s.backup_dir,
-                s.map_pmtiles_dir,
-                // Uploads have their own folder record; never import them a second time.
-                s.managed_uploads_dir,
-            ]
-            .into_iter()
-            .map(PathBuf::from),
-        );
-    }
-    let canon = |p: &Path| truongphoto_core::process::comparable_path(p);
-    let root = canon(root);
-    dirs.iter()
-        .filter_map(|d| canon(d).strip_prefix(&root).ok().map(Path::to_path_buf))
-        .filter(|rel| !rel.as_os_str().is_empty())
-        .collect()
+                .map(PathBuf::from),
+            );
+            Ok(dirs)
+        })
+        .await?;
+    let root = root.to_owned();
+    // Comparable paths may resolve symlinks and contact removable drives.
+    Ok(tokio::task::spawn_blocking(move || {
+        let canon = truongphoto_core::process::comparable_path;
+        let root = canon(&root);
+        dirs.iter()
+            .filter_map(|dir| canon(dir).strip_prefix(&root).ok().map(Path::to_path_buf))
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .collect()
+    })
+    .await?)
 }
 
 fn walk_folder_candidates(

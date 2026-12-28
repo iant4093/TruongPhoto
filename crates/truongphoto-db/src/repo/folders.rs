@@ -98,6 +98,17 @@ pub fn list_folders(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<Folder
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Managed upload directories (including earlier choices), without querying
+/// per-folder media counts. They are excluded from enclosing folder scans.
+pub fn managed_upload_roots(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT root_path FROM folders WHERE is_managed_uploads = 1")?;
+    let roots = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(roots)
+}
+
 /// Fetches a watched folder record by `id`.
 pub fn get_folder_by_id(conn: &Connection, folder_id: &str) -> DbResult<Option<FolderRecord>> {
     let sql = format!("SELECT {FOLDER_COLUMNS} FROM folders WHERE id = ?1");
