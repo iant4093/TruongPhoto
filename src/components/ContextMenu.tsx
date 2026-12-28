@@ -131,6 +131,7 @@ export const ContextMenuHost: React.FC<{
     y: number;
     items: ContextMenuItem[];
     split: number;
+    target: EventTarget | null;
   } | null>(null);
   const listRef = useRef<HTMLUListElement>(null);
   const dismiss = useCallback(() => setMenu(null), []);
@@ -140,6 +141,7 @@ export const ContextMenuHost: React.FC<{
     menu?.x ?? 0,
     menu?.y ?? 0,
     dismiss,
+    menu?.target ?? null,
   );
 
   useEffect(() => {
@@ -151,7 +153,13 @@ export const ContextMenuHost: React.FC<{
       const own = appItems?.(event.target) ?? [];
       const items = [...edit, ...own];
       if (items.length === 0) return;
-      setMenu({ x: event.clientX, y: event.clientY, items, split: edit.length });
+      setMenu({
+        x: event.clientX,
+        y: event.clientY,
+        items,
+        split: edit.length,
+        target: event.target,
+      });
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);

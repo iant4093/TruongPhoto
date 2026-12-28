@@ -15,6 +15,7 @@ import { Badge } from './components/ui';
 import { WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
 import { PinGateView } from './components/views/PinGateView';
 import { TimelineView } from './components/views/TimelineView';
+import { dialogTriggerProps } from './lib/dialogFocus';
 import { profileGeneration } from './lib/profileCache';
 import { lazyPage } from './lib/lazyPage';
 import { unloadAi } from './lib/api';
@@ -746,6 +747,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   aria-label="Upload"
+                  {...dialogTriggerProps}
                   className="button button-primary"
                   onClick={() => {
                     setDroppedFiles([]);

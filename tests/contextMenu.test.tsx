@@ -10,7 +10,7 @@ afterEach(() => {
 });
 
 describe.each(['photo', 'desktop'])('%s context actions', (kind) => {
-  function setup() {
+  function setup(withFocus = true) {
     const run = vi.fn();
     const entries = [
       { label: 'Open', run },
@@ -36,13 +36,13 @@ describe.each(['photo', 'desktop'])('%s context actions', (kind) => {
               : undefined
           }
         >
-          Photo
+          <span>Photo</span>
         </button>
       </>,
     );
     const opener = screen.getByRole('button', { name: 'Photo' });
-    opener.focus();
-    fireEvent.contextMenu(opener, { clientX: 235, clientY: 110 });
+    if (withFocus) opener.focus();
+    fireEvent.contextMenu(screen.getByText('Photo'), { clientX: 235, clientY: 110 });
     return { run, opener, menu: screen.getByRole('menu') };
   }
 
@@ -61,6 +61,13 @@ describe.each(['photo', 'desktop'])('%s context actions', (kind) => {
     expect(run).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('menu')).toBeNull();
     expect(document.activeElement).toBe(opener);
+  });
+
+  it('returns to the clicked control if the browser blurred it before opening the menu', () => {
+    const { opener, menu } = setup(false);
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    expect(document.activeElement).toBe(opener);
+    expect(useContextMenuStore.getState().target).toBeNull();
   });
 
   it('allows scrolling in a short viewport and restores focus on Escape', () => {

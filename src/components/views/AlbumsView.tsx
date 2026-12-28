@@ -22,7 +22,7 @@ import {
   updateAlbum,
 } from '../../lib/api';
 import { observeAssetsTrashed } from '../../lib/assetPatches';
-import { cycleDialogTab, focusDialog } from '../../lib/dialogFocus';
+import { cycleDialogTab, dialogTriggerProps, focusDialog } from '../../lib/dialogFocus';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { formatRelativeTime, plural } from '../../lib/format';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
@@ -488,12 +488,18 @@ export const AlbumsView: React.FC = () => {
                       <button
                         type="button"
                         className="button"
+                        {...dialogTriggerProps}
                         onClick={() => void handleOpenShareModal()}
                       >
                         <Share2 size={14} />
                         <span>Share</span>
                       </button>
-                      <button type="button" className="button" onClick={openEditModal}>
+                      <button
+                        type="button"
+                        className="button"
+                        {...dialogTriggerProps}
+                        onClick={openEditModal}
+                      >
                         <Pencil size={14} />
                         <span>Edit Album</span>
                       </button>
@@ -770,6 +776,7 @@ export const AlbumsView: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
+              {...dialogTriggerProps}
               onClick={() => setCreateOpen(true)}
             >
               <Plus size={14} />
@@ -894,6 +901,7 @@ export const AlbumsView: React.FC = () => {
               <button
                 type="button"
                 className="button button-primary"
+                {...dialogTriggerProps}
                 onClick={() => setCreateOpen(true)}
               >
                 <Plus size={14} />

@@ -9,6 +9,7 @@ export function useContextActions(
   x: number,
   y: number,
   dismiss: () => void,
+  target: EventTarget | null,
 ) {
   const opener = useRef<HTMLElement | null>(null);
   const close = useCallback(() => {
@@ -20,10 +21,22 @@ export function useContextActions(
   }, [dismiss, root]);
   useLayoutEffect(() => {
     const menu = root.current;
-    if (!items?.length || !menu) return;
+    if (!items?.length || !menu) {
+      opener.current = null;
+      return;
+    }
     const layer = pushEscapeLayer();
     const active = document.activeElement;
-    if (!menu.contains(active)) opener.current = active instanceof HTMLElement ? active : null;
+    // WebKit can clear focus on a secondary click, even for a focused button.
+    // Use the actual control (including a click on its thumbnail or icon).
+    const trigger =
+      target instanceof Element
+        ? target.closest<HTMLElement>(
+            'button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, [contenteditable="true"], [tabindex="0"]',
+          )
+        : null;
+    if (trigger && !menu.contains(trigger)) opener.current = trigger;
+    else if (!menu.contains(active)) opener.current = active instanceof HTMLElement ? active : null;
     // offsetWidth/Height exclude the entry animation's scale.
     const pad = 8;
     menu.style.left = Math.max(pad, Math.min(x, window.innerWidth - menu.offsetWidth - pad)) + 'px';
@@ -91,6 +104,6 @@ export function useContextActions(
       window.removeEventListener('blur', dismiss);
       popEscapeLayer(layer);
     };
-  }, [root, items, x, y, close, dismiss]);
+  }, [root, items, x, y, close, dismiss, target]);
   return close;
 }

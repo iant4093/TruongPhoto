@@ -999,7 +999,7 @@ describe('AI resources and browser memory', () => {
     );
     render(<ChatView />);
     const open = screen.getByRole('button', { name: 'Show conversations' });
-    open.focus();
+    expect(open.getAttribute('aria-haspopup')).toBe('dialog');
     fireEvent.click(open);
     const dialog = screen.getByRole('dialog', { name: 'Conversations' });
     expect(dialog.contains(document.activeElement)).toBe(true);

@@ -1015,6 +1015,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         toggleSelect(asset.id, e.shiftKey);
         return;
       }
+      e.currentTarget.focus({ preventScroll: true });
       selectAsset(asset.id);
       openViewer(asset);
     },

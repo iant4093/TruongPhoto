@@ -2,7 +2,7 @@ import { profileGeneration } from '../../lib/profileCache';
 import { observeVisibility, pageHidden } from '../../lib/pageVisibility';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { cycleDialogTab, focusDialog } from '../../lib/dialogFocus';
+import { cycleDialogTab, dialogTriggerProps, focusDialog } from '../../lib/dialogFocus';
 import { ASK_AI_CHOICES, askAiLabel } from '../../lib/aiCatalog';
 import {
   ArrowUp,
@@ -1171,6 +1171,8 @@ export const ChatView: React.FC = () => {
               className={`icon-button${threadsOpen ? ' is-active' : ''}`}
               aria-label={threadsOpen ? 'Hide conversations' : 'Show conversations'}
               title={threadsOpen ? 'Hide conversations' : 'Show conversations'}
+              aria-expanded={threadsOpen}
+              {...(isNarrowViewport ? dialogTriggerProps : {})}
               onClick={() => setThreadsOpen((prev) => !prev)}
             >
               <PanelLeft size={16} />

@@ -1,3 +1,12 @@
+/** A pointer click may leave focus on the document body in WebKit.
+ * Focus the actual trigger before the dialog records where to return. */
+export const dialogTriggerProps = {
+  'aria-haspopup': 'dialog' as const,
+  onClickCapture: (event: { currentTarget: HTMLElement }) => {
+    event.currentTarget.focus({ preventScroll: true });
+  },
+};
+
 /** Bind only while a dialog is open. Re-renders and photo changes must not steal focus. */
 export function focusDialog(dialog: HTMLElement | null, initial?: string): () => void {
   const opener = document.activeElement;

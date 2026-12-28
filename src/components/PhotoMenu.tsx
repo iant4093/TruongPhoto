@@ -31,7 +31,8 @@ interface ContextMenuState {
   x: number;
   y: number;
   items: ContextMenuEntry[];
-  openAt: (x: number, y: number, items: ContextMenuEntry[]) => void;
+  target: EventTarget | null;
+  openAt: (x: number, y: number, items: ContextMenuEntry[], target: EventTarget | null) => void;
   close: () => void;
 }
 
@@ -40,15 +41,16 @@ export const useContextMenuStore = create<ContextMenuState>((set) => ({
   x: 0,
   y: 0,
   items: [],
-  openAt: (x, y, items) => set({ open: true, x, y, items }),
-  close: () => set({ open: false, items: [] }),
+  target: null,
+  openAt: (x, y, items, target) => set({ open: true, x, y, items, target }),
+  close: () => set({ open: false, items: [], target: null }),
 }));
 
 export function openContextMenu(event: React.MouseEvent, items: ContextMenuEntry[]): void {
   event.preventDefault();
   event.stopPropagation();
   if (items.length === 0) return;
-  useContextMenuStore.getState().openAt(event.clientX, event.clientY, items);
+  useContextMenuStore.getState().openAt(event.clientX, event.clientY, items, event.target);
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -128,9 +130,10 @@ export const PhotoMenuHost: React.FC = () => {
   const x = useContextMenuStore((s) => s.x);
   const y = useContextMenuStore((s) => s.y);
   const items = useContextMenuStore((s) => s.items);
+  const target = useContextMenuStore((s) => s.target);
   const dismiss = useContextMenuStore((s) => s.close);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const close = useContextActions(menuRef, open ? items : null, x, y, dismiss);
+  const close = useContextActions(menuRef, open ? items : null, x, y, dismiss, target);
 
   // Global right-click interceptor: replace raw browser context menu on desktop surfaces
   // while preserving native copy/image menus on touch devices and when text is selected.
@@ -158,7 +161,9 @@ export const PhotoMenuHost: React.FC = () => {
       event.preventDefault();
       const defaultItems = photoDefaultEntries();
       if (defaultItems.length === 0) return;
-      useContextMenuStore.getState().openAt(event.clientX, event.clientY, defaultItems);
+      useContextMenuStore
+        .getState()
+        .openAt(event.clientX, event.clientY, defaultItems, event.target);
     };
 
     document.addEventListener('contextmenu', onGlobalContextMenu);

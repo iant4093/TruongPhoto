@@ -850,7 +850,7 @@ describe('AlbumsView CRUD & Share', () => {
 
     // 1. Create Album
     const newAlbumBtns = await screen.findAllByRole('button', { name: /New Album/i });
-    newAlbumBtns[0].focus();
+    expect(newAlbumBtns[0].getAttribute('aria-haspopup')).toBe('dialog');
     fireEvent.click(newAlbumBtns[0]);
     expect(document.activeElement).toBe(screen.getByLabelText('New album title'));
     const close = screen.getByRole('button', { name: 'Close new album modal' });
