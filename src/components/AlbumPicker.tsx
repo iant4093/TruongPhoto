@@ -1,8 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { listAlbums } from '../lib/api';
-import { cycleDialogTab } from '../lib/dialogFocus';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
+import { usePickerDialog } from './usePickerDialog';
 import { plural } from '../lib/format';
 import { errorMessage } from '../store/useAppStore';
 import type { AlbumSummary } from '../types/api';
@@ -17,38 +16,12 @@ export function AlbumPicker({
   onChoose: (album: AlbumSummary) => void;
 }) {
   const title = useId();
-  const dialog = useRef<HTMLDialogElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
+  const { dialog, close } = usePickerDialog(onClose);
   const [albums, setAlbums] = useState<AlbumSummary[]>();
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(PAGE_SIZE);
-
-  useLayoutEffect(() => {
-    const node = dialog.current!;
-    const previous = document.activeElement;
-    const layer = pushEscapeLayer();
-    if (typeof node.showModal === 'function') node.showModal();
-    else node.open = true;
-    close.current?.focus({ preventScroll: true });
-    const onKey = (event: KeyboardEvent) => {
-      if (!isTopEscapeLayer(layer) || event.isComposing) return;
-      cycleDialogTab(event, node);
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      onClose();
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      document.removeEventListener('keydown', onKey, true);
-      popEscapeLayer(layer);
-      node.close?.();
-      if (previous instanceof HTMLElement && previous.isConnected)
-        previous.focus({ preventScroll: true });
-    };
-  }, [onClose]);
 
   useEffect(() => {
     const controller = new AbortController();

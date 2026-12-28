@@ -392,6 +392,76 @@ describe('SearchResultsView & SearchFilterBar', () => {
     expect(useAppStore.getState().searchResponse).toBeNull();
   });
 
+  it('lets a search include either face, exclude someone, and abandon changes', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const people = [
+      ...samplePeople,
+      { ...samplePeople[0], id: 'p-second', name: 'Alice', face_count: 9 },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).startsWith('/api/people')) return jsonResponse({ items: people });
+        if (String(input) === '/api/search') {
+          calls.push(JSON.parse(String(init?.body)));
+          return jsonResponse(sampleSearchResponse);
+        }
+        throw new Error('Unexpected request');
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      searchActive: true,
+      searchQuery: 'draft',
+      searchResponse: sampleSearchResponse,
+      searchRequest: { query: 'beach', has_people: false },
+    });
+    render(<SearchResultsView />);
+    const button = (name: string) => screen.getByRole('button', { name });
+    fireEvent.click(button('Filters'));
+    const opener = button('Choose people');
+    fireEvent.click(opener);
+    await screen.findByRole('button', { name: 'Include Alice, 14 faces' });
+    fireEvent.click(button('Include Alice, 14 faces'));
+    fireEvent.click(button('Include Unnamed, 3 faces'));
+    fireEvent.click(button('Include Alice, 9 faces'));
+    fireEvent.click(button('Exclude Alice, 9 faces'));
+    expect(button('Include Alice, 9 faces').getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(button('Match any'));
+    fireEvent.click(button('Selected (3)'));
+    expect(button('Exclude Alice, 9 faces').getAttribute('aria-pressed')).toBe('true');
+    expect(calls).toHaveLength(0);
+    await act(async () => {
+      fireEvent.click(button('Apply'));
+    });
+    expect(calls[0]).toMatchObject({
+      query: 'beach',
+      person_ids: ['p-alice', 'p-unnamed'],
+      exclude_person_ids: ['p-second'],
+      match_any_person: true,
+      has_people: null,
+    });
+    expect(useAppStore.getState().searchQuery).toBe('draft');
+    expect(document.activeElement).toBe(opener);
+    expect(button('Remove People · Any of 2')).toBeTruthy();
+    expect(button('Remove Exclude people · 1')).toBeTruthy();
+    fireEvent.click(opener);
+    fireEvent.click(button('Match all'));
+    fireEvent.click(button('Cancel'));
+    expect(calls).toHaveLength(1);
+    expect(button('Remove People · Any of 2')).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(button('Remove People · Any of 2'));
+    });
+    expect(calls[1]).toMatchObject({
+      person_ids: null,
+      match_any_person: false,
+      exclude_person_ids: ['p-second'],
+    });
+  });
+
   it('loads people on demand, preserves precise dates and removes saved filters without replacing a draft', async () => {
     const calls: Array<Record<string, unknown>> = [];
     let lookups = 0;
@@ -448,7 +518,13 @@ describe('SearchResultsView & SearchFilterBar', () => {
     const toggle = screen.getByRole('button', { name: 'Filters' });
     expect(document.activeElement).toBe(toggle);
     fireEvent.click(toggle);
+    expect(lookups).toBe(0);
+    const choose = screen.getByRole('button', { name: 'Choose people' });
+    fireEvent.click(choose);
     await waitFor(() => expect(lookups).toBeGreaterThan(0));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.activeElement).toBe(choose);
+    expect(calls).toHaveLength(1);
     fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'X-T5' } });
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));

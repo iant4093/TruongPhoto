@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { SlidersHorizontal, X } from 'lucide-react';
-import { getPerson } from '../lib/api';
-import { usePeoplePage } from './usePeoplePage';
+import { dialogTriggerProps } from '../lib/dialogFocus';
+import { PeopleFilterPicker } from './PeopleFilterPicker';
 import { notifyError } from '../store/feedback';
 import { useAppStore } from '../store/useAppStore';
 import type { AssetKind, PersonSummary, SearchMode, SearchRequest } from '../types/api';
@@ -89,7 +89,7 @@ function parseTagsInput(raw: string): string[] | null {
 }
 
 // Ask AI and smart albums can set constraints with no corresponding field.
-// The relationship belongs to the people filter, not a separate chip.
+// The People chip already includes the matching rule.
 type FilterKey = Exclude<
   keyof SearchRequest,
   'mode' | 'query' | 'cursor' | 'limit' | 'offset' | 'match_any_person'
@@ -164,12 +164,13 @@ export const SearchFilterBar: React.FC = () => {
   // Don't fetch a directory of people for a simple text search.
   const [expanded, setExpanded] = useState(false);
   const toggle = React.useRef<HTMLButtonElement>(null);
-  const [personQuery, setPersonQuery] = useState('');
-  const picker = usePeoplePage(expanded, personQuery);
-  const selectedId = searchRequest.person_ids?.[0];
+  const [choosingPeople, setChoosingPeople] = useState(false);
+  const closePicker = React.useCallback(() => setChoosingPeople(false), []);
   const [selected, setSelected] = useState<PersonSummary>();
-  const people = picker.people ?? [];
-  const needSelected = !!selectedId && !!picker.people && !people.some((p) => p.id === selectedId);
+  const selectedId = searchRequest.person_ids?.[0];
+  const choiceCount =
+    (searchRequest.person_ids?.length ?? 0) + (searchRequest.exclude_person_ids?.length ?? 0);
+  const personName = selected && selected.id === selectedId ? selected.name : null;
 
   const [cameraInput, setCameraInput] = useState(searchRequest.camera_model ?? '');
   const [lensInput, setLensInput] = useState(searchRequest.lens_model ?? '');
@@ -224,22 +225,6 @@ export const SearchFilterBar: React.FC = () => {
     searchRequest.date_to_ms,
   ]);
 
-  useEffect(() => {
-    if (!selectedId || !needSelected) return;
-    const controller = new AbortController();
-    void getPerson(selectedId, controller.signal)
-      .then((p) => {
-        if (!controller.signal.aborted) setSelected(p);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setSelected(undefined);
-      });
-    return () => controller.abort();
-  }, [needSelected, selectedId]);
-
-  const personName =
-    people.find((p) => p.id === selectedId)?.name ??
-    (selected?.id === selectedId ? selected?.name : null);
   const activeFilters = filterKeys.flatMap((key) => {
     const name = describeFilter(key, searchRequest, folderName, personName ?? undefined);
     return name ? [{ key, name }] : [];
@@ -475,48 +460,32 @@ export const SearchFilterBar: React.FC = () => {
           </label>
 
           <div className="settings-field" style={{ marginBottom: 0 }}>
-            <span className="workspace-label">Person</span>
-            {(personQuery || picker.more) && (
-              <input
-                type="search"
-                aria-label="Find a person"
-                className="text-input"
-                placeholder="Find a person"
-                value={personQuery}
-                onChange={(e) => setPersonQuery(e.currentTarget.value)}
+            <span className="workspace-label">People</span>
+            <button
+              {...dialogTriggerProps}
+              type="button"
+              className="button choose-people-filter"
+              aria-label="Choose people"
+              onClick={() => setChoosingPeople(true)}
+            >
+              <span>
+                {choiceCount === 1 && personName
+                  ? personName
+                  : choiceCount
+                    ? `${choiceCount} selected`
+                    : 'Choose people'}
+              </span>
+            </button>
+            {choosingPeople && (
+              <PeopleFilterPicker
+                initial={searchRequest}
+                onClose={closePicker}
+                onApply={(patch, person) => {
+                  setSelected(person);
+                  closePicker();
+                  executeSearch(patch);
+                }}
               />
-            )}
-            {picker.failed && (
-              <button type="button" className="button" onClick={picker.retry}>
-                Retry people
-              </button>
-            )}
-            <Dropdown
-              label="Person"
-              value={searchRequest.person_ids?.[0] ?? ''}
-              options={[
-                ['', 'Any person'] as const,
-                ...(needSelected && selected && selected.id === selectedId ? [selected] : [])
-                  .concat(people)
-                  .map((person) => [person.id, person.name || 'Unnamed'] as const),
-              ]}
-              onChange={(val) => {
-                setSelected(people.find((person) => person.id === val));
-                executeSearch({
-                  person_ids: val ? [val] : null,
-                  match_any_person: false,
-                });
-              }}
-            />
-            {picker.more && (
-              <button
-                type="button"
-                className="button"
-                disabled={picker.busy}
-                onClick={picker.loadMore}
-              >
-                More people
-              </button>
             )}
           </div>
 

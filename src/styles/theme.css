@@ -5855,3 +5855,84 @@ dialog.album-picker, dialog.person-name-review { width: min(480px, calc(100vw - 
 .person-name-option:focus-within { outline: 2px solid var(--accent-blue); outline-offset: -2px; }
 .person-name-option input { accent-color: var(--accent-blue); }
 .person-name-review .confirm-actions { flex-wrap: wrap; }
+
+/* Show a face with the name, including when two names are identical. */
+.choose-people-filter { width: 100%; justify-content: flex-start; }
+.choose-people-filter span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog.people-filter-picker {
+  width: min(480px, calc(100vw - 24px));
+  max-height: calc(100dvh - 28px);
+  margin: auto;
+  padding: 0;
+  border-color: var(--border-strong);
+  border-radius: 14px;
+  color: var(--text-primary);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.people-filter-picker::backdrop { background: rgba(0, 0, 0, .60); }
+.people-filter-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: min(630px, calc(100dvh - 32px));
+  min-height: 292px;
+  padding: 14px;
+}
+.people-filter-search, .people-filter-body footer { display: flex; gap: 8px; align-items: center; }
+.people-filter-search .text-input { flex: 1; min-width: 0; height: 40px; font-size: 16px; }
+.people-filter-body footer .button:first-child { margin-right: auto; }
+.people-filter-body .button { min-height: 40px; flex-shrink: 0; }
+.people-filter-search [aria-pressed='true'] { outline: 1px solid var(--accent-blue); }
+.people-filter-body .segmented-control .button { flex: 1; min-height: 32px; }
+.people-filter-list {
+  flex: 1;
+  min-height: 62px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0 -4px;
+  padding: 3px 4px;
+  scrollbar-gutter: stable;
+}
+.people-filter-list > [role='status'] { margin: auto; color: var(--text-secondary); }
+.people-filter-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 56px;
+  gap: 6px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.people-filter-row[data-choice='include'] { border-color: var(--accent-blue); background: color-mix(in srgb, var(--accent-blue) 9%, transparent); }
+.people-filter-row[data-choice='exclude'] { border-color: #db846b; background: #e084690f; }
+.people-filter-row button {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  min-height: 46px;
+  background: transparent;
+  color: inherit;
+  padding: 4px;
+  border: 0;
+  border-radius: 7px;
+}
+.people-filter-row button:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: -1px; }
+.people-filter-row button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 7%, transparent); }
+.people-filter-include { flex: 1; min-width: 0; text-align: left; }
+.people-filter-include svg, .people-filter-exclude { flex-shrink: 0; }
+.people-filter-row .people-filter-exclude { font-size: 12px; gap: 4px; padding-inline: 8px; }
+.people-filter-row .people-filter-exclude[aria-pressed='true'] { background: #de7a5c30; }
+.people-filter-name { min-width: 0; flex: 1; }
+.people-filter-name strong { display: block; overflow-wrap: anywhere; font-weight: 500; font-size: 14px; }
+.people-filter-name small { display: block; margin-top: 1px; font-size: 12px; color: var(--text-secondary); }
+@media (max-width: 420px), (max-height: 480px) {
+  .people-filter-body { gap: 6px; padding: 9px; }
+  .people-filter-row .people-filter-exclude { padding-inline: 4px; }
+  .people-filter-body footer { gap: 5px; }
+}
