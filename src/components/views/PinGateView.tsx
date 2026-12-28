@@ -153,6 +153,7 @@ export const PinGateView: React.FC = () => {
                 className={shake ? 'pin-input shake' : 'pin-input'}
                 onAnimationEnd={() => setShake(false)}
                 type="password"
+                readOnly={submitting}
                 inputMode="numeric"
                 pattern="[0-9]*"
                 autoComplete="off"
@@ -189,9 +190,11 @@ export const PinGateView: React.FC = () => {
                     key={profile.id}
                     type="button"
                     role="radio"
+                    disabled={submitting}
                     aria-checked={selected}
                     className={`profile-card ${selected ? 'is-selected' : ''}`}
                     onClick={() => {
+                      if (!selected) setProfilePin('');
                       setSelectedProfileId(profile.id);
                       setError(null);
                     }}
@@ -215,6 +218,7 @@ export const PinGateView: React.FC = () => {
                 className={shake ? 'pin-input shake' : 'pin-input'}
                 onAnimationEnd={() => setShake(false)}
                 type="password"
+                readOnly={submitting}
                 inputMode="numeric"
                 pattern="[0-9]*"
                 autoComplete="off"
@@ -241,8 +245,11 @@ export const PinGateView: React.FC = () => {
             <button
               type="button"
               className="button button-quiet"
+              disabled={submitting}
               onClick={() => {
                 setForceServerStep(true);
+                setVerifiedServerPin(null);
+                setServerPin('');
                 setProfilePin('');
                 setError(null);
               }}

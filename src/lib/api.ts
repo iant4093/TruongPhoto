@@ -146,8 +146,8 @@ interface RequestOptions extends RequestInit {
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const generation = profileGeneration();
   const current = () => {
-    if (generation !== profileGeneration())
-      throw new DOMException('The active profile changed.', 'AbortError');
+    if (options.signal?.aborted || generation !== profileGeneration())
+      throw new DOMException('This request is no longer current.', 'AbortError');
   };
   const { skipUnauthorizedHandler = false, headers: customHeaders, ...init } = options;
   const headers = new Headers(customHeaders);
@@ -220,12 +220,12 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 export const getHealth = (): Promise<HealthResponse> =>
   request<HealthResponse>('/api/health', { method: 'GET' });
 
-export const getSystemInfo = (): Promise<SystemInfoResponse> =>
-  request<SystemInfoResponse>('/api/system/info', { method: 'GET' });
+export const getSystemInfo = (signal?: AbortSignal): Promise<SystemInfoResponse> =>
+  request<SystemInfoResponse>('/api/system/info', { method: 'GET', signal });
 
 // First-Run Setup
-export const getSetupStatus = (): Promise<SetupStatusResponse> =>
-  request<SetupStatusResponse>('/api/setup/status', { method: 'GET' });
+export const getSetupStatus = (signal?: AbortSignal): Promise<SetupStatusResponse> =>
+  request<SetupStatusResponse>('/api/setup/status', { method: 'GET', signal });
 
 export const initializeSetup = (req: SetupInitializeRequest): Promise<AuthLoginResponse> =>
   request<AuthLoginResponse>('/api/setup/initialize', {
@@ -234,29 +234,39 @@ export const initializeSetup = (req: SetupInitializeRequest): Promise<AuthLoginR
   });
 
 // Auth
-export const getAuthStatus = (): Promise<AuthStatusResponse> =>
+export const getAuthStatus = (signal?: AbortSignal): Promise<AuthStatusResponse> =>
   request<AuthStatusResponse>('/api/auth/status', {
     method: 'GET',
+    signal,
     skipUnauthorizedHandler: true,
   });
 
-export const verifyServerPin = (serverPin: string): Promise<ServerPinResponse> =>
+export const verifyServerPin = (
+  serverPin: string,
+  signal?: AbortSignal,
+): Promise<ServerPinResponse> =>
   request<ServerPinResponse>('/api/auth/server-pin', {
     method: 'POST',
+    signal,
     body: JSON.stringify({ server_pin: serverPin }),
     skipUnauthorizedHandler: true,
   });
 
-export const loginWithProfilePin = (req: LoginRequest): Promise<AuthLoginResponse> =>
+export const loginWithProfilePin = (
+  req: LoginRequest,
+  signal?: AbortSignal,
+): Promise<AuthLoginResponse> =>
   request<AuthLoginResponse>('/api/auth/login', {
     method: 'POST',
+    signal,
     body: JSON.stringify(req),
     skipUnauthorizedHandler: true,
   });
 
-export const desktopBootstrap = (token: string): Promise<AuthLoginResponse> =>
+export const desktopBootstrap = (token: string, signal?: AbortSignal): Promise<AuthLoginResponse> =>
   request<AuthLoginResponse>('/api/auth/desktop-bootstrap', {
     method: 'POST',
+    signal,
     body: JSON.stringify({ token }),
     skipUnauthorizedHandler: true,
   });
@@ -268,12 +278,12 @@ export const logout = (signal?: AbortSignal): Promise<void> =>
     skipUnauthorizedHandler: true,
   });
 
-export const getMe = (): Promise<MeResponse> =>
-  request<MeResponse>('/api/auth/me', { method: 'GET' });
+export const getMe = (signal?: AbortSignal): Promise<MeResponse> =>
+  request<MeResponse>('/api/auth/me', { method: 'GET', signal });
 
 // Watched Folders
-export const listFolders = async (): Promise<FolderView[]> => {
-  const data = await request<{ items: FolderView[] }>('/api/folders', { method: 'GET' });
+export const listFolders = async (signal?: AbortSignal): Promise<FolderView[]> => {
+  const data = await request<{ items: FolderView[] }>('/api/folders', { method: 'GET', signal });
   return data.items;
 };
 
@@ -297,8 +307,11 @@ export const deleteFolder = (id: string): Promise<void> =>
   request<void>(`/api/folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
 // Admin Users, Server PIN, Settings & Backup
-export const listAdminUsers = async (): Promise<AdminUserView[]> => {
-  const data = await request<{ items: AdminUserView[] }>('/api/admin/users', { method: 'GET' });
+export const listAdminUsers = async (signal?: AbortSignal): Promise<AdminUserView[]> => {
+  const data = await request<{ items: AdminUserView[] }>('/api/admin/users', {
+    method: 'GET',
+    signal,
+  });
   return data.items;
 };
 
@@ -335,8 +348,8 @@ export const updateServerPin = (req: UpdateServerPinRequest): Promise<void> =>
     skipUnauthorizedHandler: true,
   });
 
-export const getAdminSettings = (): Promise<AppSettings> =>
-  request<AppSettings>('/api/admin/settings', { method: 'GET' });
+export const getAdminSettings = (signal?: AbortSignal): Promise<AppSettings> =>
+  request<AppSettings>('/api/admin/settings', { method: 'GET', signal });
 
 export const updateAdminSettings = (patch: PartialAppSettings): Promise<AppSettings> =>
   request<AppSettings>('/api/admin/settings', {

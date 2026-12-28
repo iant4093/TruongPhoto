@@ -227,9 +227,11 @@ describe('PinGateView', () => {
 
     expect(screen.getByRole('radio', { name: /Ian/i })).toBeTruthy();
     const guestRadio = screen.getByRole('radio', { name: /Guest/i });
+    const profilePinInput = screen.getByLabelText<HTMLInputElement>('Profile PIN');
+    fireEvent.change(profilePinInput, { target: { value: '1234' } });
     fireEvent.click(guestRadio);
+    expect(profilePinInput.value).toBe('');
 
-    const profilePinInput = screen.getByLabelText('Profile PIN');
     // Invalid 3-digit Profile PIN rejected client-side
     fireEvent.change(profilePinInput, { target: { value: '123' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));

@@ -1,3 +1,4 @@
+import { withConnectionDeadline } from '../lib/connection';
 import { pageHidden } from '../lib/pageVisibility';
 import { create } from 'zustand';
 import {
@@ -545,13 +546,20 @@ export const useAppStore = create<AppState>((set, get) => {
     chatSeq++;
   };
 
-  const loadAuthenticatedSession = async (): Promise<void> => {
-    const [me, sysInfo, folders] = await Promise.all([getMe(), getSystemInfo(), listFolders()]);
+  const loadAuthenticatedSession = async (signal: AbortSignal): Promise<void> => {
+    const [me, sysInfo, folders] = await Promise.all([
+      getMe(signal),
+      getSystemInfo(signal),
+      listFolders(signal),
+    ]);
 
     let adminUsers: AdminUserView[] = [];
     let adminSettings: AppSettings | null = null;
     if (me.user.role === 'admin') {
-      [adminUsers, adminSettings] = await Promise.all([listAdminUsers(), getAdminSettings()]);
+      [adminUsers, adminSettings] = await Promise.all([
+        listAdminUsers(signal),
+        getAdminSettings(signal),
+      ]);
     }
 
     const previous = get();
@@ -583,6 +591,63 @@ export const useAppStore = create<AppState>((set, get) => {
     });
 
     get().connectWs();
+  };
+
+  let startup: { controller: AbortController; pending: Promise<void> } | null = null;
+  const cancelStartup = () => {
+    startup?.controller.abort();
+    startup = null;
+  };
+  const openLibrary = async (signal: AbortSignal) => {
+    const status = await getAuthStatus(signal);
+    if ((!status.initialized || !status.authenticated) && get().user) {
+      leaveProfile();
+      set(signedOutState());
+    }
+    if (!status.initialized) {
+      const setupStatus = await getSetupStatus(signal);
+      set({
+        initialized: false,
+        authenticated: false,
+        serverGatePassed: false,
+        desktopPinLock: status.desktop_pin_lock,
+        profiles: null,
+        user: null,
+        allowedFolderIds: null,
+        setupStatus,
+      });
+      return;
+    }
+
+    if (!status.authenticated) {
+      if (isTauri() && !status.desktop_pin_lock) {
+        try {
+          const info = await getDesktopBootstrap();
+          // A native call can finish even after a timeout or sign-out.
+          if (signal.aborted) return;
+          await desktopBootstrap(info.desktop_bootstrap_token, signal);
+          return loadAuthenticatedSession(signal);
+        } catch (err) {
+          // A locked desktop can still use the PIN screen. Leave network
+          // failures retryable instead of asking for an unrelated PIN.
+          if (!(err instanceof ApiClientError && [401, 403].includes(err.status))) throw err;
+        }
+      }
+
+      set({
+        initialized: true,
+        authenticated: false,
+        serverGatePassed: status.server_gate_passed,
+        desktopPinLock: status.desktop_pin_lock,
+        profiles: status.profiles,
+        user: null,
+        allowedFolderIds: null,
+        setupStatus: null,
+      });
+      return;
+    }
+
+    await loadAuthenticatedSession(signal);
   };
 
   return {
@@ -1184,8 +1249,9 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    bootstrap: async () => {
-      if (get().signOutState === 'pending') return;
+    bootstrap: () => {
+      if (get().signOutState === 'pending') return Promise.resolve();
+      if (startup) return startup.pending;
       setUnauthorizedHandler(() => get().handleUnauthorized());
       if (signOutInterrupted()) {
         set({
@@ -1194,86 +1260,42 @@ export const useAppStore = create<AppState>((set, get) => {
           bootstrapping: false,
           signOutState: 'unconfirmed',
         });
-        return;
+        return Promise.resolve();
       }
-      set({ bootstrapping: true, bootstrapError: null });
-
-      try {
-        const status = await getAuthStatus();
-        if ((!status.initialized || !status.authenticated) && get().user) {
-          leaveProfile();
-          set(signedOutState());
-        }
-        if (!status.initialized) {
-          const setupStatus = await getSetupStatus();
-          set({
-            initialized: false,
-            authenticated: false,
-            serverGatePassed: false,
-            desktopPinLock: status.desktop_pin_lock,
-            profiles: null,
-            user: null,
-            allowedFolderIds: null,
-            setupStatus,
-            bootstrapping: false,
-          });
-          return;
-        }
-
-        if (!status.authenticated) {
-          if (isTauri() && !status.desktop_pin_lock) {
-            try {
-              const info = await getDesktopBootstrap();
-              await desktopBootstrap(info.desktop_bootstrap_token);
-              await loadAuthenticatedSession();
-              set({ bootstrapping: false });
-              return;
-            } catch {
-              // Fall through to PinGateView if desktop bootstrap fails or is locked
-            }
-          }
-
-          set({
-            initialized: true,
-            authenticated: false,
-            serverGatePassed: status.server_gate_passed,
-            desktopPinLock: status.desktop_pin_lock,
-            profiles: status.profiles,
-            user: null,
-            allowedFolderIds: null,
-            setupStatus: null,
-            bootstrapping: false,
-          });
-          return;
-        }
-
-        await loadAuthenticatedSession();
-        set({ bootstrapping: false });
-      } catch (err) {
-        set({
-          bootstrapping: false,
-          bootstrapError: errorMessage(err),
+      const controller = new AbortController();
+      const pending = withConnectionDeadline(openLibrary, controller)
+        .catch((err) => {
+          if (startup?.controller === controller) set({ bootstrapError: errorMessage(err) });
+        })
+        .finally(() => {
+          if (startup?.controller !== controller) return;
+          startup = null;
+          set({ bootstrapping: false });
         });
-      }
+      startup = { controller, pending };
+      set({ bootstrapping: true, bootstrapError: null });
+      return pending;
     },
 
-    submitServerPin: async (pin) => {
-      const res = await verifyServerPin(pin);
-      set({
-        serverGatePassed: true,
-        profiles: res.profiles,
-      });
-      return res.profiles;
-    },
+    submitServerPin: (pin) =>
+      withConnectionDeadline(async (signal) => {
+        const res = await verifyServerPin(pin, signal);
+        set({ serverGatePassed: true, profiles: res.profiles });
+        return res.profiles;
+      }),
 
-    submitProfileLogin: async (userId, profilePin, serverPin = null) => {
-      await loginWithProfilePin({
-        user_id: userId,
-        profile_pin: profilePin,
-        server_pin: serverPin,
-      });
-      await loadAuthenticatedSession();
-    },
+    submitProfileLogin: (userId, profilePin, serverPin = null) =>
+      withConnectionDeadline(async (signal) => {
+        await loginWithProfilePin(
+          {
+            user_id: userId,
+            profile_pin: profilePin,
+            server_pin: serverPin,
+          },
+          signal,
+        );
+        await loadAuthenticatedSession(signal);
+      }),
 
     completeSetup: async (req) => {
       try {
@@ -1287,11 +1309,12 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         throw err;
       }
-      await loadAuthenticatedSession();
+      await withConnectionDeadline(loadAuthenticatedSession);
     },
 
     logout: async () => {
       if (get().signOutState === 'pending') return;
+      cancelStartup();
       rememberSignOut(true);
       if (get().authenticated && (get().activeNav === 'chat' || get().chatSending)) {
         void releaseChat().catch(() => {});
@@ -1591,8 +1614,9 @@ export const useAppStore = create<AppState>((set, get) => {
         get().authenticated &&
         !get().desktopPinLock &&
         isDesktopAccount(get().user, get().adminUsers);
+      cancelStartup();
       leaveProfile();
-      set(signedOutState());
+      set({ ...signedOutState(), bootstrapping: false });
       if (desktopRelogin) {
         desktopReloginInFlight = true;
         void get()
@@ -1604,6 +1628,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     resetForTest: () => {
+      cancelStartup();
       cancelChatHistory();
       clearProfileMemory();
       clearAiBusy();

@@ -491,6 +491,125 @@ describe('useAppStore.ts', () => {
     expect(useAppStore.getState().signOutState).toBeNull();
   });
 
+  it('coalesces simultaneous starts, times out stalled reads and ignores a late reply after retry', async () => {
+    vi.useFakeTimers();
+    let finish!: (value: Response) => void;
+    let active: AbortSignal | null = null;
+    let first = true;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/auth/status')
+        return jsonResponse({ initialized: true, authenticated: true });
+      if (url === '/api/auth/me')
+        return jsonResponse({ user: sampleViewer, allowed_folder_ids: ['f-1'] });
+      if (url === '/api/system/info') return jsonResponse(sampleSystemInfo);
+      if (url === '/api/folders' && first) {
+        first = false;
+        active = init!.signal!;
+        // Simulate a response that ignores the browser's cancellation.
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      }
+      if (url === '/api/folders') return jsonResponse({ items: sampleFolders });
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const start = useAppStore.getState().bootstrap;
+    const opening = start();
+    expect(start()).toBe(opening);
+    await vi.advanceTimersByTimeAsync(15_001);
+    await opening;
+    expect(active).toMatchObject({ aborted: true });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(useAppStore.getState()).toMatchObject({
+      bootstrapping: false,
+      authenticated: false,
+      bootstrapError: expect.stringMatching(/timed out/i),
+    });
+    await start();
+    finish(jsonResponse({}, 401));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: true,
+      user: sampleViewer,
+      folders: sampleFolders,
+      bootstrapError: null,
+    });
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  it('does not send a desktop sign-in if the bridge finishes after sign-out', async () => {
+    (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__ =
+      {};
+    let finish!: (value: object) => void;
+    tauriMocks.invoke.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/auth/status')
+        return jsonResponse({ initialized: true, authenticated: false, desktop_pin_lock: false });
+      if (url === '/api/auth/logout') return new Response(null, { status: 204 });
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const opening = useAppStore.getState().bootstrap();
+    await vi.waitFor(() => expect(tauriMocks.invoke).toHaveBeenCalledTimes(1));
+    await useAppStore.getState().logout();
+    await opening;
+    finish({ desktop_bootstrap_token: 'obsolete' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/auth/status',
+      '/api/auth/logout',
+    ]);
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: false,
+      bootstrapping: false,
+      bootstrapError: null,
+      signOutState: null,
+    });
+  });
+
+  it('aborts sibling reads when an admin setting cannot load and clears the timer', async () => {
+    vi.useFakeTimers();
+    let sibling: AbortSignal | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        switch (String(input)) {
+          case '/api/auth/status':
+            return jsonResponse({ initialized: true, authenticated: true });
+          case '/api/auth/me':
+            return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+          case '/api/system/info':
+            return jsonResponse(sampleSystemInfo);
+          case '/api/folders':
+            return jsonResponse({ items: sampleFolders });
+          case '/api/admin/users':
+            sibling = init!.signal!;
+            return new Promise<Response>(() => {});
+          case '/api/admin/settings':
+            return jsonResponse({ error: { message: 'Server unavailable' } }, 503);
+          default:
+            throw new Error('Unexpected fetch');
+        }
+      }),
+    );
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: false,
+      bootstrapping: false,
+      bootstrapError: 'Server unavailable',
+    });
+    expect(sibling).toMatchObject({ aborted: true });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('bootstraps uninitialized server into SetupWizard state', async () => {
     const authStatus: AuthStatusResponse = {
       initialized: false,
