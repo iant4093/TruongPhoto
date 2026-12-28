@@ -24,9 +24,11 @@ import {
 } from '../lib/api';
 import {
   computeJustifiedRows,
+  layoutRowTiles,
   sameLayoutGeometry,
   type JustifiedRow,
 } from '../lib/justifiedLayout';
+import { timelineTile, type GridSource, type TimelineIndex } from '../lib/timelineIndex';
 import { thumbHashDataUrl } from '../lib/thumbhash';
 import { canExportToFolder, exportPhotosToFolder } from '../lib/exportPhotos';
 import { plural } from '../lib/format';
@@ -168,7 +170,8 @@ interface TileHandlers {
 }
 
 interface TimelineTileProps {
-  asset: AssetSummary;
+  source: AssetSummary | TimelineIndex;
+  index: number;
   width: number;
   height: number;
   isSelected: boolean;
@@ -181,7 +184,8 @@ interface TimelineTileProps {
 
 /** One photo in the grid; re-renders only when its own props change. */
 const TimelineTile = React.memo(function TimelineTile({
-  asset,
+  source,
+  index,
   width,
   height,
   isSelected,
@@ -190,6 +194,10 @@ const TimelineTile = React.memo(function TimelineTile({
   canMutate,
   handlers,
 }: TimelineTileProps) {
+  const asset = useMemo(
+    () => ('layout' in source ? timelineTile(source, index) : source),
+    [source, index],
+  );
   const pill = getTilePill(asset);
   return (
     <div
@@ -258,8 +266,13 @@ const TimelineTile = React.memo(function TimelineTile({
   );
 });
 
+export interface GridBookmark {
+  top: number;
+  anchor: { assetId: string; delta: number } | null;
+}
+
 export interface JustifiedTimelineProps {
-  assets: AssetSummary[];
+  assets: GridSource;
   /** Tiles stand for whole stacks (the main timeline), so trashing one trashes every version. */
   stacksCollapsed?: boolean;
   hasMore?: boolean;
@@ -278,6 +291,8 @@ export interface JustifiedTimelineProps {
    * keeping the old scroll position; reloads of the same list keep the photo on screen.
    */
   scrollResetKey?: string | null;
+  /** Small, view-owned bookmark kept across navigation. */
+  bookmark?: GridBookmark;
 }
 
 export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
@@ -293,6 +308,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   showScrollDate = false,
   stacksCollapsed = false,
   scrollResetKey = null,
+  bookmark,
 }) => {
   const user = useAppStore((s) => s.user);
   const openLightbox = useAppStore((s) => s.openLightbox);
@@ -303,7 +319,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const canMutate = user?.role === 'admin' || user?.role === 'contributor';
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [containerWidth, setContainerWidth] = useState<number>(960);
+  const [containerWidth, setContainerWidth] = useState<number>(0);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   // The photo last clicked, by id: positions shift after Trash, "Load more" or a reload.
   const lastSelectedIdRef = useRef<string | null>(null);
@@ -313,7 +329,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const [loadingAlbums, setLoadingAlbums] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
 
-  // Measure container width before first paint to prevent a 960px Frame-1 layout flash.
+  // Wait for the real width before laying out a large library. A hidden grid or jsdom may report 0.
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -324,7 +340,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       }
     };
 
-    updateWidth(el.clientWidth);
+    updateWidth(el.clientWidth || 960);
 
     if (typeof ResizeObserver === 'undefined') return;
     // Dragging a window edge fires every frame; relayout once the width settles.
@@ -345,30 +361,15 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     };
   }, []);
 
-  // Prune selections that are no longer present in the loaded assets list.
-  useEffect(() => {
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      const assetSet = new Set(assets.map((a) => a.id));
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (assetSet.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [assets]);
-
   const targetRowHeight = containerWidth < 768 ? 130 : 210;
   // ResizeObserver contentRect.width already excludes .justified-timeline's right padding.
-  const effectiveGridWidth = Math.max(240, containerWidth);
+  const effectiveGridWidth = containerWidth > 0 ? Math.max(240, containerWidth) : 0;
 
   // Rows and the id list depend only on which photos are shown, their dates and shapes: a
   // favourite or title change keeps them (tiles read the current photo by index), so it does not
   // lay out the whole library again.
   const geometryRef = useRef<{
-    assets: AssetSummary[];
+    assets: GridSource;
     width: number;
     rowHeight: number;
     rows: JustifiedRow[];
@@ -387,7 +388,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       width: effectiveGridWidth,
       rowHeight: targetRowHeight,
       rows: computeJustifiedRows(assets, effectiveGridWidth, targetRowHeight, ROW_GAP),
-      ids: sameTiles ? prev.ids : assets.map((a) => a.id),
+      ids: sameTiles ? prev.ids : Array.isArray(assets) ? assets.map((a) => a.id) : assets.ids,
     };
     geometryRef.current = next;
     return next;
@@ -395,14 +396,29 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const rows = geometry.rows;
   const allAssetIds = geometry.ids;
 
+  // Prune selections that are no longer present in the loaded assets list.
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const assetSet = new Set(allAssetIds);
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (assetSet.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [allAssetIds]);
+
   // A favourite or new title set in the viewer updates this grid's tile in place. A new
   // favourite outside the grid is passed on too: a favourites-only list adds it back.
-  const assetsRef = useRef(assets);
-  assetsRef.current = assets;
+  const idsRef = useRef(allAssetIds);
+  idsRef.current = allAssetIds;
   useEffect(() => {
     if (!onAssetUpdated) return;
     return subscribeAssetPatches((assetId, patch) => {
-      if (patch.is_favorite === true || assetsRef.current.some((a) => a.id === assetId)) {
+      if (patch.is_favorite === true || idsRef.current.includes(assetId)) {
         onAssetUpdated(assetId, patch);
       }
     });
@@ -432,7 +448,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
         const state = useAppStore.getState();
         const viewerFromHere =
           state.lightboxAssetId !== null && viewerShowsThisGrid(state.lightboxAssetIds);
-        const shown = ids.filter((id) => assetsRef.current.some((a) => a.id === id));
+        const given = idsRef.current;
+        const visible = ids.length > 8 ? new Set(given) : null;
+        const shown = ids.filter((id) => (visible ? visible.has(id) : given.includes(id)));
         if (shown.length > 0) onTrashed(shown);
         return viewerFromHere;
       }),
@@ -462,6 +480,12 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   useEffect(() => {
     const state = useAppStore.getState();
     if (state.lightboxAssetId === null || !viewerShowsThisGrid(state.lightboxAssetIds)) return;
+    if (
+      allAssetIds === state.lightboxAssetIds ||
+      allAssetIds.length === 0 ||
+      state.lightboxAssetIds.includes(allAssetIds[allAssetIds.length - 1])
+    )
+      return;
     const have = new Set(state.lightboxAssetIds);
     let firstNew = allAssetIds.length;
     while (firstNew > 0 && !have.has(allAssetIds[firstNew - 1])) firstNew -= 1;
@@ -493,24 +517,6 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     });
   }, [hasMore, loadingMore, onLoadMore, viewerShowsThisGrid]);
 
-  // Position of each photo, built only when a shift-click range selection needs it.
-  const assetIndexCacheRef = useRef<{ assets: AssetSummary[]; map: Map<string, number> } | null>(
-    null,
-  );
-  const getAssetIndex = useCallback(
-    (assetId: string): number => {
-      let cache = assetIndexCacheRef.current;
-      if (!cache || cache.assets !== assets) {
-        const map = new Map<string, number>();
-        assets.forEach((asset, idx) => map.set(asset.id, idx));
-        cache = { assets, map };
-        assetIndexCacheRef.current = cache;
-      }
-      return cache.map.get(assetId) ?? -1;
-    },
-    [assets],
-  );
-
   const getScrollElement = useCallback((): HTMLElement | null => {
     const el = containerRef.current;
     if (!el) return null;
@@ -538,6 +544,9 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     return () => observer.disconnect();
   }, [getScrollElement]);
 
+  // A new key function invalidates every measurement in TanStack Virtual. It
+  // should change when rows are repacked, never just because the user scrolled.
+  const getRowKey = useCallback((index: number) => rows[index]?.key ?? index, [rows]);
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement,
@@ -549,77 +558,71 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     },
     overscan: ROW_OVERSCAN,
     initialRect: { width: 960, height: 800 },
-    getItemKey: (index) => rows[index]?.key ?? index,
+    getItemKey: getRowKey,
   });
 
   // The photo at the top of the screen, and how far into its row the view is scrolled. When the
   // list reloads (an upload, a finished scan, photos trashed above) or the width changes, the
   // view is put back on that photo instead of keeping a pixel position that now shows
   // something else.
-  const scrollAnchorRef = useRef<{ assetId: string; delta: number } | null>(null);
+  const scrollAnchorRef = useRef<GridBookmark['anchor']>(null);
   const scrollResetKeyRef = useRef(scrollResetKey);
-
-  // Re-measure virtual rows before paint whenever row layout or container width changes.
-  useLayoutEffect(() => {
-    rowVirtualizer.measure();
-    const scroller = getScrollElement();
-    if (scrollResetKeyRef.current !== scrollResetKey) {
-      // Another filter's photos: start at the top of them.
-      scrollResetKeyRef.current = scrollResetKey;
-      scrollAnchorRef.current = null;
-      if (scroller && scroller.scrollTop > 0) scroller.scrollTop = 0;
-      return;
-    }
-    const anchor = scrollAnchorRef.current;
-    if (!anchor || !scroller || scroller.scrollTop <= 0) return;
-    const rowIndex = rows.findIndex(
-      (row) => row.type === 'row' && row.items.some((item) => item.asset.id === anchor.assetId),
-    );
-    const start = rowIndex >= 0 ? rowVirtualizer.measurementsCache[rowIndex]?.start : undefined;
-    if (start === undefined) return;
-    const target = Math.max(0, start + anchor.delta);
-    if (Math.abs(scroller.scrollTop - target) > 1) {
-      scroller.scrollTop = target;
-    }
-  }, [rowVirtualizer, rows, containerWidth, targetRowHeight, getScrollElement, scrollResetKey]);
-
+  const restoring = useRef(true);
   const virtualItems = rowVirtualizer.getVirtualItems();
 
-  // "Month Year" of the media at each row, so the floating scroll date can be looked up by index.
-  const rowMonthLabels = useMemo(() => {
-    if (!showScrollDate) return [];
-    // Each day's header and photo rows share the day's month.
-    const labels: string[] = new Array(rows.length);
-    let current = '';
-    for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i];
-      if (row?.type === 'header') current = monthLabel(row.year, row.month);
-      labels[i] = current;
+  // The virtualizer has calculated the new rows by the time this effect runs.
+  // scrollMargin changes when the memories strip arrives, including after navigation.
+  useLayoutEffect(() => {
+    const scroller = getScrollElement();
+    if (!scroller || !rows.length) return;
+    const reset = scrollResetKeyRef.current !== scrollResetKey;
+    scrollResetKeyRef.current = scrollResetKey;
+    const initial = restoring.current;
+    restoring.current = false;
+    const anchor = initial ? bookmark?.anchor : scrollAnchorRef.current;
+    let target = reset ? 0 : initial ? bookmark?.top : undefined;
+    if (!reset && anchor && (initial || scroller.scrollTop > 0)) {
+      const index = allAssetIds.indexOf(anchor.assetId);
+      const rowIndex =
+        index < 0
+          ? -1
+          : rows.findIndex((row) => row.type === 'row' && row.start <= index && index < row.end);
+      const start = rowIndex >= 0 ? rowVirtualizer.measurementsCache[rowIndex]?.start : undefined;
+      if (start !== undefined) target = Math.max(0, start + anchor.delta);
     }
-    return labels;
-  }, [rows, showScrollDate]);
+    if (target !== undefined && Math.abs(scroller.scrollTop - target) > 0.5) {
+      scroller.scrollTop = target;
+    }
+    if (reset) scrollAnchorRef.current = null;
+  }, [rowVirtualizer, rows, allAssetIds, getScrollElement, scrollResetKey, scrollMargin, bookmark]);
 
   const [scrollDate, setScrollDate] = useState<{
     label: string;
     top: number;
     right: number;
   } | null>(null);
-  const firstVisibleItem = virtualItems.find(
-    (item) => item.end > (rowVirtualizer.scrollOffset ?? 0) + 8,
-  );
+  const offset = rowVirtualizer.scrollOffset ?? 0;
+  const firstVisibleItem = virtualItems.find((item) => item.end > offset + 8);
   const firstVisibleIndex = firstVisibleItem?.index;
-  // Recorded after each paint, so a reload's layout effect still sees the photo that was on
-  // screen before the list changed.
+  // Save the first visible photo even when the top edge is on its date header.
+  // Skip the brief render between programmatic scrolling and its scroll event.
   useEffect(() => {
-    const row = firstVisibleItem ? rows[firstVisibleItem.index] : undefined;
-    const first = row?.type === 'row' ? row.items[0] : undefined;
-    scrollAnchorRef.current =
-      first && firstVisibleItem
-        ? {
-            assetId: first.asset.id,
-            delta: (rowVirtualizer.scrollOffset ?? 0) - firstVisibleItem.start,
-          }
+    const scroller = getScrollElement();
+    if (restoring.current || !scroller || Math.abs(scroller.scrollTop - offset) > 1) return;
+    const item =
+      offset >= scrollMargin
+        ? virtualItems.find((v) => v.end > offset + 8 && rows[v.index]?.type === 'row')
+        : undefined;
+    const row = item ? rows[item.index] : undefined;
+    const anchor =
+      item && row?.type === 'row'
+        ? { assetId: allAssetIds[row.start], delta: offset - item.start }
         : null;
+    scrollAnchorRef.current = anchor;
+    if (bookmark) {
+      bookmark.top = offset;
+      bookmark.anchor = anchor;
+    }
   });
   useEffect(() => {
     if (!showScrollDate) return;
@@ -644,8 +647,10 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       if (hideTimer !== null) window.clearTimeout(hideTimer);
     };
   }, [getScrollElement, showScrollDate]);
+  const firstRow = firstVisibleIndex !== undefined ? rows[firstVisibleIndex] : undefined;
+  const dateHeader = firstRow?.type === 'row' ? firstRow.header : firstRow;
   const scrollDateLabel =
-    firstVisibleIndex !== undefined ? (rowMonthLabels[firstVisibleIndex] ?? '') : '';
+    showScrollDate && scrollDate && dateHeader ? monthLabel(dateHeader.year, dateHeader.month) : '';
 
   // While flinging or dragging the scrollbar, tiles that only fly past would each start (and then
   // abort) a thumbnail request. Defer requests until scrolling slows so the tiles you land on
@@ -751,16 +756,16 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     (assetId: string, shiftKey: boolean) => {
       const anchorId = lastSelectedIdRef.current;
       const wantsRange = shiftKey && anchorId !== null;
-      const idx = wantsRange ? getAssetIndex(assetId) : -1;
-      const anchor = wantsRange ? getAssetIndex(anchorId) : -1;
+      const idx = wantsRange ? allAssetIds.indexOf(assetId) : -1;
+      const anchor = wantsRange ? allAssetIds.indexOf(anchorId) : -1;
       setSelectedIds((prev) => {
         const next = new Set(prev);
         if (shiftKey && anchor >= 0 && idx >= 0) {
           const start = Math.min(anchor, idx);
           const end = Math.max(anchor, idx);
           for (let i = start; i <= end; i += 1) {
-            const target = assets[i];
-            if (target) next.add(target.id);
+            const target = allAssetIds[i];
+            if (target) next.add(target);
           }
         } else {
           if (next.has(assetId)) next.delete(assetId);
@@ -770,7 +775,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
       });
       lastSelectedIdRef.current = assetId;
     },
-    [getAssetIndex, assets],
+    [allAssetIds],
   );
 
   const handleToggleFavorite = async (asset: AssetSummary) => {
@@ -833,7 +838,12 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     const trashed = new Set(ids);
     const keepsOtherVersions =
       !stacksCollapsed &&
-      assetsRef.current.some((a) => trashed.has(a.id) && (a.stack_count ?? 1) > 1);
+      (Array.isArray(assets)
+        ? assets.some((a) => trashed.has(a.id) && (a.stack_count ?? 1) > 1)
+        : assets.ids.some(
+            (id, i) =>
+              trashed.has(id) && assets.layout.stack_counts[assets.positions?.[i] ?? i] > 1,
+          ));
     onAssetsTrashed?.(ids);
     noteAssetsTrashed(ids);
     if (!onAssetsTrashed || keepsOtherVersions || useAppStore.getState().searchActive) {
@@ -1123,16 +1133,16 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
 
     return (
       <div className="timeline-row" style={{ height: row.height }}>
-        {row.items.map((item) => {
-          // Rows are kept across favourite/title changes; the current photo is in `assets`.
-          const asset = assets[item.index] ?? item.asset;
+        {layoutRowTiles(row, assets).map((item) => {
+          const id = allAssetIds[item.index];
           return (
             <TimelineTile
-              key={asset.id}
-              asset={asset}
+              key={id}
+              source={Array.isArray(assets) ? assets[item.index] : assets}
+              index={item.index}
               width={item.width}
               height={item.height}
-              isSelected={selectedIds.has(asset.id)}
+              isSelected={selectedIds.has(id)}
               flinging={flinging}
               selectable={selectable}
               canMutate={canMutate}
@@ -1158,8 +1168,8 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
     const shown = new Set<string>();
     for (const row of shownRows) {
       if (row?.type !== 'row') continue;
-      for (const item of row.items) {
-        const id = assets[item.index]?.id;
+      for (let i = row.start; i < row.end; i++) {
+        const id = allAssetIds[i];
         if (id !== undefined && requested.has(id)) shown.add(id);
       }
     }

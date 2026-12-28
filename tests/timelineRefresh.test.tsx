@@ -3,11 +3,15 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { JustifiedTimeline } from '../src/components/JustifiedTimeline';
 import {
-  applyTimelinePlaceholders,
-  layoutMatchesAssets,
-  timelineLayoutToAssets,
-} from '../src/lib/api';
-import { sameLayoutGeometry } from '../src/lib/justifiedLayout';
+  needsTimelinePreviews,
+  patchTimeline,
+  refreshTimeline,
+  timelineIndex,
+  timelineTile,
+  withTimelinePreviews,
+  type TimelineIndex,
+} from '../src/lib/timelineIndex';
+import { sameLayoutGeometry, computeJustifiedRows } from '../src/lib/justifiedLayout';
 import { useAppStore } from '../src/store/useAppStore';
 import type { TimelineLayoutResponse, UserPublic } from '../src/types/api';
 
@@ -50,22 +54,33 @@ function layout(n: number): TimelineLayoutResponse {
   };
 }
 
+const expand = (index: TimelineIndex) => index.ids.map((_, i) => timelineTile(index, i));
+
+function change(
+  index: TimelineIndex,
+  ...args: Parameters<typeof patchTimeline> extends [TimelineIndex, ...infer Rest] ? Rest : never
+) {
+  const result = patchTimeline(index, ...args);
+  if (result === 'reload') throw new Error('Unexpected reload');
+  return result;
+}
+
 describe('timeline refresh', () => {
   it('recognises a refresh that changed nothing', () => {
     const l = layout(6);
-    const shown = timelineLayoutToAssets({ ...l, placeholder_hashes: l.ids.map(() => 'h') });
-    expect(layoutMatchesAssets(l, shown)).toBe(true);
-    expect(layoutMatchesAssets({ ...l, flags: l.flags.map(() => 0) }, shown)).toBe(false);
-    expect(layoutMatchesAssets({ ...l, titles: { '3': 'Lake' } }, shown)).toBe(false);
-    expect(layoutMatchesAssets({ ...l, titles: {} }, shown)).toBe(false);
-    expect(layoutMatchesAssets({ ...l, durations_ms: {} }, shown)).toBe(false);
-    expect(layoutMatchesAssets({ ...l, thumb_versions: l.ids.map(() => 2) }, shown)).toBe(false);
-    expect(layoutMatchesAssets(layout(5), shown)).toBe(false);
+    const shown = timelineIndex({ ...l, placeholder_hashes: l.ids.map(() => 'h') });
+    expect(refreshTimeline(shown, l)).toBe(shown);
+    expect(refreshTimeline(shown, { ...l, flags: l.flags.map(() => 0) })).not.toBe(shown);
+    expect(refreshTimeline(shown, { ...l, titles: { '3': 'Lake' } })).not.toBe(shown);
+    expect(refreshTimeline(shown, { ...l, titles: {} })).not.toBe(shown);
+    expect(refreshTimeline(shown, { ...l, durations_ms: {} })).not.toBe(shown);
+    expect(refreshTimeline(shown, { ...l, thumb_versions: l.ids.map(() => 2) })).not.toBe(shown);
+    expect(refreshTimeline(shown, layout(5))).not.toBe(shown);
   });
 
   it('keeps known placeholders for the same thumbnail, also when photos shift', () => {
     const l = layout(6);
-    const shown = timelineLayoutToAssets({
+    const shown = timelineIndex({
       ...l,
       placeholder_hashes: l.ids.map((id) => `h-${id}`),
     });
@@ -83,7 +98,7 @@ describe('timeline refresh', () => {
       thumb_versions: [1, 1, 1, 1, 2, 1, 1],
       placeholder_colors: [null, ...l.placeholder_colors!],
     };
-    const assets = timelineLayoutToAssets(next, shown);
+    const assets = expand(refreshTimeline(shown, next));
     expect(assets.map((a) => a.placeholder_hash)).toEqual([
       null,
       'h-id-0',
@@ -95,21 +110,78 @@ describe('timeline refresh', () => {
     ]);
   });
 
-  it('applies loaded placeholders in one pass, by id when tiles moved', () => {
-    const l = layout(3);
-    const items = timelineLayoutToAssets(l);
+  it('matches late previews after trash and ignores other orders and versions', () => {
+    const index = timelineIndex(layout(3));
     const hashes = ['a', 'b', 'c'];
-    const shown = applyTimelinePlaceholders(items, l.ids, hashes);
-    expect(shown.map((a) => a.placeholder_hash)).toEqual(hashes);
-    expect(applyTimelinePlaceholders(shown, l.ids, hashes)).toBe(shown);
-    const afterTrash = [items[0], items[2]];
+    const previews = { ids_fingerprint: 'fp', hashes };
+    const shown = withTimelinePreviews(index, previews);
+    expect(shown.ids).toBe(index.ids);
+    expect(expand(shown).map((a) => a.placeholder_hash)).toEqual(hashes);
+    expect(withTimelinePreviews(shown, previews)).toBe(shown);
+    expect(withTimelinePreviews(index, { ...previews, ids_fingerprint: 'new' })).toBe(index);
+    expect(withTimelinePreviews(index, { ...previews, hashes: [] })).toBe(index);
+    const afterTrash = change(index, ['id-1'], 'trash');
     expect(
-      applyTimelinePlaceholders(afterTrash, l.ids, hashes).map((a) => a.placeholder_hash),
+      expand(withTimelinePreviews(afterTrash, previews)).map((a) => a.placeholder_hash),
     ).toEqual(['a', 'c']);
+    expect(expand(afterTrash)[1]).toMatchObject({ kind: 'video', duration_ms: 5000 });
+  });
+
+  it('only requests previews for tiles with a missing, generated hash', () => {
+    const l = layout(4);
+    expect(needsTimelinePreviews(l)).toBe(false);
+    l.flags[2] |= 8;
+    expect(needsTimelinePreviews(l)).toBe(true);
+    l.placeholder_hashes = [null, null, 'ready', null];
+    expect(needsTimelinePreviews(l)).toBe(false);
+  });
+
+  it('keeps tile order through bulk unfavourite, undo in another order, trash and title edits', () => {
+    const base = layout(6);
+    base.flags.fill(15);
+    const initial = timelineIndex(base);
+    const removed = change(initial, ['id-0', 'id-2', 'id-1', 'id-2'], { is_favorite: false }, true);
+    expect(removed.ids).toEqual(['id-3', 'id-4', 'id-5']);
+    expect(base.flags).toEqual(Array(6).fill(15));
+    const edited = change(removed, ['id-3'], { title: 'Edited' });
+    expect(timelineTile(edited, 0).title).toBe('Edited');
+    expect(edited.layout.flags).toBe(removed.layout.flags);
+    expect(sameLayoutGeometry(removed, edited)).toBe(true);
+    const trashed = change(edited, ['id-1', 'id-4', 'unknown'], 'trash');
+    const back = change(trashed, ['id-2', 'id-0', 'id-1'], { is_favorite: true }, true);
+    expect(back.ids).toEqual(['id-0', 'id-2', 'id-3', 'id-5']);
+    expect(timelineTile(back, 1)).toMatchObject({
+      is_favorite: true,
+      stack_has_raw: true,
+      stack_has_edited: true,
+    });
+    expect(change(back, ['id-1', 'id-4'], 'trash')).toBe(back);
+    expect(patchTimeline(back, ['unknown'], { is_favorite: true }, true)).toBe('reload');
+    expect(patchTimeline(back, back.ids, { is_favorite: true }, true)).toBe(back);
+    expect(refreshTimeline(back, base).ids).toEqual(base.ids);
+  });
+
+  it('lays out compact columns and expanded summaries identically, including after removal', () => {
+    const l = layout(1000);
+    const index = change(timelineIndex(l), ['id-1', 'id-2', 'id-256', 'id-900'], 'trash');
+    const expanded = expand(index);
+    for (const [width, height] of [
+      [360, 130],
+      [1700, 210],
+    ]) {
+      expect(computeJustifiedRows(index, width, height)).toEqual(
+        computeJustifiedRows(expanded, width, height),
+      );
+    }
+    const first = timelineIndex(l);
+    const refreshed = refreshTimeline(first, { ...layout(1000), titles: { '1': 'new' } });
+    expect(sameLayoutGeometry(first, refreshed)).toBe(true);
+    expect(refreshed.ids).toBe(first.ids);
+    expect(sameLayoutGeometry(index, refreshed)).toBe(false);
   });
 
   it('keeps the layout when only a favourite or title changes', () => {
-    const items = timelineLayoutToAssets(layout(4));
+    const items = expand(timelineIndex(layout(4)));
     const fav = items.slice();
     fav[1] = { ...items[1], is_favorite: true, title: 'x' };
     expect(sameLayoutGeometry(items, fav)).toBe(true);
@@ -134,7 +206,27 @@ describe('timeline grid updates', () => {
   });
 
   const tiles = () =>
-    timelineLayoutToAssets(layout(3)).map((a, i) => ({ ...a, title: `Photo ${i}` }));
+    expand(timelineIndex(layout(3))).map((a, i) => ({ ...a, title: `Photo ${i}` }));
+
+  it('renders compact columns and gives the viewer the visible IDs', () => {
+    const initial = timelineIndex(layout(5));
+    const assets = change(initial, ['id-0', 'id-2'], 'trash');
+    const { rerender } = render(<JustifiedTimeline assets={assets} />);
+    const beach = screen.getByRole('button', { name: 'Beach' });
+    fireEvent.click(beach);
+    expect(useAppStore.getState().lightboxAssetIds).toEqual(['id-1', 'id-3', 'id-4']);
+    expect(useAppStore.getState().lightboxAssetId).toBe('id-3');
+    act(() => useAppStore.getState().closeLightbox());
+    const updated = change(assets, ['id-3'], { title: 'Ocean', is_favorite: true });
+    rerender(<JustifiedTimeline assets={updated} />);
+    expect(screen.queryByRole('button', { name: 'Beach' })).toBeNull();
+    expect(
+      screen
+        .getByRole('button', { name: 'Ocean' })
+        .querySelector('.tile-fav-btn')
+        ?.getAttribute('aria-pressed'),
+    ).toBe('true');
+  });
 
   it('shows a favourite set on a tile whose row is kept', () => {
     const assets = tiles();

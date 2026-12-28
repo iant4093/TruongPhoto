@@ -103,7 +103,7 @@ describe('People grid', () => {
           kinds: [0, 0],
           kind_names: ['photo'],
           stack_counts: [2, 2],
-          flags: [0, 0],
+          flags: ids.map(() => 8), // ThumbHash is available, fetched after layout
           titles: {},
           durations_ms: {},
           thumb_versions: [1, 1],

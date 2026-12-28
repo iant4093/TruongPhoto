@@ -5,6 +5,7 @@ import {
   MIN_ASPECT_RATIO,
   computeJustifiedRows,
   endOfMonthMs,
+  layoutRowTiles,
   resolveClampedAspectRatio,
 } from '../src/lib/justifiedLayout';
 import type { AssetSummary } from '../src/types/api';
@@ -90,8 +91,9 @@ describe('justifiedLayout.ts', () => {
     // Every complete row (all except possibly the last incomplete row) fills containerWidth within 1px
     for (let i = 0; i < mediaRows.length - 1; i += 1) {
       const row = mediaRows[i];
+      const tiles = layoutRowTiles(row, assets);
       const totalWidth =
-        row.items.reduce((acc, tile) => acc + tile.width, 0) + gap * (row.items.length - 1);
+        tiles.reduce((acc, tile) => acc + tile.width, 0) + gap * (tiles.length - 1);
       expect(Math.abs(totalWidth - containerWidth)).toBeLessThanOrEqual(1);
       expect(row.height).toBeLessThanOrEqual(210);
       expect(row.height).toBeGreaterThan(80);
@@ -117,9 +119,10 @@ describe('justifiedLayout.ts', () => {
     const row = rows.find((r) => r.type === 'row');
     expect(row).toBeDefined();
     if (row && row.type === 'row') {
-      expect(row.items[0].width / row.items[0].height).toBeCloseTo(0.45, 4);
-      expect(row.items[1].width / row.items[1].height).toBeCloseTo(2.5, 4);
-      expect(row.items[2].width / row.items[2].height).toBeCloseTo(1.333, 4);
+      const tiles = layoutRowTiles(row, [ultraTall, ultraWide, missing]);
+      expect(tiles[0].width / tiles[0].height).toBeCloseTo(0.45, 4);
+      expect(tiles[1].width / tiles[1].height).toBeCloseTo(2.5, 4);
+      expect(tiles[2].width / tiles[2].height).toBeCloseTo(1.333, 4);
     }
   });
 
@@ -133,10 +136,11 @@ describe('justifiedLayout.ts', () => {
     expect(mediaRow.type).toBe('row');
     if (mediaRow.type === 'row') {
       expect(mediaRow.height).toBe(210);
-      expect(mediaRow.items).toHaveLength(1);
-      expect(mediaRow.items[0].height).toBe(210);
-      expect(mediaRow.items[0].width).toBeCloseTo(315, 2);
-      expect(mediaRow.items[0].width).toBeLessThan(1400);
+      const tiles = layoutRowTiles(mediaRow, [orphan]);
+      expect(tiles).toHaveLength(1);
+      expect(tiles[0].height).toBe(210);
+      expect(tiles[0].width).toBeCloseTo(315, 2);
+      expect(tiles[0].width).toBeLessThan(1400);
     }
   });
 
@@ -155,6 +159,33 @@ describe('justifiedLayout.ts', () => {
     expect(mobileRows[0].height).toBeLessThanOrEqual(130);
     expect(desktopRows).toHaveLength(1);
     expect(desktopRows[0].height).toBe(210);
+  });
+
+  it('keeps local days, gaps and unknown dates separate without retaining photo objects', () => {
+    const midnight = new Date(2026, 2, 9).getTime();
+    const times = [
+      midnight,
+      midnight - 1,
+      new Date(2026, 2, 8).getTime(),
+      0,
+      -3,
+      Number.NaN,
+      9e15,
+      midnight,
+      new Date(2026, 10, 1, 23, 59).getTime(),
+      new Date(2026, 10, 1).getTime(),
+    ];
+    const assets = times.map((time, i) => makeAsset(String(i), time));
+    const rows = computeJustifiedRows(assets, 800, 210);
+    const headers = rows.filter((row) => row.type === 'header');
+    expect(headers.map((h) => h.count)).toEqual([1, 2, 4, 1, 2]);
+    expect(headers[2].label).toBe('Unknown Date');
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length);
+    const media = rows.filter((row) => row.type === 'row');
+    expect(media.flatMap((row) => layoutRowTiles(row, assets).map((x) => x.index))).toEqual(
+      times.map((_, i) => i),
+    );
+    expect(JSON.stringify(rows)).not.toContain('folder_id');
   });
 
   it('computes accurate endOfMonthMs timestamps including December and leap years', () => {

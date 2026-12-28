@@ -19,13 +19,10 @@ import {
   ApiClientError,
   getCachedMatchCount,
   getPersonLookalikes,
-  applyTimelinePlaceholders,
   getTimelineLayout,
   getTimelinePlaceholders,
-  layoutMatchesAssets,
   listPeople,
   mergePeople,
-  timelineLayoutToAssets,
   triggerFaceClustering,
   updatePerson,
 } from '../../lib/api';
@@ -38,6 +35,13 @@ import type { AssetSummary, PersonMergeSuggestion, PersonSummary } from '../../t
 import { openContextMenu } from '../PhotoMenu';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../../lib/escapeStack';
 import { Dropdown } from '../Dropdown';
+import {
+  needsTimelinePreviews,
+  patchTimeline,
+  refreshTimeline,
+  withTimelinePreviews,
+  type TimelineIndex,
+} from '../../lib/timelineIndex';
 import { JustifiedTimeline } from '../JustifiedTimeline';
 import { Badge, EmptyState, ViewHeader } from '../ui';
 
@@ -290,8 +294,8 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
   onMergedInto,
 }) => {
   const libraryRevision = useAppStore((s) => s.libraryRevision);
-  const [assets, setAssets] = useState<AssetSummary[]>([]);
-  const [totalCount, setTotalCount] = useState(0);
+  const [assets, setAssets] = useState<TimelineIndex | null>(null);
+  const totalCount = assets?.ids.length ?? 0;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showVersions, setShowVersions] = useState(false);
@@ -315,25 +319,13 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
         const layout = await getTimelineLayout(params, signal);
         if (signal.aborted) return;
         loadedMode.current = showVersions;
-        const onScreen = assetsRef.current;
-        const next = layoutMatchesAssets(layout, onScreen)
-          ? onScreen
-          : timelineLayoutToAssets(layout, onScreen);
+        const next = refreshTimeline(assetsRef.current, layout);
         setAssets(next);
-        setTotalCount(layout.total_count);
-        if (next.every((a) => a.placeholder_hash)) return;
-        // Blurred placeholders come separately so the photos can draw first.
+        if (!needsTimelinePreviews(next.layout)) return;
         void getTimelinePlaceholders(params, signal)
           .then((ph) => {
-            if (
-              signal.aborted ||
-              !ph ||
-              ph.ids_fingerprint !== layout.ids_fingerprint ||
-              !Array.isArray(ph.hashes) ||
-              ph.hashes.length !== layout.ids.length
-            )
-              return;
-            setAssets((current) => applyTimelinePlaceholders(current, layout.ids, ph.hashes));
+            if (!signal.aborted)
+              setAssets((current) => current && withTimelinePreviews(current, ph));
           })
           .catch(() => {});
       } catch (err) {
@@ -346,17 +338,30 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
     return () => request.abort();
   }, [person.id, showVersions, reload, libraryRevision]);
 
-  const hasVersions = useMemo(() => assets.some((a) => (a.stack_count ?? 1) > 1), [assets]);
+  const hasVersions = useMemo(
+    () =>
+      assets?.ids.some((_, i) => assets.layout.stack_counts[assets.positions?.[i] ?? i] > 1) ??
+      false,
+    [assets],
+  );
 
-  // Stable, so the grid doesn't re-subscribe to viewer edits on every render.
-  const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
-    setAssets((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
+  const applyChanges = useCallback((ids: string[], patch: Partial<AssetSummary> | 'trash') => {
+    setAssets((current) => {
+      if (!current) return current;
+      const next = patchTimeline(current, ids, patch);
+      return next === 'reload' ? current : next;
+    });
   }, []);
-  const handleAssetsTrashed = useCallback((trashedIds: string[]) => {
-    const removed = new Set(trashedIds);
-    setAssets((prev) => prev.filter((a) => !removed.has(a.id)));
-    setTotalCount((prev) => Math.max(0, prev - trashedIds.length));
-  }, []);
+  const handleAssetUpdated = useCallback(
+    (id: string, patch: Partial<AssetSummary>) => {
+      applyChanges([id], patch);
+    },
+    [applyChanges],
+  );
+  const handleAssetsTrashed = useCallback(
+    (ids: string[]) => applyChanges(ids, 'trash'),
+    [applyChanges],
+  );
 
   const { reviewName, nameDialog } = useNameReview(person.id);
   const handleSaveName = async (nameInput: string) => {
@@ -494,7 +499,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
         <div className="view-loading" role="status">
           Loading photos…
         </div>
-      ) : error ? null : assets.length > 0 ? (
+      ) : error ? null : assets && totalCount > 0 ? (
         // Grouping versions changes browsing only. Trash must still act
         // on the selected image, including when another version has no match.
         <JustifiedTimeline
@@ -502,6 +507,7 @@ const PersonDetail: React.FC<PersonDetailProps> = ({
           assets={assets}
           hasMore={false}
           onAssetUpdated={handleAssetUpdated}
+          onAssetsUpdated={applyChanges}
           onAssetsTrashed={handleAssetsTrashed}
         />
       ) : (
