@@ -2,6 +2,7 @@
  * Keeps the last timeline layout index in IndexedDB so the timeline can draw immediately on
  * the next app start, while the fresh index loads in the background (stale-while-revalidate).
  */
+import { validLayout } from './timelineIndex';
 import { profileGeneration } from './profileCache';
 import type { TimelineLayoutResponse } from '../types/api';
 
@@ -96,58 +97,6 @@ function touch(store: IDBObjectStore, key: string): void {
       }
     };
   };
-}
-
-// A partial or obsolete disk entry must never take down the grid before the
-// network refresh can repair it. Validate the columns together in one pass.
-function validLayout(value: TimelineLayoutResponse | undefined): value is TimelineLayoutResponse {
-  if (!value || !Array.isArray(value.ids)) return false;
-  const size = value.ids.length;
-  if (
-    value.total_count !== size ||
-    !Array.isArray(value.kind_names) ||
-    !value.kind_names.every((kind) => typeof kind === 'string')
-  )
-    return false;
-  for (const column of [
-    value.capture_at_ms,
-    value.aspect_ratios,
-    value.kinds,
-    value.flags,
-    value.stack_counts,
-  ]) {
-    if (!Array.isArray(column) || column.length !== size) return false;
-  }
-  for (const column of [value.placeholder_colors, value.thumb_versions, value.placeholder_hashes]) {
-    if (column !== undefined && (!Array.isArray(column) || column.length !== size)) return false;
-  }
-  for (const sparse of [value.titles, value.durations_ms]) {
-    if (!sparse || typeof sparse !== 'object' || Array.isArray(sparse)) return false;
-  }
-  for (const key in value.titles) if (typeof value.titles[key] !== 'string') return false;
-  for (const key in value.durations_ms) if (!Number.isFinite(value.durations_ms[key])) return false;
-  for (let i = 0; i < size; i++) {
-    if (
-      typeof value.ids[i] !== 'string' ||
-      !value.ids[i] ||
-      !Number.isFinite(value.capture_at_ms[i]) ||
-      !Number.isFinite(value.aspect_ratios[i]) ||
-      !Number.isInteger(value.flags[i]) ||
-      !Number.isInteger(value.stack_counts[i]) ||
-      !Number.isInteger(value.kinds[i]) ||
-      !value.kind_names[value.kinds[i]]
-    )
-      return false;
-    const hash = value.placeholder_hashes?.[i];
-    const rgb = value.placeholder_colors?.[i];
-    if (
-      (hash != null && typeof hash !== 'string') ||
-      (rgb != null && !Number.isFinite(rgb)) ||
-      (value.thumb_versions && !Number.isFinite(value.thumb_versions[i]))
-    )
-      return false;
-  }
-  return true;
 }
 
 /** The cached layout for `key`, or `null` (never throws). */

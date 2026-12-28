@@ -120,9 +120,9 @@ export const TimelineView: React.FC = () => {
   const libraryRevision = useAppStore((s) => s.libraryRevision);
 
   // Same rule as the header's Upload button: contributors need the uploads folder.
+  const isAdmin = user?.role === 'admin';
   const canUpload =
-    user?.role === 'admin' ||
-    (user?.role === 'contributor' && folders.some((f) => f.is_managed_uploads));
+    isAdmin || (user?.role === 'contributor' && folders.some((f) => f.is_managed_uploads));
 
   // Folder / nested subfolder / stack-collapse filter state
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(prior?.folder ?? null);
@@ -688,7 +688,8 @@ export const TimelineView: React.FC = () => {
           onAssetUpdated={handleAssetUpdated}
           onAssetsTrashed={handleAssetsTrashed}
         />
-      ) : error ? null : favoritesOnly ? (
+      ) : error &&
+        (folders.length > 0 || selectedFolderId || favoritesOnly) ? null : favoritesOnly ? (
         <EmptyState
           icon={<Star size={28} strokeWidth={1.3} />}
           title="No favorites yet"
@@ -713,8 +714,12 @@ export const TimelineView: React.FC = () => {
       ) : folders.length === 0 ? (
         <EmptyState
           icon={<Images size={28} strokeWidth={1.3} />}
-          title="No watched folders yet"
-          description="Add a folder in Settings or upload photos."
+          title={isAdmin ? 'No watched folders yet' : 'No folders shared with you yet'}
+          description={
+            isAdmin
+              ? 'Add a folder in Settings or upload photos.'
+              : 'Ask an administrator to give your profile access to a folder.'
+          }
           actions={
             <>
               {canUpload && (
@@ -727,14 +732,16 @@ export const TimelineView: React.FC = () => {
                   Upload Media
                 </button>
               )}
-              <button
-                type="button"
-                className="button"
-                onClick={() => setActiveNav('settings', 'folders')}
-              >
-                <FolderPlus size={14} />
-                Add a watched folder in Settings
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => setActiveNav('settings', 'folders')}
+                >
+                  <FolderPlus size={14} />
+                  Add a watched folder in Settings
+                </button>
+              )}
             </>
           }
         />
@@ -742,7 +749,13 @@ export const TimelineView: React.FC = () => {
         <EmptyState
           icon={<Images size={28} strokeWidth={1.3} />}
           title="No media indexed yet"
-          description="Upload photos or scan a folder in Settings."
+          description={
+            isAdmin
+              ? 'Upload photos or scan a folder in Settings.'
+              : canUpload
+                ? 'Upload photos to get started.'
+                : 'Photos will appear here once a shared folder is scanned.'
+          }
           actions={
             canUpload ? (
               <button

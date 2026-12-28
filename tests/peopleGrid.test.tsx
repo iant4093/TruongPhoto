@@ -98,15 +98,15 @@ describe('People grid', () => {
           ids,
           total_count: ids.length,
           ids_fingerprint: ids.join('-'),
-          aspect_ratios: [1, 1],
-          capture_at_ms: [2, 1],
-          kinds: [0, 0],
+          aspect_ratios: ids.map(() => 1),
+          capture_at_ms: ids.map((_, i) => 2 - i),
+          kinds: ids.map(() => 0),
           kind_names: ['photo'],
-          stack_counts: [2, 2],
+          stack_counts: ids.map(() => 2),
           flags: ids.map(() => 8), // ThumbHash is available, fetched after layout
           titles: {},
           durations_ms: {},
-          thumb_versions: [1, 1],
+          thumb_versions: ids.map(() => 1),
         });
       }
       if (url.pathname === '/api/assets/layout/placeholders') {

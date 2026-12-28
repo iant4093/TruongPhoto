@@ -362,6 +362,20 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
     expect(await screen.findByRole('button', { name: 'New folder photo' })).toBeTruthy();
   });
 
+  it('keeps empty-library guidance available for a viewer during a failed load', async () => {
+    clearProfileMemory();
+    useAppStore.setState({
+      user: { ...useAppStore.getState().user!, role: 'viewer' },
+      folders: [],
+    });
+    mockGetTimelineLayout.mockRejectedValueOnce(new Error('Could not connect'));
+    render(<TimelineView />);
+    expect(await screen.findByText('No folders shared with you yet')).toBeTruthy();
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.queryByText('Add a watched folder in Settings')).toBeNull();
+    expect(screen.queryByText('Upload Media')).toBeNull();
+  });
+
   it('renders Lightbox stack version switcher and toggles Edited <-> RAW with backslash shortcut', async () => {
     mockGetAssetDetail.mockImplementation((id: string) =>
       Promise.resolve(

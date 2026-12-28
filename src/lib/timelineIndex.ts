@@ -4,6 +4,60 @@ import type {
   TimelinePlaceholdersResponse,
 } from '../types/api';
 
+// A partial or obsolete server or disk response must never take down the grid.
+// Validate the columns together in one pass before using them.
+export function validLayout(
+  value: TimelineLayoutResponse | undefined,
+): value is TimelineLayoutResponse {
+  if (!value || !Array.isArray(value.ids)) return false;
+  const size = value.ids.length;
+  if (
+    value.total_count !== size ||
+    !Array.isArray(value.kind_names) ||
+    !value.kind_names.every((kind) => typeof kind === 'string')
+  )
+    return false;
+  for (const column of [
+    value.capture_at_ms,
+    value.aspect_ratios,
+    value.kinds,
+    value.flags,
+    value.stack_counts,
+  ]) {
+    if (!Array.isArray(column) || column.length !== size) return false;
+  }
+  for (const column of [value.placeholder_colors, value.thumb_versions, value.placeholder_hashes]) {
+    if (column !== undefined && (!Array.isArray(column) || column.length !== size)) return false;
+  }
+  for (const sparse of [value.titles, value.durations_ms]) {
+    if (!sparse || typeof sparse !== 'object' || Array.isArray(sparse)) return false;
+  }
+  for (const key in value.titles) if (typeof value.titles[key] !== 'string') return false;
+  for (const key in value.durations_ms) if (!Number.isFinite(value.durations_ms[key])) return false;
+  for (let i = 0; i < size; i++) {
+    if (
+      typeof value.ids[i] !== 'string' ||
+      !value.ids[i] ||
+      !Number.isFinite(value.capture_at_ms[i]) ||
+      !Number.isFinite(value.aspect_ratios[i]) ||
+      !Number.isInteger(value.flags[i]) ||
+      !Number.isInteger(value.stack_counts[i]) ||
+      !Number.isInteger(value.kinds[i]) ||
+      !value.kind_names[value.kinds[i]]
+    )
+      return false;
+    const hash = value.placeholder_hashes?.[i];
+    const rgb = value.placeholder_colors?.[i];
+    if (
+      (hash != null && typeof hash !== 'string') ||
+      (rgb != null && !Number.isFinite(rgb)) ||
+      (value.thumb_versions && !Number.isFinite(value.thumb_versions[i]))
+    )
+      return false;
+  }
+  return true;
+}
+
 /**
  * Keep a full timeline in the server's column format. Only the visible tiles need
  * AssetSummary objects. Edits that change membership keep the original column
@@ -79,28 +133,31 @@ function retainPreviews(
   if (layout.ids === prev.ids && sameColumn(layout.thumb_versions, prev.thumb_versions)) {
     return { ...layout, placeholder_hashes: hashes };
   }
-  // Normally a small shift after a scan. Build a lookup only for a substantial reorder.
+  // In a chronological list a scan usually changes only a prefix or a few
+  // positions. Track just the unresolved IDs, then fill them in a single pass.
+  const shift = prev.ids.length - layout.ids.length;
+  const unresolved = new Map<string, number>();
   let offset = 0;
-  let misses = 0;
-  let byId: Map<string, number> | undefined;
-  const lookup = (id: string, i: number): number => {
-    if (prev.ids[i + offset] === id) return i + offset;
-    if (byId) return byId.get(id) ?? -1;
-    for (let d = 1; d <= 8; d++) {
-      if (prev.ids[i + offset + d] === id) return i + (offset += d);
-      if (prev.ids[i + offset - d] === id) return i + (offset -= d);
-    }
-    if (++misses <= 64) return -1;
-    byId = new Map();
-    for (let j = 0; j < prev.ids.length; j++) byId.set(prev.ids[j], j);
-    return byId.get(id) ?? -1;
-  };
+  const copy = (i: number, j: number) =>
+    layout.thumb_versions?.[i] === prev.thumb_versions?.[j] ? (hashes[j] ?? null) : null;
   const placeholder_hashes = layout.ids.map((id, i) => {
-    const j = lookup(id, i);
-    return j >= 0 && layout.thumb_versions?.[i] === prev.thumb_versions?.[j]
-      ? (hashes[j] ?? null)
-      : null;
+    if (prev.ids[i + offset] === id) return copy(i, i + offset);
+    if (prev.ids[i + shift] === id) offset = shift;
+    else if (prev.ids[i] === id) offset = 0;
+    else if (prev.ids[i + offset + 1] === id) offset++;
+    else if (prev.ids[i + offset - 1] === id) offset--;
+    else {
+      unresolved.set(id, i);
+      return null;
+    }
+    return copy(i, i + offset);
   });
+  for (let j = 0; unresolved.size && j < prev.ids.length; j++) {
+    const i = unresolved.get(prev.ids[j]);
+    if (i === undefined) continue;
+    placeholder_hashes[i] = copy(i, j);
+    unresolved.delete(prev.ids[j]);
+  }
   return { ...layout, placeholder_hashes };
 }
 
@@ -109,6 +166,7 @@ export function refreshTimeline(
   previous: TimelineIndex | null,
   layout: TimelineLayoutResponse,
 ): TimelineIndex {
+  if (!validLayout(layout)) throw new Error('Could not read the photo list. Refresh to try again.');
   if (!previous) return timelineIndex(layout);
   const prev = previous.layout;
   const sameIds = sameColumn(layout.ids, prev.ids);

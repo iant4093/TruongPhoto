@@ -89,6 +89,7 @@ describe('timeline refresh', () => {
     // A new photo at the top shifts every tile; one thumbnail was regenerated.
     const next: TimelineLayoutResponse = {
       ...l,
+      total_count: l.ids.length + 1,
       ids: ['new', ...l.ids],
       capture_at_ms: [1_763_600_000_000, ...l.capture_at_ms],
       aspect_ratios: [1, ...l.aspect_ratios],
@@ -110,6 +111,20 @@ describe('timeline refresh', () => {
       'h-id-4',
       'h-id-5',
     ]);
+  });
+
+  it('retains matching previews even for a large rearrangement and rejects incomplete layout responses', () => {
+    const l = layout(300);
+    const before = timelineIndex({ ...l, placeholder_hashes: l.ids.map((id) => 'preview-' + id) });
+    const ids = [...l.ids].reverse();
+    const after = refreshTimeline(before, { ...l, ids });
+    expect(after.layout.placeholder_hashes).toEqual(ids.map((id) => 'preview-' + id));
+    expect(() => refreshTimeline(before, { ...l, flags: [] })).toThrow(
+      'Could not read the photo list',
+    );
+    expect(() => refreshTimeline(before, { ...l, total_count: 12 })).toThrow(
+      'Could not read the photo list',
+    );
   });
 
   it('matches late previews after trash and ignores other orders and versions', () => {
