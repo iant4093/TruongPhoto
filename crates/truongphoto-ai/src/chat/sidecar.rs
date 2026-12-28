@@ -910,6 +910,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
                     input.tz_offset_minutes,
                     &mut parsed,
                 );
+                super::classic::ground_filters(input, &mut parsed);
                 Ok(merge_router_plan(&input.prior_filters, &parsed))
             }
             Err(err) => {

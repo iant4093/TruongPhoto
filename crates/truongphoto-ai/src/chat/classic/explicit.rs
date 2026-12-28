@@ -1,0 +1,202 @@
+//! Keep literal filter values when a small model only returns the subject.
+//! Run before merging the previous turn, so a user can refine a search.
+use super::{
+    extract_date_range, extract_exif_filters, extract_kind, extract_known_camera,
+    extract_known_lens, extract_ocr, extract_orientation, extract_semantic_query, numbered_faces,
+    parse_year_token, strip_phrase_ci, strip_semantic_filler, tokenize_with_spans, ChatTurnInput,
+    StripSuffixWord,
+};
+use crate::chat::schema::shift_plan_dates_to_utc;
+use truongphoto_core::{AssetKind, RouterPlan};
+
+/// Strong calendar cues only. A number printed on a sign, an ISO setting
+/// or a folder title should not become a calendar restriction.
+pub(super) fn has_calendar_date(text: &str) -> bool {
+    let mut years = tokenize_with_spans(text)
+        .into_iter()
+        .filter(|(word, _, _)| {
+            parse_year_token(word).is_some()
+                || (word.len() == 10
+                    && word
+                        .split('-')
+                        .next()
+                        .is_some_and(|s| parse_year_token(s).is_some())
+                    && word.matches('-').count() == 2)
+        });
+    let Some((word, start, _)) = years.next() else {
+        return false;
+    };
+    if years.next().is_some() {
+        return false;
+    }
+    let prefix = text[..start].trim_end();
+    let lead = prefix.split_whitespace().next_back().unwrap_or_default();
+    word.contains('-')
+        || super::parse_month_name(lead).is_some()
+        || ["in", "on", "during", "from"]
+            .iter()
+            .any(|p| prefix.strip_suffix_ci_word(p).is_some())
+}
+
+fn ground_camera(text: &str, input: &ChatTurnInput, plan: &mut RouterPlan) {
+    let (lens, rest) = extract_known_lens(text, &input.known_lenses);
+    let (camera, rest) = extract_known_camera(&rest, &input.known_cameras);
+    if lens.is_some() {
+        plan.lens_model = lens;
+    }
+    if camera.is_some() {
+        plan.camera_model = camera;
+    }
+
+    // Use the same numeric parser as Basic, after removing complete lens
+    // names. A zoom lens name isn't a request to filter the focal length.
+    let lower = rest.to_ascii_lowercase();
+    if !lower.bytes().any(|c| c.is_ascii_digit()) {
+        return;
+    }
+    let mut exact = RouterPlan::default();
+    extract_exif_filters(&rest, &mut exact);
+    if lower.contains("mm")
+        && (exact.focal_length_min_mm.is_some() || exact.focal_length_max_mm.is_some())
+    {
+        plan.focal_length_min_mm = exact.focal_length_min_mm;
+        plan.focal_length_max_mm = exact.focal_length_max_mm;
+    }
+    if lower.contains("f/") && (exact.aperture_min_f.is_some() || exact.aperture_max_f.is_some()) {
+        plan.aperture_min_f = exact.aperture_min_f;
+        plan.aperture_max_f = exact.aperture_max_f;
+    }
+    if lower.contains("iso") && (exact.iso_min.is_some() || exact.iso_max.is_some()) {
+        plan.iso_min = exact.iso_min;
+        plan.iso_max = exact.iso_max;
+    }
+    if (lower.contains("shutter") || lower.contains("1/") || super::seconds_span(&lower).is_some())
+        && (exact.shutter_speed_min_sec.is_some() || exact.shutter_speed_max_sec.is_some())
+        && plan.kind != Some(AssetKind::Video)
+    {
+        plan.shutter_speed_min_sec = exact.shutter_speed_min_sec;
+        plan.shutter_speed_max_sec = exact.shutter_speed_max_sec;
+    }
+}
+
+pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPlan) {
+    if plan.intent.as_deref() != Some("search") {
+        return;
+    }
+    let (ocr, text) = extract_ocr(input.user_message.trim());
+    let lower = text.to_ascii_lowercase();
+    if ["remove ", "clear ", "reset ", "drop "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        return;
+    }
+    if ocr.is_some() {
+        plan.ocr_terms = ocr;
+    }
+    let unambiguous = ![
+        "before ",
+        "after ",
+        "between ",
+        "until ",
+        "since ",
+        "except ",
+        "not ",
+        "excluding ",
+        "without ",
+        " or ",
+        "\"",
+        "“",
+        "‘",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    let mut clean = false;
+    if unambiguous {
+        let (kind, _) = extract_kind(&text);
+        if kind == Some(AssetKind::Video)
+            && !lower.contains("no video")
+            && !lower.contains(" and photos")
+            && !lower.contains("photos and")
+        {
+            plan.kind = kind;
+            clean = true;
+        }
+        if has_calendar_date(&lower) {
+            let (date, _) = extract_date_range(
+                &text,
+                input.current_date_utc,
+                &input.known_person_names,
+                &input.library.known_folders,
+            );
+            if let Some((from, to)) = date {
+                plan.date_from_ms = from;
+                plan.date_to_ms = to;
+                shift_plan_dates_to_utc(plan, input.tz_offset_minutes);
+                clean = true;
+            }
+        }
+        if let Some((min, max, _)) = numbered_faces(&text) {
+            plan.min_faces = min;
+            plan.max_faces = max;
+            if plan.has_people == Some(false) {
+                plan.has_people = None;
+            }
+            clean = true;
+        }
+        if let Some(orientation) = extract_orientation(&text)
+            .0
+            .filter(|o| o != "square" || lower.contains("square photo") || lower.contains("1:1"))
+        {
+            plan.orientation = Some(orientation);
+            clean = true;
+        }
+        if text.bytes().any(|c| c.is_ascii_digit())
+            || lower.contains("camera")
+            || lower.contains("lens")
+        {
+            ground_camera(&text, input, plan);
+        }
+    }
+    if !clean && plan.ocr_terms.is_none() {
+        return;
+    }
+    // Remove metadata echoes from the embedding query. Keep actual subjects
+    // such as "night" or "trails with moss covered logs".
+    if let Some(mut subject) = plan.semantic_query.take() {
+        if let Some(ocr) = &plan.ocr_terms {
+            let (terms, rest) = extract_ocr(&subject);
+            subject = if terms.is_some() {
+                rest
+            } else {
+                strip_phrase_ci(&subject, ocr).1
+            };
+        }
+        if plan.date_from_ms.is_some() && has_calendar_date(&subject) {
+            subject = extract_date_range(
+                &subject,
+                input.current_date_utc,
+                &input.known_person_names,
+                &input.library.known_folders,
+            )
+            .1;
+        }
+        if plan.min_faces.is_some() || plan.max_faces.is_some() {
+            if let Some((_, _, rest)) = numbered_faces(&subject) {
+                subject = rest;
+            }
+        }
+        if let Some(place) = &plan.location_query {
+            subject = strip_phrase_ci(&subject, place).1;
+        }
+        if plan.orientation.is_some() {
+            subject = extract_orientation(&subject).1;
+        }
+        let (kind, rest) = extract_kind(&subject);
+        if kind == plan.kind || kind.is_none() {
+            subject = rest;
+        }
+        plan.semantic_query =
+            extract_semantic_query(&subject).and_then(|s| strip_semantic_filler(&s));
+    }
+}

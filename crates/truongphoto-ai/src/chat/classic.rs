@@ -1,4 +1,7 @@
+mod explicit;
 mod people;
+
+pub(super) use explicit::ground_filters;
 
 use crate::chat::schema::{merge_router_plan, shift_plan_dates_to_utc};
 use crate::chat::sidecar::{
@@ -454,9 +457,10 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    let (dates, rest) = if ["last ", "past ", "this ", "today", "yesterday"]
-        .iter()
-        .any(|w| lower.contains(w))
+    let (dates, rest) = if explicit::has_calendar_date(&lower)
+        || ["last ", "past ", "this ", "today", "yesterday"]
+            .iter()
+            .any(|w| lower.contains(w))
     {
         extract_date_range(
             &lower,
@@ -485,41 +489,55 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     } else {
         (false, rest)
     };
+    let (has_count, rest) = if let Some((_, _, rest)) = numbered_faces(&rest) {
+        (true, rest)
+    } else {
+        (false, rest)
+    };
+    let (orientation, rest) = extract_orientation(&rest);
     let (sort, rest) = extract_sort_by(&rest);
     if !matches!(sort.as_deref(), None | Some("capture_desc" | "capture_asc")) {
         return false;
     }
     let (kind, rest) = extract_kind(&rest);
     let (favorite, rest) = extract_favorite(&rest);
-    if !has_person && dates.is_none() && sort.is_none() && kind.is_none() && favorite.is_none() {
+    if !has_person
+        && !has_count
+        && orientation.is_none()
+        && dates.is_none()
+        && sort.is_none()
+        && kind.is_none()
+        && favorite.is_none()
+    {
         return false;
     }
     rest.split_whitespace().all(|word| {
-        matches!(
-            word,
-            "please"
-                | "show"
-                | "find"
-                | "search"
-                | "for"
-                | "get"
-                | "give"
-                | "me"
-                | "my"
-                | "the"
-                | "all"
-                | "only"
-                | "just"
-                | "from"
-                | "in"
-                | "on"
-                | "during"
-                | "over"
-                | "these"
-                | "those"
-                | "ones"
-                | "taken"
-        )
+        (has_count && word == "with")
+            || matches!(
+                word,
+                "please"
+                    | "show"
+                    | "find"
+                    | "search"
+                    | "for"
+                    | "get"
+                    | "give"
+                    | "me"
+                    | "my"
+                    | "the"
+                    | "all"
+                    | "only"
+                    | "just"
+                    | "from"
+                    | "in"
+                    | "on"
+                    | "during"
+                    | "over"
+                    | "these"
+                    | "those"
+                    | "ones"
+                    | "taken"
+            )
     })
 }
 
@@ -614,7 +632,16 @@ fn extract_clear_trigger(text: &str) -> (bool, String) {
 fn extract_ocr(text: &str) -> (Option<String>, String) {
     let current = text.to_string();
 
-    for trigger in ["text saying", "containing text", "with text", "saying"] {
+    for trigger in [
+        "with the exact words",
+        "with the exact text",
+        "with exact words",
+        "with the text",
+        "text saying",
+        "containing text",
+        "with text",
+        "saying",
+    ] {
         if let Some((start, end)) = find_word_phrase_ci(&current, trigger) {
             let after = current[end..].trim_start();
             if let Some(first_ch) = after.chars().next() {
@@ -742,7 +769,7 @@ fn closed_date_range_ms(start: NaiveDate, end: NaiveDate) -> DateBounds {
     (Some(s), Some(e))
 }
 
-fn duration_quantity(word: &str) -> Option<i64> {
+fn small_quantity(word: &str) -> Option<i64> {
     const WORDS: [&str; 12] = [
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
         "twelve",
@@ -764,7 +791,7 @@ fn recent_period(
         if !prefix.eq_ignore_ascii_case("last") && !prefix.eq_ignore_ascii_case("past") {
             return None;
         }
-        let n = duration_quantity(win[1].0).filter(|n| (1..=3650).contains(n))?;
+        let n = small_quantity(win[1].0).filter(|n| (1..=3650).contains(n))?;
         let (unit, _, end) = win[2];
         let days = match unit.to_ascii_lowercase().as_str() {
             "day" | "days" => n,
@@ -861,7 +888,7 @@ fn extract_date_range(
         let (w2, _, _) = win[2];
         let (w3, _, e3) = win[3];
         if w0.eq_ignore_ascii_case("older") && w1.eq_ignore_ascii_case("than") {
-            if let Some(n) = duration_quantity(w2) {
+            if let Some(n) = small_quantity(w2) {
                 if (1..=1000).contains(&n) {
                     let cutoff_opt = match w3.to_ascii_lowercase().as_str() {
                         "day" | "days" => Some(today - ChronoDuration::days(n)),
@@ -885,7 +912,7 @@ fn extract_date_range(
         let (w1, _, _) = win[1];
         let (w2, _, e2) = win[2];
         if w2.eq_ignore_ascii_case("ago") {
-            if let Some(n) = duration_quantity(w0) {
+            if let Some(n) = small_quantity(w0) {
                 if (1..=3650).contains(&n) {
                     let range_opt = match w1.to_ascii_lowercase().as_str() {
                         "day" | "days" => {
@@ -1428,6 +1455,64 @@ fn extract_excluded_location(text: &str, known_folders: &[String]) -> (Option<St
     (None, text.to_string())
 }
 
+/// A count attached to "people" or "faces" describes the group size, not
+/// how many results to return. Keep unrelated numbers out of this filter.
+fn numbered_faces(text: &str) -> Option<(Option<u32>, Option<u32>, String)> {
+    let tokens = tokenize_with_spans(text);
+    for pair in tokens.windows(2) {
+        let (word, start, end) = pair[0];
+        let (unit, unit_start, unit_end) = pair[1];
+        if !matches!(
+            unit.to_ascii_lowercase().as_str(),
+            "people" | "person" | "face" | "faces"
+        ) {
+            continue;
+        }
+        let Some(value) = small_quantity(word)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| (1..=1000).contains(&n))
+        else {
+            continue;
+        };
+        let gap = text[end..unit_start].trim();
+        if !matches!(gap, "" | "+") {
+            continue;
+        }
+        let prefix = text[..start].trim_end();
+        // Do not silently turn one end of a range into an exact count.
+        if ["or", "to", "without", "not", "except", "between"]
+            .iter()
+            .any(|p| prefix.strip_suffix_ci_word(p).is_some())
+        {
+            continue;
+        }
+        let cmp = [
+            ("at least", Some(value), None),
+            ("at most", None, Some(value)),
+            ("up to", None, Some(value)),
+            ("more than", Some(value + 1), None),
+            ("over", Some(value + 1), None),
+            ("less than", None, Some(value - 1)),
+            ("fewer than", None, Some(value - 1)),
+            ("under", None, Some(value - 1)),
+            ("exactly", Some(value), Some(value)),
+        ];
+        let (start, min, max) = cmp
+            .into_iter()
+            .find_map(|(s, min, max)| {
+                prefix
+                    .strip_suffix_ci_word(s)
+                    .map(|before| (before.len(), min, max))
+            })
+            .unwrap_or((start, Some(value), (gap != "+").then_some(value)));
+        if max == Some(0) {
+            continue;
+        }
+        return Some((min, max, remove_span(text, start, unit_end)));
+    }
+    None
+}
+
 fn extract_face_counts(text: &str, has_named_person: bool) -> (Option<u32>, Option<u32>, String) {
     let mut current = text.to_string();
     for phrase in [
@@ -1451,11 +1536,12 @@ fn extract_face_counts(text: &str, has_named_person: bool) -> (Option<u32>, Opti
             return (None, Some(1), next);
         }
     }
-    for phrase in ["two people", "2 people", "couple"] {
-        let (found, next) = strip_phrase_ci(&current, phrase);
-        if found {
-            return (Some(2), Some(2), next);
-        }
+    if let Some(bounds) = numbered_faces(&current) {
+        return bounds;
+    }
+    let (couple, next) = strip_phrase_ci(&current, "couple");
+    if couple {
+        return (Some(2), Some(2), next);
     }
     for phrase in [
         "group shots",
@@ -1472,6 +1558,49 @@ fn extract_face_counts(text: &str, has_named_person: bool) -> (Option<u32>, Opti
         }
     }
     (None, None, current)
+}
+
+/// Preserve the fraction in "0.5s". General word tokenization splits on
+/// punctuation and would silently turn that exposure into five seconds.
+fn seconds_span(text: &str) -> Option<(usize, usize, f64)> {
+    for (end, _) in text.match_indices(['s', 'S']) {
+        let prefix = text[..end].trim_end();
+        let start = decimal_start(prefix);
+        if start == prefix.len()
+            || prefix[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| is_word_char(c) || c == '/')
+        {
+            continue;
+        }
+        let suffix = &text[end..];
+        let unit = suffix.split(|c: char| !c.is_alphabetic()).next()?;
+        if !matches!(
+            unit.to_ascii_lowercase().as_str(),
+            "s" | "sec" | "secs" | "second" | "seconds"
+        ) || suffix[unit.len()..]
+            .chars()
+            .next()
+            .is_some_and(is_word_char)
+        {
+            continue;
+        }
+        if let Ok(sec) = prefix[start..].parse::<f64>() {
+            if (0.1..=600.0).contains(&sec) {
+                return Some((start, end + unit.len(), sec));
+            }
+        }
+    }
+    None
+}
+
+// trim_end_matches returns a valid UTF-8 boundary even when an accented
+// letter, a symbol, or a nonbreaking space is adjacent to the number.
+fn decimal_start(prefix: &str) -> usize {
+    prefix
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+        .len()
 }
 
 fn extract_exif_filters(text: &str, turn: &mut RouterPlan) -> String {
@@ -1508,10 +1637,7 @@ fn extract_exif_filters(text: &str, turn: &mut RouterPlan) -> String {
     let mut focal_matches: Vec<(usize, usize, f64, bool, bool)> = Vec::new();
     for (idx, _) in focal_scan.to_ascii_lowercase().match_indices("mm") {
         let before = &focal_scan[..idx];
-        let num_start = before
-            .rfind(|c: char| !c.is_ascii_digit() && c != '.')
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let num_start = decimal_start(before);
         let num_str = &before[num_start..];
         if num_str.is_empty() || !num_str.chars().any(|c| c.is_ascii_digit()) {
             continue;
@@ -1556,10 +1682,7 @@ fn extract_exif_filters(text: &str, turn: &mut RouterPlan) -> String {
             let mut range_handled = false;
             if s >= 2 && current.as_bytes()[s - 1] == b'-' {
                 let before_dash = &current[..s - 1];
-                let lo_start = before_dash
-                    .rfind(|c: char| !c.is_ascii_digit() && c != '.')
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
+                let lo_start = decimal_start(before_dash);
                 if let Ok(lo_val) = before_dash[lo_start..].parse::<f64>() {
                     if (4.0..=2000.0).contains(&lo_val) {
                         let (lo, hi) = if lo_val <= val {
@@ -1834,44 +1957,25 @@ fn extract_exif_filters(text: &str, turn: &mut RouterPlan) -> String {
         }
     }
     if !sh_found {
-        // Decimal or integer second shutter speeds (e.g. "2s", "0.5s", "1.5s", "2 sec").
-        let sec_scan = current.clone();
-        for (tok, s0, e0) in tokenize_with_spans(&sec_scan) {
-            let num_part = tok
-                .strip_suffix('s')
-                .or_else(|| tok.strip_suffix('S'))
-                .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '.'));
-            if let Some(n_str) = num_part {
-                if let Ok(sec) = n_str.parse::<f64>() {
-                    if (0.1..=600.0).contains(&sec) {
-                        let prefix = &sec_scan[..s0];
-                        let tail = sec_scan[e0..].trim_start().to_ascii_lowercase();
-                        if has_upper_word(prefix) || tail.starts_with("or faster") {
-                            turn.shutter_speed_max_sec = Some(sec);
-                        } else if has_lower_word(prefix)
-                            || tail.starts_with("or slower")
-                            || tail.starts_with("or longer")
-                        {
-                            turn.shutter_speed_min_sec = Some(sec);
-                        } else {
-                            turn.shutter_speed_min_sec = Some(sec);
-                            turn.shutter_speed_max_sec = Some(sec);
-                        }
-                        let mut end_span = e0;
-                        if tail.starts_with("shutter") {
-                            if let Some(sh_pos) =
-                                sec_scan[e0..].to_ascii_lowercase().find("shutter")
-                            {
-                                end_span = e0 + sh_pos + "shutter".len();
-                            }
-                        }
-                        let span_start = strip_optional_leading_prep(&current, s0);
-                        current = remove_span(&current, span_start, end_span);
-                        sh_found = true;
-                        break;
-                    }
-                }
+        if let Some((start, mut end, sec)) = seconds_span(&current) {
+            let prefix = &current[..start];
+            let tail = current[end..].trim_start().to_ascii_lowercase();
+            if has_upper_word(prefix) || tail.starts_with("or faster") {
+                turn.shutter_speed_max_sec = Some(sec);
+            } else if has_lower_word(prefix)
+                || tail.starts_with("or slower")
+                || tail.starts_with("or longer")
+            {
+                turn.shutter_speed_min_sec = Some(sec);
+            } else {
+                turn.shutter_speed_min_sec = Some(sec);
+                turn.shutter_speed_max_sec = Some(sec);
             }
+            if tail.starts_with("shutter") {
+                end = current.len() - tail.len() + "shutter".len();
+            }
+            current = remove_span(&current, strip_optional_leading_prep(&current, start), end);
+            sh_found = true;
         }
     }
     if !sh_found {
@@ -2935,6 +3039,139 @@ mod tests {
     }
 
     #[test]
+    fn fixed_values_survive_when_the_model_only_supplies_a_subject() {
+        let route = |prompt: &str, subject: &str, place: Option<&str>| {
+            let mut input = test_input(prompt, RouterPlan::default());
+            input.known_cameras.push("X-T5".into());
+            input.tz_offset_minutes = Some(330);
+            let mut plan = RouterPlan {
+                intent: Some("search".into()),
+                location_query: place.map(str::to_owned),
+                semantic_query: Some(subject.into()),
+                ..Default::default()
+            };
+            ground_filters(&input, &mut plan);
+            plan
+        };
+        let camera = route(
+            "Find portraits taken with the X-T5 at 56mm and f/1.4",
+            "portraits",
+            None,
+        );
+        assert_eq!(camera.camera_model.as_deref(), Some("X-T5"));
+        assert_eq!(camera.focal_length_min_mm, Some(56.0));
+        assert_eq!(camera.focal_length_max_mm, Some(56.0));
+        assert_eq!(camera.aperture_min_f, Some(1.4));
+        assert_eq!(camera.aperture_max_f, Some(1.4));
+        assert_eq!(camera.semantic_query.as_deref(), Some("portraits"));
+
+        let date = route(
+            "Find videos of trails with moss covered logs in December 2025",
+            "videos of trails with moss covered logs",
+            None,
+        );
+        assert_eq!(date.kind, Some(AssetKind::Video));
+        assert_eq!(
+            date.date_from_ms,
+            Some(
+                Utc.with_ymd_and_hms(2025, 11, 30, 18, 30, 0)
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        assert_eq!(
+            date.date_to_ms,
+            Some(
+                Utc.with_ymd_and_hms(2025, 12, 31, 18, 30, 0)
+                    .unwrap()
+                    .timestamp_millis()
+                    - 1
+            )
+        );
+        assert_eq!(
+            date.semantic_query.as_deref(),
+            Some("trails moss covered logs")
+        );
+        let group = route(
+            "Show night photos with at least three people from Portland in 2024",
+            "night photos with at least three people in Portland in 2024",
+            Some("Portland"),
+        );
+        assert_eq!((group.min_faces, group.max_faces), (Some(3), None));
+        assert!(group.date_from_ms.is_some() && group.date_to_ms.is_some());
+        assert_eq!(group.semantic_query.as_deref(), Some("night"));
+        let text = route(
+            "Look for signs with the exact words Blue Harbor",
+            "signs with the text blue harbor",
+            None,
+        );
+        assert_eq!(text.ocr_terms.as_deref(), Some("Blue Harbor"));
+        assert_eq!(text.semantic_query.as_deref(), Some("signs"));
+        let sign = route(
+            "Signs with the exact words \"three people in 2024\"",
+            "signs",
+            None,
+        );
+        assert!(sign.min_faces.is_none() && sign.date_from_ms.is_none());
+        let uncertain = route("Kayaks between 2022 and 2024", "kayaks", None);
+        assert!(uncertain.date_from_ms.is_none());
+    }
+
+    #[test]
+    fn people_counts_and_orientation_work_as_refinements() {
+        let router = ClassicChatRouter::new();
+        for (prompt, bounds) in [
+            ("Photos with two people", (Some(2), Some(2))),
+            ("Photos with at least three people", (Some(3), None)),
+            ("Show photos with exactly 5 faces", (Some(5), Some(5))),
+            ("Photos with fewer than 4 faces", (None, Some(3))),
+            ("Photos with 4+ people", (Some(4), None)),
+            ("Photos with at most two faces", (None, Some(2))),
+        ] {
+            let input = test_input(prompt, RouterPlan::default());
+            assert!(is_filter_only_request(&input), "{prompt}");
+            let plan = router.parse_turn(&input);
+            assert_eq!((plan.min_faces, plan.max_faces), bounds, "{prompt}");
+            assert_eq!(plan.semantic_query, None, "{prompt}");
+        }
+        let input = test_input(
+            "Only the vertical ones",
+            RouterPlan {
+                semantic_query: Some("kayaks".into()),
+                location_query: Some("Seattle".into()),
+                ..Default::default()
+            },
+        );
+        assert!(is_filter_only_request(&input));
+        let plan = router.parse_turn(&input);
+        assert_eq!(plan.orientation.as_deref(), Some("portrait"));
+        assert_eq!(plan.location_query.as_deref(), Some("Seattle"));
+        assert_eq!(plan.semantic_query.as_deref(), Some("kayaks"));
+    }
+
+    #[test]
+    fn exif_values_keep_their_decimal_and_character_boundaries() {
+        for (prompt, value) in [
+            ("0.5s", 0.5),
+            ("1.5 sec", 1.5),
+            ("0.25 seconds", 0.25),
+            ("1/500s", 0.002),
+        ] {
+            let mut plan = RouterPlan::default();
+            extract_exif_filters(prompt, &mut plan);
+            assert_eq!(plan.shutter_speed_min_sec, Some(value), "{prompt}");
+            assert_eq!(plan.shutter_speed_max_sec, Some(value), "{prompt}");
+        }
+        let mut plan = RouterPlan::default();
+        let rest = extract_exif_filters("猫24-70mm", &mut plan);
+        assert_eq!(rest, "猫");
+        assert_eq!(plan.focal_length_min_mm, Some(24.0));
+        assert_eq!(plan.focal_length_max_mm, Some(70.0));
+        let rest = extract_exif_filters("月56mm", &mut RouterPlan::default());
+        assert_eq!(rest, "月");
+    }
+
+    #[test]
     fn direct_filters_are_narrow_and_keep_date_refinements() {
         let router = ClassicChatRouter::new();
         for prompt in [
@@ -2949,6 +3186,8 @@ mod tests {
             "Show me videos",
             "Only show photos",
             "Show videos from yesterday",
+            "Show photos in December 2025",
+            "Find photos from 2024",
             "Only show favorites with Sebastian",
             "Find photos of Sebastian without AJ",
             "Show videos with AJ and Sebastian",
