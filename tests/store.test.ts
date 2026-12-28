@@ -463,6 +463,107 @@ describe('useAppStore.ts', () => {
     expect(sessionStorage.getItem('tp.signOutPending')).toBeNull();
   });
 
+  it.each([4001, 4003])(
+    'closes an idle profile on a session close (%i) without reconnecting',
+    (code) => {
+      vi.useFakeTimers();
+      useAppStore.setState({
+        authenticated: true,
+        initialized: true,
+        bootstrapping: false,
+        user: sampleViewer,
+        folders: sampleFolders,
+        lightboxAssetId: 'old',
+      });
+      useAppStore.getState().connectWs();
+      const socket = MockWebSocket.instances[0];
+      socket.simulateOpen();
+      socket.onclose?.({ code } as CloseEvent);
+      expect(useAppStore.getState()).toMatchObject({
+        wsConnected: false,
+        authenticated: false,
+        folders: [],
+        user: null,
+        lightboxAssetId: null,
+        sessionChanged: code === 4003,
+      });
+      vi.advanceTimersByTime(100_000);
+      expect(MockWebSocket.instances).toHaveLength(1);
+    },
+  );
+
+  it('keeps the profile through a network outage but checks missed folder changes on reconnect', async () => {
+    vi.useFakeTimers();
+    const paths: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        paths.push(path);
+        if (path === '/api/auth/me' && paths.length === 1) throw new TypeError('Offline');
+        if (path === '/api/auth/me')
+          return jsonResponse({ user: sampleViewer, allowed_folder_ids: [] });
+        if (path === '/api/folders') return jsonResponse({ items: [] });
+        return jsonResponse(sampleSystemInfo);
+      }),
+    );
+    useAppStore.setState({
+      authenticated: true,
+      initialized: true,
+      bootstrapping: false,
+      systemInfo: sampleSystemInfo,
+      user: sampleViewer,
+      allowedFolderIds: ['old'],
+      folders: sampleFolders,
+    });
+    useAppStore.getState().connectWs();
+    MockWebSocket.instances[0].simulateOpen();
+    MockWebSocket.instances[0].simulateDrop();
+    await vi.advanceTimersByTimeAsync(1000);
+    MockWebSocket.instances[1].simulateDrop();
+    await vi.advanceTimersByTimeAsync(2000);
+    MockWebSocket.instances[2].simulateDrop();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(paths).toEqual(['/api/auth/me']);
+    expect(useAppStore.getState()).toMatchObject({ authenticated: true, user: sampleViewer });
+    const reconnected = MockWebSocket.instances[3];
+    reconnected.simulateOpen();
+    reconnected.simulateMessage({
+      type: 'connected',
+      server_version: '1.0.0',
+      user_id: sampleViewer.id,
+      role: sampleViewer.role,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(paths.filter((path) => path === '/api/auth/me')).toHaveLength(2);
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: false,
+      folders: [],
+      user: null,
+      sessionChanged: true,
+    });
+  });
+
+  it('discards the previous profile if a restored socket belongs to a different user', () => {
+    useAppStore.setState({
+      authenticated: true,
+      user: sampleAdmin,
+      adminUsers: [],
+      systemInfo: sampleSystemInfo,
+    });
+    useAppStore.getState().applyWsEvent({
+      type: 'connected',
+      server_version: '1.0.0',
+      user_id: sampleViewer.id,
+      role: sampleViewer.role,
+    });
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: false,
+      systemInfo: null,
+      sessionChanged: true,
+      user: null,
+    });
+  });
+
   it('retires a second tab on sign-out and does not open a replacement profile automatically', async () => {
     const stop = useAppStore.getState().observeSession();
     onTestFinished(stop);

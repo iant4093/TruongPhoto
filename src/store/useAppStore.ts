@@ -43,6 +43,7 @@ import type {
   ChatMessageView,
   ChatSessionSummary,
   FolderView,
+  MeResponse,
   NavTab,
   PowerState,
   ProfileSummary,
@@ -519,7 +520,12 @@ export const useAppStore = create<AppState>((set, get) => {
 
   // One teardown path for explicit sign-out, an expired session, a profile
   // switch or changed access. Stop any active reply before retiring its session.
+  let checkingAccess: AbortController | null = null;
+  let lastHandshakeCheck = -Infinity;
   const leaveProfile = () => {
+    checkingAccess?.abort();
+    checkingAccess = null;
+    lastHandshakeCheck = -Infinity;
     clearAiBusy();
     liveLibraryCounts.cancel();
     liveAiQueue.cancel();
@@ -532,6 +538,16 @@ export const useAppStore = create<AppState>((set, get) => {
     useFeedback.getState().clearAll();
     cancelSearch();
     chatSeq++;
+  };
+
+  const scopeChanged = (me: MeResponse) => {
+    const previous = get();
+    return (
+      previous.user &&
+      (previous.user.id !== me.user.id ||
+        previous.user.role !== me.user.role ||
+        JSON.stringify(previous.allowedFolderIds) !== JSON.stringify(me.allowed_folder_ids))
+    );
   };
 
   const loadAuthenticatedSession = async (signal: AbortSignal): Promise<void> => {
@@ -550,13 +566,7 @@ export const useAppStore = create<AppState>((set, get) => {
       ]);
     }
 
-    const previous = get();
-    if (
-      previous.user &&
-      (previous.user.id !== me.user.id ||
-        previous.user.role !== me.user.role ||
-        JSON.stringify(previous.allowedFolderIds) !== JSON.stringify(me.allowed_folder_ids))
-    ) {
+    if (scopeChanged(me)) {
       leaveProfile();
       set(signedOutState());
     }
@@ -585,6 +595,41 @@ export const useAppStore = create<AppState>((set, get) => {
   const cancelStartup = () => {
     startup?.controller.abort();
     startup = null;
+  };
+  const retireSession = (reason: 'signing-out' | 'signed-in' | 'signed-out' | 'access') => {
+    cancelStartup();
+    leaveProfile();
+    set({
+      ...signedOutState(),
+      initialized: true,
+      bootstrapping: false,
+      signOutState: reason === 'signing-out' ? 'unconfirmed' : null,
+      sessionChanged: reason === 'signed-in' || reason === 'access',
+    });
+  };
+
+  // A suspended device can miss the session close entirely. Browsers do
+  // not expose an HTTP status for failed WebSocket handshakes. Confirm
+  // access via /me, coalescing failures while the server is unreachable.
+  const checkAccess = (failedHandshake: boolean) => {
+    if (!get().authenticated || checkingAccess) return;
+    if (failedHandshake) {
+      const now = performance.now();
+      if (navigator.onLine === false || now - lastHandshakeCheck < 15_000) return;
+      lastHandshakeCheck = now;
+    }
+    const controller = new AbortController();
+    checkingAccess = controller;
+    void withConnectionDeadline(getMe, controller)
+      .then((me) => {
+        if (checkingAccess === controller && scopeChanged(me)) retireSession('access');
+      })
+      .catch(() => {
+        // A 401 goes through handleUnauthorized. An offline server can recover.
+      })
+      .finally(() => {
+        if (checkingAccess === controller) checkingAccess = null;
+      });
   };
   const openLibrary = async (signal: AbortSignal) => {
     const status = await getAuthStatus(signal);
@@ -1242,15 +1287,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // A different tab can replace the cookie while this tab is loading,
         // streaming or asleep. Never open another profile automatically.
         if (notice === 'signing-out' && get().signOutState === 'pending') return;
-        cancelStartup();
-        leaveProfile();
-        set({
-          ...signedOutState(),
-          initialized: true,
-          bootstrapping: false,
-          signOutState: notice === 'signing-out' ? 'unconfirmed' : null,
-          sessionChanged: notice === 'signed-in',
-        });
+        retireSession(notice);
       }),
 
     bootstrap: () => {
@@ -1377,6 +1414,11 @@ export const useAppStore = create<AppState>((set, get) => {
         onEvent: (event) => {
           get().applyWsEvent(event);
         },
+        onSessionChange: (reason) => {
+          if (reason === 'expired') get().handleUnauthorized();
+          else retireSession('access');
+        },
+        onHandshakeFailure: () => checkAccess(true),
         onConnectionChange: (connected) => {
           if (!connected && get().wsConnected) wsMissedEvents = true;
           set({ wsConnected: connected });
@@ -1405,10 +1447,16 @@ export const useAppStore = create<AppState>((set, get) => {
     applyWsEvent: (event) => {
       switch (event.type) {
         case 'connected': {
+          const user = get().user;
+          if (user && (event.user_id !== user.id || event.role !== user.role)) {
+            retireSession('access');
+            return;
+          }
           set({ wsConnected: true });
           // Back after sleep or a dropped connection: changes made meanwhile (trash, merges,
           // scans) sent no events here, so refresh status and reload the open page.
           if (wsMissedEvents && get().authenticated && get().systemInfo !== null) {
+            if (user && user.role !== 'admin') checkAccess(false);
             wsMissedEvents = false;
             void get()
               .refreshSystemInfo()
@@ -1634,6 +1682,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     resetForTest: () => {
+      checkingAccess?.abort();
+      checkingAccess = null;
+      lastHandshakeCheck = -Infinity;
       cancelStartup();
       cancelChatHistory();
       clearProfileMemory();

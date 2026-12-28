@@ -2,7 +2,7 @@ use crate::extractors::AuthSession;
 use crate::state::AppState;
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -190,7 +190,24 @@ fn sanitize_ws_event_for_role(role: Role, event: WsServerEvent) -> WsServerEvent
     }
 }
 
-async fn verify_ws_session_role(state: &AppState, token_hash: &str) -> Option<Role> {
+// App-specific codes shared with WsClient. A transport interruption must
+// remain retryable without clearing an otherwise valid library.
+fn access_close(revoked: bool) -> Message {
+    let (code, reason) = if revoked {
+        (4001, "Session ended")
+    } else {
+        (4003, "Access changed")
+    };
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+async fn verify_ws_session_role(
+    state: &AppState,
+    token_hash: &str,
+) -> truongphoto_db::DbResult<Option<Role>> {
     let hash = token_hash.to_string();
     let now_ms = chrono::Utc::now().timestamp_millis();
     state
@@ -210,13 +227,11 @@ async fn verify_ws_session_role(state: &AppState, token_hash: &str) -> Option<Ro
             Ok(Some(user.role))
         })
         .await
-        .ok()
-        .flatten()
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSession) {
     let (mut sender, mut receiver) = socket.split();
-    let mut current_role = auth.user.role;
+    let current_role = auth.user.role;
     let user_id = auth.user.id.clone();
     let token_hash = auth.session.token_hash.clone();
 
@@ -245,10 +260,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
             }
             _ = auth_recheck.tick() => {
                 match verify_ws_session_role(&state, &token_hash).await {
-                    Some(fresh_role) => {
-                        current_role = fresh_role;
+                    Ok(Some(role)) if role == current_role => {}
+                    Ok(role) => {
+                        let _ = sender.send(access_close(role.is_none())).await;
+                        break;
                     }
-                    None => {
+                    Err(_) => {
                         let _ = sender.send(Message::Close(None)).await;
                         break;
                     }
@@ -271,6 +288,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
             }
             evt = rx.recv() => {
                 match evt {
+                    Ok(WsServerEvent::AccessChanged { user_id: changed, revoked }) => {
+                        if changed == user_id {
+                            let _ = sender.send(access_close(revoked)).await;
+                            break;
+                        }
+                    }
                     Ok(event) => {
                         if !should_deliver_ws_event(&state, &user_id, current_role, &event).await {
                             continue;

@@ -211,7 +211,7 @@ pub async fn update_user(
     }
     let acl_patch = req.allowed_folder_ids;
 
-    let user_view = state
+    let (user_view, access_changed, revoked) = state
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -260,11 +260,19 @@ pub async fn update_user(
                 )?;
             }
 
-            if let Some(ref folder_ids) = acl_patch {
+            let previous_folders = if let Some(ref folder_ids) = acl_patch {
+                let previous = repo::users::get_allowed_folder_ids(&tx, &target_id)?;
                 repo::users::replace_user_folder_acls(&tx, &target_id, folder_ids)?;
-            }
+                Some(previous)
+            } else {
+                None
+            };
 
             let allowed_folder_ids = repo::users::get_allowed_folder_ids(&tx, &target_id)?;
+            let access_changed = updated.role != existing.role
+                || (!updated.role.is_admin()
+                    && previous_folders.is_some_and(|old| old != allowed_folder_ids));
+            let revoked = would_disable || (pin_changed && target_id != actor_id);
 
             repo::settings::insert_audit_log(
                 &tx,
@@ -279,19 +287,29 @@ pub async fn update_user(
             )?;
             tx.commit()?;
 
-            Ok(AdminUserView {
-                id: updated.id,
-                username: updated.username,
-                display_name: updated.display_name,
-                role: updated.role,
-                avatar_color: updated.avatar_color,
-                disabled_at_ms: updated.disabled_at_ms,
-                allowed_folder_ids,
-                created_at_ms: updated.created_at_ms,
-            })
+            Ok((
+                AdminUserView {
+                    id: updated.id,
+                    username: updated.username,
+                    display_name: updated.display_name,
+                    role: updated.role,
+                    avatar_color: updated.avatar_color,
+                    disabled_at_ms: updated.disabled_at_ms,
+                    allowed_folder_ids,
+                    created_at_ms: updated.created_at_ms,
+                },
+                access_changed,
+                revoked,
+            ))
         })
         .await?;
 
+    if revoked || access_changed {
+        let _ = state.ws_tx.send(WsServerEvent::AccessChanged {
+            user_id: user_view.id.clone(),
+            revoked,
+        });
+    }
     Ok(Json(AdminUserResponse { user: user_view }))
 }
 
@@ -310,7 +328,7 @@ pub async fn delete_user(
     let actor_id = auth.user.id.clone();
     let ip_addr = Some(auth.peer.ip_string());
 
-    state
+    let deleted_id = state
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -340,10 +358,13 @@ pub async fn delete_user(
                 },
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(target_id)
         })
         .await?;
-
+    let _ = state.ws_tx.send(WsServerEvent::AccessChanged {
+        user_id: deleted_id,
+        revoked: true,
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 

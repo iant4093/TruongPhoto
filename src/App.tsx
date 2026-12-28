@@ -567,7 +567,7 @@ export const App: React.FC = () => {
               style={{ marginBottom: 4 }}
             >
               {sessionChanged
-                ? 'Someone signed in from another tab. Open the current library or sign out on this browser.'
+                ? 'Your profile or folder access changed. Reopen the library to see what’s available, or sign out.'
                 : signOutState
                   ? 'The library is hidden in this window. The server may still have you signed in. Reconnect and retry before leaving a shared device.'
                   : bootstrapError}

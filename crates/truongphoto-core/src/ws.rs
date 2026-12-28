@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerEvent {
+    /// Internal only. Stop streams belonging to an affected account without
+    /// broadcasting the account ID or a list of folders to any client.
+    #[serde(skip)]
+    AccessChanged {
+        user_id: String,
+        revoked: bool,
+    },
     Connected {
         server_version: String,
         user_id: String,

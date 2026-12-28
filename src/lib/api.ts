@@ -1450,12 +1450,16 @@ export interface WsClientOptions {
   url?: string;
   onEvent: (event: WsServerEvent) => void;
   onConnectionChange?: (connected: boolean) => void;
+  onSessionChange?: (reason: 'expired' | 'access') => void;
+  onHandshakeFailure?: () => void;
 }
 
 export class WsClient {
   private readonly urlOverride?: string;
   private readonly onEvent: (event: WsServerEvent) => void;
   private readonly onConnectionChange?: (connected: boolean) => void;
+  private readonly onSessionChange?: WsClientOptions['onSessionChange'];
+  private readonly onHandshakeFailure?: () => void;
   private socket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -1468,6 +1472,8 @@ export class WsClient {
     this.urlOverride = options.url;
     this.onEvent = options.onEvent;
     this.onConnectionChange = options.onConnectionChange;
+    this.onSessionChange = options.onSessionChange;
+    this.onHandshakeFailure = options.onHandshakeFailure;
   }
 
   private readonly handleWakeOrOnline = (): void => {
@@ -1523,9 +1529,11 @@ export class WsClient {
 
     const ws = new WebSocket(this.resolveUrl());
     this.socket = ws;
+    let opened = false;
 
     ws.onopen = () => {
       if (this.socket !== ws) return;
+      opened = true;
       this.attempt = 0;
       this.clearPongWatchdog();
       this.onConnectionChange?.(true);
@@ -1549,14 +1557,22 @@ export class WsClient {
       // onclose will handle cleanup and reconnect scheduling
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.socket !== ws) {
         return;
       }
       this.socket = null;
+      // Match access_close() in the server. Only an explicit session close
+      // should retire a profile. A dropped connection is still retryable.
+      if (this.onSessionChange && (event.code === 4001 || event.code === 4003)) {
+        this.disconnect();
+        this.onSessionChange(event.code === 4001 ? 'expired' : 'access');
+        return;
+      }
       this.stopPing();
       this.clearPongWatchdog();
       this.onConnectionChange?.(false);
+      if (!opened && !this.closedManually) this.onHandshakeFailure?.();
       if (!this.closedManually) {
         this.scheduleReconnect();
       }

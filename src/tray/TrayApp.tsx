@@ -66,7 +66,7 @@ export const TrayApp: React.FC = () => {
   const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [statusLabel, setStatusLabel] = useState<
-    'Online' | 'Starting' | 'PIN Locked' | 'Signed out' | 'Offline'
+    'Online' | 'Starting' | 'PIN Locked' | 'Signed out' | 'Session changed' | 'Offline'
   >('Starting');
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
@@ -88,9 +88,35 @@ export const TrayApp: React.FC = () => {
     setWsConnected(false);
   }, []);
 
+  const clearTray = useCallback(() => {
+    ++loadSeqRef.current;
+    activeLoad.current?.abort();
+    activeLoad.current = null;
+    disconnectLiveSocket();
+    window.clearTimeout(copyTimer.current);
+    setSystemInfo(null);
+    setAiDashboard(null);
+    setLiveStats(null);
+    setPowerState(null);
+    setThrottleState(null);
+    setTailscaleUrl(null);
+    setQrOpen(false);
+    setSelectedQrUrl(null);
+    setCopiedUrl(null);
+    setTogglingAi(false);
+    setStatusLabel('Starting');
+    setError(null);
+  }, [disconnectLiveSocket]);
+
   const connectLiveSocket = useCallback(() => {
     if (wsRef.current || !mountedRef.current) return;
     const client = new WsClient({
+      onSessionChange: () => {
+        if (!mountedRef.current || wsRef.current !== client) return;
+        clearTray();
+        setStatusLabel('Session changed');
+        setError('Open the main window to refresh your session.');
+      },
       onConnectionChange: (connected) => {
         if (mountedRef.current && wsRef.current === client) setWsConnected(connected);
       },
@@ -134,27 +160,7 @@ export const TrayApp: React.FC = () => {
     });
     wsRef.current = client;
     client.connect();
-  }, []);
-
-  const clearTray = useCallback(() => {
-    ++loadSeqRef.current;
-    activeLoad.current?.abort();
-    activeLoad.current = null;
-    disconnectLiveSocket();
-    window.clearTimeout(copyTimer.current);
-    setSystemInfo(null);
-    setAiDashboard(null);
-    setLiveStats(null);
-    setPowerState(null);
-    setThrottleState(null);
-    setTailscaleUrl(null);
-    setQrOpen(false);
-    setSelectedQrUrl(null);
-    setCopiedUrl(null);
-    setTogglingAi(false);
-    setStatusLabel('Starting');
-    setError(null);
-  }, [disconnectLiveSocket]);
+  }, [clearTray]);
 
   const loadTrayState = useCallback(async () => {
     clearTray();

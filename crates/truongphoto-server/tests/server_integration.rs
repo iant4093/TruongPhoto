@@ -42,6 +42,7 @@ struct TestHarness {
     _tmp: TempDir,
     db: DbHandle,
     router: Router,
+    ws_tx: tokio::sync::broadcast::Sender<WsServerEvent>,
 }
 
 impl TestHarness {
@@ -66,7 +67,7 @@ impl TestHarness {
             db.clone(),
             config,
             gate_key,
-            ws_tx,
+            ws_tx.clone(),
             power_rx,
             mdns,
             hardware,
@@ -79,6 +80,7 @@ impl TestHarness {
             _tmp: tmp,
             db,
             router,
+            ws_tx,
         }
     }
 
@@ -762,6 +764,43 @@ async fn full_rbac_matrix_and_people_folder_isolation() {
         .await;
     assert_eq!(sv, StatusCode::CREATED);
     let viewer_id = viewer_body["user"]["id"].as_str().unwrap().to_string();
+
+    // A display-only edit leaves open views untouched. An effective change
+    // retires that user's views once, without sending an account ID to peers.
+    let mut changes = app.ws_tx.subscribe();
+    for (folders, should_change) in [
+        (vec![&folder1_id], false),
+        (vec![&folder1_id, &folder2_id], true),
+        (vec![&folder2_id, &folder1_id], false),
+        (vec![&folder1_id], true),
+    ] {
+        let (status, _, _) = app
+            .send(TestHarness::req_json(
+                Method::PATCH,
+                &format!("/api/admin/users/{viewer_id}"),
+                TestHarness::loopback_addr(),
+                &[&admin_cookie],
+                &[],
+                Some(json!({ "display_name": "Viewer", "allowed_folder_ids": folders })),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let change = std::iter::from_fn(|| changes.try_recv().ok())
+            .find(|event| matches!(event, WsServerEvent::AccessChanged { .. }));
+        if should_change {
+            let event = change.expect("access notification");
+            assert_eq!(
+                event,
+                WsServerEvent::AccessChanged {
+                    user_id: viewer_id.clone(),
+                    revoked: false
+                }
+            );
+            assert!(serde_json::to_string(&event).is_err());
+        } else {
+            assert!(change.is_none());
+        }
+    }
 
     // Last-admin safeguards: cannot demote, disable, or delete self/last admin -> 409 CONFLICT
     let (status, _, body) = app
