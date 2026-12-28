@@ -977,6 +977,55 @@ describe('AI resources and browser memory', () => {
     expect(screen.getAllByRole('button', { name: /Open Photo/ })).toHaveLength(8);
   });
 
+  it('opens a saved preview in the full ordered viewer without expanding history', async () => {
+    const hits = Array.from({ length: 27 }, (_, i) => ({
+      asset: { id: String(i), title: `Result ${i}` },
+      timestamp_sec: i === 2 ? 7 : null,
+    }));
+    const requests: AbortSignal[] = [];
+    let finish!: (res: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/chat/runtime?compact=true') return json(status);
+      if (url === '/api/chat/sessions') return json({ items: [] });
+      if (url === '/api/chat/sessions/s')
+        return json({
+          session: { id: 's' },
+          messages: [{ ...message('a'), role: 'assistant', hits: hits.slice(0, 8) }],
+          more_hits: ['a'],
+        });
+      if (url === '/api/chat/sessions/s/messages/a/hits') {
+        requests.push(init!.signal!);
+        if (requests.length > 1) return pending;
+        return json([...hits.slice(0, 19), hits[18], ...hits.slice(20)]);
+      }
+      return new Response(null, { status: 204 });
+    });
+    await store().selectChatSession('s');
+    const view = render(<ChatView />);
+    expect(requests).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Result 2' }));
+    await waitFor(() => expect(store().lightboxAssetId).toBe('2'));
+    expect(store().lightboxAssetIds).toEqual(
+      hits.filter((_, i) => i !== 19).map((h) => h.asset.id),
+    );
+    expect(store().lightboxInitialTimestampSec).toBe(7);
+    expect(store().chatMessages[0].hits).toHaveLength(8);
+    expect(screen.getAllByRole('button', { name: /Open Result/ })).toHaveLength(8);
+    act(() => store().closeLightbox());
+    fireEvent.click(screen.getByRole('button', { name: 'Open Result 0' }));
+    await waitFor(() => expect(requests).toHaveLength(2));
+    view.unmount();
+    expect(requests[1].aborted).toBe(true);
+    await act(async () => {
+      finish(json(hits));
+      await pending;
+    });
+    expect(store().lightboxAssetId).toBeNull();
+  });
+
   it('drops stale requests from a previous viewer', async () => {
     let finish!: (res: Response) => void;
     const pending = new Promise<Response>((resolve) => {

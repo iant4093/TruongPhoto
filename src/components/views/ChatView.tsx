@@ -406,22 +406,21 @@ export const ChatView: React.FC = () => {
   const [expandedHits, setExpandedHits] = useState<{ id: string; hits: SearchHit[] } | null>(null);
   const [loadingHits, setLoadingHits] = useState<string | null>(null);
   const hitRequest = useRef<AbortController | null>(null);
-  const toggleHits = React.useCallback(
-    async (msg: ChatMessageView) => {
-      hitRequest.current?.abort();
-      setLoadingHits(null);
-      setExpandedHits(null);
-      if (expandedHits?.id === msg.id) return;
-      if (!msg.has_more_hits) {
-        setExpandedHits({ id: msg.id, hits: msg.hits });
-        return;
-      }
+  const openLightbox = useAppStore((s) => s.openLightbox);
+  const cancelHits = React.useCallback(() => {
+    hitRequest.current?.abort();
+    hitRequest.current = null;
+    setLoadingHits(null);
+  }, []);
+  const fetchHits = React.useCallback(
+    async (msg: ChatMessageView, show: (hits: SearchHit[]) => void) => {
+      cancelHits();
       const request = new AbortController();
       hitRequest.current = request;
       setLoadingHits(msg.id);
       try {
         const hits = await getMessageHits(msg.session_id, msg.id, request.signal);
-        if (!request.signal.aborted) setExpandedHits({ id: msg.id, hits });
+        if (!request.signal.aborted) show(hits);
       } catch (err) {
         if (!request.signal.aborted) notifyError(err, 'Could not load all results');
       } finally {
@@ -431,9 +430,20 @@ export const ChatView: React.FC = () => {
         }
       }
     },
-    [expandedHits],
+    [cancelHits],
   );
-  const openLightbox = useAppStore((s) => s.openLightbox);
+  const toggleHits = React.useCallback(
+    (msg: ChatMessageView) => {
+      setExpandedHits(null);
+      if (expandedHits?.id === msg.id || !msg.has_more_hits) {
+        cancelHits();
+        if (expandedHits?.id !== msg.id) setExpandedHits({ id: msg.id, hits: msg.hits });
+        return;
+      }
+      void fetchHits(msg, (hits) => setExpandedHits({ id: msg.id, hits }));
+    },
+    [cancelHits, expandedHits, fetchHits],
+  );
   const setActiveNav = useAppStore((s) => s.setActiveNav);
   const runSearch = useAppStore((s) => s.runSearch);
 
@@ -670,12 +680,26 @@ export const ChatView: React.FC = () => {
         const filterChips = buildFilterChips(msg.plan);
         const expanded = expandedHits?.id === msg.id;
         const hits = expanded ? expandedHits.hits : msg.hits;
-        const allHitIds = Array.from(
-          new Set([
-            ...hits.map((h) => h.asset.id),
-            ...(expanded ? [] : (msg.remaining_hit_ids ?? [])),
-          ]),
-        );
+        const openHit = (hit: SearchHit) => {
+          const show = (items: SearchHit[], remaining: string[] = []) => {
+            const ids = new Set(items.map((item) => item.asset.id));
+            for (const id of remaining) ids.add(id);
+            if (!ids.has(hit.asset.id)) {
+              notifyError(new Error('The item is no longer available.'), 'Cannot open this result');
+              return;
+            }
+            openLightbox(hit.asset.id, Array.from(ids), hit.timestamp_sec ?? null);
+          };
+          // Saved conversations omit the tail of the result list. Only
+          // resolve it when opening the viewer, using the current library
+          // scope. Do not keep those extra thumbnails in conversation state.
+          if (!expanded && msg.has_more_hits && !msg.remaining_hit_ids?.length) {
+            void fetchHits(msg, show);
+          } else {
+            cancelHits();
+            show(hits, expanded ? undefined : msg.remaining_hit_ids);
+          }
+        };
         const suggestions = msg.plan?.follow_up_suggestions ?? [];
         const isLastMessage = msgIndex === chatMessages.length - 1;
 
@@ -732,7 +756,7 @@ export const ChatView: React.FC = () => {
               )}
 
               {(hits.length > 0 || msg.has_more_hits) && (
-                <div className="chat-results-block">
+                <div className="chat-results-block" aria-busy={loadingHits === msg.id}>
                   <div className="chat-results-header">
                     <div className="chat-results-meta">
                       {msg.has_more_hits && !expanded
@@ -760,17 +784,14 @@ export const ChatView: React.FC = () => {
                           type="button"
                           className="chat-hit-thumb"
                           aria-label={`Open ${title}`}
-                          onClick={() =>
-                            openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null)
-                          }
+                          onClick={() => openHit(hit)}
                           onContextMenu={(e) =>
                             openContextMenu(e, [
                               {
                                 id: 'chat-hit-open',
                                 label: 'Open in Viewer',
                                 icon: <Eye size={14} />,
-                                onSelect: () =>
-                                  openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null),
+                                onSelect: () => openHit(hit),
                               },
                               {
                                 id: 'chat-hit-download',
@@ -841,8 +862,10 @@ export const ChatView: React.FC = () => {
     [
       chatMessages,
       activeFilterBarChips,
+      cancelHits,
       composerDisabled,
       expandedHits,
+      fetchHits,
       handleOpenInSearch,
       openLightbox,
       submitPrompt,
