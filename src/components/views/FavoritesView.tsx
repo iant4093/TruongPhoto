@@ -97,11 +97,22 @@ export const FavoritesView: React.FC = () => {
     [load],
   );
 
-  const handleAssetsTrashed = useCallback((assetIds: string[]) => {
-    const removed = new Set(assetIds);
-    setItems((prev) => prev.filter((a) => !removed.has(a.id)));
-    setTotalCount((prev) => Math.max(0, prev - assetIds.length));
-  }, []);
+  // This grid only offers bulk removal from Favorites. A newly added
+  // favorite outside this page is handled by the single-photo reload above.
+  const removeFromList = useCallback(
+    (assetIds: string[]) => {
+      const removed = new Set(assetIds);
+      const current = itemsRef.current;
+      const next = current.filter((a) => !removed.has(a.id));
+      const count = current.length - next.length;
+      if (!count) return;
+      itemsRef.current = next;
+      setItems(next);
+      setTotalCount((prev) => Math.max(0, prev - count));
+      if (!next.length && nextCursor) void load();
+    },
+    [nextCursor, load],
+  );
 
   return (
     <div>
@@ -135,7 +146,9 @@ export const FavoritesView: React.FC = () => {
           loadMoreError={loadMoreError}
           onLoadMore={handleLoadMore}
           onAssetUpdated={handleAssetUpdated}
-          onAssetsTrashed={handleAssetsTrashed}
+          favoritesOnly
+          onAssetsUpdated={removeFromList}
+          onAssetsTrashed={removeFromList}
         />
       ) : (
         <EmptyState icon={<Star size={28} strokeWidth={1.3} />} title="No favorite items yet" />

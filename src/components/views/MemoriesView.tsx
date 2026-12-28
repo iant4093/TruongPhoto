@@ -95,9 +95,16 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
     };
   }, [trip.end_ms, trip.start_ms, libraryRevision]);
 
-  const handleAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
-    setItems((prev) => prev.map((a) => (a.id === assetId ? { ...a, ...patch } : a)));
+  const handleAssetsUpdated = useCallback((ids: string[], patch: Partial<AssetSummary>) => {
+    const changed = new Set(ids);
+    setItems((prev) => prev.map((a) => (changed.has(a.id) ? { ...a, ...patch } : a)));
   }, []);
+  const handleAssetUpdated = useCallback(
+    (id: string, patch: Partial<AssetSummary>) => {
+      handleAssetsUpdated([id], patch);
+    },
+    [handleAssetsUpdated],
+  );
   const handleAssetsTrashed = useCallback((assetIds: string[]) => {
     const gone = new Set(assetIds);
     setItems((prev) => prev.filter((a) => !gone.has(a.id)));
@@ -171,6 +178,7 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
         <JustifiedTimeline
           assets={items}
           onAssetUpdated={handleAssetUpdated}
+          onAssetsUpdated={handleAssetsUpdated}
           onAssetsTrashed={handleAssetsTrashed}
         />
       )}

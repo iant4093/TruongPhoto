@@ -6,7 +6,7 @@ import {
   Eye,
   FolderOutput,
   FolderPlus,
-  Heart,
+  StarOff,
   Info,
   Layers,
   Star,
@@ -19,6 +19,7 @@ import {
   listAlbums,
   mediaThumbUrl,
   setAssetFavorite,
+  setAssetsFavorite,
   trashAssets,
   triggerAssetDownload,
 } from '../lib/api';
@@ -291,6 +292,8 @@ export interface JustifiedTimelineProps {
    * keeping the old scroll position; reloads of the same list keep the photo on screen.
    */
   scrollResetKey?: string | null;
+  /** In a favorites-only grid the useful bulk action is to remove stars. */
+  favoritesOnly?: boolean;
   /** Small, view-owned bookmark kept across navigation. */
   bookmark?: GridBookmark;
 }
@@ -308,6 +311,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   showScrollDate = false,
   stacksCollapsed = false,
   scrollResetKey = null,
+  favoritesOnly = false,
   bookmark,
 }) => {
   const user = useAppStore((s) => s.user);
@@ -328,6 +332,7 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   const [albums, setAlbums] = useState<AlbumSummary[]>([]);
   const [loadingAlbums, setLoadingAlbums] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [favoriteProgress, setFavoriteProgress] = useState<number | null>(null);
 
   // Wait for the real width before laying out a large library. A hidden grid or jsdom may report 0.
   useLayoutEffect(() => {
@@ -791,43 +796,42 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
   };
 
   const handleBulkFavorite = async () => {
-    if (!canMutate || selectedIds.size === 0) return;
+    if (!canMutate || selectedIds.size === 0 || bulkBusy) return;
     setBulkBusy(true);
     const ids = Array.from(selectedIds);
-    const succeeded: string[] = [];
-    let firstErr: unknown = null;
+    const favorite = !favoritesOnly;
+    const action = favorite ? 'Favorited' : 'Removed from Favorites';
     try {
-      const BATCH_SIZE = 6;
-      for (let i = 0; i < ids.length; i += BATCH_SIZE) {
-        const chunk = ids.slice(i, i + BATCH_SIZE);
-        const results = await Promise.allSettled(chunk.map((id) => setAssetFavorite(id, true)));
-        results.forEach((res, idx) => {
-          if (res.status === 'fulfilled') {
-            succeeded.push(chunk[idx]);
-          } else if (firstErr === null) {
-            firstErr = res.reason;
-          }
+      setFavoriteProgress(0);
+      const { confirmed, failure } = await setAssetsFavorite(ids, favorite, setFavoriteProgress);
+      if (confirmed.length) {
+        const patch = { is_favorite: favorite };
+        if (onAssetsUpdated) onAssetsUpdated(confirmed, patch);
+        else for (const id of confirmed) onAssetUpdated?.(id, patch);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of confirmed) next.delete(id);
+          return next;
         });
+        lastSelectedIdRef.current = null;
+        setAlbumPickerOpen(false);
       }
-      if (onAssetsUpdated) {
-        if (succeeded.length > 0) onAssetsUpdated(succeeded, { is_favorite: true });
-      } else {
-        for (const id of succeeded) {
-          onAssetUpdated?.(id, { is_favorite: true });
-        }
-      }
-      if (firstErr !== null) {
+      if (failure || confirmed.length !== ids.length) {
         notifyError(
-          firstErr,
-          succeeded.length > 0
-            ? `Favorited ${succeeded.length} of ${ids.length} items`
-            : 'Failed to favorite selected items',
+          new Error(failure ?? 'Some photos are no longer available.'),
+          `${action} · ${confirmed.length} of ${ids.length} items`,
         );
       } else {
-        notifySuccess(`Favorited ${succeeded.length} item${succeeded.length === 1 ? '' : 's'}`);
-        clearSelection();
+        notifySuccess(
+          favorite
+            ? `Favorited ${plural(ids.length, 'item')}`
+            : `Removed ${plural(ids.length, 'item')} from Favorites`,
+        );
       }
+    } catch (err) {
+      notifyError(err, 'Could not update favorites');
     } finally {
+      setFavoriteProgress(null);
       setBulkBusy(false);
     }
   };
@@ -1257,8 +1261,10 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
           aria-label="Bulk selection actions"
           style={{ position: 'fixed' }}
         >
-          <span style={{ fontSize: 12, fontWeight: 500, padding: '0 6px' }}>
-            {selectedIds.size} selected
+          <span aria-live="polite" style={{ fontSize: 12, fontWeight: 500, padding: '0 6px' }}>
+            {favoriteProgress === null
+              ? `${selectedIds.size} selected`
+              : `Updating favorites · ${favoriteProgress} of ${selectedIds.size}`}
           </span>
 
           {canMutate && (
@@ -1269,8 +1275,8 @@ export const JustifiedTimeline: React.FC<JustifiedTimelineProps> = ({
                 disabled={bulkBusy}
                 onClick={() => void handleBulkFavorite()}
               >
-                <Heart size={13} />
-                Favorite
+                {favoritesOnly ? <StarOff size={13} /> : <Star size={13} />}
+                {favoritesOnly ? 'Remove from Favorites' : 'Favorite'}
               </button>
 
               {selectedIds.size >= 2 && (

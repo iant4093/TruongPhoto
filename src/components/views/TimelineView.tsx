@@ -680,6 +680,7 @@ export const TimelineView: React.FC = () => {
           key={viewKey}
           assets={visible}
           bookmark={bookmark}
+          favoritesOnly={favoritesOnly}
           stacksCollapsed={collapseStacks}
           showScrollDate
           scrollResetKey={shownKey}

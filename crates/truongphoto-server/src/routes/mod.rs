@@ -139,6 +139,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .route("/assets/trash", post(library::trash_assets))
         .route("/assets/{id}", get(library::get_asset_detail))
+        .route("/assets/favorites", patch(library::set_favorites))
         .route("/assets/{id}/favorite", patch(library::set_favorite))
         .route("/assets/{id}/overrides", patch(library::update_overrides))
         .route("/assets/{id}/tags", post(library::add_tag))

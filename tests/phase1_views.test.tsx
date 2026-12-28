@@ -9,7 +9,7 @@ import { Lightbox } from '../src/components/Lightbox';
 import { TimelineScrubber } from '../src/components/TimelineScrubber';
 import { AlbumsView } from '../src/components/views/AlbumsView';
 import { TrashView } from '../src/components/views/TrashView';
-import { purgeTrashAssets, restoreTrashAssets } from '../src/lib/api';
+import { purgeTrashAssets, restoreTrashAssets, setAssetsFavorite } from '../src/lib/api';
 import { GB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
@@ -535,6 +535,28 @@ describe('Trash cleanup', () => {
     expect(warning.textContent).toContain('The second photo is offline.');
     expect(useFeedback.getState().toasts).toHaveLength(0);
     expect(screen.getByRole('button', { name: 'Restore (0)' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('sends large favorite selections in batches and preserves receipts on interruption', async () => {
+    const ids = Array.from({ length: 4100 }, (_, i) => String(i));
+    const progress = vi.fn();
+    const send = vi.fn(async (path: string, init: RequestInit) => {
+      expect(path).toBe('/api/assets/favorites');
+      expect(init.method).toBe('PATCH');
+      const body = JSON.parse(String(init.body));
+      expect(body.is_favorite).toBe(false);
+      expect(body.asset_ids).toHaveLength(2000);
+      if (body.asset_ids[0] === '2000')
+        return jsonResponse({ error: { message: 'Disk full' } }, 500);
+      return jsonResponse({ asset_ids: body.asset_ids });
+    });
+    vi.stubGlobal('fetch', send);
+    const saved = await setAssetsFavorite(ids, false, progress);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(progress).toHaveBeenCalledWith(2000);
+    expect(saved.confirmed).toEqual(ids.slice(0, 2000));
+    expect(saved.failure).toContain('Disk full');
+    expect(saved.failure).not.toContain('Trash');
   });
 
   it('stops before the next batch when the server reports interrupted cleanup', async () => {

@@ -1415,6 +1415,50 @@ pub fn set_asset_favorite(
     }
 }
 
+/// Confirm all active, visible photos that now have the requested state, including
+/// ones that were already set. A failed chunk rolls back the entire request.
+pub fn set_assets_favorite(
+    conn: &Connection,
+    scope: &RbacScope,
+    asset_ids: &[String],
+    is_favorite: bool,
+) -> DbResult<Vec<String>> {
+    if asset_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_savepoint(conn, "set_assets_favorite", || {
+        let timestamp = now_ms();
+        let mut confirmed = HashSet::with_capacity(asset_ids.len());
+        for chunk in asset_ids.chunks(BATCH_IN_CHUNK) {
+            let mut params = vec![
+                Value::Integer(bool_to_int(is_favorite)),
+                Value::Integer(timestamp),
+            ];
+            let Some(id_list) = push_unique_id_placeholders(chunk, &mut params) else {
+                continue;
+            };
+            let rbac_clause = rbac_sql::folder_clause("assets", scope, &mut params);
+            let sql = format!(
+                "UPDATE assets
+                 SET is_favorite = ?1,
+                     updated_at_ms = CASE WHEN is_favorite = ?1 THEN updated_at_ms ELSE ?2 END
+                 WHERE id IN ({id_list}) AND is_hidden = 0 AND deleted_at_ms IS NULL
+                   AND {rbac_clause} RETURNING id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for row in stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))? {
+                confirmed.insert(row?);
+            }
+        }
+        // Preserve selection order and report each photo once, even across chunks.
+        Ok(asset_ids
+            .iter()
+            .filter(|id| confirmed.remove(id.as_str()))
+            .cloned()
+            .collect())
+    })
+}
+
 /// Non-destructively merges partial user overrides into `user_overrides` and updates `assets.updated_at_ms`.
 ///
 /// Returns `Ok(None)` if the asset does not exist, is hidden, or is outside `scope`.
@@ -1879,6 +1923,51 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn batch_favorites_confirm_visible_photos_once_and_keep_unchanged_timestamps() -> DbResult<()> {
+        let conn = sample_library()?;
+        let family = RbacScope::RestrictedFolders(vec!["f".into()]);
+        let mut ids = vec![String::from("d"); BATCH_IN_CHUNK];
+        ids.extend(["b", "a", "c", "d", "missing", "t", "h"].map(String::from));
+        let result = set_assets_favorite(&conn, &family, &ids, true)?;
+        assert_eq!(result, ["d", "b", "a"]);
+        let state = |id: &str| {
+            conn.query_row(
+                "SELECT is_favorite,updated_at_ms FROM assets WHERE id=?1",
+                [id],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+            )
+        };
+        assert!(state("a")?.0);
+        assert!(state("d")?.0);
+        assert_eq!(state("b")?, (true, 1));
+        assert_eq!(set_assets_favorite(&conn, &family, &ids, false)?, result);
+        assert!(!state("a")?.0);
+        assert_eq!(state("c")?, (true, 1));
+        assert_eq!(state("t")?, (true, 1));
+        assert!(set_assets_favorite(&conn, &RbacScope::AdminAll, &["h".into()], true)?.is_empty());
+        assert_eq!(state("h")?, (false, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_favorites_roll_back_earlier_chunks_on_write_failure() -> DbResult<()> {
+        let conn = sample_library()?;
+        conn.execute_batch(
+            "CREATE TRIGGER fail_favorite BEFORE UPDATE OF is_favorite ON assets
+             WHEN NEW.id='d' BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+        )?;
+        let mut ids = vec![String::from("a"); BATCH_IN_CHUNK];
+        ids.push(String::from("d"));
+        assert!(set_assets_favorite(&conn, &RbacScope::AdminAll, &ids, true).is_err());
+        let selected: bool =
+            conn.query_row("SELECT is_favorite FROM assets WHERE id='a'", [], |row| {
+                row.get(0)
+            })?;
+        assert!(!selected);
+        Ok(())
     }
 
     #[test]

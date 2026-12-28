@@ -1239,6 +1239,20 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(fav_res["is_favorite"], true);
 
+    for value in [false, true] {
+        let (s, _, batch) = app
+            .send(TestHarness::req_json(
+                Method::PATCH,
+                "/api/assets/favorites",
+                &[&contrib_cookie],
+                &[],
+                Some(json!({"asset_ids":[tokyo_id,tokyo_id,"missing"],"is_favorite":value})),
+            ))
+            .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(batch["asset_ids"], json!([tokyo_id]));
+    }
+
     let (s, _, ov_res) = app
         .send(TestHarness::req_json(
             Method::PATCH,
@@ -1347,6 +1361,11 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
 
     // Viewer RBAC checks: 403 on mutations, 404 on restricted thumb/detail
     for (method, uri, body) in [
+        (
+            Method::PATCH,
+            "/api/assets/favorites".to_owned(),
+            Some(json!({"asset_ids":[tokyo_id],"is_favorite":false})),
+        ),
         (
             Method::PATCH,
             format!("/api/assets/{tokyo_id}/favorite"),

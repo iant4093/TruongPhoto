@@ -94,6 +94,17 @@ pub struct FavoriteRequest {
     pub is_favorite: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BatchFavoriteRequest {
+    pub asset_ids: Vec<String>,
+    pub is_favorite: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchFavoriteResponse {
+    pub asset_ids: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FavoriteResponse {
     pub id: String,
@@ -387,6 +398,28 @@ pub async fn set_favorite(
         id: asset_id,
         is_favorite,
     }))
+}
+
+/// `PATCH /api/assets/favorites`, with the same access rules as a single favourite.
+pub async fn set_favorites(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<BatchFavoriteRequest>,
+) -> Result<Json<BatchFavoriteResponse>, AppError> {
+    ensure_contributor(&rbac)?;
+    if req.asset_ids.len() > 2_000 {
+        return Err(AppError::validation(
+            "asset_ids cannot exceed 2000 items per request.",
+        ));
+    }
+    let scope = rbac.scope;
+    let asset_ids = state
+        .db
+        .write(move |conn| {
+            repo::assets::set_assets_favorite(conn, &scope, &req.asset_ids, req.is_favorite)
+        })
+        .await?;
+    Ok(Json(BatchFavoriteResponse { asset_ids }))
 }
 
 /// `PATCH /api/assets/{id}/overrides` (RequireContributor + folder ACL; DB-only, never writes XMP).

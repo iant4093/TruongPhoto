@@ -16,6 +16,7 @@ import { useAppStore } from '../src/store/useAppStore';
 import type { TimelineLayoutResponse, UserPublic } from '../src/types/api';
 
 const mockSetAssetFavorite = vi.fn();
+const mockSetAssetsFavorite = vi.fn();
 const mockTrashAssets = vi.fn();
 
 vi.mock('../src/lib/api', async (importOriginal) => {
@@ -23,6 +24,7 @@ vi.mock('../src/lib/api', async (importOriginal) => {
   return {
     ...actual,
     setAssetFavorite: (...args: unknown[]) => mockSetAssetFavorite(...args),
+    setAssetsFavorite: (...args: unknown[]) => mockSetAssetsFavorite(...args),
     trashAssets: (...args: unknown[]) => mockTrashAssets(...args),
   };
 });
@@ -195,6 +197,9 @@ describe('timeline refresh', () => {
 describe('timeline grid updates', () => {
   beforeEach(() => {
     mockSetAssetFavorite.mockReset().mockResolvedValue(undefined);
+    mockSetAssetsFavorite
+      .mockReset()
+      .mockImplementation(async (ids: string[]) => ({ confirmed: ids }));
     mockTrashAssets.mockReset().mockResolvedValue({ trashed_count: 1 });
     useAppStore.setState({
       user: admin,
@@ -264,6 +269,35 @@ describe('timeline grid updates', () => {
     expect(onAssetsUpdated.mock.calls[0][0]).toHaveLength(2);
     expect(onAssetsUpdated.mock.calls[0][1]).toEqual({ is_favorite: true });
     expect(onAssetUpdated).not.toHaveBeenCalled();
+    expect(mockSetAssetsFavorite).toHaveBeenCalledTimes(1);
+    expect(mockSetAssetFavorite).not.toHaveBeenCalled();
+  });
+
+  it('offers removal in Favorites, updating just confirmed items and keeping the rest selected', async () => {
+    const onAssetsUpdated = vi.fn();
+    const assets = tiles().map((item) => ({ ...item, is_favorite: true }));
+    mockSetAssetsFavorite.mockResolvedValueOnce({
+      confirmed: ['id-0'],
+      failure: 'Later batch failed.',
+    });
+    render(<JustifiedTimeline assets={assets} favoritesOnly onAssetsUpdated={onAssetsUpdated} />);
+    for (const button of screen.getAllByRole('button', { name: 'Select item' }).slice(0, 2))
+      fireEvent.click(button);
+    const bar = screen.getByRole('region', { name: 'Bulk selection actions' });
+    const remove = () => within(bar).getByRole('button', { name: 'Remove from Favorites' });
+    fireEvent.click(remove());
+    await within(bar).findByText('1 selected');
+    expect(onAssetsUpdated).toHaveBeenCalledWith(['id-0'], { is_favorite: false });
+    expect(mockSetAssetsFavorite).toHaveBeenCalledWith(
+      ['id-0', 'id-1'],
+      false,
+      expect.any(Function),
+    );
+    fireEvent.click(remove());
+    await waitFor(() =>
+      expect(onAssetsUpdated).toHaveBeenLastCalledWith(['id-1'], { is_favorite: false }),
+    );
+    expect(screen.queryByRole('region', { name: 'Bulk selection actions' })).toBeNull();
   });
 
   it('takes trashed photos out without reloading the library', async () => {

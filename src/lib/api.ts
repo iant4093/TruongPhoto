@@ -578,6 +578,7 @@ async function inChunks<T, R>(
   items: readonly T[],
   send: (chunk: T[]) => Promise<R>,
   stopAfter?: (part: R) => boolean,
+  retryHint = 'Check Trash before retrying.',
 ) {
   const generation = profileGeneration();
   const parts: R[] = [];
@@ -591,11 +592,37 @@ async function inChunks<T, R>(
       const reason = error instanceof Error ? error.message : 'Request failed.';
       return {
         parts,
-        failure: `A later batch could not be confirmed. ${reason} Check Trash before retrying.`,
+        failure: `A later batch could not be confirmed. ${reason} ${retryHint}`,
       };
     }
   }
   return { parts, failure: undefined };
+}
+
+// A selection can span the entire library. Keep confirmed successes even if a
+// later request fails, so the user can retry just the outstanding photos.
+export async function setAssetsFavorite(
+  ids: readonly string[],
+  favorite: boolean,
+  onProgress?: (count: number) => void,
+): Promise<{ confirmed: string[]; failure?: string }> {
+  let done = 0;
+  const { parts, failure } = await inChunks(
+    ids,
+    async (chunk) => {
+      const result = await request<{ asset_ids: string[] }>('/api/assets/favorites', {
+        method: 'PATCH',
+        body: JSON.stringify({ asset_ids: chunk, is_favorite: favorite }),
+      });
+      if (!Array.isArray(result.asset_ids)) throw new Error('Missing favorites confirmation.');
+      done += chunk.length;
+      if (done < ids.length) onProgress?.(done);
+      return result.asset_ids;
+    },
+    undefined,
+    'Retry the remaining selection.',
+  );
+  return { confirmed: parts.flat(), failure };
 }
 
 /**

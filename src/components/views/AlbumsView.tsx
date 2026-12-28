@@ -362,16 +362,23 @@ export const AlbumsView: React.FC = () => {
     }
   };
 
-  const handleDetailAssetUpdated = useCallback((assetId: string, patch: Partial<AssetSummary>) => {
+  const handleDetailAssetsUpdated = useCallback((ids: string[], patch: Partial<AssetSummary>) => {
+    const changed = new Set(ids);
     setDetail((prev) =>
       prev
         ? {
             ...prev,
-            assets: prev.assets.map((a) => (a.id === assetId ? { ...a, ...patch } : a)),
+            assets: prev.assets.map((a) => (changed.has(a.id) ? { ...a, ...patch } : a)),
           }
         : prev,
     );
   }, []);
+  const handleDetailAssetUpdated = useCallback(
+    (id: string, patch: Partial<AssetSummary>) => {
+      handleDetailAssetsUpdated([id], patch);
+    },
+    [handleDetailAssetsUpdated],
+  );
 
   const handleDetailAssetsTrashed = useCallback((assetIds: string[]) => {
     const removed = new Set(assetIds);
@@ -502,6 +509,7 @@ export const AlbumsView: React.FC = () => {
               <JustifiedTimeline
                 assets={detail.assets}
                 onAssetUpdated={handleDetailAssetUpdated}
+                onAssetsUpdated={handleDetailAssetsUpdated}
                 onAssetsTrashed={handleDetailAssetsTrashed}
                 extraBulkActions={
                   canContribute
