@@ -5,6 +5,9 @@ let generation = 0;
 export const profileGeneration = () => generation;
 export function onProfileReset(clear: () => void) {
   callbacks.add(clear);
+  return () => {
+    callbacks.delete(clear);
+  };
 }
 
 export function clearProfileMemory() {

@@ -781,6 +781,7 @@ export const uploadMediaFiles = async (
     const res = await request<UploadResponse>('/api/uploads', {
       method: 'POST',
       body: formData,
+      signal: opts?.signal,
     });
     opts?.onProgress?.(100);
     return res;
@@ -791,13 +792,14 @@ export const uploadMediaFiles = async (
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/uploads', true);
     xhr.withCredentials = true;
-    if (opts?.signal) {
-      if (opts.signal.aborted) {
-        reject(new ApiClientError(0, 'INTERNAL_ERROR', 'Upload cancelled'));
-        return;
-      }
-      opts.signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+      return;
     }
+    const abort = () => xhr.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    xhr.onloadend = () => signal?.removeEventListener('abort', abort);
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0) {
@@ -846,7 +848,12 @@ export const uploadMediaFiles = async (
       reject(new ApiClientError(0, 'INTERNAL_ERROR', 'Upload cancelled'));
     };
 
-    xhr.send(formData);
+    try {
+      xhr.send(formData);
+    } catch (error) {
+      signal?.removeEventListener('abort', abort);
+      reject(error);
+    }
   });
 };
 

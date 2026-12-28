@@ -175,7 +175,6 @@ export const App: React.FC = () => {
   const hasDrafts = useChatDrafts((s) =>
     Array.from(s.drafts.values()).some((text) => text.trim().length > 0),
   );
-  useAutoUpdateBusy(hasDrafts ? 'Send or clear your unsent drafts in Ask AI' : null);
 
   useEffect(() => {
     if (isTauri()) return trackDesktopVisibility();
@@ -217,6 +216,13 @@ export const App: React.FC = () => {
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
   const searchActive = useAppStore((s) => s.searchActive);
   const uploadModalOpen = useAppStore((s) => s.uploadModalOpen);
+  useAutoUpdateBusy(
+    uploadModalOpen
+      ? 'Finish or close the upload window'
+      : hasDrafts
+        ? 'Send or clear your unsent drafts in Ask AI'
+        : null,
+  );
   const lightboxAssetId = useAppStore((s) => s.lightboxAssetId);
   const wsConnected = useAppStore((s) => s.wsConnected);
   const activeJobCount = useAppStore((s) => Object.keys(s.activeJobs).length);
@@ -493,6 +499,7 @@ export const App: React.FC = () => {
     if (opener?.isConnected) opener.focus({ preventScroll: true });
   }, [selectAsset, setInspectorOpen]);
 
+  const releaseDroppedFiles = useCallback(() => setDroppedFiles([]), []);
   const handleCloseUploadModal = useCallback(() => {
     setUploadModalOpen(false);
     setDroppedFiles([]);
@@ -653,6 +660,7 @@ export const App: React.FC = () => {
       <UploadModal
         open={uploadModalOpen}
         initialFiles={droppedFiles}
+        onFilesAccepted={releaseDroppedFiles}
         onClose={handleCloseUploadModal}
       />
 
@@ -690,6 +698,7 @@ export const App: React.FC = () => {
               {showUploadControl && (
                 <button
                   type="button"
+                  aria-label="Upload"
                   className="button button-primary"
                   onClick={() => {
                     setDroppedFiles([]);

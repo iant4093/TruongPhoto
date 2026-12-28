@@ -1,19 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { UploadCloud, X } from 'lucide-react';
-import { uploadMediaFiles } from '../lib/api';
+import { uploadSelection, type UploadReport, type TransferProgress } from '../lib/uploadSelection';
+import { onProfileReset, profileGeneration } from '../lib/profileCache';
+import { plural } from '../lib/format';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { notifyError, notifySuccess } from '../store/feedback';
 import { errorMessage, useAppStore } from '../store/useAppStore';
-import type { UploadResponse } from '../types/api';
 import { Badge } from './ui';
 
 export interface UploadModalProps {
   open: boolean;
   initialFiles?: File[];
+  onFilesAccepted?: () => void;
   onClose: () => void;
 }
 
-export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [], onClose }) => {
+export const UploadModal: React.FC<UploadModalProps> = ({
+  open,
+  initialFiles = [],
+  onFilesAccepted,
+  onClose,
+}) => {
   const bumpLibraryRevision = useAppStore((s) => s.bumpLibraryRevision);
   const refreshFolders = useAppStore((s) => s.refreshFolders);
   const refreshSystemInfo = useAppStore((s) => s.refreshSystemInfo);
@@ -26,69 +33,75 @@ export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [
   onCloseRef.current = onClose;
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [progress, setProgress] = useState<TransferProgress>({ percent: 0, saving: false });
+  const [errorLimit, setErrorLimit] = useState(20);
   const [selectedCount, setSelectedCount] = useState(0);
-  const [result, setResult] = useState<UploadResponse | null>(null);
+  const [result, setResult] = useState<UploadReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
+    const unsubscribe = onProfileReset(() => abortRef.current?.abort());
     return () => {
       mountedRef.current = false;
+      unsubscribe();
+      // StrictMode immediately mounts the same dialog a second time.
+      queueMicrotask(() => {
+        if (!mountedRef.current) abortRef.current?.abort();
+      });
     };
   }, []);
 
   const runUpload = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0 || uploadingRef.current) return;
+    async (files: File[], previous?: UploadReport) => {
+      if (!files.length || uploadingRef.current) return;
       uploadingRef.current = true;
       setUploading(true);
-      setProgress(0);
+      setProgress({ percent: 0, saving: false });
       setSelectedCount(files.length);
       setResult(null);
       setError(null);
-
+      setErrorLimit(20);
+      const generation = profileGeneration();
+      const current = () => mountedRef.current && generation === profileGeneration();
       const controller = new AbortController();
       abortRef.current = controller;
       try {
-        const res = await uploadMediaFiles(files, {
-          signal: controller.signal,
-          onProgress: (pct) => {
-            if (mountedRef.current) setProgress(pct);
-          },
+        const batch = await uploadSelection(files, controller.signal, (value) => {
+          if (current())
+            setProgress((prev) =>
+              prev.percent === value.percent && prev.saving === value.saving ? prev : value,
+            );
         });
-        if (!mountedRef.current) return;
-        setResult(res);
-        setProgress(100);
-        if (res.uploaded.length > 0) {
+        if (!current()) return;
+        const summary: UploadReport = {
+          uploaded: (previous?.uploaded ?? 0) + batch.uploaded,
+          errors: previous ? [...previous.errors, ...batch.errors] : batch.errors,
+          unconfirmed: (previous?.unconfirmed ?? 0) + batch.unconfirmed,
+          unsent: batch.unsent,
+        };
+        setResult(summary);
+        if (batch.uploaded || batch.unconfirmed) {
           bumpLibraryRevision();
           void refreshFolders().catch(() => {});
           void refreshSystemInfo().catch(() => {});
-          notifySuccess(
-            `Uploaded ${res.uploaded.length} item${res.uploaded.length === 1 ? '' : 's'}`,
-          );
         }
-        if (res.errors.length > 0 && res.uploaded.length === 0) {
-          notifyError(new Error(`${res.errors.length} file(s) failed to upload`));
+        if (controller.signal.aborted && (batch.unconfirmed || batch.unsent.length)) {
+          setError('Upload cancelled.');
+        } else if (batch.interruption) {
+          setError(errorMessage(batch.interruption));
+        } else if (batch.uploaded && !batch.errors.length && !batch.unconfirmed) {
+          notifySuccess(`Uploaded ${plural(batch.uploaded, 'item')}`);
         }
       } catch (err) {
-        if (!mountedRef.current) return;
-        if (controller.signal.aborted) {
-          // Files that finished before the cancel may already be in the library.
-          setError(
-            'Upload cancelled. Files sent before you cancelled may already be in your library.',
-          );
-          bumpLibraryRevision();
-          return;
-        }
-        const msg = errorMessage(err);
-        setError(msg);
+        if (!current()) return;
+        setError(errorMessage(err));
         notifyError(err, 'Upload failed');
       } finally {
         abortRef.current = null;
         uploadingRef.current = false;
-        if (mountedRef.current) setUploading(false);
+        if (current()) setUploading(false);
       }
     },
     [bumpLibraryRevision, refreshFolders, refreshSystemInfo],
@@ -97,17 +110,37 @@ export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [
   useEffect(() => {
     if (!open) {
       setDragOver(false);
-      setProgress(0);
+      setProgress({ percent: 0, saving: false });
       setSelectedCount(0);
       setResult(null);
       setError(null);
       return;
     }
 
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogRef.current?.focus();
     const layer = pushEscapeLayer();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer) && !uploadingRef.current) {
+      if (!isTopEscapeLayer(layer)) return;
+      if (event.key === 'Tab') {
+        const controls = dialogRef.current?.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), [tabindex="0"]',
+        );
+        if (!controls?.length) return;
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        const active = document.activeElement;
+        if (
+          !dialogRef.current?.contains(active) ||
+          active === dialogRef.current ||
+          (event.shiftKey ? active === first : active === last)
+        ) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+        return;
+      }
+      if (event.key === 'Escape' && !uploadingRef.current) {
         event.preventDefault();
         event.stopPropagation();
         onCloseRef.current();
@@ -117,14 +150,16 @@ export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
     };
   }, [open]);
 
   useEffect(() => {
     if (open && initialFiles.length > 0) {
       void runUpload(initialFiles);
+      onFilesAccepted?.();
     }
-  }, [open, initialFiles, runUpload]);
+  }, [open, initialFiles, onFilesAccepted, runUpload]);
 
   if (!open) return null;
 
@@ -159,7 +194,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [
 
         <div
           role="button"
-          tabIndex={0}
+          tabIndex={uploading ? -1 : 0}
+          aria-disabled={uploading}
           className={`upload-dropzone${dragOver ? ' is-drag-over' : ''}`}
           aria-label="Select or drop files to upload"
           onClick={() => {
@@ -204,6 +240,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [
           <input
             ref={fileInputRef}
             type="file"
+            disabled={uploading}
+            onClick={(e) => e.stopPropagation()}
             multiple
             accept="image/*,video/*,.cr3,.cr2,.nef,.arw,.dng,.raf,.orf,.rw2,.heic,.heif,.jxl,.livp"
             style={{ display: 'none' }}
@@ -215,53 +253,74 @@ export const UploadModal: React.FC<UploadModalProps> = ({ open, initialFiles = [
           />
         </div>
 
-        {(uploading || progress > 0) && (
+        {uploading && (
           <div className="stack" style={{ gap: 6 }}>
             <div className="row" style={{ justifyContent: 'space-between', fontSize: 12 }}>
-              <span>
-                {uploading
-                  ? `Uploading ${selectedCount} file${selectedCount === 1 ? '' : 's'}…`
-                  : 'Upload finished'}
+              <span role="status">
+                {progress.saving
+                  ? 'Saving to library…'
+                  : `Uploading ${plural(selectedCount, 'file')}…`}
               </span>
-              <span style={{ fontVariantNumeric: 'tabular-nums' }}>{progress}%</span>
+              <span style={{ fontVariantNumeric: 'tabular-nums' }}>{progress.percent}%</span>
             </div>
             <div
               className="upload-progress-bar"
               role="progressbar"
-              aria-valuenow={progress}
+              aria-label="Upload progress"
+              aria-valuenow={progress.percent}
               aria-valuemin={0}
               aria-valuemax={100}
             >
-              <div style={{ width: `${progress}%` }} />
+              <div style={{ width: `${progress.percent}%` }} />
             </div>
           </div>
         )}
 
-        {error && (
+        {error || result?.unconfirmed ? (
           <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
             {error}
+            {result?.unconfirmed
+              ? ` Check your library for ${plural(result.unconfirmed, 'unconfirmed file')} before uploading again.`
+              : ''}
           </div>
-        )}
+        ) : null}
 
         {result && (
           <div className="stack" style={{ gap: 8 }}>
-            <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <Badge tone="ok">{result.uploaded.length} succeeded</Badge>
+            <div className="row" style={{ flexWrap: 'wrap', gap: 8 }} role="status">
+              <Badge tone={result.uploaded ? 'ok' : 'muted'}>{result.uploaded} succeeded</Badge>
               {result.errors.length > 0 && (
                 <Badge tone="danger">{result.errors.length} failed</Badge>
               )}
+              {result.unsent.length > 0 && <Badge>{result.unsent.length} not sent</Badge>}
             </div>
             {result.errors.length > 0 && (
-              <div className="stack" style={{ gap: 4 }}>
-                {result.errors.map((item, idx) => (
-                  <div key={`${item.filename}-${idx}`} className="row" style={{ gap: 6 }}>
-                    <Badge tone="danger">{item.filename}</Badge>
-                    <span className="view-subtitle" style={{ marginTop: 0 }}>
-                      {item.message}
-                    </span>
+              <div className="upload-errors stack">
+                {result.errors.slice(0, errorLimit).map((item, idx) => (
+                  <div key={idx} className="upload-error-item">
+                    <strong>{item.filename}</strong>
+                    <span>{item.message}</span>
                   </div>
                 ))}
+                {result.errors.length > errorLimit && (
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => setErrorLimit((limit) => limit + 20)}
+                  >
+                    Show more errors ({result.errors.length - errorLimit} left)
+                  </button>
+                )}
               </div>
+            )}
+            {result.unsent.length > 0 && (
+              <button
+                className="button button-primary"
+                type="button"
+                onClick={() => void runUpload(result.unsent, result)}
+              >
+                Continue with {plural(result.unsent.length, 'unsent file')}
+              </button>
             )}
           </div>
         )}
