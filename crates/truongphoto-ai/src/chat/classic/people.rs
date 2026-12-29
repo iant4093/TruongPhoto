@@ -245,6 +245,14 @@ pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) 
             }
             names.push(hit.label.to_string());
         }
+        // Punctuation between the names belongs to the list. Otherwise
+        // "Alex, but not Chris" leaves a comma as a visual search term.
+        if previous.is_some()
+            && explicit
+            && before.trim().trim_matches([',', '，', '、']).is_empty()
+        {
+            before = "";
+        }
         previous = Some(excluded);
         result.rest.push_str(before);
         result.rest.push(' ');

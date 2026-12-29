@@ -2139,6 +2139,7 @@ fn extract_orientation(text: &str) -> (Option<String>, String) {
 
 fn extract_sort_by(text: &str) -> (Option<String>, String) {
     let patterns: &[(&str, &str)] = &[
+        ("widest aperture", "aperture_asc"),
         ("widest angle", "focal_asc"),
         ("widest lens", "focal_asc"),
         ("widest shot", "focal_asc"),
@@ -2162,7 +2163,6 @@ fn extract_sort_by(text: &str) -> (Option<String>, String) {
         ("most recent", "capture_desc"),
         ("recent", "capture_desc"),
         ("recently", "capture_desc"),
-        ("widest aperture", "aperture_asc"),
     ];
     for &(phrase, sort_key) in patterns {
         let (found, next) = strip_phrase_ci(text, phrase);
@@ -3155,6 +3155,16 @@ mod tests {
                 vec!["李", "Morgan Chu", "Élodie"],
                 vec![],
             ),
+            (
+                "Show pictures of Alex Lin, but not Morgan",
+                vec!["Alex Lin"],
+                vec!["Morgan Chu"],
+            ),
+            (
+                "Show photos with 李，without Alex Robertson",
+                vec!["李"],
+                vec!["Alex Robertson"],
+            ),
             ("Show photos of Alex   Lin", vec!["Alex Lin"], vec![]),
         ] {
             let mut input = test_input(prompt, RouterPlan::default());
@@ -3428,6 +3438,17 @@ mod tests {
         assert_eq!(plan.focal_length_max_mm, Some(70.0));
         let rest = extract_exif_filters("月56mm", &mut RouterPlan::default());
         assert_eq!(rest, "月");
+    }
+
+    #[test]
+    fn distinct_aperture_and_focal_length_sorts() {
+        for (query, order) in [
+            ("photos at the widest aperture", "aperture_asc"),
+            ("photos with the widest lens", "focal_asc"),
+            ("the widest angle", "focal_asc"),
+        ] {
+            assert_eq!(extract_sort_by(query).0.as_deref(), Some(order));
+        }
     }
 
     #[test]

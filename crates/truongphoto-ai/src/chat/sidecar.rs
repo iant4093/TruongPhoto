@@ -3187,12 +3187,27 @@ fn sanitize_sidecar_plan_with_tz(
         }
     }
 
-    // Small models sometimes emit an ISO sort on unrelated searches.
-    // Preserve a real request for one, including inherited ISO ordering.
-    if matches!(plan.sort_by.as_deref(), Some("iso_asc" | "iso_desc"))
-        && !["iso", "noisiest", "cleanest", "sensitivity", "grainiest"]
-            .iter()
-            .any(|word| has_word(&lower, word))
+    // A technical sort invented by a small model can hide all the results
+    // without EXIF. Retain explicit requests and the user's inherited order.
+    let sort_cues: &[&str] = match plan.sort_by.as_deref() {
+        Some("iso_asc" | "iso_desc") => {
+            &["iso", "noisiest", "cleanest", "sensitivity", "grainiest"]
+        }
+        Some("focal_asc" | "focal_desc") => &[
+            "focal",
+            "widest",
+            "narrowest",
+            "zoomed",
+            "zoom",
+            "telephoto",
+            "lens",
+            "longest",
+            "shortest",
+        ],
+        _ => &[],
+    };
+    if !sort_cues.is_empty()
+        && !sort_cues.iter().any(|word| has_word(&lower, word))
         && (!inherit_prior || prior.sort_by != plan.sort_by)
     {
         plan.sort_by = None;
@@ -4443,6 +4458,31 @@ mod tests {
             assert!(facts.contains(expected), "{expected}");
         }
         assert!(cpu.len() * 2 < full.len());
+    }
+
+    #[test]
+    fn beach_trips_do_not_acquire_focal_length_sort() {
+        let order = RouterPlan {
+            sort_by: Some("focal_desc".into()),
+            ..Default::default()
+        };
+        for (request, prior, expected) in [
+            (
+                "Show me my favorite photos from our beach trip last summer",
+                RouterPlan::default(),
+                None,
+            ),
+            (
+                "Find the most zoomed in pictures of a beach",
+                RouterPlan::default(),
+                Some("focal_desc"),
+            ),
+            ("Only show favorites", order.clone(), Some("focal_desc")),
+        ] {
+            let mut plan = order.clone();
+            sanitize_sidecar_plan(request, &prior, &[], &[], fixed_now(), &mut plan);
+            assert_eq!(plan.sort_by.as_deref(), expected, "{request}");
+        }
     }
 
     #[test]
