@@ -670,6 +670,63 @@ pub async fn delete_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whole-library counts have an exact answer in the caller's scoped facets.
+/// Keep qualified counts ("of Morgan", "in April", "of these") on the search path.
+fn asks_for_library_totals(lower: &str) -> bool {
+    let Some(what) = lower
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .trim_end()
+        .strip_prefix("how many ")
+    else {
+        return false;
+    };
+    let what = what.strip_suffix(" in total").unwrap_or(what);
+    let Some(subject) = [
+        " do i have",
+        " are in my library",
+        " are in the library",
+        " in my library",
+        " are in my photo library",
+        " are in my collection",
+    ]
+    .iter()
+    .find_map(|suffix| what.strip_suffix(suffix)) else {
+        return false;
+    };
+    matches!(
+        subject,
+        "items"
+            | "files"
+            | "items and favorites"
+            | "items and favourites"
+            | "files and favorites"
+            | "files and favourites"
+    )
+}
+
+fn library_totals(summary: &repo::search::LibraryChatSummary) -> RouterPlan {
+    let item = if summary.total_assets == 1 {
+        "item"
+    } else {
+        "items"
+    };
+    let star = if summary.favorite_count == 1 {
+        "favorite"
+    } else {
+        "favorites"
+    };
+    RouterPlan {
+        intent: Some("answer".into()),
+        clear_prior_filters: true,
+        assistant_reply: format!(
+            "Your library has {} {item} and {} {star}.",
+            summary.total_assets, summary.favorite_count
+        ),
+        ..Default::default()
+    }
+}
+
 fn synthesize_grounded_answer(
     prompt: &str,
     summary: &repo::search::LibraryChatSummary,
@@ -1072,6 +1129,9 @@ pub async fn send_message(
     let scope = rbac.scope.clone();
     let sid_read = session_id.clone();
     let lower = content.to_lowercase();
+    let totals = asks_for_library_totals(&lower);
+    let direct_totals =
+        totals && state.resources.policy.read().mode != crate::ai::resources::Mode::Maximum;
     let detailed = (truongphoto_ai::chat::sidecar::is_meta_library_question(&lower)
         && !matches!(
             lower.trim_matches(|c: char| !c.is_alphanumeric()),
@@ -1100,8 +1160,12 @@ pub async fn send_message(
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &sid_read)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
-            let control =
-                truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters);
+            let quick = repo::search::quick_chat_summary(conn, &scope)?;
+            let control = if direct_totals {
+                Some(library_totals(&quick))
+            } else {
+                truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters)
+            };
             let recent = if control.is_some() {
                 Vec::new()
             } else {
@@ -1115,7 +1179,6 @@ pub async fn send_message(
             } else {
                 repo::people::named_people(conn, &scope)?
             };
-            let quick = repo::search::quick_chat_summary(conn, &scope)?;
             let names =
                 |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
             // The full place, date and tag breakdown is useful for overview
@@ -1289,6 +1352,11 @@ pub async fn send_message(
         // The pre-launch estimate can overstate free VRAM by several GiB
         // until the next regular sample. A visual pass must not use it.
         state.resources.invalidate_gpu_sample();
+    }
+    // Maximum still exercises the selected model. The counters always come
+    // from this user's library, even if a model returned a search instead.
+    if totals && !direct_totals {
+        plan = library_totals(&library_summary);
     }
     let is_answer_only = plan.intent.as_deref() == Some("answer");
     // Removing a single chip replaces the filter snapshot but preserves
@@ -2214,6 +2282,39 @@ pub async fn resolve_plan(
         exclude.person_ids,
         60,
     )))
+}
+
+#[test]
+fn exact_library_totals_leave_filtered_questions_for_search() {
+    for q in [
+        "how many items and favorites are in my library?",
+        "how many files do i have in total?",
+        "how many items are in the library?",
+    ] {
+        assert!(asks_for_library_totals(q), "{q}");
+    }
+    for q in [
+        "how many items in portland do i have?",
+        "how many files do i have in october?",
+        "how many of these items are in my library?",
+        "how many favorite videos do i have?",
+        "how many items?",
+    ] {
+        assert!(!asks_for_library_totals(q), "{q}");
+    }
+    let mut summary = repo::search::LibraryChatSummary {
+        total_assets: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        library_totals(&summary).assistant_reply,
+        "Your library has 1 item and 0 favorites."
+    );
+    summary.favorite_count = 1;
+    assert_eq!(
+        library_totals(&summary).assistant_reply,
+        "Your library has 1 item and 1 favorite."
+    );
 }
 
 #[cfg(test)]

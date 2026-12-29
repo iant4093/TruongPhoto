@@ -745,6 +745,22 @@ async fn multi_turn_chat_rbac_and_session_isolation() {
     assert_eq!(msgs[1]["role"], "assistant");
     assert_eq!(msgs[1]["hits"].as_array().unwrap().len(), 2);
 
+    let (status, _, reply) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            &format!("/api/chat/sessions/{viewer_sid}/messages"),
+            &[&viewer_cookie],
+            Some(json!({"content":"How many items and favorites are in my library?"})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["assistant_message"]["content"],
+        "Your library has 2 items and 0 favorites."
+    );
+    assert_eq!(reply["hits"], json!([]));
+    assert_eq!(reply["active_filters"], v_turn3["active_filters"]);
+
     // 8. Delete own session -> 204, subsequent GET -> 404
     let (status, _, _) = app
         .send(TestHarness::req_json(
@@ -847,6 +863,16 @@ async fn balanced_cold_start_resamples_memory_but_filters_and_pressure_do_not_st
     resources.available.store(u64::MAX, Ordering::Relaxed);
     let (status, _, reply) = ask("Show my newest still photos").await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(resources.available.load(Ordering::Relaxed), u64::MAX);
+    assert!(!app.state.ai.pipeline().chat.is_loaded());
+
+    let (status, _, totals) = ask("How many items and favourites are in my library?").await;
+    assert_eq!(status, StatusCode::OK, "{totals}");
+    assert_eq!(
+        totals["assistant_message"]["content"],
+        "Your library has 0 items and 0 favorites."
+    );
+    assert_eq!(totals["active_filters"], reply["active_filters"]);
     assert_eq!(resources.available.load(Ordering::Relaxed), u64::MAX);
     assert!(!app.state.ai.pipeline().chat.is_loaded());
 
