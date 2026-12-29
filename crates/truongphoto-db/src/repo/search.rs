@@ -152,6 +152,33 @@ fn tokenize_geo_words(raw: &str) -> Vec<String> {
     tokens
 }
 
+// Our bundled SQLite LIKE already folds ASCII. Skip the expression on
+// absent fields. An explicit false for NULL is important for NOT (place).
+fn contains_text(column: &str, param: usize) -> String {
+    format!("({column} IS NOT NULL AND {column} LIKE ?{param} ESCAPE '\\')")
+}
+
+fn place_fields(terms: &mut Vec<String>, idx: usize, country: bool) {
+    for col in [
+        "v.effective_geo_city",
+        "v.effective_geo_admin1",
+        "v.effective_title",
+        "v.effective_description",
+    ] {
+        terms.push(contains_text(col, idx));
+    }
+    if country {
+        terms.push(contains_text("v.effective_geo_country", idx));
+        terms.push(contains_text("v.effective_geo_country_code", idx));
+    }
+    // Resolve matching folders once. Keep file matches indexed per asset
+    // to avoid collecting a library-sized list for a common path fragment.
+    terms.push(format!(
+        "v.folder_id IN (SELECT id FROM folders WHERE name LIKE ?{idx} ESCAPE '\\')"
+    ));
+    terms.push(format!("EXISTS (SELECT 1 FROM asset_files af_g WHERE af_g.asset_id = v.id AND af_g.rel_path LIKE ?{idx} ESCAPE '\\')"));
+}
+
 fn build_geo_match_expr(geo_query: &str, params: &mut Vec<Value>) -> Option<String> {
     let tokens = tokenize_geo_words(geo_query);
     if tokens.is_empty() {
@@ -159,45 +186,14 @@ fn build_geo_match_expr(geo_query: &str, params: &mut Vec<Value>) -> Option<Stri
     }
     let mut geo_token_checks = Vec::with_capacity(tokens.len());
     for tok in tokens {
-        let idx = params.len() + 1;
+        let mut terms = Vec::new();
         params.push(Value::Text(format!("%{}%", escape_like_lower(&tok))));
-        let mut per_tok = vec![
-            format!("LOWER(COALESCE(v.effective_geo_city, '')) LIKE ?{idx} ESCAPE '\\'"),
-            format!("LOWER(COALESCE(v.effective_geo_admin1, '')) LIKE ?{idx} ESCAPE '\\'"),
-            format!("LOWER(COALESCE(v.effective_geo_country, '')) LIKE ?{idx} ESCAPE '\\'"),
-            format!("LOWER(COALESCE(v.effective_geo_country_code, '')) LIKE ?{idx} ESCAPE '\\'"),
-            format!("LOWER(COALESCE(v.effective_title, '')) LIKE ?{idx} ESCAPE '\\'"),
-            format!("LOWER(COALESCE(v.effective_description, '')) LIKE ?{idx} ESCAPE '\\'"),
-            format!(
-                "EXISTS (SELECT 1 FROM asset_files af_g WHERE af_g.asset_id = v.id AND LOWER(af_g.rel_path) LIKE ?{idx} ESCAPE '\\')"
-            ),
-            format!(
-                "EXISTS (SELECT 1 FROM folders f_g WHERE f_g.id = v.folder_id AND LOWER(f_g.name) LIKE ?{idx} ESCAPE '\\')"
-            ),
-        ];
+        place_fields(&mut terms, params.len(), true);
         if let Some(alt) = geo_synonym_variant(&tok) {
-            let alt_idx = params.len() + 1;
             params.push(Value::Text(format!("%{}%", escape_like_lower(alt))));
-            per_tok.push(format!(
-                "LOWER(COALESCE(v.effective_geo_city, '')) LIKE ?{alt_idx} ESCAPE '\\'"
-            ));
-            per_tok.push(format!(
-                "LOWER(COALESCE(v.effective_geo_admin1, '')) LIKE ?{alt_idx} ESCAPE '\\'"
-            ));
-            per_tok.push(format!(
-                "LOWER(COALESCE(v.effective_title, '')) LIKE ?{alt_idx} ESCAPE '\\'"
-            ));
-            per_tok.push(format!(
-                "LOWER(COALESCE(v.effective_description, '')) LIKE ?{alt_idx} ESCAPE '\\'"
-            ));
-            per_tok.push(format!(
-                "EXISTS (SELECT 1 FROM asset_files af_ga WHERE af_ga.asset_id = v.id AND LOWER(af_ga.rel_path) LIKE ?{alt_idx} ESCAPE '\\')"
-            ));
-            per_tok.push(format!(
-                "EXISTS (SELECT 1 FROM folders f_ga WHERE f_ga.id = v.folder_id AND LOWER(f_ga.name) LIKE ?{alt_idx} ESCAPE '\\')"
-            ));
+            place_fields(&mut terms, params.len(), false);
         }
-        geo_token_checks.push(format!("({})", per_tok.join(" OR ")));
+        geo_token_checks.push(format!("({})", terms.join(" OR ")));
     }
     Some(format!("({})", geo_token_checks.join(" AND ")))
 }
@@ -953,10 +949,10 @@ fn append_free_text_metadata_clauses(
         let like_expr = |col: &str, p_idx: usize| -> String {
             if use_word_boundary {
                 format!(
-                    "(' ' || REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE({col}, '')), '/', ' '), '-', ' '), '_', ' '), '.', ' ') || ' ') LIKE ?{p_idx} ESCAPE '\\'"
+                    "({col} IS NOT NULL AND (' ' || REPLACE(REPLACE(REPLACE(REPLACE({col}, '/', ' '), '-', ' '), '_', ' '), '.', ' ') || ' ') LIKE ?{p_idx} ESCAPE '\\')"
                 )
             } else {
-                format!("LOWER(COALESCE({col}, '')) LIKE ?{p_idx} ESCAPE '\\'")
+                contains_text(col, p_idx)
             }
         };
 
@@ -979,27 +975,24 @@ fn append_free_text_metadata_clauses(
         ors.push(like_expr("v.effective_geo_admin1", idx));
         ors.push(like_expr("v.effective_geo_country", idx));
         ors.push(like_expr("v.effective_geo_country_code", idx));
+        ors.push(like_expr("v.camera_make", idx));
+        ors.push(like_expr("v.lens_model", idx));
         ors.push(format!(
-            "EXISTS (SELECT 1 FROM deterministic_photo_meta dpm_t WHERE dpm_t.asset_id = v.id AND ({} OR {}))",
-            like_expr("dpm_t.camera_make", idx),
-            like_expr("dpm_t.lens_model", idx),
+            "v.folder_id IN (SELECT id FROM folders WHERE {})",
+            like_expr("name", idx)
         ));
         ors.push(format!(
             "EXISTS (SELECT 1 FROM asset_files afq WHERE afq.asset_id = v.id AND {})",
             like_expr("afq.rel_path", idx)
         ));
-        ors.push(format!(
-            "EXISTS (SELECT 1 FROM folders fq_dir WHERE fq_dir.id = v.folder_id AND {})",
-            like_expr("fq_dir.name", idx)
-        ));
         if let Some(alt) = geo_synonym_variant(&tok) {
             let alt_idx = params.len() + 1;
             params.push(Value::Text(format!("%{}%", escape_like_lower(alt))));
             ors.push(format!(
-                "EXISTS (SELECT 1 FROM asset_files afqa WHERE afqa.asset_id = v.id AND LOWER(afqa.rel_path) LIKE ?{alt_idx} ESCAPE '\\')"
+                "v.folder_id IN (SELECT id FROM folders WHERE name LIKE ?{alt_idx} ESCAPE '\\')"
             ));
             ors.push(format!(
-                "EXISTS (SELECT 1 FROM folders fqa_dir WHERE fqa_dir.id = v.folder_id AND LOWER(fqa_dir.name) LIKE ?{alt_idx} ESCAPE '\\')"
+                "EXISTS (SELECT 1 FROM asset_files afqa WHERE afqa.asset_id = v.id AND afqa.rel_path LIKE ?{alt_idx} ESCAPE '\\')"
             ));
         }
         let tag_word_idx = params.len() + 1;
@@ -1364,6 +1357,79 @@ pub struct SqlSearchPage {
     pub after: Option<SearchAfter>,
 }
 
+/// Text and place predicates can inspect several fields and file paths per
+/// photo. Count once and keep just the best page of capture keys. A window
+/// count would buffer the matching rows in SQLite's in-memory temp store.
+fn capture_search_page(
+    conn: &Connection,
+    scope: &RbacScope,
+    filter: &str,
+    params: &[Value],
+    after: Option<&SearchAfter>,
+    limit: usize,
+    oldest_first: bool,
+) -> DbResult<SqlSearchPage> {
+    // Count, choose keys and load the visible summaries from one snapshot.
+    let snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = snapshot.as_deref().unwrap_or(conn);
+    let mut keys = std::collections::BTreeSet::<(i64, String)>::new();
+    let mut total = 0_i64;
+    let mut more = false;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT v.effective_capture_at_ms,v.id FROM v_assets_effective v WHERE {filter}"
+    ))?;
+    let mut rows = stmt.query(params_from_iter(params))?;
+    while let Some(row) = rows.next()? {
+        total += 1;
+        let key = (row.get::<_, i64>(0)?, row.get::<_, String>(1)?);
+        if let Some(cursor) = after {
+            let cmp = (key.0, &key.1).cmp(&(cursor.capture, &cursor.id));
+            let beyond = if oldest_first {
+                cmp.is_gt()
+            } else {
+                cmp.is_lt()
+            };
+            if !beyond {
+                continue;
+            }
+        }
+        if keys.len() == limit {
+            more = true;
+            if oldest_first {
+                if keys.last().is_some_and(|last| last <= &key) {
+                    continue;
+                }
+                keys.pop_last();
+            } else {
+                if keys.first().is_some_and(|first| first >= &key) {
+                    continue;
+                }
+                keys.pop_first();
+            }
+        }
+        keys.insert(key);
+    }
+    let mut ids: Vec<_> = keys.into_iter().map(|(_, id)| id).collect();
+    if !oldest_first {
+        ids.reverse();
+    }
+    let mut summaries = load_asset_summaries_by_ids(conn, scope, &ids)?;
+    let items: Vec<_> = ids.iter().filter_map(|id| summaries.remove(id)).collect();
+    let after = items.last().filter(|_| more).map(|asset| SearchAfter {
+        keys: [0.0; 3],
+        capture: asset.capture_at_ms,
+        id: asset.id.clone(),
+    });
+    Ok(SqlSearchPage {
+        items,
+        total,
+        after,
+    })
+}
+
 pub fn sql_search_page(
     conn: &Connection,
     scope: &RbacScope,
@@ -1386,15 +1452,6 @@ pub fn sql_search_page(
     }
 
     let mut where_sql = where_clauses.join(" AND ");
-    let count_sql = format!("SELECT COUNT(*) FROM v_assets_effective v WHERE {where_sql}");
-    let total_count: i64 = conn.query_row(&count_sql, params_from_iter(params.clone()), |row| {
-        row.get(0)
-    })?;
-
-    if total_count == 0 {
-        return Ok(SqlSearchPage::default());
-    }
-
     let limit = req
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
@@ -1405,14 +1462,45 @@ pub fn sql_search_page(
         req.offset.unwrap_or(0)
     };
 
-    // Express the numeric keys in descending order so a single tuple
-    // comparison preserves the order at ties. Unknown EXIF sorts last.
     let sort = req
         .sort_by
         .as_deref()
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    if offset == 0
+        && matches!(sort.as_str(), "" | "capture_desc" | "capture_asc")
+        && [
+            req.query.as_deref(),
+            req.geo_query.as_deref(),
+            req.exclude_geo_query.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|text| !text.trim().is_empty())
+    {
+        return capture_search_page(
+            conn,
+            scope,
+            &where_sql,
+            &params,
+            after,
+            limit as usize,
+            sort == "capture_asc",
+        );
+    }
+
+    let count_sql = format!("SELECT COUNT(*) FROM v_assets_effective v WHERE {where_sql}");
+    let total_count: i64 = conn.query_row(&count_sql, params_from_iter(params.clone()), |row| {
+        row.get(0)
+    })?;
+
+    if total_count == 0 {
+        return Ok(SqlSearchPage::default());
+    }
+
+    // Express the numeric keys in descending order so a single tuple
+    // comparison preserves the order at ties. Unknown EXIF sorts last.
     let mut keys = ["0".to_string(), "0".to_string(), "0".to_string()];
     let field = match sort.as_str() {
         "focal_asc" | "focal_desc" => {
@@ -1638,6 +1726,111 @@ pub fn load_asset_sort_keys(
 #[cfg(test)]
 mod facet_tests {
     use super::*;
+    #[test]
+    fn text_pages_match_scoped_sql_in_both_directions() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+            VALUES('f','Samples','/f',1,1),('p','Hawaii','/p',1,1);
+            WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<1023)
+            INSERT INTO assets(id,folder_id,kind,capture_at_ms,is_hidden,deleted_at_ms,created_at_ms,updated_at_ms)
+            SELECT printf('photo-%04d',i),CASE WHEN i%7=0 THEN 'p' ELSE 'f' END,'photo',i%21,i%11=0,CASE WHEN i%17=0 THEN 1 END,1,1 FROM seq;
+            INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+            SELECT 'file'||id,id,folder_id,(CASE WHEN capture_at_ms%2=0 THEN '2025/Hawaii Trip/' ELSE 'Home/' END)||id||'.png',
+              'primary','image/png','png',10,1,id,1,1 FROM assets;
+            INSERT INTO user_overrides(asset_id,geo_city,capture_at_ms,updated_at_ms)
+            SELECT id,'HAWAII',-5,1 FROM assets WHERE capture_at_ms=3;
+            INSERT INTO deterministic_photo_meta(asset_id,camera_make,lens_model)
+            SELECT id,'ExampleBrand','SUNDIAL' FROM assets WHERE capture_at_ms=9;")?;
+        let scope = RbacScope::RestrictedFolders(vec!["f".into()]);
+        for (q, where_sql) in [
+            (
+                SearchRequest {
+                    geo_query: Some("hawaii trip".into()),
+                    ..Default::default()
+                },
+                "(capture_at_ms%2=0 OR capture_at_ms=3)",
+            ),
+            (
+                SearchRequest {
+                    query: Some("hawaii".into()),
+                    ..Default::default()
+                },
+                "(capture_at_ms%2=0 OR capture_at_ms=3)",
+            ),
+            (
+                SearchRequest {
+                    exclude_geo_query: Some("HaWaIi".into()),
+                    ..Default::default()
+                },
+                "(capture_at_ms%2=1 AND capture_at_ms!=3)",
+            ),
+            (
+                SearchRequest {
+                    query: Some("sundial".into()),
+                    ..Default::default()
+                },
+                "capture_at_ms=9",
+            ),
+            (
+                SearchRequest {
+                    query: Some("examplebrand".into()),
+                    ..Default::default()
+                },
+                "capture_at_ms=9",
+            ),
+            (
+                SearchRequest {
+                    geo_query: Some("samples".into()),
+                    ..Default::default()
+                },
+                "1",
+            ),
+            (
+                SearchRequest {
+                    query: Some("awa".into()),
+                    ..Default::default()
+                },
+                "0",
+            ),
+        ] {
+            for (sort, dir) in [("capture_asc", "ASC"), ("capture_desc", "DESC")] {
+                let req = SearchRequest {
+                    limit: Some(43),
+                    sort_by: Some(sort.to_string()),
+                    ..q.clone()
+                };
+                let mut stmt=db.prepare(&format!("SELECT id FROM assets WHERE is_hidden=0 AND deleted_at_ms IS NULL
+                    AND folder_id='f' AND {where_sql} ORDER BY CASE WHEN capture_at_ms=3 THEN -5 ELSE capture_at_ms END {dir},id {dir}"))?;
+                let expected = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut cursor = None;
+                let mut got = vec![];
+                loop {
+                    let page = sql_search_page(&db, &scope, &req, cursor.as_ref())?;
+                    assert_eq!(page.total, expected.len() as i64, "{req:?}");
+                    got.extend(page.items.into_iter().map(|i| i.id));
+                    assert!(got.len() <= expected.len());
+                    cursor = page.after;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(got, expected, "{req:?}");
+                if got.len() > 43 {
+                    let next = SearchRequest {
+                        offset: Some(43),
+                        ..req
+                    };
+                    let paged = sql_search_page(&db, &scope, &next, None)?;
+                    assert_eq!(paged.items[0].id, expected[43]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn keyset_passes_the_old_limit_and_breaks_ties_on_all_sorts() -> DbResult<()> {
         let mut db = Connection::open_in_memory()?;
