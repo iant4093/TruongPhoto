@@ -104,7 +104,9 @@ After an interrupted upload, **Continue** sends only files that have not been su
 
 As an administrator in the desktop app, select up to 20,000 items and choose **Export**. Pick a folder outside the library. Watch progress in the activity panel. When a filename already exists, the app adds a number to the new copy. Matching parts of a Live Photo or RAW pair use the same number.
 
-Export keeps the source files intact. If a companion is missing, the app skips that pair and reports an incomplete export. Other selected items can still finish. Check both drives and the destination contents before retrying. Export adds new copies on a retry. Repeating the entire selection can create duplicates.
+Export keeps the source files intact. If a companion is missing, the app skips that pair and reports an incomplete export. Other selected items can still finish. Open **Server Status → Recent exports** for the last five results in this window. Check the drives and destination before retrying. If available, **Retry skipped items** asks for a folder and sends only items that wrote no files. If part of a pair was copied, check it separately. Repeating the entire selection can create duplicates.
+
+Results disappear when you sign out or reload. If the server restarts before confirming an export, check the destination contents. TruongPhoto never repeats the copy automatically.
 
 ## Emptying Trash
 

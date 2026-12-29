@@ -195,6 +195,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .route("/smart-albums/{id}", delete(insights::delete_smart_album))
         .route("/export", post(export::start_export))
+        .route("/export/{id}", get(export::receipt))
         .route("/duplicates", get(insights::list_duplicates))
         .route("/duplicates/dismiss", post(insights::dismiss_duplicates))
         .route("/memories/on-this-day", get(insights::on_this_day))

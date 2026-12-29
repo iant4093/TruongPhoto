@@ -1255,6 +1255,23 @@ export const startExport = (
     body: JSON.stringify({ asset_ids: assetIds, dest_dir: destDir, include_raw: includeRaw }),
   });
 
+export interface ExportReceipt {
+  job_id: number;
+  status: string;
+  processed: number;
+  total: number;
+  message: string | null;
+  skipped: number[];
+}
+
+/** Read-only recovery for a lost event. Starting a second copy is always explicit. */
+export const getExportReceipt = (jobId: number) =>
+  withDeadline(
+    (signal) => request<ExportReceipt>(`/api/export/${jobId}`, { signal, cache: 'no-store' }),
+    10_000,
+    'Checking the export timed out.',
+  );
+
 export const deleteAlbumLink = (albumId: string): Promise<void> =>
   request<void>(`/api/albums/${encodeURIComponent(albumId)}/link`, { method: 'DELETE' });
 

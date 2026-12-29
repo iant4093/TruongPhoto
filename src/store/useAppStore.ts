@@ -486,6 +486,12 @@ export function errorMessage(err: unknown): string {
   return String(err);
 }
 
+export function selectJobLabel({ activeJobs }: AppState) {
+  const keys = Object.keys(activeJobs);
+  if (!keys.length) return null;
+  return keys.some((id) => activeJobs[Number(id)].kind === 'export') ? 'Exporting…' : 'Indexing…';
+}
+
 // Remember only the intent to sign out in this window. A reload during an
 // interrupted request should not silently reopen the previous profile.
 export const useAppStore = create<AppState>((set, get) => {

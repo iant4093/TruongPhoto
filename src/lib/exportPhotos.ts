@@ -14,20 +14,27 @@ export const canExportToFolder = (): boolean =>
  * Asks for a folder and copies the originals of `assetIds` into it. The library itself is never
  * changed; progress shows in the activity panel.
  */
-export async function exportPhotosToFolder(assetIds: string[], label: string): Promise<void> {
-  if (assetIds.length === 0) return;
+export async function exportPhotosToFolder(assetIds: string[], label: string): Promise<boolean> {
+  if (assetIds.length === 0) return false;
   if (!isTauri()) {
     notifyError(new Error('Export to a folder is available in the desktop app.'), 'Cannot export');
-    return;
+    return false;
   }
   const profile = profileGeneration();
   try {
     const dest = await pickFolderDialog(`Export ${label} to…`);
-    if (!dest || profile !== profileGeneration()) return;
-    const res = await startExport(assetIds, dest, true);
-    if (profile !== profileGeneration()) return;
-    claimExportJob(res.job_id, `Exporting ${plural(res.total_files, 'file')} to ${dest}`);
+    if (!dest || profile !== profileGeneration()) return false;
+    const selection = [...new Set(assetIds)];
+    const res = await startExport(selection, dest, true);
+    if (profile !== profileGeneration()) return false;
+    claimExportJob(
+      res.job_id,
+      `Exporting ${plural(res.total_files, 'file')} to ${dest}`,
+      selection,
+    );
+    return true;
   } catch (err) {
     if (profile === profileGeneration()) notifyError(err, 'Could not start the export');
+    return false;
   }
 }

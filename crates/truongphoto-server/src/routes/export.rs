@@ -16,13 +16,41 @@ use truongphoto_db::repo::{self, assets::ExportSource};
 
 const MAX_EXPORT_ASSETS: usize = 20_000;
 
-/// Exports use negative ids outside the persistent scanner queue. Remember
-/// counts only, never paths, so a reconnect can finish the original toast.
+/// A desktop receipt contains no path, filename, or asset id. The initiating
+/// window matches positions to its own de-duplicated selection. Only include
+/// items that wrote *nothing*. Retrying a partial pair could make duplicates.
+#[derive(Clone, serde::Serialize)]
+pub struct ExportReceipt {
+    #[serde(skip)]
+    owner: String,
+    job_id: i64,
+    status: JobStatus,
+    processed: u64,
+    total: u64,
+    message: Option<String>,
+    skipped: Vec<u16>,
+}
+
+impl ExportReceipt {
+    fn event(&self) -> WsServerEvent {
+        WsServerEvent::JobProgress {
+            job_id: self.job_id,
+            kind: "export".to_owned(),
+            status: self.status,
+            processed: self.processed,
+            total: Some(self.total),
+            message: self.message.clone(),
+        }
+    }
+}
+
+/// Exports use negative ids outside the persistent scanner queue. The last
+/// twenty receipts hold at most 20 × 20,000 small indices, even on a full drive.
 #[derive(Default)]
 pub(crate) struct ExportJobs {
     last: i64,
-    active: HashMap<i64, WsServerEvent>,
-    recent: VecDeque<(Instant, WsServerEvent)>,
+    active: HashMap<i64, ExportReceipt>,
+    recent: VecDeque<(Instant, ExportReceipt)>,
 }
 
 impl ExportJobs {
@@ -30,48 +58,50 @@ impl ExportJobs {
         !self.active.is_empty()
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<WsServerEvent> {
+    fn visible(&self) -> impl Iterator<Item = &ExportReceipt> {
         self.recent
             .iter()
             .filter(|(when, _)| when.elapsed() < Duration::from_secs(1800))
-            .map(|(_, event)| event)
+            .map(|(_, job)| job)
             .chain(self.active.values())
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<WsServerEvent> {
+        self.visible().map(ExportReceipt::event).collect()
+    }
+
+    fn lookup(&self, id: i64, owner: &str) -> Option<ExportReceipt> {
+        self.visible()
+            .find(|job| job.job_id == id && job.owner == owner)
             .cloned()
-            .collect()
     }
 
-    fn start(&mut self, total: u64) -> (i64, WsServerEvent) {
+    fn start(&mut self, total: u64, owner: String) -> ExportReceipt {
         self.last = (self.last + 1).max(Utc::now().timestamp_millis());
-        let id = -self.last;
-        (id, self.update(id, JobStatus::Running, 0, total, None))
+        let job = ExportReceipt {
+            owner,
+            job_id: -self.last,
+            status: JobStatus::Running,
+            processed: 0,
+            total,
+            message: None,
+            skipped: Vec::new(),
+        };
+        self.update(&job);
+        job
     }
 
-    fn update(
-        &mut self,
-        id: i64,
-        status: JobStatus,
-        processed: u64,
-        total: u64,
-        message: Option<String>,
-    ) -> WsServerEvent {
-        let event = WsServerEvent::JobProgress {
-            job_id: id,
-            kind: "export".to_owned(),
-            status,
-            processed,
-            total: Some(total),
-            message,
-        };
-        if status == JobStatus::Running {
-            self.active.insert(id, event.clone());
+    fn update(&mut self, job: &ExportReceipt) -> WsServerEvent {
+        if job.status == JobStatus::Running {
+            self.active.insert(job.job_id, job.clone());
         } else {
-            self.active.remove(&id);
+            self.active.remove(&job.job_id);
             if self.recent.len() == 20 {
                 self.recent.pop_front();
             }
-            self.recent.push_back((Instant::now(), event.clone()));
+            self.recent.push_back((Instant::now(), job.clone()));
         }
-        event
+        job.event()
     }
 }
 
@@ -238,58 +268,59 @@ fn publish_group(
 
 fn copy_selection(
     state: &AppState,
-    job_id: i64,
+    mut job: ExportReceipt,
     dir: &Path,
     groups: Vec<Vec<ExportSource>>,
-    total: u64,
 ) {
     let selected = groups.len();
     let mut names = ExportNames::default();
     let mut copied = 0;
     let mut failed = 0;
+    let mut skipped = Vec::new();
+    const { assert!(MAX_EXPORT_ASSETS <= u16::MAX as usize) };
     let mut last_report = Instant::now();
     remove_stale_export_temps(dir);
-    for group in groups {
+    for (index, group) in groups.into_iter().enumerate() {
+        let before = copied;
         if let Err(err) =
             stage(&group, dir).and_then(|parts| publish_group(parts, dir, &mut names, &mut copied))
         {
+            if copied == before {
+                skipped.push(index as u16);
+            }
             failed += 1;
             if failed <= 5 {
                 tracing::warn!(error = %err, "Could not export a selected photo");
             }
         }
         if last_report.elapsed() >= Duration::from_millis(250) {
-            let event =
-                state
-                    .exports
-                    .lock()
-                    .update(job_id, JobStatus::Running, copied, total, None);
+            job.processed = copied;
+            let event = state.exports.lock().update(&job);
             let _ = state.ws_tx.send(event);
             last_report = Instant::now();
         }
     }
-    let (status, message) = if failed > 0 {
+    job.processed = copied;
+    job.skipped = skipped;
+    if failed > 0 {
         let unit = if copied == 1 { "file" } else { "files" };
-        (JobStatus::Failed, Some(format!(
-            "Copied {copied} {unit}. Could not finish {failed} of {selected} selected items. Check the originals and destination drive."
-        )))
+        let partial = if failed > job.skipped.len() {
+            " Check partially copied files separately."
+        } else {
+            ""
+        };
+        job.status = JobStatus::Failed;
+        job.message = Some(format!(
+            "Copied {copied} {unit}. Could not finish {failed} of {selected} selected items. Check the originals and destination drive.{partial}"
+        ));
     } else {
-        (JobStatus::Completed, None)
-    };
-    let event = state
-        .exports
-        .lock()
-        .update(job_id, status, copied, total, message);
+        job.status = JobStatus::Completed;
+    }
+    let event = state.exports.lock().update(&job);
     let _ = state.ws_tx.send(event);
 }
 
-/// `POST /api/export` (Administrator, desktop app on this computer only): copies originals
-/// into `dest_dir` in the background, reporting `job_progress` events of kind `export`.
-pub async fn start_export(
-    rbac: RbacContext,
-    State(state): State<Arc<AppState>>,
-    ApiJson(req): ApiJson<ExportRequest>,
-) -> Result<Json<ExportStartedResponse>, AppError> {
+fn check_desktop(rbac: &RbacContext) -> Result<(), AppError> {
     if !rbac.auth.user.role.is_admin() {
         return Err(AppError::forbidden(
             "Only an administrator can export photos.",
@@ -303,6 +334,33 @@ pub async fn start_export(
             "Export to a folder is only available in the desktop app on this computer.",
         ));
     }
+    Ok(())
+}
+
+/// Fallback when the socket drops and on-demand detail for incomplete copies.
+/// Selection indices stay off the shared progress stream.
+pub async fn receipt(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(job_id): axum::extract::Path<i64>,
+) -> Result<Json<ExportReceipt>, AppError> {
+    check_desktop(&rbac)?;
+    let receipt = state.exports.lock().lookup(job_id, &rbac.auth.user.id);
+    receipt.map(Json).ok_or_else(|| {
+        AppError::not_found(
+            "This export result is no longer available. Check the destination folder.",
+        )
+    })
+}
+
+/// `POST /api/export` (Administrator, desktop app on this computer only): copies originals
+/// into `dest_dir` in the background, reporting `job_progress` events of kind `export`.
+pub async fn start_export(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<ExportRequest>,
+) -> Result<Json<ExportStartedResponse>, AppError> {
+    check_desktop(&rbac)?;
     if req.asset_ids.is_empty() || req.asset_ids.len() > MAX_EXPORT_ASSETS {
         return Err(AppError::validation(
             "Choose between 1 and 20,000 photos to export.",
@@ -359,9 +417,10 @@ pub async fn start_export(
         ));
     }
 
-    let (job_id, initial) = state.exports.lock().start(total);
-    let _ = state.ws_tx.send(initial);
-    tokio::task::spawn_blocking(move || copy_selection(&state, job_id, &dest, groups, total));
+    let job = state.exports.lock().start(total, rbac.auth.user.id);
+    let job_id = job.job_id;
+    let _ = state.ws_tx.send(job.event());
+    tokio::task::spawn_blocking(move || copy_selection(&state, job, &dest, groups));
 
     Ok(Json(ExportStartedResponse {
         job_id,
@@ -493,20 +552,49 @@ mod tests {
     }
 
     #[test]
+    fn only_the_initiating_account_can_recover_skipped_positions() {
+        let mut jobs = ExportJobs::default();
+        let mut job = jobs.start(4, "initiator".into());
+        let id = job.job_id;
+        assert!(jobs.lookup(id, "initiator").unwrap().skipped.is_empty());
+        assert!(jobs.lookup(id, "other").is_none());
+        job.status = JobStatus::Failed;
+        job.processed = 1;
+        job.skipped = vec![0, 2];
+        jobs.update(&job);
+        assert!(jobs.lookup(id, "other").is_none());
+        let own = serde_json::to_value(jobs.lookup(id, "initiator")).unwrap();
+        assert_eq!(own["skipped"], serde_json::json!([0, 2]));
+        assert!(own.get("owner").is_none());
+        let replay = serde_json::to_value(jobs.snapshot()).unwrap();
+        assert!(replay[0].get("skipped").is_none());
+        assert!(replay[0].get("owner").is_none());
+        jobs.recent[0].0 -= Duration::from_secs(1801);
+        assert!(jobs.lookup(id, "initiator").is_none());
+        assert!(jobs.snapshot().is_empty());
+    }
+
+    #[test]
     fn concurrent_copies_block_restart_and_replay_recent_receipts_after_reconnection() {
         let mut jobs = ExportJobs::default();
-        let (active, _) = jobs.start(3);
+        let mut active = jobs.start(3, "one".into());
         assert!(jobs.busy());
-        let event = jobs.update(active, JobStatus::Running, 1, 3, None);
+        active.processed = 1;
+        let event = jobs.update(&active);
         for _ in 0..22 {
-            let (id, _) = jobs.start(5);
-            assert!(id < active);
-            jobs.update(id, JobStatus::Completed, 5, 5, None);
+            let mut other = jobs.start(5, "two".into());
+            assert!(other.job_id < active.job_id);
+            other.processed = 5;
+            other.status = JobStatus::Completed;
+            jobs.update(&other);
         }
         assert!(jobs.busy());
         assert_eq!(jobs.snapshot().len(), 21);
         assert!(jobs.snapshot().contains(&event));
-        let failed = jobs.update(active, JobStatus::Failed, 2, 3, Some("One missing".into()));
+        active.processed = 2;
+        active.status = JobStatus::Failed;
+        active.message = Some("One missing".into());
+        let failed = jobs.update(&active);
         assert!(!jobs.busy());
         assert_eq!(jobs.snapshot().len(), 20);
         assert_eq!(jobs.snapshot().last(), Some(&failed));

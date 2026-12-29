@@ -3378,6 +3378,20 @@ input[type='number'].text-input { width: 90px; }
   background: #60a5fa;
 }
 
+.export-receipts { list-style: none; padding: 0; margin: 0; font-size: 12px; }
+.export-receipts li { padding: 4px 0; }
+.export-receipts li + li { border-top: 1px solid var(--border-subtle); }
+.export-receipt-heading { display: flex; gap: 6px; align-items: center; }
+.export-receipt-heading span { flex: 1; font-weight: 600; }
+.export-receipt-heading time { font-size: 11px; color: var(--text-muted); }
+.export-receipt-heading .icon-button { width: 32px; height: 32px; }
+.export-receipt-warning { color: var(--danger-text); }
+.export-receipts p { line-height: 1.5; margin: 0 0 6px; overflow-wrap: anywhere; }
+.export-receipts .button { max-width: 100%; white-space: normal; height: auto; min-height: 32px; }
+@media (pointer: coarse) {
+  .export-receipts .button, .export-receipt-heading .icon-button { min-width: 44px; min-height: 44px; }
+}
+
 .status-job-row {
   padding: 8px 10px;
   border-radius: 8px;

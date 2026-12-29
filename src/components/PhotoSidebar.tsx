@@ -1,6 +1,6 @@
 import React from 'react';
 import { CalendarHeart, Copy, FolderHeart, Images, MapPin, Sparkles, Users } from 'lucide-react';
-import { useAppStore } from '../store/useAppStore';
+import { selectJobLabel, useAppStore } from '../store/useAppStore';
 import type { NavTab, ThrottleStatus } from '../types/api';
 import { Sidebar, type SidebarPage } from './Sidebar';
 
@@ -40,7 +40,7 @@ export const PhotoSidebar: React.FC<{ showStatusBanner?: boolean }> = ({
   const hasLocations = useAppStore((s) => s.systemInfo?.stats.has_locations === true);
   const wsConnected = useAppStore((s) => s.wsConnected);
   const throttleStatus = useAppStore((s) => s.throttleStatus);
-  const activeJobCount = useAppStore((s) => Object.keys(s.activeJobs).length);
+  const jobLabel = useAppStore(selectJobLabel);
   const aiBusy = useAppStore((s) => s.aiBusy);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
   const toggleInspector = useAppStore((s) => s.toggleInspector);
@@ -50,11 +50,7 @@ export const PhotoSidebar: React.FC<{ showStatusBanner?: boolean }> = ({
     ? navigator.onLine === false
       ? 'Offline'
       : 'Connecting…'
-    : activeJobCount > 0
-      ? 'Indexing…'
-      : aiBusy
-        ? 'Analyzing…'
-        : 'Ready';
+    : (jobLabel ?? (aiBusy ? 'Analyzing…' : 'Ready'));
 
   return (
     <Sidebar<NavTab>

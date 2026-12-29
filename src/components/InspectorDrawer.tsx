@@ -1,4 +1,5 @@
 import { observeVisibility, pageHidden } from '../lib/pageVisibility';
+import { RecentExports } from './RecentExports';
 import { ResourcePanel } from '../components/ResourceControls';
 import React, { useEffect, useState } from 'react';
 import {
@@ -439,6 +440,8 @@ export const InspectorDrawer: React.FC<{
               </div>
             )}
           </section>
+
+          {isAdmin && open && <RecentExports />}
 
           {/* 3. Resources & Power */}
           <section className="status-section">

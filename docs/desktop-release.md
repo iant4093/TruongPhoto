@@ -82,6 +82,7 @@ For each library, the new app must accept the same login, keep those records and
 
 - From the desktop app, export a Live Photo and a RAW pair to a test folder with a previous copy of just the still. Confirm the original remains intact and the new files in each pair share a suffix. Repeat two exports at once and check the file contents.
 - Disconnect one source drive after selecting items. Verify the result reports how many files were copied and warns about incomplete items. A missing companion should leave no new file for that pair. An entirely unavailable selection must never report success.
+- After the toast disappears, open **Server Status → Recent exports**. Check the count. Cancel the picker once, then retry to a separate destination. Only fully skipped items should be copied. Confirm that retry does not duplicate a successful or partially copied pair.
 - During a large export, check that automatic restart waits for copying to finish. Briefly disconnect the live status connection, let the export finish, then reconnect. Check for one result in the initiating window. Repeat with a profile change and verify the old destination and result stay out of the new session.
 
 ## Check large libraries

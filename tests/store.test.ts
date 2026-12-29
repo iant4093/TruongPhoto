@@ -23,7 +23,7 @@ import {
 import { useSlideshow } from '../src/components/Slideshow';
 import { useChatDrafts, setChatDraft } from '../src/store/chatDrafts';
 import { useFeedback } from '../src/store/feedback';
-import { useAppStore, watchAiDashboard } from '../src/store/useAppStore';
+import { selectJobLabel, useAppStore, watchAiDashboard } from '../src/store/useAppStore';
 import type {
   AdminUserView,
   AppSettings,
@@ -456,8 +456,10 @@ describe('useAppStore.ts', () => {
     } as const;
     apply({ ...progress, job_id: -1 });
     apply({ ...progress, kind: 'folder_scan', job_id: 1 });
+    expect(selectJobLabel(useAppStore.getState())).toBe('Exporting…');
     apply({ type: 'connected', server_version: '1.0.0', user_id: sampleAdmin.id, role: 'admin' });
     expect(Object.keys(useAppStore.getState().activeJobs)).toEqual(['1']);
+    expect(selectJobLabel(useAppStore.getState())).toBe('Indexing…');
     apply({ ...progress, job_id: -2 });
     expect(useAppStore.getState().activeJobs[-2].processed).toBe(8);
   });

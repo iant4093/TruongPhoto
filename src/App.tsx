@@ -23,7 +23,7 @@ import { observeVisibility, pageHidden, trackDesktopVisibility } from './lib/pag
 import { UpdateNotice } from './components/UpdateNotice';
 import { checkNativeUpdater, isTauri } from './lib/tauri';
 import { notifyError, notifySuccess } from './store/feedback';
-import { useAppStore } from './store/useAppStore';
+import { selectJobLabel, useAppStore } from './store/useAppStore';
 import type { NavTab } from './types/api';
 import { SkeletonList } from './components/Skeleton';
 import { WhatsNewNotice } from './components/WhatsNewNotice';
@@ -246,7 +246,7 @@ export const App: React.FC = () => {
   );
   const lightboxAssetId = useAppStore((s) => s.lightboxAssetId);
   const wsConnected = useAppStore((s) => s.wsConnected);
-  const activeJobCount = useAppStore((s) => Object.keys(s.activeJobs).length);
+  const jobLabel = useAppStore(selectJobLabel);
   const aiBusy = useAppStore((s) => s.aiBusy);
 
   const bootstrap = useAppStore((s) => s.bootstrap);
@@ -783,11 +783,11 @@ export const App: React.FC = () => {
                 }}
               >
                 <span
-                  className={`status-live-dot${wsConnected ? ' is-online' : ' is-offline'}${activeJobCount > 0 || aiBusy ? ' is-busy' : ''}`}
+                  className={`status-live-dot${wsConnected ? ' is-online' : ' is-offline'}${jobLabel || aiBusy ? ' is-busy' : ''}`}
                   aria-hidden="true"
                 />
                 <span className="header-btn-label">
-                  {activeJobCount > 0 ? 'Indexing…' : aiBusy ? 'Analyzing…' : 'Status'}
+                  {jobLabel ?? (aiBusy ? 'Analyzing…' : 'Status')}
                 </span>
               </button>
             </div>
