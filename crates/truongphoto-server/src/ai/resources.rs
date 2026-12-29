@@ -212,9 +212,29 @@ pub struct Lease {
     user: String,
     id: String,
     session: String,
+    reviewing: AtomicBool,
     pub(crate) cancel: CancellationToken,
     pipeline: Arc<AiPipeline>,
 }
+impl Lease {
+    pub(crate) fn begin_review(&self) {
+        self.reviewing.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn reviewing(&self) -> bool {
+        self.reviewing.load(Ordering::Acquire) && !self.cancel.is_cancelled()
+    }
+
+    fn owns_review(&self, user: &str, request: &str) -> bool {
+        !request.is_empty() && self.id == request && self.user == user && self.reviewing()
+    }
+
+    /// Only the first of a completed review and a skip can claim the results.
+    pub(crate) fn finish_review(&self) -> bool {
+        self.reviewing.swap(false, Ordering::AcqRel)
+    }
+}
+
 pub struct Turn {
     pub lease: Arc<Lease>,
     finished: bool,
@@ -494,6 +514,7 @@ impl Resources {
             id,
             session,
             pipeline: pipeline.clone(),
+            reviewing: AtomicBool::new(false),
             cancel: CancellationToken::new(),
         });
         self.left_chat.store(false, Ordering::Release);
@@ -504,6 +525,28 @@ impl Resources {
             finished: false,
         })
     }
+    pub(crate) fn reviewing(&self, user: &str, request: &str) -> bool {
+        self.active
+            .lock()
+            .upgrade()
+            .is_some_and(|turn| turn.owns_review(user, request))
+    }
+
+    /// Search has already finished. Interrupt just the optional image
+    /// comparison and keep the lease and the original matches for saving.
+    pub(crate) fn skip_review(&self, user: &str, request: &str) -> bool {
+        let active = self.active.lock();
+        let Some(turn) = active.upgrade() else {
+            return false;
+        };
+        if !turn.owns_review(user, request) || !turn.finish_review() {
+            return false;
+        }
+        turn.pipeline.chat.interrupt();
+        self.invalidate_gpu_sample();
+        true
+    }
+
     pub fn stop(&self, owner: Option<(&str, &str)>) -> bool {
         self.stop_when(|turn| owner.is_none_or(|(user, id)| user == turn.user && id == turn.id))
     }
@@ -761,6 +804,39 @@ mod tests {
             resources.background_read(fresh, async { 42 }).await,
             Some(42)
         );
+    }
+
+    #[test]
+    fn skipping_image_review_keeps_the_search_and_cannot_interrupt_a_later_turn() {
+        let host = Resources::default();
+        let pipeline = Arc::new(AiPipeline::deterministic_test());
+        let begin = |id: &str| {
+            host.begin(&pipeline, "alice".into(), id.into(), "thread".into())
+                .unwrap()
+        };
+        let mut turn = begin("first");
+        assert!(!host.skip_review("alice", "first"));
+        turn.lease.begin_review();
+        assert!(host.reviewing("alice", "first"));
+        assert!(!host.reviewing("bob", "first"));
+        assert!(!host.skip_review("bob", "first"));
+        assert!(!host.skip_review("alice", ""));
+        assert!(host.skip_review("alice", "first"));
+        assert!(!turn.lease.reviewing());
+        assert!(!turn.lease.finish_review());
+        assert!(!host.skip_review("alice", "first"));
+        assert!(turn.check().is_ok() && host.busy());
+        turn.finish();
+        drop(turn);
+
+        let next = begin("second");
+        next.lease.begin_review();
+        assert!(!host.skip_review("alice", "first"));
+        assert!(next.lease.finish_review());
+        assert!(!host.skip_review("alice", "second"));
+        assert!(next.check().is_ok());
+        assert!(host.stop(Some(("alice", "second"))));
+        assert!(next.check().is_err());
     }
 
     #[test]

@@ -117,6 +117,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/chat/warmup", post(chat::warmup_chat))
         .route("/chat/resolve", post(chat::resolve_plan))
         .route("/chat/runtime", get(chat::runtime))
+        .route("/chat/skip-review/{id}", post(chat::skip_review))
         .route("/chat/stop/{id}", post(chat::stop))
         .route("/admin/ai/progress", get(ai_admin::analysis_progress))
         .route(

@@ -1191,6 +1191,14 @@ async fn refresh_chat_budget(
 
 const MAX_CHAT_MESSAGE_CHARS: usize = 2_000;
 
+fn chat_request_id(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get("x-chat-request")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| s.len() <= 80)
+        .unwrap_or_default()
+}
+
 /// `POST /api/chat/sessions/{id}/messages` (AuthSession + RbacContext; multi-turn RBAC-enforced hybrid search + optional Tier 3 VLM reranker).
 pub async fn send_message(
     rbac: RbacContext,
@@ -1223,12 +1231,7 @@ pub async fn send_message(
     }
 
     let started = Instant::now();
-    let request_id = headers
-        .get("x-chat-request")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| s.len() <= 80)
-        .unwrap_or("")
-        .to_owned();
+    let request_id = chat_request_id(&headers).to_owned();
     let mut turn = {
         let _guard = state.resources.config_lock.lock().await;
         state.resources.begin(
@@ -1694,10 +1697,11 @@ pub async fn send_message(
         turn.check()?;
         let lease = turn.lease.clone();
         let host = Arc::clone(&state);
+        lease.begin_review();
         let rerank_outcome = tokio::task::spawn_blocking(move || {
             let candidates: Vec<RerankCandidate> = candidate_meta
                 .into_iter()
-                .take_while(|_| !lease.cancel.is_cancelled())
+                .take_while(|_| lease.reviewing())
                 .map(|(asset_id, score, thumb_rel, caption_hint)| {
                     let thumb_bytes = thumb_rel
                         .as_deref()
@@ -1712,7 +1716,7 @@ pub async fn send_message(
                     }
                 })
                 .collect();
-            if lease.cancel.is_cancelled()
+            if !lease.reviewing()
                 || host.resources.visual_limited(
                     &host.hardware,
                     visual_tier,
@@ -1735,8 +1739,16 @@ pub async fn send_message(
         .await
         .map_err(|e| AppError::internal(format!("VLM reranker worker panicked: {e}")))?;
 
+        turn.check()?;
+        // A skip can arrive while the response is already in transit from
+        // the model. If it won, discard both its scores and its observation.
+        let rerank_outcome = if turn.lease.finish_review() {
+            rerank_outcome
+        } else {
+            Ok(None)
+        };
         match rerank_outcome {
-            Ok(Some(rerank_res)) => {
+            Ok(Some(rerank_res)) if rerank_res.ordered_asset_ids.len() >= 2 => {
                 apply_vlm_rerank_order(&mut search_resp.items, &rerank_res.ordered_asset_ids);
                 reranked = true;
                 if let Some(obs) = rerank_res
@@ -1752,9 +1764,9 @@ pub async fn send_message(
                     }
                 }
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(err) => {
-                tracing::warn!(error = %err, "Tier 3 VLM thumbnail reranking failed; keeping hybrid order");
+                tracing::warn!(error = %err, "Thumbnail review failed, keeping original search order");
             }
         }
     }
@@ -2126,6 +2138,7 @@ pub async fn runtime(
     auth: AuthSession,
     State(state): State<Arc<AppState>>,
     Query(q): Query<RuntimeQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, AppError> {
     let st = state.db.read(repo::ai::get_ai_index_state).await?;
     let policy = state.resources.policy.read().clone();
@@ -2161,6 +2174,13 @@ pub async fn runtime(
     };
     let mut result = json!({"active_chat_tier":st.active_chat_tier,"phase":phase,"mode":mode,"busy":busy,
         "memory_limited":limited,"pressure":state.resources.constrained() && !state.resources.gaming()});
+    if busy
+        && state
+            .resources
+            .reviewing(&auth.user.id, chat_request_id(&headers))
+    {
+        result["reviewing"] = json!(true);
+    }
     if phase == "fallback" {
         if let Some(seconds) = runtime.retry_after_secs {
             result["retry_after_secs"] = json!(seconds);
@@ -2251,6 +2271,15 @@ pub async fn runtime(
     }
     Ok(Json(result))
 }
+pub async fn skip_review(
+    auth: AuthSession,
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> StatusCode {
+    state.resources.skip_review(&auth.user.id, &id);
+    StatusCode::NO_CONTENT
+}
+
 pub async fn stop(
     auth: AuthSession,
     State(state): State<Arc<AppState>>,
