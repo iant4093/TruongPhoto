@@ -3,6 +3,7 @@
 - Uploads now compare the entire file. After an interruption, check affected filenames and continue with unsent files.
 - Browse Ask AI and run common searches in Balanced mode without loading a chat model. Use Show results now to skip a photo check.
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.
-- People counts stacks, copies and continuous bursts once. Smaller groups stay in Discover. Preview repairs before merging.
+- People counts stacks, copies and continuous bursts once. Preview repairs before merging. In photo details, expand possible faces to review weak detections.
+- Folder exports keep paired filenames together, report missing originals and delay automatic restarts while copying.
 - Browse large albums with less memory. Favorites sync across open windows. Switch years in Memories without reloading every trip.
 - Video conversion starts on Play. Idle models release more reliably when you close to the tray. On Mac, the model also stops if the app quits unexpectedly.
