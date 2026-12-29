@@ -1123,15 +1123,15 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     // 6. Streaming Upload (POST /api/uploads)
     let upload_jpeg = make_test_jpeg_bytes(300, 200);
     let boundary = "----TruongPhotoTestBoundary123";
-    let mut mp_body = Vec::new();
-    mp_body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"vacation.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    mp_body.extend_from_slice(&upload_jpeg);
-    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let jpeg_form = |name: &str, data: &[u8]| {
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{name}\"\r\nContent-Type: image/jpeg\r\n\r\n"
+        ).into_bytes();
+        body.extend_from_slice(data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    };
+    let mp_body = jpeg_form("vacation.jpg", &upload_jpeg);
 
     // A contributor without access to the shared Managed Uploads folder can't upload into it
     // (uploading must never grant access to everyone else's uploads).
@@ -1147,15 +1147,7 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
 
     // The admin's first upload creates Managed Uploads; the admin then grants it to the contributor.
     let admin_jpeg = make_test_jpeg_bytes(120, 80);
-    let mut admin_body = Vec::new();
-    admin_body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"seed.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    admin_body.extend_from_slice(&admin_jpeg);
-    admin_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let admin_body = jpeg_form("seed.jpg", &admin_jpeg);
     let (s, _, admin_up) = app
         .send(TestHarness::req_multipart(
             "/api/uploads",
@@ -1214,6 +1206,32 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
         .join(format!("{:04}", chrono::Datelike::year(&now)))
         .join(format!("{:02}", chrono::Datelike::month(&now)));
     assert!(expected_month_dir.join("vacation.jpg").is_file());
+
+    // The client may lose a response and send the same file again. Check
+    // both the original name and an edit that had to use a different name.
+    let edited_body = jpeg_form("vacation.jpg", &make_test_jpeg_bytes(360, 240));
+    let mut ids = Vec::new();
+    for payload in [edited_body.clone(), mp_body.clone(), edited_body] {
+        let (status, _, receipt) = app
+            .send(TestHarness::req_multipart(
+                "/api/uploads",
+                &[&contrib_cookie],
+                boundary,
+                payload,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{receipt}");
+        assert_eq!(receipt["errors"], json!([]));
+        assert_eq!(receipt["uploaded"].as_array().unwrap().len(), 1);
+        ids.push(receipt["uploaded"][0]["id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(ids[0], uploaded_id);
+    assert_eq!(ids[1], uploaded_id);
+    assert_eq!(ids[2], ids[0]);
+    assert_eq!(
+        std::fs::read(expected_month_dir.join("vacation.jpg")).unwrap(),
+        upload_jpeg
+    );
 
     // Viewer upload -> 403
     let (s, _, _) = app

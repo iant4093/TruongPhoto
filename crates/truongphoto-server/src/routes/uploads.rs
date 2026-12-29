@@ -37,7 +37,7 @@ pub async fn upload_files(
     let mut uploaded = Vec::new();
     let mut errors = Vec::new();
 
-    while let Some(mut field) = multipart
+    'files: while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::validation(format!("Invalid multipart upload payload: {e}")))?
@@ -111,12 +111,16 @@ pub async fn upload_files(
             .await
             .map_err(|e| AppError::internal(format!("Failed to create staging file: {e}")))?;
 
+        // Compute the full content ID as bytes arrive. A retry only has to
+        // read the existing file, even for a multi-gigabyte video.
+        let mut content = blake3::Hasher::new();
         let mut total_bytes: u64 = 0;
         let mut stream_err: Option<String> = None;
 
         loop {
             match field.chunk().await {
                 Ok(Some(chunk)) => {
+                    content.update(&chunk);
                     total_bytes = total_bytes.saturating_add(chunk.len() as u64);
                     if let Err(e) = out_file.write_all(&chunk).await {
                         stream_err = Some(format!("Failed writing upload chunk: {e}"));
@@ -171,35 +175,35 @@ pub async fn upload_files(
 
         // A retried upload (the phone never saw the first reply) lands on the same name with the
         // same bytes: report the photo already there instead of adding a `name_<id>` copy.
-        let mut finalized = finalize_upload(&staging_path, &month_dir, &sanitized, true).await;
-        if let Ok(Finalized::SameAsExisting(existing)) = &finalized {
-            if let Some(summary) = live_asset_for_file(&state, &target_folder, existing).await? {
-                drop(staging_guard);
-                uploaded.push(summary);
-                continue;
-            }
-            finalized = finalize_upload(&staging_path, &month_dir, &sanitized, false).await;
-        }
-        let dest_path = match finalized {
-            Ok(Finalized::New(dest)) => {
-                staging_guard.disarm();
-                dest
-            }
-            Ok(Finalized::SameAsExisting(_)) => {
-                drop(staging_guard);
-                errors.push(UploadItemError {
-                    filename: raw_filename,
-                    message: "Failed to finalize upload file: name already taken".to_string(),
-                });
-                continue;
-            }
-            Err(e) => {
-                drop(staging_guard);
-                errors.push(UploadItemError {
-                    filename: raw_filename,
-                    message: format!("Failed to finalize upload file: {e}"),
-                });
-                continue;
+        let received = UploadContent {
+            size: total_bytes,
+            digest: content.finalize(),
+        };
+        let mut attempt = 0;
+        let dest_path = loop {
+            match finalize_upload(&staging_path, &month_dir, &sanitized, received, attempt).await {
+                Ok(Finalized::New(dest)) => {
+                    staging_guard.disarm();
+                    break dest;
+                }
+                Ok(Finalized::SameAsExisting { path, next }) => {
+                    if let Some(summary) =
+                        live_asset_for_file(&state, &target_folder, &path).await?
+                    {
+                        uploaded.push(summary);
+                        continue 'files;
+                    }
+                    // Do not resurrect a trashed upload. A live copy may already
+                    // exist under the next name if the phone missed its receipt.
+                    attempt = next;
+                }
+                Err(e) => {
+                    errors.push(UploadItemError {
+                        filename: raw_filename,
+                        message: format!("Failed to finalize upload file: {e}"),
+                    });
+                    continue 'files;
+                }
             }
         };
 
@@ -385,7 +389,7 @@ fn sanitize_upload_filename(raw: &str) -> String {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("upload.bin");
-    let mut cleaned: String = base
+    let cleaned: String = base
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
@@ -395,10 +399,7 @@ fn sanitize_upload_filename(raw: &str) -> String {
             }
         })
         .collect();
-    while cleaned.starts_with('.') {
-        cleaned.remove(0);
-    }
-    let trimmed = cleaned.trim().trim_end_matches('.');
+    let trimmed = cleaned.trim_start_matches('.').trim().trim_end_matches('.');
     if trimmed.is_empty() {
         return "upload.bin".to_string();
     }
@@ -487,15 +488,16 @@ impl Drop for StagingFileGuard {
 enum Finalized {
     /// Moved to this new path.
     New(PathBuf),
-    /// Not moved: a file with the same name, size and content fingerprint is already there.
-    SameAsExisting(PathBuf),
+    /// Not moved: the existing file matches the full upload.
+    SameAsExisting { path: PathBuf, next: u8 },
 }
 
 async fn finalize_upload(
     staging_path: &Path,
     dir: &Path,
     filename: &str,
-    detect_same: bool,
+    received: UploadContent,
+    start: u8,
 ) -> Result<Finalized, String> {
     let (staging, dir, name) = (
         staging_path.to_path_buf(),
@@ -503,7 +505,7 @@ async fn finalize_upload(
         filename.to_string(),
     );
     match tokio::task::spawn_blocking(move || {
-        finalize_staging_file_no_overwrite(&staging, &dir, &name, detect_same)
+        finalize_staging_file_no_overwrite(&staging, &dir, &name, received, start)
     })
     .await
     {
@@ -531,28 +533,56 @@ async fn live_asset_for_file(
     Ok(summary)
 }
 
-/// Same size and same partial content hash (first/last 64 KB + size).
-fn same_file_content(a: &Path, b: &Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return false;
-    };
-    if !mb.is_file() || ma.len() != mb.len() {
-        return false;
+#[derive(Clone, Copy)]
+struct UploadContent {
+    size: u64,
+    digest: blake3::Hash,
+}
+
+impl UploadContent {
+    /// A scanner fingerprint only samples the beginning and end of a file.
+    /// Before discarding a staged upload, verify the entire existing file.
+    /// Keep the upload as a separate file on any read error or size change.
+    fn matches(self, path: &Path) -> std::io::Result<bool> {
+        use std::io::Read;
+
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() != self.size {
+            return Ok(false);
+        }
+        let mut file = std::fs::File::open(path)?.take(self.size.saturating_add(1));
+        let mut digest = blake3::Hasher::new();
+        let read = std::io::copy(&mut file, &mut digest)?;
+        Ok(read == self.size && digest.finalize() == self.digest)
     }
-    matches!(
-        (
-            truongphoto_core::partial_blake3_path(a),
-            truongphoto_core::partial_blake3_path(b),
-        ),
-        (Ok(x), Ok(y)) if x == y
-    )
+}
+
+/// Create the destination exclusively on both local and removable drives.
+fn store_upload(staging: &Path, dest: &Path) -> std::io::Result<()> {
+    if let Err(e) = std::fs::hard_link(staging, dest) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+        // Filesystems such as exFAT may not support hard links. Keep the
+        // exclusive handle for the entire copy and clean up incomplete files.
+        let mut source = std::fs::File::open(staging)?;
+        let mut output = std::fs::File::create_new(dest)?;
+        if let Err(e) = std::io::copy(&mut source, &mut output) {
+            drop(output);
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
+    }
+    let _ = std::fs::remove_file(staging);
+    Ok(())
 }
 
 fn finalize_staging_file_no_overwrite(
     staging_path: &Path,
     dir: &Path,
     filename: &str,
-    detect_same: bool,
+    received: UploadContent,
+    start: u8,
 ) -> std::io::Result<Finalized> {
     let p = Path::new(filename);
     let stem = p
@@ -562,11 +592,22 @@ fn finalize_staging_file_no_overwrite(
         .unwrap_or("upload");
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
 
-    for attempt in 0..16 {
+    for attempt in start..16 {
         let candidate = if attempt == 0 {
             dir.join(filename)
         } else {
-            let short_id = &Uuid::new_v4().to_string()[..8];
+            // A different file can already own the phone's original name.
+            // Try the same alternate name on a retry. A short suffix only
+            // locates a candidate, never establishes equality.
+            let tag = received.digest.to_hex();
+            let short_id = match attempt {
+                1 => tag[..8].to_owned(),
+                15 => Uuid::new_v4().to_string()[..8].to_owned(),
+                _ => format!("{}-{attempt}", &tag[..8]),
+            };
+            let space = 255usize
+                .saturating_sub(1 + short_id.len() + ext.len() + usize::from(!ext.is_empty()));
+            let stem = &stem[..stem.floor_char_boundary(stem.len().min(space))];
             let unique_name = if ext.is_empty() {
                 format!("{stem}_{short_id}")
             } else {
@@ -575,45 +616,17 @@ fn finalize_staging_file_no_overwrite(
             dir.join(unique_name)
         };
 
-        let same_as_taken = |candidate: &Path| {
-            attempt == 0 && detect_same && same_file_content(staging_path, candidate)
-        };
-        match std::fs::hard_link(staging_path, &candidate) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(staging_path);
-                return Ok(Finalized::New(candidate));
-            }
+        match store_upload(staging_path, &candidate) {
+            Ok(()) => return Ok(Finalized::New(candidate)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if same_as_taken(&candidate) {
-                    return Ok(Finalized::SameAsExisting(candidate));
+                if received.matches(&candidate).unwrap_or(false) {
+                    return Ok(Finalized::SameAsExisting {
+                        path: candidate,
+                        next: attempt + 1,
+                    });
                 }
-                continue;
             }
-            Err(_) => {
-                // Fallback for filesystems where hard links are unsupported (e.g., exFAT/SMB):
-                // reserve the name atomically, then copy, so a second upload with the same name
-                // can never replace a file that is already there.
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)
-                {
-                    Ok(file) => drop(file),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if same_as_taken(&candidate) {
-                            return Ok(Finalized::SameAsExisting(candidate));
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-                if let Err(e) = std::fs::copy(staging_path, &candidate) {
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(e);
-                }
-                let _ = std::fs::remove_file(staging_path);
-                return Ok(Finalized::New(candidate));
-            }
+            Err(e) => return Err(e),
         }
     }
     Err(std::io::Error::new(
@@ -626,27 +639,91 @@ fn finalize_staging_file_no_overwrite(
 mod tests {
     use super::*;
 
-    fn stage(dir: &Path, bytes: &[u8]) -> PathBuf {
+    fn stage(dir: &Path, bytes: &[u8]) -> (PathBuf, UploadContent) {
         let p = dir.join(format!("{}.part", Uuid::new_v4()));
         std::fs::write(&p, bytes).unwrap();
-        p
+        (
+            p,
+            UploadContent {
+                size: bytes.len() as u64,
+                digest: blake3::hash(bytes),
+            },
+        )
+    }
+
+    #[test]
+    fn upload_keeps_edits_in_the_middle_and_recognizes_both_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let name = "clip.mp4";
+        let initial = vec![1; 256 * 1024];
+        let mut edited = initial.clone();
+        edited[128 * 1024] = 42;
+        let upload = |bytes: &[u8]| {
+            let (part, received) = stage(dir, bytes);
+            finalize_staging_file_no_overwrite(&part, dir, name, received, 0).unwrap()
+        };
+
+        let Finalized::New(first) = upload(&initial) else {
+            panic!("expected original");
+        };
+        let Finalized::New(second) = upload(&edited) else {
+            panic!("expected edit");
+        };
+        assert_ne!(first, second);
+        assert!(
+            matches!(upload(&initial), Finalized::SameAsExisting { path: p, next: 1 } if p == first)
+        );
+        assert!(
+            matches!(upload(&edited), Finalized::SameAsExisting { path: p, next: 2 } if p == second)
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), initial);
+        assert_eq!(std::fs::read(&second).unwrap(), edited);
+
+        // If the existing asset is in Trash, keep the newly sent file instead.
+        let (part, received) = stage(dir, &edited);
+        assert!(
+            matches!(finalize_staging_file_no_overwrite(&part, dir, name, received, 2).unwrap(),
+            Finalized::New(p) if p != first && p != second)
+        );
+    }
+
+    #[test]
+    fn a_taken_alternate_upload_name_never_overwrites_existing_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let data = b"new";
+        let name = "frame.jpg";
+        let first = dir.join(name);
+        let alternate = dir.join(format!("frame_{}.jpg", &blake3::hash(data).to_hex()[..8]));
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&alternate, b"two").unwrap();
+        let (part, received) = stage(dir, data);
+        let Finalized::New(saved) =
+            finalize_staging_file_no_overwrite(&part, dir, name, received, 0).unwrap()
+        else {
+            panic!("expected a new file");
+        };
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&alternate).unwrap(), b"two");
+        assert_eq!(std::fs::read(saved).unwrap(), data);
     }
 
     #[test]
     fn retried_upload_with_same_bytes_is_detected_not_copied() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let first = stage(dir, b"same photo bytes");
+        let (first, original) = stage(dir, b"same photo bytes");
         let Finalized::New(dest) =
-            finalize_staging_file_no_overwrite(&first, dir, "IMG_1.jpg", true).unwrap()
+            finalize_staging_file_no_overwrite(&first, dir, "IMG_1.jpg", original, 0).unwrap()
         else {
             panic!("first upload should be stored");
         };
         assert_eq!(dest, dir.join("IMG_1.jpg"));
 
-        let retry = stage(dir, b"same photo bytes");
-        match finalize_staging_file_no_overwrite(&retry, dir, "IMG_1.jpg", true).unwrap() {
-            Finalized::SameAsExisting(existing) => assert_eq!(existing, dest),
+        let (retry, resent) = stage(dir, b"same photo bytes");
+        match finalize_staging_file_no_overwrite(&retry, dir, "IMG_1.jpg", resent, 0).unwrap() {
+            Finalized::SameAsExisting { path, .. } => assert_eq!(path, dest),
             Finalized::New(p) => panic!("retry stored a copy at {}", p.display()),
         }
         assert!(
@@ -655,9 +732,9 @@ mod tests {
         );
 
         // Different bytes under the same name still get their own file.
-        let other = stage(dir, b"another photo, same name");
+        let (other, changed) = stage(dir, b"another photo, same name");
         let Finalized::New(p) =
-            finalize_staging_file_no_overwrite(&other, dir, "IMG_1.jpg", true).unwrap()
+            finalize_staging_file_no_overwrite(&other, dir, "IMG_1.jpg", changed, 0).unwrap()
         else {
             panic!("different content must be stored");
         };

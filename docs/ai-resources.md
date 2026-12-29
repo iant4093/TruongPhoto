@@ -92,6 +92,10 @@ Use the year buttons to switch reviews. With a year focused, press an arrow key 
 
 Month totals include photos and videos, using the recorded time zone when available. A trip that crosses New Year belongs to the year it began. The list below the review includes trips from every year. **Show more trips** adds another set. Opening a trip and returning to Memories keeps your place. If the review or trip list fails to load, **Retry** refreshes that section.
 
+## Retrying uploads
+
+After an interrupted upload, **Continue** sends only the files that have not been submitted. Check the Timeline for unconfirmed items before retrying them. When the same filename arrives again in the same upload folder and month, TruongPhoto checks the full contents before reusing a photo. An edited copy gets a different filename. If a previous copy is in Trash, uploading again keeps the new copy separate.
+
 ## Emptying Trash
 
 Recently deleted items normally stay in Trash for 30 days. Restore an item there before cleanup to bring it back into the library. If you choose **Remove from Trash** or **Empty Trash**, read the confirmation first. It groups items by what will happen to the originals.
