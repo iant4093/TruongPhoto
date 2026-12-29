@@ -804,6 +804,34 @@ fn library_totals(summary: &repo::search::LibraryChatSummary, by_media: bool) ->
     format!("Your library has {first} and {second}.")
 }
 
+/// This library-wide suggestion already names an exact sort. A subject,
+/// location, person or refinement still needs the normal request router.
+fn library_top_picks(lower: &str) -> Option<RouterPlan> {
+    let text = lower.trim().trim_end_matches(['.', '!', '?']).trim_end();
+    let target = ["show me ", "show ", "find ", "get "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .unwrap_or(text);
+    if !matches!(
+        target,
+        "my best photos" | "my best pictures" | "my best shots" | "highlights from my photos"
+    ) {
+        return None;
+    }
+    Some(RouterPlan {
+        intent: Some("search".into()),
+        clear_prior_filters: true,
+        exclude_kind: Some(truongphoto_core::AssetKind::Video),
+        sort_by: Some("best".into()),
+        assistant_reply: "Your favorites and ratings help determine the top picks.".into(),
+        follow_up_suggestions: vec![
+            "Only favorites".into(),
+            "Show my newest still photos".into(),
+        ],
+        ..Default::default()
+    })
+}
+
 fn count_plan(assistant_reply: String) -> RouterPlan {
     RouterPlan {
         intent: Some("answer".into()),
@@ -1217,6 +1245,12 @@ pub async fn send_message(
     let lower = content.to_lowercase();
     let question = library_question(&lower);
     let direct_answer = state.resources.policy.read().mode != crate::ai::resources::Mode::Maximum;
+    let top_picks = if direct_answer {
+        library_top_picks(&lower)
+    } else {
+        None
+    };
+    let review_top_picks = top_picks.is_some();
     let clamped_tz_offset_min = req.tz_offset_minutes.map(|m| m.clamp(-14 * 60, 14 * 60));
     let detailed = needs_library_overview(&lower);
     let host = state.clone();
@@ -1245,8 +1279,9 @@ pub async fn send_message(
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &sid_read)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
-            let mut control =
-                truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters);
+            let mut control = top_picks.or_else(|| {
+                truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters)
+            });
             let library_summary = if detailed && control.is_none() && !cancel.is_cancelled() {
                 let cached = host
                     .resources
@@ -1596,7 +1631,14 @@ pub async fn send_message(
     turn.check()?;
     let mut reranked = false;
 
-    let wants_visual = active_chat_tier.supports_visual_rerank()
+    // A direct top-picks sort skips text inference, but the selected
+    // visual check can still start once we have images and a fresh budget.
+    let visual_tier = if review_top_picks {
+        ai_state.active_chat_tier
+    } else {
+        active_chat_tier
+    };
+    let wants_visual = visual_tier.supports_visual_rerank()
         && !state.resources.constrained()
         && ai_state.vlm_rerank_enabled
         && search_resp.items.len() >= 2
@@ -1610,7 +1652,7 @@ pub async fn send_message(
     if wants_visual
         && !state.resources.visual_limited(
             &state.hardware,
-            active_chat_tier,
+            visual_tier,
             state.ai.pipeline().chat.is_loaded(),
         )
     {
@@ -1673,16 +1715,15 @@ pub async fn send_message(
             if lease.cancel.is_cancelled()
                 || host.resources.visual_limited(
                     &host.hardware,
-                    active_chat_tier,
+                    visual_tier,
                     pipeline.chat.is_loaded(),
                 )
             {
                 return Ok(None);
             }
-            let result =
-                pipeline
-                    .chat
-                    .rerank_thumbnails(active_chat_tier, &query_for_vlm, &candidates);
+            let result = pipeline
+                .chat
+                .rerank_thumbnails(visual_tier, &query_for_vlm, &candidates);
             if policy.mode == crate::ai::resources::Mode::Balanced
                 && pipeline.chat.runtime_info().visual
             {
@@ -2404,6 +2445,33 @@ fn only_overview_prompts_scan_the_library() {
         "hello!",
     ] {
         assert!(!needs_library_overview(query), "{query}");
+    }
+}
+
+#[test]
+fn direct_photo_picks_reset_the_search_without_swallowing_a_subject() {
+    for prompt in [
+        "show me my best photos",
+        "show my best pictures!",
+        "my best shots",
+        "show me highlights from my photos",
+    ] {
+        let plan = library_top_picks(prompt).unwrap();
+        assert!(plan.clear_prior_filters);
+        assert_eq!(plan.sort_by.as_deref(), Some("best"));
+        assert_eq!(plan.exclude_kind, Some(truongphoto_core::AssetKind::Video));
+        assert!(plan.semantic_query.is_none());
+        assert!(should_trigger_vlm_rerank(prompt, &plan));
+    }
+    for prompt in [
+        "show me my best photos from hawaii",
+        "show my best photos of morgan",
+        "show me my best photos without people",
+        "my best shots of sunsets",
+        "the best of those",
+        "show my favorites",
+    ] {
+        assert!(library_top_picks(prompt).is_none(), "{prompt}");
     }
 }
 
