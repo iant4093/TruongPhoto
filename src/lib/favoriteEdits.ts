@@ -9,7 +9,41 @@ import { notifyError } from '../store/feedback';
 type Tap = { done: Promise<void>; desired: boolean; confirmed: boolean };
 type Save = Tap | { done: Promise<void> };
 const pending = new Map<string, Save>();
-onProfileReset(() => pending.clear());
+// Several phones can edit the same library. Coalesce nearby changes into
+// one patch per state, and never interrupt a tap or batch still being saved.
+const received = new Map<string, boolean>();
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
+onProfileReset(() => {
+  pending.clear();
+  received.clear();
+  clearTimeout(flushTimer);
+  flushTimer = undefined;
+});
+
+function flushLiveFavorites() {
+  clearTimeout(flushTimer);
+  flushTimer = undefined;
+  const starred: string[] = [];
+  const removed: string[] = [];
+  for (const [id, favorite] of received) {
+    if (pending.has(id)) continue;
+    received.delete(id);
+    (favorite ? starred : removed).push(id);
+  }
+  if (starred.length) publishFavoriteBatch(starred, true);
+  if (removed.length) publishFavoriteBatch(removed, false);
+}
+
+function scheduleLiveFavorites() {
+  if (received.size && !flushTimer) flushTimer = setTimeout(flushLiveFavorites, 80);
+}
+
+export function receiveLiveFavorites(ids: string[], favorite: boolean) {
+  for (const id of ids) received.set(id, favorite);
+  // A hidden tab may suspend its timers. Bound changes waiting for paint.
+  if (received.size >= 2000) flushLiveFavorites();
+  else scheduleLiveFavorites();
+}
 
 function completion() {
   let finish!: () => void;
@@ -29,6 +63,8 @@ export const pendingFavorite = (id: string) => pendingTap(id)?.desired;
 // A later tap owns the visible star. Keep its rollback point current
 // without briefly replacing the optimistic change with an older response.
 function canPublish(id: string, save: Save, confirmed: boolean) {
+  // A confirmation may reach the socket before the HTTP response.
+  if (received.get(id) === confirmed) received.delete(id);
   const next = pendingTap(id);
   if (!next || next === save) return true;
   next.confirmed = confirmed;
@@ -54,7 +90,10 @@ export async function togglePhotoFavorite(id: string, current: boolean): Promise
       const saving = edit.desired;
       try {
         await setAssetFavorite(id, saving);
+        if (generation !== profileGeneration()) return;
         edit.confirmed = saving;
+        // A follow-up tap supersedes this receipt even before its own save returns.
+        if (received.get(id) === saving) received.delete(id);
       } catch (error) {
         if (generation !== profileGeneration()) return;
         if (saving !== edit.desired) continue;
@@ -70,6 +109,7 @@ export async function togglePhotoFavorite(id: string, current: boolean): Promise
   } finally {
     if (pending.get(id) === edit) pending.delete(id);
     finish();
+    scheduleLiveFavorites();
   }
 }
 
@@ -99,5 +139,6 @@ export async function saveFavoriteSelection(
   } finally {
     for (const id of ids) if (pending.get(id) === save) pending.delete(id);
     finish();
+    scheduleLiveFavorites();
   }
 }

@@ -39,6 +39,11 @@ pub enum WsServerEvent {
         total: Option<u64>,
         message: Option<String>,
     },
+    /// The socket filters these IDs against the receiving account before delivery.
+    FavoritesChanged {
+        asset_ids: Vec<String>,
+        is_favorite: bool,
+    },
     FolderChanged {
         folder_id: String,
         action: String,

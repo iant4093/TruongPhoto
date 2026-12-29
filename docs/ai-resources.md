@@ -86,6 +86,8 @@ When adding or removing thousands of photos, TruongPhoto updates the album in ba
 
 Browser tabs at the same address share a sign-in. With browser storage enabled, signing out hides the library in those tabs, including when the server is offline. If you see **Sign-out not confirmed**, reconnect and choose **Retry sign-out** before leaving the device. Closing a tab alone does not end a session. After a different person signs in, existing tabs ask before opening the current library.
 
+A saved favorite updates other connected views of the same library. Each account receives changes only for photos it can see. The Timeline can update stars directly. A filtered Favorites list may need to load a new page when a photo joins it.
+
 ## Browsing Memories
 
 Use the year buttons to switch reviews. With a year focused, press an arrow key to move to the next or previous choice. Home selects the newest year and End selects the oldest. The profile and theme pickers use the same keys.

@@ -261,6 +261,98 @@ describe('timeline grid updates', () => {
     store().closeLightbox();
   });
 
+  it('coalesces live stars by their final value without a timeline refresh or a second write', () => {
+    vi.useFakeTimers();
+    const changed = vi.fn();
+    const stop = subscribeFavoriteBatches(changed);
+    try {
+      const { applyWsEvent } = useAppStore.getState();
+      const live = (ids: string[], value: boolean) =>
+        applyWsEvent({ type: 'favorites_changed', asset_ids: ids, is_favorite: value });
+      live(['a', 'b', 'c'], true);
+      live(['b'], false);
+      live(['a'], true);
+      expect(changed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(100);
+      expect(changed.mock.calls).toEqual([
+        [['a', 'c'], true],
+        [['b'], false],
+      ]);
+      expect(useAppStore.getState().libraryRevision).toBe(0);
+      expect(mockSetAssetFavorite).not.toHaveBeenCalled();
+      expect(mockSetAssetsFavorite).not.toHaveBeenCalled();
+      live(['next'], true);
+      clearProfileMemory();
+      vi.advanceTimersByTime(100);
+      expect(changed).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps local edits visible until confirmed, then shows a newer change from another window', async () => {
+    vi.useFakeTimers();
+    const changed = vi.fn();
+    const stop = subscribeFavoriteBatches(changed);
+    let finish!: () => void;
+    mockSetAssetFavorite.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    try {
+      const first = togglePhotoFavorite('a', false);
+      const { applyWsEvent } = useAppStore.getState();
+      applyWsEvent({ type: 'favorites_changed', asset_ids: ['a', 'b'], is_favorite: true });
+      applyWsEvent({ type: 'favorites_changed', asset_ids: ['a'], is_favorite: false });
+      vi.advanceTimersByTime(100);
+      expect(changed.mock.calls).toEqual([[['b'], true]]);
+      expect(pendingFavorite('a')).toBe(true);
+      finish();
+      await first;
+      vi.advanceTimersByTime(100);
+      expect(changed.mock.calls).toEqual([
+        [['b'], true],
+        [['a'], false],
+      ]);
+      expect(mockSetAssetFavorite).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not replay a stale live update between two taps on the same star', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    mockSetAssetFavorite.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const changed = vi.fn();
+    const stop = subscribeFavoriteBatches(changed);
+    try {
+      const first = togglePhotoFavorite('a', false);
+      useAppStore
+        .getState()
+        .applyWsEvent({ type: 'favorites_changed', asset_ids: ['a'], is_favorite: true });
+      void togglePhotoFavorite('a', true);
+      finish();
+      await first;
+      vi.advanceTimersByTime(100);
+      expect(mockSetAssetFavorite.mock.calls).toEqual([
+        ['a', true],
+        ['a', false],
+      ]);
+      expect(changed).not.toHaveBeenCalled();
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('serializes rapid favorite taps and rolls back only to a confirmed state', async () => {
     let finish!: () => void;
     mockSetAssetFavorite

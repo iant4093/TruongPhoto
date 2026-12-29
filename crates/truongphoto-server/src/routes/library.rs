@@ -392,6 +392,10 @@ pub async fn set_favorite(
         .await?
         .ok_or_else(|| AppError::not_found("Asset not found."))?;
 
+    let _ = state.ws_tx.send(WsServerEvent::FavoritesChanged {
+        asset_ids: vec![asset_id.clone()],
+        is_favorite,
+    });
     Ok(Json(FavoriteResponse {
         id: asset_id,
         is_favorite,
@@ -417,6 +421,12 @@ pub async fn set_favorites(
             repo::assets::set_assets_favorite(conn, &scope, &req.asset_ids, req.is_favorite)
         })
         .await?;
+    if !asset_ids.is_empty() {
+        let _ = state.ws_tx.send(WsServerEvent::FavoritesChanged {
+            asset_ids: asset_ids.clone(),
+            is_favorite: req.is_favorite,
+        });
+    }
     Ok(Json(BatchFavoriteResponse { asset_ids }))
 }
 

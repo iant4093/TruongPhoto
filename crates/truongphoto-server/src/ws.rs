@@ -138,16 +138,37 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state, auth))
 }
 
-async fn should_deliver_ws_event(
+async fn event_for_recipient(
     state: &AppState,
     user_id: &str,
     role: Role,
-    event: &WsServerEvent,
-) -> bool {
-    if role == Role::Admin {
-        return true;
+    event: WsServerEvent,
+) -> truongphoto_db::DbResult<Option<WsServerEvent>> {
+    // Never send the original batch. One selection can cross multiple folders,
+    // and access or a star may have changed while the socket was catching up.
+    if let WsServerEvent::FavoritesChanged {
+        asset_ids,
+        is_favorite,
+    } = event
+    {
+        let uid = user_id.to_owned();
+        let visible = state
+            .db
+            .read(move |conn| {
+                repo::assets::visible_favorite_changes(conn, &uid, &asset_ids, is_favorite)
+            })
+            .await?;
+        return Ok(
+            (!visible.is_empty()).then_some(WsServerEvent::FavoritesChanged {
+                asset_ids: visible,
+                is_favorite,
+            }),
+        );
     }
-    match event {
+    if role == Role::Admin {
+        return Ok(Some(event));
+    }
+    let allowed = match &event {
         WsServerEvent::SettingsChanged { .. }
         | WsServerEvent::TailscaleStatusChanged { .. }
         | WsServerEvent::AiStateChanged { .. }
@@ -165,11 +186,11 @@ async fn should_deliver_ws_event(
                     let allowed = repo::users::get_allowed_folder_ids(conn, &uid)?;
                     Ok(allowed.iter().any(|id| id == &fid))
                 })
-                .await
-                .unwrap_or(false)
+                .await?
         }
         _ => true,
-    }
+    };
+    Ok(allowed.then(|| sanitize_ws_event_for_role(role, event)))
 }
 
 fn sanitize_ws_event_for_role(role: Role, event: WsServerEvent) -> WsServerEvent {
@@ -234,6 +255,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
     let user_id = auth.user.id.clone();
     let token_hash = auth.session.token_hash.clone();
 
+    // Start receiving changes before telling the page that it is live.
+    let mut rx = state.ws_tx.subscribe();
     let connected = WsServerEvent::Connected {
         server_version: APP_VERSION.to_string(),
         user_id: user_id.clone(),
@@ -245,7 +268,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
         }
     }
 
-    let mut rx = state.ws_tx.subscribe();
     let shutdown = state.shutdown_token.clone();
     let mut auth_recheck = tokio::time::interval(Duration::from_secs(15));
     auth_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -294,10 +316,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
                         }
                     }
                     Ok(event) => {
-                        if !should_deliver_ws_event(&state, &user_id, current_role, &event).await {
-                            continue;
-                        }
-                        let outbound = sanitize_ws_event_for_role(current_role, event);
+                        let outbound = match event_for_recipient(&state, &user_id, current_role, event).await {
+                            Ok(Some(outbound)) => outbound,
+                            Ok(None) => continue,
+                            // Reconnect for a fresh snapshot if visibility could not be checked.
+                            Err(_) => break,
+                        };
                         if let Ok(json) = serde_json::to_string(&outbound) {
                             if sender.send(Message::text(json)).await.is_err() {
                                 break;

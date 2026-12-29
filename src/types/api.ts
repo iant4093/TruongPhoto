@@ -612,6 +612,11 @@ export type WsServerEvent =
       message: string | null;
     }
   | {
+      type: 'favorites_changed';
+      asset_ids: string[];
+      is_favorite: boolean;
+    }
+  | {
       type: 'folder_changed';
       folder_id: string;
       action: string;

@@ -1,3 +1,4 @@
+import { receiveLiveFavorites } from '../lib/favoriteEdits';
 import { withConnectionDeadline } from '../lib/connection';
 import { pageHidden } from '../lib/pageVisibility';
 import { create } from 'zustand';
@@ -1576,6 +1577,9 @@ export const useAppStore = create<AppState>((set, get) => {
                 }
               : null,
           }));
+          break;
+        case 'favorites_changed':
+          if (get().authenticated) receiveLiveFavorites(event.asset_ids, event.is_favorite);
           break;
         case 'folder_changed':
           // Scans and drive changes often arrive in bursts: reload the open page once for

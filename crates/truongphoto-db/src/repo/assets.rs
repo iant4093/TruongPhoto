@@ -1511,6 +1511,34 @@ pub fn set_asset_favorite(
     }
 }
 
+/// Re-read the recipient's access and the affected stars in a single snapshot.
+/// Drive the lookup from the changed IDs, even if the library has millions of
+/// favorites. Exclude edits superseded before delivery to a slower device.
+pub fn visible_favorite_changes(
+    conn: &Connection,
+    user_id: &str,
+    asset_ids: &[String],
+    favorite: bool,
+) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id
+         FROM users u
+         CROSS JOIN json_each(?2) changed
+         CROSS JOIN assets a ON a.id=changed.value
+         WHERE u.id=?1 AND u.disabled_at_ms IS NULL
+           AND a.is_hidden=0 AND a.deleted_at_ms IS NULL AND a.is_favorite=?3
+           AND (u.role='admin' OR EXISTS (
+               SELECT 1 FROM user_folder_acls acl WHERE acl.user_id=u.id AND acl.folder_id=a.folder_id
+           ))
+         ORDER BY changed.key",
+    )?;
+    let rows = stmt.query_map(
+        params![user_id, serde_json::to_string(asset_ids)?, favorite],
+        |row| row.get(0),
+    )?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Confirm all active, visible photos that now have the requested state, including
 /// ones that were already set. A failed chunk rolls back the entire request.
 pub fn set_assets_favorite(
@@ -2019,6 +2047,31 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn live_stars_use_current_folder_access_and_skip_superseded_updates() -> DbResult<()> {
+        let conn = sample_library()?;
+        conn.execute_batch(
+            "INSERT INTO users(id,username,display_name,role,pin_hash,created_at_ms,updated_at_ms)
+             VALUES ('owner','owner','Owner','admin','test',1,1),('member','member','Member','viewer','test',1,1);
+             INSERT INTO user_folder_acls(user_id,folder_id,granted_at_ms) VALUES ('member','f',1);",
+        )?;
+        let ids = ["b", "c", "a", "e", "h", "t", "missing"].map(String::from);
+        let live = |user: &str, favorite| visible_favorite_changes(&conn, user, &ids, favorite);
+        assert_eq!(live("owner", true)?, ["b", "c", "e"]);
+        assert_eq!(live("owner", false)?, ["a"]);
+        assert_eq!(live("member", true)?, ["b"]);
+        assert_eq!(live("member", false)?, ["a"]);
+        assert!(live("missing", true)?.is_empty());
+        set_asset_favorite(&conn, &RbacScope::AdminAll, "b", false)?;
+        assert!(live("member", true)?.is_empty());
+        assert_eq!(live("member", false)?, ["b", "a"]);
+        conn.execute("DELETE FROM user_folder_acls WHERE user_id='member'", [])?;
+        assert!(live("member", false)?.is_empty());
+        conn.execute("UPDATE users SET disabled_at_ms=2 WHERE id='owner'", [])?;
+        assert!(live("owner", true)?.is_empty());
+        Ok(())
     }
 
     #[test]
