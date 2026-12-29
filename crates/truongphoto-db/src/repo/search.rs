@@ -1369,12 +1369,6 @@ fn capture_search_page(
     limit: usize,
     oldest_first: bool,
 ) -> DbResult<SqlSearchPage> {
-    // Count, choose keys and load the visible summaries from one snapshot.
-    let snapshot = conn
-        .is_autocommit()
-        .then(|| conn.unchecked_transaction())
-        .transpose()?;
-    let conn = snapshot.as_deref().unwrap_or(conn);
     let mut keys = std::collections::BTreeSet::<(i64, String)>::new();
     let mut total = 0_i64;
     let mut more = false;
@@ -1451,6 +1445,14 @@ pub fn sql_search_page(
         }
     }
 
+    // A concurrent favorite, trash or metadata edit must not split the
+    // total, page cursor and visible items across two library versions.
+    // Reuse any caller's existing snapshot.
+    let snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = snapshot.as_deref().unwrap_or(conn);
     let mut where_sql = where_clauses.join(" AND ");
     let limit = req
         .limit
@@ -1491,9 +1493,8 @@ pub fn sql_search_page(
     }
 
     let count_sql = format!("SELECT COUNT(*) FROM v_assets_effective v WHERE {where_sql}");
-    let total_count: i64 = conn.query_row(&count_sql, params_from_iter(params.clone()), |row| {
-        row.get(0)
-    })?;
+    let total_count: i64 =
+        conn.query_row(&count_sql, params_from_iter(&params), |row| row.get(0))?;
 
     if total_count == 0 {
         return Ok(SqlSearchPage::default());
@@ -1726,6 +1727,61 @@ pub fn load_asset_sort_keys(
 #[cfg(test)]
 mod facet_tests {
     use super::*;
+    #[test]
+    fn favorite_page_keeps_its_count_when_an_edit_commits_mid_read() -> DbResult<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library.db");
+        let mut db = Connection::open(&path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch(
+            "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+             VALUES('album','Album','/test',1,1);
+             INSERT INTO assets(id,folder_id,kind,capture_at_ms,is_favorite,created_at_ms,updated_at_ms)
+             VALUES('a','album','photo',10,1,1,1), ('b','album','photo',20,1,1,1);",
+        )?;
+
+        // Trigger the other connection from inside the count so the race
+        // is deterministic and needs neither a sleep nor a thread barrier.
+        let edited = AtomicBool::new(false);
+        db.create_scalar_function(
+            "edit_during_read",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| {
+                if !edited.swap(true, Ordering::Relaxed) {
+                    let writer = Connection::open(&path)?;
+                    writer.execute("UPDATE assets SET is_favorite=0 WHERE id='b'", [])?;
+                }
+                Ok(true)
+            },
+        )?;
+        db.execute_batch(
+            "CREATE TEMP VIEW v_assets_effective AS
+             SELECT v.* FROM main.v_assets_effective v WHERE edit_during_read(v.id)",
+        )?;
+        let query = SearchRequest {
+            favorite: Some(true),
+            ..Default::default()
+        };
+        let first = sql_search_page(&db, &RbacScope::AdminAll, &query, None)?;
+        assert_eq!(first.total, 2);
+        assert_eq!(first.items.len(), 2);
+        assert!(db.is_autocommit());
+
+        // A subsequent search sees the edit. A caller's own transaction
+        // must be preserved, not committed or rolled back by paging.
+        let caller = db.transaction()?;
+        let second = sql_search_page(&caller, &RbacScope::AdminAll, &query, None)?;
+        assert_eq!(second.total, 1);
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, "a");
+        caller.commit()?;
+        Ok(())
+    }
+
     #[test]
     fn text_pages_match_scoped_sql_in_both_directions() -> DbResult<()> {
         let mut db = Connection::open_in_memory()?;
