@@ -114,11 +114,11 @@ Results disappear when you sign out or reload. If the server restarts before con
 
 ## Edits in watched folders
 
-Saving changes to a photo refreshes its preview and queues fresh analysis. An open timeline can pick up individual saves without a reload. If the photo has moved, the app tries to keep its favorites, albums and face assignments.
+Saving changes to a photo refreshes its preview and queues fresh analysis. Reopening the full photo, downloading it or restarting a video checks for an updated version. If a new file has no camera details, GPS coordinates or embedded video, TruongPhoto clears the old file’s details. Your title, rating, favorite and manually set date and location stay with the library entry. An open timeline can pick up individual saves without a reload. If the photo has moved, the app tries to keep its favorites, albums and face assignments.
 
 A routine scan skips files whose size and modification time match the library. When your computer reports an individual write, TruongPhoto checks it even if those values stayed the same. It compares all bytes of newly indexed files up to 32 MiB. For larger files it checks the size, time and the first and last 64 KiB. Older entries gain the full comparison as files change. The upgrade does not reread every photo.
 
-If an editor preserves both size and time and the app missed the write, a scan can still miss the edit. To keep two versions, save the edit under a new name. Before emptying Trash, check the original folder for files saved over old names, especially ones edited before this update.
+If an editor preserves both size and time and the app missed the write, a scan can still miss the edit. To keep two versions, save the edit under a new name. Before emptying Trash, check the original folder for files saved over old names, especially ones edited before this update. Older entries might still have the previous photo’s date or location. Check those details before sharing.
 
 ## Emptying Trash
 
@@ -133,7 +133,7 @@ Recently deleted items normally stay in Trash for 30 days. Restore an item there
 
 Automatic update restarts wait while Gaming is on or the server is busy with work such as an active answer, a model download, a backup or Trash cleanup.
 
-Keep a backup of your current library before upgrading. Pending database migrations commit together. If a step fails, the app rolls back the upgrade. If the database came from an unfamiliar version, use the version that last updated it or a compatible newer release. Database migrations 19–21 handle existing installations, including the earlier version 18 schema, then add review history, analysis tracking and fast library counts. Migration 22 adds file comparisons and a flag for protected originals. The application leaves original media in its watched folders.
+Keep a backup of your current library before upgrading. Pending database migrations commit together. If a step fails, the app rolls back the upgrade. If the database came from an unfamiliar version, use the version that last updated it or a compatible newer release. Database migrations 19–21 handle existing installations, including the earlier version 18 schema, then add review history, analysis tracking and fast library counts. Migration 22 adds file comparisons and a flag for protected originals. Migration 23 counts the current preview and video cache once, then tracks its size as files change. The application leaves original media in its watched folders.
 
 Under **Settings → Show Advanced Storage, Backups & Performance Settings → Storage & Backups**, enable **Include face and image-search data** to include analysis in manual and scheduled snapshots. It defaults to off. A paired backup waits for analysis and vector cleanup so the database and analysis files can be copied together. Each paired snapshot can require several extra GB. Protect the database and the analysis files as private data, and keep a separate backup of original photos and videos.
 

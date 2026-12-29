@@ -220,6 +220,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (20, "0020_people_review".to_string()),
             (21, "0021_library_facets".to_string()),
             (22, "0022_scanned_content".to_string()),
+            (23, "0023_cache_usage".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");

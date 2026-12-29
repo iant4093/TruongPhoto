@@ -70,11 +70,9 @@ pub fn get_cache_entry(conn: &Connection, cache_key: &str) -> DbResult<Option<Lr
 
 /// Returns the total tracked size in bytes across all `lru_cache_entries`.
 pub fn total_cache_bytes(conn: &Connection) -> DbResult<u64> {
-    let total: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(size_bytes), 0) FROM lru_cache_entries",
-        [],
-        |row| row.get(0),
-    )?;
+    let total: i64 = conn
+        .prepare_cached("SELECT total_bytes FROM cache_usage WHERE id=1")?
+        .query_row([], |row| row.get(0))?;
     Ok(u64::try_from(total).unwrap_or(0))
 }
 

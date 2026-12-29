@@ -321,7 +321,11 @@ async function checkProfile(root, stage, schema) {
         );
       } else {
         assert.equal(stage, 'upgrade');
-        assert.ok(version >= 22, `The new desktop app left the library at schema ${version}`);
+        assert.ok(version >= 23, `The new desktop app left the library at schema ${version}`);
+        const usage = db.prepare(
+          'SELECT total_bytes, (SELECT COALESCE(SUM(size_bytes), 0) FROM lru_cache_entries) AS measured FROM cache_usage WHERE id=1',
+        ).get();
+        assert.equal(usage.total_bytes, usage.measured);
       }
       checkFixtureVector(root, false);
       const person = db

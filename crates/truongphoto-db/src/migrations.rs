@@ -121,6 +121,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0022_scanned_content",
         sql: include_str!("../migrations/0022_scanned_content.sql"),
     },
+    Migration {
+        version: 23,
+        name: "0023_cache_usage",
+        sql: include_str!("../migrations/0023_cache_usage.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.
@@ -426,12 +431,58 @@ mod tests {
     }
 
     #[test]
+    fn existing_cache_totals_follow_replacements_rollback_and_asset_cleanup() -> DbResult<()> {
+        let mut db = legacy_schema(22)?;
+        db.execute_batch(
+            "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+             VALUES('home','Test','/photos',1,1);
+             INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+             VALUES('photo','home','photo',100,1,1);
+             INSERT INTO lru_cache_entries VALUES
+                ('original','photo','raw_full','raw/photo',5000000000,1,1),
+                ('small','photo','preview_2048','previews/photo.webp',12345,2,2),
+                ('other',NULL,'hls_proxy','other',800,3,3);",
+        )?;
+        run_migrations(&mut db)?;
+        let check = |conn: &Connection, expected: u64| -> DbResult<()> {
+            let sum: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(size_bytes),0) FROM lru_cache_entries",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(sum as u64, expected);
+            assert_eq!(repo::cache::total_cache_bytes(conn)?, expected);
+            Ok(())
+        };
+        check(&db, 5_000_013_145)?;
+        let mut entry = repo::cache::get_cache_entry(&db, "original")?.unwrap();
+        entry.size_bytes = 100;
+        repo::cache::upsert_cache_entry(&db, &entry)?;
+        repo::cache::touch_cache_entry(&db, "original", 42)?;
+        check(&db, 13_245)?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM assets WHERE id='photo'", [])?;
+        check(&tx, 800)?;
+        tx.rollback()?;
+        check(&db, 13_245)?;
+        entry.size_bytes = 90_000;
+        repo::cache::upsert_cache_entry(&db, &entry)?;
+        check(&db, 103_145)?;
+        db.execute("DELETE FROM assets WHERE id='photo'", [])?;
+        check(&db, 800)?;
+        db.execute("DELETE FROM lru_cache_entries", [])?;
+        check(&db, 0)?;
+        run_migrations(&mut db)?;
+        check(&db, 0)
+    }
+
+    #[test]
     fn a_late_upgrade_failure_leaves_the_entire_old_schema_intact() -> DbResult<()> {
         let mut db = legacy_schema(18)?;
         // Fail while recording the final step, after all of its SQL has run.
         db.execute_batch(
             "CREATE TRIGGER fail_upgrade BEFORE INSERT ON schema_migrations
-            WHEN NEW.version=22 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+            WHEN NEW.version=23 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
         )?;
         let err = run_migrations(&mut db).unwrap_err();
         assert!(err.to_string().contains("synthetic failure"), "{err}");
@@ -452,6 +503,7 @@ mod tests {
         run_migrations(&mut db)?;
         db.prepare("SELECT ignored FROM faces")?;
         db.prepare("SELECT content_blake3 FROM asset_files")?;
+        assert_eq!(repo::cache::total_cache_bytes(&db)?, 0);
         Ok(())
     }
 
