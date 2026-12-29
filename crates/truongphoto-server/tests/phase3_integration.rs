@@ -1725,6 +1725,13 @@ async fn local_installed_models_release() {
             Some(json!({"content":"Show my favorites from 2023"})),
         ))
     };
+    // Balanced handles simple date and favorite filters without inference.
+    // Request Maximum explicitly for the warm, unload and cancel checks.
+    let (code, _, direct) = ask().await;
+    assert_eq!(code, StatusCode::OK, "{direct}");
+    assert_eq!(direct["active_filters"]["favorite"], true);
+    assert_eq!(check().await.2["chat_bytes"], 0);
+    assert_eq!(set(json!({"mode":"maximum"})).await.0, StatusCode::OK);
     let started = std::time::Instant::now();
     let (code, _, json) = ask().await;
     assert_eq!(code, StatusCode::OK, "{json}");

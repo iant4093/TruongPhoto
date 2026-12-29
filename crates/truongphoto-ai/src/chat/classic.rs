@@ -3649,6 +3649,7 @@ mod tests {
             "Find my most recent photos",
             "Show my newest still photos",
             "Show my favorites",
+            "Show my favorites from 2023",
             "Show me videos",
             "Only show photos",
             "Show videos from yesterday",
