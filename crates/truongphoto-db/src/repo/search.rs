@@ -1169,54 +1169,15 @@ pub fn load_library_chat_summary(
     conn: &Connection,
     scope: &RbacScope,
 ) -> DbResult<LibraryChatSummary> {
-    // 1. Total count + favorite count + capture date range (strictly active, non-hidden assets).
-    let mut params_t: Vec<Value> = Vec::new();
-    let folder_t = rbac_sql::folder_clause("v", scope, &mut params_t);
-    let totals_sql = format!(
-        "SELECT COUNT(*),
-                SUM(CASE WHEN v.is_favorite = 1 THEN 1 ELSE 0 END),
-                strftime('%Y-%m-%d', MIN(v.effective_capture_at_ms) / 1000, 'unixepoch'),
-                strftime('%Y-%m-%d', MAX(v.effective_capture_at_ms) / 1000, 'unixepoch')
-         FROM v_assets_effective v
-         WHERE v.deleted_at_ms IS NULL
-           AND v.is_hidden = 0
-           AND {folder_t}"
-    );
-    let (total_assets, favorite_count, min_date, max_date): (
-        i64,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-    ) = conn.query_row(&totals_sql, params_from_iter(params_t), |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-    })?;
-    let favorite_count = favorite_count.unwrap_or(0);
-    let date_range = match (min_date, max_date) {
-        (Some(lo), Some(hi)) if !lo.is_empty() && !hi.is_empty() => Some((lo, hi)),
-        _ => None,
-    };
+    // Counts by type, lens and camera already follow visibility, metadata
+    // edits and favorite changes in chat_facets. Only gather the additional
+    // information needed for a library overview here.
+    let basic = quick_chat_summary(conn, scope)?;
+    if basic.total_assets == 0 {
+        return Ok(basic);
+    }
 
-    // 1b. Media kind counts.
-    let mut params_k: Vec<Value> = Vec::new();
-    let folder_k = rbac_sql::folder_clause("v", scope, &mut params_k);
-    let kinds_sql = format!(
-        "SELECT v.kind, COUNT(*) AS cnt
-         FROM v_assets_effective v
-         WHERE v.deleted_at_ms IS NULL
-           AND v.is_hidden = 0
-           AND {folder_k}
-         GROUP BY v.kind
-         ORDER BY cnt DESC, v.kind ASC"
-    );
-    let mut kinds_stmt = conn.prepare(&kinds_sql)?;
-    let kind_counts = kinds_stmt
-        .query_map(params_from_iter(params_k), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // 2. Top subfolder / event collections (handles both `Event/img.jpg` and nested `2026/Event/img.jpg`,
-    // falling back to watched folder name when files sit at the root).
+    // Event folders may be nested below a watched folder.
     let mut params_f: Vec<Value> = Vec::new();
     let folder_f = rbac_sql::folder_clause("a", scope, &mut params_f);
     let folders_sql = format!(
@@ -1253,7 +1214,7 @@ pub fn load_library_chat_summary(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // 3. Top active tags.
+    // Top active tags.
     let mut params_tag: Vec<Value> = Vec::new();
     let folder_tag = rbac_sql::folder_clause("a", scope, &mut params_tag);
     let tags_sql = format!(
@@ -1274,7 +1235,7 @@ pub fn load_library_chat_summary(
         .query_map(params_from_iter(params_tag), |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // 4. Visible named people with distinct asset counts (always exclude hidden people).
+    // Visible named people with distinct asset counts (always exclude hidden people).
     let mut params_p: Vec<Value> = Vec::new();
     let folder_p = rbac_sql::folder_clause("a", scope, &mut params_p);
     let people_sql = format!(
@@ -1299,52 +1260,7 @@ pub fn load_library_chat_summary(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // 5. Camera & lens usage counts.
-    let mut params_cam: Vec<Value> = Vec::new();
-    let folder_cam = rbac_sql::folder_clause("a", scope, &mut params_cam);
-    let cam_cnt_sql = format!(
-        "SELECT TRIM(dpm.camera_model) AS cam, COUNT(DISTINCT a.id) AS cnt
-         FROM deterministic_photo_meta dpm
-         JOIN assets a ON a.id = dpm.asset_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND {folder_cam}
-           AND dpm.camera_model IS NOT NULL
-           AND TRIM(dpm.camera_model) != ''
-         GROUP BY cam
-         ORDER BY cnt DESC, cam ASC
-         LIMIT 15"
-    );
-    let mut cam_cnt_stmt = conn.prepare(&cam_cnt_sql)?;
-    let camera_counts = cam_cnt_stmt
-        .query_map(params_from_iter(params_cam), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut params_lens: Vec<Value> = Vec::new();
-    let folder_lens = rbac_sql::folder_clause("a", scope, &mut params_lens);
-    let lens_cnt_sql = format!(
-        "SELECT TRIM(dpm.lens_model) AS lens, COUNT(DISTINCT a.id) AS cnt
-         FROM deterministic_photo_meta dpm
-         JOIN assets a ON a.id = dpm.asset_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND {folder_lens}
-           AND dpm.lens_model IS NOT NULL
-           AND TRIM(dpm.lens_model) != ''
-         GROUP BY lens
-         ORDER BY cnt DESC, lens ASC
-         LIMIT 15"
-    );
-    let mut lens_cnt_stmt = conn.prepare(&lens_cnt_sql)?;
-    let lens_counts = lens_cnt_stmt
-        .query_map(params_from_iter(params_lens), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // 6. Top GPS reverse-geocoded places.
+    // Top GPS reverse-geocoded places.
     let mut params_geo: Vec<Value> = Vec::new();
     let folder_geo = rbac_sql::folder_clause("v", scope, &mut params_geo);
     let places_sql = format!(
@@ -1375,72 +1291,51 @@ pub fn load_library_chat_summary(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // 7. Year & busiest month counts.
-    let mut params_yr: Vec<Value> = Vec::new();
-    let folder_yr = rbac_sql::folder_clause("v", scope, &mut params_yr);
-    let years_sql = format!(
-        "SELECT strftime('%Y', v.effective_capture_at_ms / 1000, 'unixepoch') AS yr, COUNT(*) AS cnt
+    // One pass over capture dates supplies the range, the twelve most
+    // recent years, and the twelve busiest months. Keep the grouping in
+    // SQLite so no individual photo records need to be retained.
+    let mut params = Vec::new();
+    let allowed = rbac_sql::folder_clause("v", scope, &mut params);
+    let mut calendar = conn.prepare(&format!(
+        "SELECT strftime('%Y-%m', v.effective_capture_at_ms / 1000, 'unixepoch') AS ym,
+                COUNT(*),
+                strftime('%Y-%m-%d', MIN(v.effective_capture_at_ms) / 1000, 'unixepoch'),
+                strftime('%Y-%m-%d', MAX(v.effective_capture_at_ms) / 1000, 'unixepoch')
          FROM v_assets_effective v
-         WHERE v.deleted_at_ms IS NULL
-           AND v.is_hidden = 0
-           AND {folder_yr}
+         WHERE v.deleted_at_ms IS NULL AND v.is_hidden = 0 AND {allowed}
            AND v.effective_capture_at_ms IS NOT NULL
-         GROUP BY yr
-         ORDER BY yr DESC
-         LIMIT 12"
-    );
-    let mut years_stmt = conn.prepare(&years_sql)?;
-    let year_counts = years_stmt
-        .query_map(params_from_iter(params_yr), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                row.get::<_, i64>(1)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(y, _)| !y.is_empty())
-        .collect();
-
-    let mut params_mo: Vec<Value> = Vec::new();
-    let folder_mo = rbac_sql::folder_clause("v", scope, &mut params_mo);
-    let months_sql = format!(
-        "SELECT strftime('%Y-%m', v.effective_capture_at_ms / 1000, 'unixepoch') AS ym, COUNT(*) AS cnt
-         FROM v_assets_effective v
-         WHERE v.deleted_at_ms IS NULL
-           AND v.is_hidden = 0
-           AND {folder_mo}
-           AND v.effective_capture_at_ms IS NOT NULL
-         GROUP BY ym
-         ORDER BY cnt DESC, ym DESC
-         LIMIT 12"
-    );
-    let mut months_stmt = conn.prepare(&months_sql)?;
-    let top_months = months_stmt
-        .query_map(params_from_iter(params_mo), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                row.get::<_, i64>(1)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(m, _)| !m.is_empty())
-        .collect();
-
+         GROUP BY ym ORDER BY ym ASC"
+    ))?;
+    let mut months = calendar.query(params_from_iter(params))?;
+    let mut years = std::collections::BTreeMap::<String, i64>::new();
+    let mut top_months = Vec::new();
+    let mut date_range: Option<(String, String)> = None;
+    while let Some(row) = months.next()? {
+        // Out-of-range imported times return NULL from SQLite strftime().
+        let Some(month) = row.get::<_, Option<String>>(0)? else {
+            continue;
+        };
+        let count = row.get::<_, i64>(1)?;
+        *years.entry(month[..4].to_owned()).or_default() += count;
+        top_months.push((month, count));
+        if let Some((_, last)) = &mut date_range {
+            *last = row.get(3)?;
+        } else {
+            date_range = Some((row.get(2)?, row.get(3)?));
+        }
+    }
+    let year_counts = years.into_iter().rev().take(12).collect();
+    top_months.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    top_months.truncate(12);
     Ok(LibraryChatSummary {
-        total_assets,
-        favorite_count,
-        kind_counts,
         date_range,
         folders,
         top_tags,
         person_counts,
-        camera_counts,
-        lens_counts,
         top_places,
         year_counts,
         top_months,
+        ..basic
     })
 }
 
@@ -1787,6 +1682,51 @@ mod facet_tests {
     }
 
     #[test]
+    fn chat_calendar_keeps_recent_years_and_busiest_months_scoped() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+          VALUES ('f','Family','/f',1,1),('p','Personal','/p',1,1);
+          WITH RECURSIVE years(y) AS (VALUES(2010) UNION ALL SELECT y+1 FROM years WHERE y<2025)
+          INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+          SELECT printf('a%d',y),'f','photo',unixepoch(printf('%d-01-02',y))*1000,1,1 FROM years;
+          INSERT INTO assets(id,folder_id,kind,capture_at_ms,is_hidden,deleted_at_ms,created_at_ms,updated_at_ms)
+          VALUES ('s','p','photo',unixepoch('2008-12-20')*1000,0,NULL,1,1),
+                 ('h','f','photo',unixepoch('2007-12-20')*1000,1,NULL,1,1),
+                 ('d','f','photo',unixepoch('2030-12-20')*1000,0,3,1,1),
+                 ('u','f','photo',9223372036854775807,0,NULL,1,1),
+                 ('b','f','photo',unixepoch('2024-01-12')*1000,0,NULL,1,1),
+                 ('e','f','photo',unixepoch('2025-01-29')*1000,0,NULL,1,1),
+                 ('c','f','photo',unixepoch('2010-01-03')*1000,0,NULL,1,1),
+                 ('a','f','photo',unixepoch('2010-01-01')*1000,0,NULL,1,1);")?;
+        let scoped =
+            load_library_chat_summary(&db, &RbacScope::RestrictedFolders(vec!["f".into()]))?;
+        assert_eq!(scoped.total_assets, 21);
+        assert_eq!(
+            scoped.date_range,
+            Some(("2010-01-01".into(), "2025-01-29".into()))
+        );
+        assert_eq!(scoped.year_counts.len(), 12);
+        assert_eq!(scoped.year_counts[0], ("2025".into(), 2));
+        assert_eq!(scoped.year_counts[11], ("2014".into(), 1));
+        assert_eq!(scoped.top_months.len(), 12);
+        assert_eq!(
+            &scoped.top_months[..3],
+            &[
+                ("2010-01".into(), 3),
+                ("2025-01".into(), 2),
+                ("2024-01".into(), 2)
+            ]
+        );
+        let all = load_library_chat_summary(&db, &RbacScope::AdminAll)?;
+        assert_eq!(all.date_range.unwrap().0, "2008-12-20");
+        let none = load_library_chat_summary(&db, &RbacScope::RestrictedFolders(vec![]))?;
+        assert_eq!(none.date_range, None);
+        assert!(none.year_counts.is_empty() && none.top_months.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn chat_facets_match_the_visible_library_across_edits() -> DbResult<()> {
         let mut db = Connection::open_in_memory()?;
         db.pragma_update(None, "foreign_keys", "ON")?;
@@ -1809,6 +1749,17 @@ mod facet_tests {
             for scope in [RbacScope::AdminAll,RbacScope::RestrictedFolders(vec!["f".into()]),RbacScope::RestrictedFolders(vec![])]{
                 let quick=quick_chat_summary(&db,&scope)?;
                 let full=load_library_chat_summary(&db,&scope)?;
+                // Keep an independent check on the triggers even though both
+                // the detailed and fast summaries now read the same facets.
+                let mut args = vec![];
+                let allowed = rbac_sql::folder_clause("a",&scope,&mut args);
+                let mut stmt=db.prepare(&format!("SELECT a.kind,COUNT(*),SUM(a.is_favorite) FROM assets a
+                    WHERE a.is_hidden=0 AND a.deleted_at_ms IS NULL AND {allowed} GROUP BY a.kind ORDER BY COUNT(*) DESC,a.kind"))?;
+                let raw=stmt.query_map(params_from_iter(args),|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?
+                    .collect::<Result<Vec<_>,_>>()?;
+                assert_eq!(quick.total_assets,raw.iter().map(|row|row.1).sum::<i64>(),"{sql}");
+                assert_eq!(quick.favorite_count,raw.iter().map(|row|row.2).sum::<i64>(),"{sql}");
+                assert_eq!(quick.kind_counts,raw.into_iter().map(|(k,n,_)|(k,n)).collect::<Vec<_>>(),"{sql}");
                 assert_eq!((quick.total_assets,quick.favorite_count),(full.total_assets,full.favorite_count),"{sql}");
                 let names=|v:&[(String,i64)]|v.iter().map(|(s,_)|s.clone()).collect::<Vec<_>>();
                 assert_eq!((names(&quick.camera_counts),names(&quick.lens_counts)),list_distinct_gear(&db,&scope)?,"{sql}");

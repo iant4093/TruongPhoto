@@ -705,6 +705,32 @@ fn asks_for_library_totals(lower: &str) -> bool {
     )
 }
 
+/// Photo queries already have scope-aware place and file matching. Loading
+/// the date, tag and GPS breakdown for "striped" or "a beach trip" makes an
+/// ordinary search scan the whole library before it can start matching.
+fn needs_library_overview(lower: &str) -> bool {
+    let request = lower.trim_matches(|c: char| !c.is_alphanumeric());
+    if matches!(
+        request,
+        "hi" | "hello" | "hey" | "yo" | "sup" | "thanks" | "thank you" | "help"
+    ) || asks_for_library_totals(lower)
+    {
+        return false;
+    }
+    if request.starts_with("how many ")
+        && [" from ", " with ", " of ", " in "]
+            .iter()
+            .any(|prep| request.contains(prep))
+        && !request.ends_with("in my library")
+    {
+        return false;
+    }
+    truongphoto_ai::chat::sidecar::is_meta_library_question(lower)
+        || ["my trips", "my folders", "my places", "my albums"]
+            .iter()
+            .any(|p| request.ends_with(p))
+}
+
 fn library_totals(summary: &repo::search::LibraryChatSummary) -> RouterPlan {
     let item = if summary.total_assets == 1 {
         "item"
@@ -1132,14 +1158,7 @@ pub async fn send_message(
     let totals = asks_for_library_totals(&lower);
     let direct_totals =
         totals && state.resources.policy.read().mode != crate::ai::resources::Mode::Maximum;
-    let detailed = (truongphoto_ai::chat::sidecar::is_meta_library_question(&lower)
-        && !matches!(
-            lower.trim_matches(|c: char| !c.is_alphanumeric()),
-            "hi" | "hello" | "hey" | "yo" | "sup" | "thanks" | "thank you" | "help"
-        ))
-        || ["folder", "trip", "places", "album"]
-            .iter()
-            .any(|s| lower.contains(s));
+    let detailed = needs_library_overview(&lower);
     let host = state.clone();
     let cancel = turn.lease.cancel.clone();
     let default_paths = state.default_paths.clone();
@@ -1157,36 +1176,17 @@ pub async fn send_message(
     ) = state
         .db
         .read(move |conn| {
+            // Pin the same SQLite snapshot for session, folder scope, people
+            // and counts. An edit during this read invalidates the cache.
+            let generation = host.db.any_generation();
+            let snapshot = conn.unchecked_transaction()?;
+            let conn = &*snapshot;
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &sid_read)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
-            let quick = repo::search::quick_chat_summary(conn, &scope)?;
-            let control = if direct_totals {
-                Some(library_totals(&quick))
-            } else {
-                truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters)
-            };
-            let recent = if control.is_some() {
-                Vec::new()
-            } else {
-                repo::chat::recent_text(conn, &sid_read, RECENT_TURNS_WINDOW as i64)?
-            };
-            let people = if control
-                .as_ref()
-                .is_some_and(|p| p.person_names.is_empty() && p.exclude_person_names.is_empty())
-            {
-                Vec::new()
-            } else {
-                repo::people::named_people(conn, &scope)?
-            };
-            let names =
-                |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
-            // The full place, date and tag breakdown is useful for overview
-            // questions only. Never make a basic search wait for those scans.
-            let cameras = names(&quick.camera_counts);
-            let lenses = names(&quick.lens_counts);
+            let mut control =
+                truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters);
             let library_summary = if detailed && control.is_none() && !cancel.is_cancelled() {
-                let generation = host.db.any_generation();
                 let cached = host
                     .resources
                     .chat_summary
@@ -1210,8 +1210,28 @@ pub async fn send_message(
                     fresh
                 }
             } else {
-                quick
+                repo::search::quick_chat_summary(conn, &scope)?
             };
+            if direct_totals {
+                control = Some(library_totals(&library_summary));
+            }
+            let recent = if control.is_some() {
+                Vec::new()
+            } else {
+                repo::chat::recent_text(conn, &sid_read, RECENT_TURNS_WINDOW as i64)?
+            };
+            let people = if control
+                .as_ref()
+                .is_some_and(|p| p.person_names.is_empty() && p.exclude_person_names.is_empty())
+            {
+                Vec::new()
+            } else {
+                repo::people::named_people(conn, &scope)?
+            };
+            let names =
+                |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
+            let cameras = names(&library_summary.camera_counts);
+            let lenses = names(&library_summary.lens_counts);
             let ai_state = repo::ai::get_ai_index_state(conn)?;
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
             Ok((
@@ -2282,6 +2302,31 @@ pub async fn resolve_plan(
         exclude.person_ids,
         60,
     )))
+}
+
+#[test]
+fn only_overview_prompts_scan_the_library() {
+    for query in [
+        "what trips or folders do i have?",
+        "which folders are in my library?",
+        "list folders in my library",
+        "what year has the most photos?",
+        "show me my trips",
+        "where have i been?",
+    ] {
+        assert!(needs_library_overview(query), "{query}");
+    }
+    for query in [
+        "show me my favorite photos from our beach trip last summer",
+        "find photos in the hawaii trip folder",
+        "find striped shirts",
+        "show pictures of fireplaces",
+        "how many photos from portland zoo?",
+        "how many items and favorites are in my library?",
+        "hello!",
+    ] {
+        assert!(!needs_library_overview(query), "{query}");
+    }
 }
 
 #[test]
