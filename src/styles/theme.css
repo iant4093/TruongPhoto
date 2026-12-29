@@ -2818,6 +2818,9 @@ input[type='number'].text-input { width: 90px; }
   gap: 20px;
 }
 
+/* Measure the actual rows before restoring a reader's position. A placeholder
+   height for an offscreen photo grid changes after the scroll adjustment.
+   Images still load lazily and history is fetched in pages. */
 .chat-bubble-row {
   display: flex;
   align-items: flex-start;
@@ -5647,10 +5650,6 @@ input[type="search"]::-webkit-search-decoration {
   min-width: 0;
   width: 100%;
   color-scheme: dark;
-}
-.chat-bubble-row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
 }
 .chat-main-pane {
   container-type: inline-size;

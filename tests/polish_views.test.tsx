@@ -132,6 +132,70 @@ describe('Polished Native UX Features', () => {
     expect(useAppStore.getState().chatSending).toBe(false);
   });
 
+  it.each([0, 1309])(
+    'preserves the position reached while loading history with %i pixels of native scroll correction',
+    async (nativeCorrection) => {
+      let respond!: (response: Response) => void;
+      const older = new Promise<Response>((resolve) => {
+        respond = resolve;
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) =>
+          String(input).startsWith('/api/chat/sessions/history?')
+            ? older
+            : jsonResponse({ items: [] }),
+        ),
+      );
+      const current: ChatMessageView = {
+        id: 'm2',
+        session_id: 'history',
+        role: 'user',
+        content: 'Where I was reading',
+        plan: null,
+        hits: [],
+        reranked: false,
+        planner_mode: null,
+        elapsed_ms: null,
+        created_at_ms: 2,
+      };
+      useAppStore.setState({
+        activeChatSessionId: 'history',
+        chatMessages: [current],
+        chatHasOlder: true,
+      });
+      const { container } = render(<ChatView />);
+      const stream = container.querySelector('.chat-stream-scroll')!;
+      const row = (await screen.findByText(current.content)).closest('.chat-bubble-row')!;
+      // Model a tall photo grid inserted above the current message. The
+      // browser may already have adjusted its scroll position before React
+      // measures the old row, or it may leave the adjustment to the app.
+      vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+        const gridHeight = useAppStore.getState().chatMessages.length > 1 ? 1309 : 0;
+        return new DOMRect(0, 142 + gridHeight - stream.scrollTop, 560, 48);
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Earlier messages' }));
+      stream.scrollTop = 500;
+      fireEvent.scroll(stream);
+      const readingTop = row.getBoundingClientRect().top;
+      stream.scrollTop += nativeCorrection;
+      await act(async () => {
+        respond(
+          jsonResponse({
+            messages: [
+              { ...current, id: 'm1', content: 'Earlier photo results', created_at_ms: 1 },
+            ],
+            has_older: false,
+          }),
+        );
+      });
+      expect(await screen.findByText('Earlier photo results')).toBeTruthy();
+      expect(row.isConnected).toBe(true);
+      expect(row.getBoundingClientRect().top).toBe(readingTop);
+      expect(stream.scrollTop).toBe(1809);
+    },
+  );
+
   it('opens new chats at the resource status and existing threads at their most recent message', async () => {
     vi.stubGlobal(
       'fetch',
