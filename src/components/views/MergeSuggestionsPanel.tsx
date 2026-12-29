@@ -111,6 +111,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
   // Ticks changed by hand, per card (cards not in here use the likely matches).
   const [tickEdits, setTickEdits] = useState<Map<string, Set<string>>>(new Map());
   const [bulk, setBulk] = useState(false);
+  const [savingCard, setSavingCard] = useState(false);
 
   // Loaded once per visit: answering a card removes it in place instead of reloading, so the
   // rest of the list doesn't jump around while you work through it.
@@ -118,6 +119,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
     const request = new AbortController();
     setFailed(false);
     setLoading(true);
+    setVisibleCount(PAGE_SIZE);
     getMergeSuggestions(false, request.signal)
       .then((res) => {
         if (request.signal.aborted) return;
@@ -182,7 +184,10 @@ export const MergeSuggestionsPanel: React.FC = () => {
     if (!saved) return defaultTicked(g.candidates);
     return new Set(g.candidates.map((c) => c.merge.id).filter((id) => saved.has(id)));
   };
-  const plannedMerges = groups
+  // Strong matches may start ticked. Never apply those defaults to cards
+  // behind Show more. Draw and submit from the same list.
+  const shown = groups.slice(0, visibleCount);
+  const plannedMerges = shown
     .map((g) => {
       const ticked = tickedFor(g);
       const selected = g.candidates.map((c) => c.merge).filter((p) => ticked.has(p.id));
@@ -191,19 +196,12 @@ export const MergeSuggestionsPanel: React.FC = () => {
     .filter((m) => m.ids.length > 0);
   const plannedCount = plannedMerges.reduce((n, m) => n + m.ids.length, 0);
 
-  /** Merges every ticked group in every card; unticked ones stay to be checked. */
   const mergeAllTicked = async () => {
-    if (plannedCount === 0) return;
-    const shownKeeps = new Set(groups.slice(0, visibleCount).map((g) => g.keep.id));
-    const unseen = plannedMerges.filter((m) => !shownKeeps.has(m.keep.id)).length;
+    if (plannedCount === 0 || savingCard || bulk) return;
     const ok = await confirmAction(
       `Merge ${plural(plannedCount, 'selected group')}?`,
       'Merge all',
-      `Every ticked group joins its person${
-        unseen > 0
-          ? `, including ${plural(unseen, 'card')} further down you haven't scrolled to yet`
-          : ''
-      }. Unticked groups stay for review. Undo restores the whole batch.`,
+      `Only ticked groups on the ${plural(shown.length, 'displayed card')} will merge. All other matches stay available for review. Undo restores this batch.`,
     );
     if (!ok) return;
     setBulk(true);
@@ -292,10 +290,15 @@ export const MergeSuggestionsPanel: React.FC = () => {
               ? `${plural(pairs.length, 'comparison')} left`
               : 'All remaining pairs were skipped'}
           </strong>
-          <button type="button" className="button" disabled={bulk} onClick={() => setGuided(false)}>
+          <button
+            type="button"
+            className="button"
+            disabled={bulk || savingCard}
+            onClick={() => setGuided(false)}
+          >
             Back to groups
           </button>
-          <UndoPeople onUndo={reloadAfterUndo} disabled={bulk} />
+          <UndoPeople onUndo={reloadAfterUndo} disabled={bulk || savingCard} />
         </div>
         {pair ? (
           <div key={pairKey(pair)}>
@@ -317,7 +320,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
               <button
                 type="button"
                 className="button button-primary"
-                disabled={bulk}
+                disabled={bulk || savingCard}
                 onClick={() => void decide(true)}
               >
                 Same person · Merge
@@ -325,7 +328,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
               <button
                 type="button"
                 className="button"
-                disabled={bulk}
+                disabled={bulk || savingCard}
                 onClick={() => void decide(false)}
               >
                 Different people
@@ -333,7 +336,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
               <button
                 type="button"
                 className="button"
-                disabled={bulk}
+                disabled={bulk || savingCard}
                 onClick={() => setSkipped((old) => new Set(old).add(pairKey(pair)))}
               >
                 Skip for now
@@ -355,7 +358,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
   if (groups.length === 0) {
     return (
       <>
-        <UndoPeople onUndo={reloadAfterUndo} disabled={bulk} />
+        <UndoPeople onUndo={reloadAfterUndo} disabled={bulk || savingCard} />
         <EmptyState
           icon={<Users size={28} strokeWidth={1.3} />}
           title={hidden.size ? 'All remaining groups were set aside' : 'Nothing to check'}
@@ -378,15 +381,18 @@ export const MergeSuggestionsPanel: React.FC = () => {
         <div>
           <strong>Same person?</strong>
           <span className="merge-suggestions-sub">
-            {plural(groups.length, 'profile')} to check. Merge the faces you recognize. Unticked
-            groups stay available unless you mark them as different.
+            {groups.length > shown.length
+              ? `Showing ${shown.length} of ${groups.length} profiles. `
+              : `${plural(groups.length, 'profile')} to check. `}
+            Merge only faces you recognize. Unticked groups stay available unless you mark them as
+            different.
           </span>
         </div>
-        <UndoPeople onUndo={reloadAfterUndo} disabled={bulk} />
+        <UndoPeople onUndo={reloadAfterUndo} disabled={bulk || savingCard} />
         <button
           type="button"
           className="button"
-          disabled={bulk}
+          disabled={bulk || savingCard}
           onClick={() => {
             setSkipped(new Set());
             setGuided(true);
@@ -398,7 +404,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
           <button
             type="button"
             className="button button-primary"
-            disabled={bulk}
+            disabled={bulk || savingCard}
             onClick={() => void mergeAllTicked()}
           >
             <GitMerge size={13} />
@@ -407,17 +413,18 @@ export const MergeSuggestionsPanel: React.FC = () => {
         )}
       </div>
       <div className="match-card-list">
-        {groups.slice(0, visibleCount).map((g) => (
+        {shown.map((g) => (
           <PersonMatchCard
             key={`${g.keep.id}:${g.candidates.map((c) => c.merge.id).join(',')}`}
             keep={g.keep}
             candidates={g.candidates}
             onDone={(result) => handleDone(g.keep.id, result)}
             onStale={() => setStale(true)}
+            onSavingChange={setSavingCard}
             onLater={() => setHidden((prev) => new Set(prev).add(g.keep.id))}
             ticked={tickedFor(g)}
             onTickedChange={(next) => setTickEdits((prev) => new Map(prev).set(g.keep.id, next))}
-            disabled={bulk}
+            disabled={bulk || savingCard}
           />
         ))}
       </div>
@@ -426,6 +433,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
           type="button"
           className="button"
           style={{ marginTop: 12 }}
+          disabled={bulk || savingCard}
           onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}
         >
           Show more

@@ -1,6 +1,6 @@
 - Browse Ask AI without loading a chat model. In Balanced mode, common searches and library totals can also stay unloaded.
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.
-- People counts a stack, copies of the same file or a continuous burst once. Smaller groups stay available in Discover. No photos are deleted.
+- People counts a stack, copies of the same file or a continuous burst once. Smaller groups stay in Discover. Bulk review merges only ticked groups on displayed cards.
 - Browse large albums with less memory, retry missing previews and start video conversion only when you press Play.
 - Idle models release more reliably when you close to the tray. On Mac, the model process also stops if the app quits unexpectedly.
 - Keep a copy of your current data folder and originals before upgrading. Rollback needs the matching pre-upgrade data.

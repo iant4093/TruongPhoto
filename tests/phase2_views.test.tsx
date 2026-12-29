@@ -854,6 +854,74 @@ describe('PeopleView RBAC & Interactions', () => {
   });
 
   it.each([false, true])(
+    'only batches matches on displayed cards (expanded %s)',
+    async (expanded) => {
+      const pairs = Array.from({ length: 14 }, (_, i) => ({
+        keep: { ...samplePeople[0], id: `keep${i}`, name: `Person ${i}`, face_count: 50 - i },
+        merge: { ...samplePeople[1], id: `match${i}`, cover_face_id: `example${i}`, face_count: 7 },
+        similarity: 0.84,
+        confidence: 0.96,
+      }));
+      const batches: Array<{
+        groups: [string, string[]][];
+        expected_versions: Record<string, number>;
+      }> = [];
+      let samples = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.startsWith('/api/people/merge-suggestions'))
+            return jsonResponse({ items: pairs });
+          if (url.endsWith('/samples')) {
+            samples++;
+            return jsonResponse(['face-sample']);
+          }
+          if (url === '/api/people/merge-batch') {
+            const body = JSON.parse(String(init?.body));
+            batches.push(body);
+            return jsonResponse({ merged: body.groups.length, people: [] });
+          }
+          return jsonResponse(null);
+        }),
+      );
+      useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
+      const { container } = render(<MergeSuggestionsPanel />);
+      await screen.findByText(/Showing 12 of 14 profiles/);
+      expect(screen.queryByText('Are these also Person 12?')).toBeNull();
+      expect(container.querySelectorAll('.match-card')).toHaveLength(12);
+      const card = container.querySelector<HTMLElement>('.match-card')!;
+      const compare = within(card).getByText('Compare more photos');
+      fireEvent.click(compare);
+      const group = await within(card).findByText('Group 1 · Selected');
+      expect(card.querySelector('.match-sample img[alt="Unnamed"]')).toBeTruthy();
+      expect(samples).toBe(0);
+      fireEvent.click(group);
+      await within(card).findByAltText('Face sample');
+      expect(samples).toBe(1);
+      fireEvent.click(compare);
+      await waitFor(() => expect(card.querySelector('.match-sample')).toBeNull());
+      fireEvent.click(within(card).getByRole('button', { name: /^Group 1, 7 faces/ }));
+      if (expanded) fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+      const shown = expanded ? 14 : 12;
+      fireEvent.click(screen.getByRole('button', { name: `Merge all ticked (${shown - 1})` }));
+      expect(useFeedback.getState().confirm?.message).toContain(`${shown} displayed cards`);
+      expect(batches).toHaveLength(0);
+      await act(async () => {
+        useFeedback.getState().answer(true);
+      });
+      await waitFor(() => expect(batches).toHaveLength(1));
+      const selected = pairs.slice(1, shown);
+      expect(batches[0].groups).toEqual(selected.map(({ keep, merge }) => [keep.id, [merge.id]]));
+      expect(Object.keys(batches[0].expected_versions).sort()).toEqual(
+        selected.flatMap(({ keep, merge }) => [keep.id, merge.id]).sort(),
+      );
+      expect(screen.getByText('Are these also Person 0?')).toBeTruthy();
+      if (!expanded) expect(screen.getByText('Are these also Person 12?')).toBeTruthy();
+    },
+  );
+
+  it.each([false, true])(
     'merges the ticked group and rejects the others only by choice (%s)',
     async (rejectOthers) => {
       const calls: Array<{ url: string; method: string; body?: unknown }> = [];
@@ -908,12 +976,12 @@ describe('PeopleView RBAC & Interactions', () => {
       const view = render(<MergeSuggestionsPanel />);
       await screen.findByText(`Are these also ${samplePeople[0].name}?`);
       // The confident match starts ticked, the unsure one doesn't.
-      expect(screen.getByRole('button', { name: /^Same as/ }).getAttribute('aria-pressed')).toBe(
-        'true',
-      );
-      expect(screen.getByRole('button', { name: /^Not / }).getAttribute('aria-pressed')).toBe(
-        'false',
-      );
+      expect(
+        screen.getByRole('button', { name: /^Group 1, 7 faces/ }).getAttribute('aria-pressed'),
+      ).toBe('true');
+      expect(
+        screen.getByRole('button', { name: /^Group 2, 3 faces/ }).getAttribute('aria-pressed'),
+      ).toBe('false');
       const reject = screen.getByRole('checkbox', { name: /Also mark the 1 unticked group/ });
       expect((reject as HTMLInputElement).checked).toBe(false);
       if (rejectOthers) fireEvent.click(reject);
@@ -921,7 +989,7 @@ describe('PeopleView RBAC & Interactions', () => {
       if (rejectOthers) await screen.findByText('Nothing to check');
       else {
         await screen.findByRole('button', { name: 'None are the same' });
-        expect(screen.getByRole('button', { name: /^Not / })).toBeTruthy();
+        expect(screen.getByRole('button', { name: /^Group 1, 3 faces/ })).toBeTruthy();
         expect(screen.queryByRole('button', { name: /Merge all ticked/ })).toBeNull();
       }
       expect(calls.find((c) => c.url === '/api/people/merge')?.body).toEqual({

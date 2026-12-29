@@ -94,15 +94,27 @@ export const PersonMatchCard: React.FC<{
   onDone: (result: MatchResult) => void;
   onLater?: () => void;
   onStale?: () => void;
+  onSavingChange?: (busy: boolean) => void;
   /** Ticked groups, when the parent keeps them (for "merge all"); otherwise kept here. */
   ticked?: Set<string>;
   onTickedChange?: (next: Set<string>) => void;
   disabled?: boolean;
-}> = ({ keep, candidates, onDone, onLater, onStale, ticked, onTickedChange, disabled = false }) => {
+}> = ({
+  keep,
+  candidates,
+  onDone,
+  onLater,
+  onStale,
+  onSavingChange,
+  ticked,
+  onTickedChange,
+  disabled = false,
+}) => {
   const [ownTicked, setOwnTicked] = useState<Set<string>>(() => defaultTicked(candidates));
   const selected = ticked ?? ownTicked;
   const [rejectOthers, setRejectOthers] = useState(false);
   const [ownBusy, setBusy] = useState(false);
+  const [comparing, setComparing] = useState(false);
   const busy = ownBusy || disabled;
   const name = keep.name || 'this person';
 
@@ -116,12 +128,14 @@ export const PersonMatchCard: React.FC<{
   };
 
   const submit = async () => {
+    if (busy) return;
     let merged = candidates.map((c) => c.merge.id).filter((id) => selected.has(id));
     const dismissed =
       !merged.length || rejectOthers
         ? candidates.map((c) => c.merge.id).filter((id) => !selected.has(id))
         : [];
     setBusy(true);
+    onSavingChange?.(true);
     try {
       const res = await mergePeople({
         source_person_ids: merged,
@@ -147,12 +161,13 @@ export const PersonMatchCard: React.FC<{
       if (merged.length || dismissed.length) useAppStore.getState().bumpLibraryRevision();
       if (merged.length)
         notifySuccess(`Added ${plural(res.merged_faces, 'face')} to ${keep.name || 'this person'}`);
-      setBusy(false);
       onDone({ merged, dismissed, person: res.person });
     } catch (err) {
       if (onStale && err instanceof ApiClientError && err.status === 409) onStale();
       else notifyError(err, 'Could not save your answer');
+    } finally {
       setBusy(false);
+      onSavingChange?.(false);
     }
   };
 
@@ -164,12 +179,12 @@ export const PersonMatchCard: React.FC<{
         <div className="match-card-title">
           <strong>{keep.name ? `Are these also ${keep.name}?` : 'Same person?'}</strong>
           <span>
-            {plural(keep.face_count, 'face')} · tap to {count > 0 ? 'untick' : 'tick'} groups
+            {plural(keep.face_count, 'face')} · {count} of {candidates.length} selected
           </span>
         </div>
       </div>
       <div className="match-candidates">
-        {candidates.map((c) => {
+        {candidates.map((c, index) => {
           const on = selected.has(c.merge.id);
           return (
             <button
@@ -177,7 +192,7 @@ export const PersonMatchCard: React.FC<{
               type="button"
               className={`match-candidate${on ? ' is-selected' : ''}`}
               aria-pressed={on}
-              aria-label={`${on ? 'Same as' : 'Not'} ${name}: ${plural(c.merge.face_count, 'face')}`}
+              aria-label={`Group ${index + 1}, ${plural(c.merge.face_count, 'face')}, possible match for ${name}`}
               disabled={busy}
               onClick={() => toggle(c.merge.id)}
             >
@@ -203,12 +218,20 @@ export const PersonMatchCard: React.FC<{
       ) : count === 0 ? (
         <small>“None are the same” keeps every group on this card separate from {name}.</small>
       ) : null}
-      <details className="face-samples">
+      <details className="face-samples" onToggle={(e) => setComparing(e.currentTarget.open)}>
         <summary>Compare more photos</summary>
-        <FaceSamples person={keep} />
-        {candidates.map((c) => (
-          <FaceSamples key={c.merge.id} person={c.merge} />
-        ))}
+        {comparing && (
+          <>
+            <FaceSamples person={keep} matchLabel="Keep" />
+            {candidates.map(({ merge }, i) => (
+              <FaceSamples
+                key={merge.id}
+                person={merge}
+                matchLabel={`Group ${i + 1}${selected.has(merge.id) ? ' · Selected' : ''}`}
+              />
+            ))}
+          </>
+        )}
       </details>
       <div className="match-card-actions">
         <button
@@ -218,7 +241,7 @@ export const PersonMatchCard: React.FC<{
           onClick={() => void submit()}
         >
           <GitMerge size={13} />
-          <span>{busy ? 'Saving…' : count > 0 ? `Merge ${count}` : 'None are the same'}</span>
+          <span>{ownBusy ? 'Saving…' : count > 0 ? `Merge ${count}` : 'None are the same'}</span>
         </button>
         {onLater && (
           <button type="button" className="button" disabled={busy} onClick={onLater}>

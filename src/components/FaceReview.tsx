@@ -388,9 +388,11 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
 export function FaceSamples({
   person,
   decision,
+  matchLabel,
 }: {
   person: PersonSummary;
   decision?: 'Keep' | 'Merge';
+  matchLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -421,7 +423,19 @@ export function FaceSamples({
             </span>
           </>
         )}
-        {decision ? (
+        {matchLabel ? (
+          <span className="match-sample">
+            <span aria-hidden="true">
+              <PersonAvatar person={person} size={38} />
+            </span>
+            <span>
+              <strong>{matchLabel}</strong>
+              <span>
+                {person.name || 'Unnamed'} · {plural(person.face_count, 'face')}
+              </span>
+            </span>
+          </span>
+        ) : decision ? (
           <>
             <span>{person.name || 'Unnamed'}</span>
             <span className="repair-count">{plural(person.face_count, 'face')}</span>
@@ -437,16 +451,19 @@ export function FaceSamples({
           Retry samples
         </button>
       )}
-      {ids?.map((id) => (
-        <img
-          key={id}
-          src={faceThumbUrl(id)}
-          width="68"
-          height="68"
-          alt="Face sample"
-          loading="lazy"
-        />
-      ))}
+      {open && !failed && !ids && <small role="status">Loading samples…</small>}
+      {open && ids?.length === 0 && <small>No sample photos available</small>}
+      {open &&
+        ids?.map((id) => (
+          <img
+            key={id}
+            src={faceThumbUrl(id)}
+            width="68"
+            height="68"
+            alt="Face sample"
+            loading="lazy"
+          />
+        ))}
     </details>
   );
 }

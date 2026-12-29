@@ -5601,6 +5601,18 @@ input[type="search"]::-webkit-search-decoration {
   cursor: pointer;
   padding: 5px;
 }
+.match-sample {
+  display: inline-flex;
+  vertical-align: middle;
+  align-items: center;
+  max-width: calc(100% - 22px);
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.match-sample > span:last-child { min-width: 0; }
+.match-sample strong { display: block; color: var(--text-primary); }
+.match-sample .person-avatar img { margin: 0; border-radius: 0; }
+.match-card-title strong { overflow-wrap: anywhere; }
 /* Keep the photo grid near the top until a review is opened. */
 .people-maintenance {
   display: flex;
