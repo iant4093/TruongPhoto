@@ -1047,13 +1047,24 @@ async fn scan_commits_only_adopted_previews_and_detaches_old_cache_with_the_edit
             let detail = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?.unwrap();
             assert_eq!(detail.summary.kind, AssetKind::LivePhoto);
             assert_eq!(detail.summary.duration_ms, Some(1800));
+            let suffix = if commit { "?rev=1" } else { "" };
             assert_eq!(
-                conn.query_row("SELECT avg_rgb FROM assets WHERE id=?1", [&id], |row| row
-                    .get::<_, i64>(
-                    0
-                ))?,
-                if commit { 11 } else { 10 }
+                detail.playback.preview_url,
+                format!("/api/media/{id}/preview{suffix}")
             );
+            assert_eq!(
+                detail.playback.original_url,
+                format!("/api/media/{id}/original{suffix}")
+            );
+            assert_eq!(
+                detail.playback.live_video_url,
+                Some(format!("/api/media/{id}/live-video{suffix}"))
+            );
+            let color: i64 =
+                conn.query_row("SELECT avg_rgb FROM assets WHERE id=?1", [&id], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(color, if commit { 11 } else { 10 });
             assert_eq!(
                 repo::cache::total_cache_bytes(conn)?,
                 if commit { 0 } else { 1234 }

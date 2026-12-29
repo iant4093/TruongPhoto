@@ -603,13 +603,18 @@ export const mediaOriginalUrl = (
   return qs ? `${base}?${qs}` : base;
 };
 
+export function mediaDownloadUrl(id: string, original?: string): string {
+  if (!original) return mediaOriginalUrl(id, { download: true });
+  return `${original}${original.includes('?') ? '&' : '?'}download=1`;
+}
+
 /**
  * Triggers a file download without opening a popup window (works in both browsers and Tauri WebViews).
  */
-export function triggerAssetDownload(id: string): void {
+export function triggerAssetDownload(id: string, original?: string): void {
   if (typeof document === 'undefined') return;
   const link = document.createElement('a');
-  link.href = mediaOriginalUrl(id, { download: true });
+  link.href = mediaDownloadUrl(id, original);
   link.download = '';
   link.rel = 'noopener';
   link.style.display = 'none';

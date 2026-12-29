@@ -1365,6 +1365,12 @@ pub fn get_asset_detail_for_user(
     asset_id: &str,
     caller: Option<(&str, truongphoto_core::Role)>,
 ) -> DbResult<Option<AssetDetail>> {
+    // An editor can replace the file while the inspector fetches side
+    // metadata. Keep the versioned playback URLs on the same snapshot.
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     let mut params: Vec<Value> = vec![Value::Text(asset_id.to_string())];
     let rbac_clause = rbac_sql::folder_clause("v", scope, &mut params);
     let trash_clause = if matches!(caller, Some((_, truongphoto_core::Role::Viewer))) {
@@ -1436,7 +1442,30 @@ pub fn get_asset_detail_for_user(
         }
     };
 
-    let playback = build_playback_info(asset_id, summary.kind, &files, video_meta.as_ref());
+    let mut playback = build_playback_info(asset_id, summary.kind, &files, video_meta.as_ref());
+    let revision = crate::repo::ingest::media_revision(conn, asset_id)?;
+    if revision > 0 {
+        // Browsers also reuse decoded images already held by a viewer.
+        // Change the URL on edits even when the original name is unchanged.
+        let suffix = format!("?rev={revision}");
+        playback.preview_url.push_str(&suffix);
+        playback.original_url.push_str(&suffix);
+        for url in [
+            &mut playback.direct_url,
+            &mut playback.live_video_url,
+            &mut playback.hls_url,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            url.push_str(&suffix);
+        }
+        if let Some(rel) = summary.thumb_rel_path.as_deref() {
+            playback
+                .thumb_url
+                .push_str(&format!("?v={}", thumb_version(rel)));
+        }
+    }
 
     Ok(Some(AssetDetail {
         summary,

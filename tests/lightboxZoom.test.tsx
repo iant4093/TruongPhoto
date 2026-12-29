@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Lightbox } from '../src/components/Lightbox';
 import { setViewerThumbHint } from '../src/components/lightbox/lightboxCache';
+import { setDesktopHidden } from '../src/lib/pageVisibility';
 import { useAppStore } from '../src/store/useAppStore';
 import type { AssetDetail } from '../src/types/api';
 
@@ -211,6 +212,50 @@ describe('Lightbox zoom', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('refreshes edited pixels without losing zoom, ignores unrelated saves and waits in the tray', async () => {
+    const data = photoDetail('watched', 'full.jpg', 'jpeg');
+    const { img, container } = await openViewer(data);
+    layOutPortraitPreview(img);
+    fireEvent.load(img);
+    fireEvent.click(img, { clientX: 500, clientY: 250 });
+    const first = await screen.findByTestId('lightbox-hires-layer');
+    fireEvent.load(first);
+    const changed = () => useAppStore.setState((s) => ({ mediaRefresh: s.mediaRefresh + 1 }));
+    const edit = (rev: number) => {
+      data.playback.preview_url = `/api/media/watched/preview?rev=${rev}`;
+      data.playback.original_url = `/api/media/watched/original?rev=${rev}`;
+    };
+    await act(async () => changed());
+    expect(screen.getByTestId('lightbox-hires-layer')).toBe(first);
+    edit(1);
+    await act(async () => changed());
+    await waitFor(() => expect(img.getAttribute('src')).toBe(data.playback.preview_url));
+    const layer = screen.getByTestId('lightbox-hires-layer');
+    expect(layer).not.toBe(first);
+    expect(layer.getAttribute('src')).toBe(data.playback.original_url);
+    expect(container.querySelector('.lightbox-zoom-btn')?.getAttribute('aria-pressed')).toBe(
+      'true',
+    );
+    expect(container.querySelector('a[download]')?.getAttribute('href')).toBe(
+      data.playback.original_url + '&download=1',
+    );
+    const count = vi.mocked(fetch).mock.calls.length;
+    try {
+      act(() => setDesktopHidden(true));
+      edit(2);
+      act(() => {
+        changed();
+        changed();
+        changed();
+      });
+      expect(vi.mocked(fetch).mock.calls.length).toBe(count);
+    } finally {
+      await act(async () => setDesktopHidden(false));
+    }
+    await waitFor(() => expect(img.getAttribute('src')).toBe(data.playback.preview_url));
+    expect(vi.mocked(fetch).mock.calls.length).toBe(count + 1);
   });
 
   it('allows full resolution retry, briefly holds the original on zoom out and releases it when hidden', async () => {

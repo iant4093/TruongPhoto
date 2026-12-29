@@ -22,6 +22,7 @@ import {
   ApiClientError,
   getAssetDetail,
   mediaLiveVideoUrl,
+  mediaDownloadUrl,
   mediaOriginalUrl,
   mediaThumbUrl,
   removeFromStack,
@@ -457,34 +458,71 @@ export const Lightbox: React.FC = () => {
     }
 
     const controller = new AbortController();
-    void getAssetDetail(displayedAssetId, controller.signal)
-      .then((res) => {
+    let checking = false;
+    let pending = true;
+    let currentUrl = cached?.playback.preview_url;
+    let initial = true;
+    // A long read may span several watcher batches. Keep one follow-up
+    // and defer it until the window returns instead of polling in the tray.
+    const checkFile = async () => {
+      if (!active || checking || !pending || pageHidden()) return;
+      checking = true;
+      pending = false;
+      try {
+        const res = await getAssetDetail(displayedAssetId, controller.signal);
         if (!active) return;
         const updated = withStar(res);
+        const url = updated.playback.preview_url;
+        // An unrelated import should not disturb zoom, playback or the inspector.
+        if (!initial && currentUrl === url) return;
+        if (currentUrl && currentUrl !== url) {
+          releasePreview(previewUrlFor(currentUrl, displayedAssetId));
+          shareAbortRef.current?.abort();
+          setLivePlaying(false);
+          setLiveVideoReady(false);
+          setPreviewFailure(null);
+          setOverlayFailure(null);
+        }
+        initial = false;
+        currentUrl = url;
+        setError(null);
         setCachedDetail(displayedAssetId, updated);
         setDetail(updated);
         prevAssetRef.current = {
           id: displayedAssetId,
-          previewUrl: previewUrlFor(res.playback.preview_url, displayedAssetId),
+          previewUrl: previewUrlFor(url, displayedAssetId),
         };
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!active) return;
         const revoked = err instanceof ApiClientError && [401, 403, 404].includes(err.status);
         if (revoked) {
+          currentUrl = undefined;
           clearLightboxCaches();
           setDetail(null);
         }
-        if (!cached || revoked) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (active) setDetailLoading(false);
-      });
-
+        if (!currentUrl) setError(errorMessage(err));
+      } finally {
+        checking = false;
+        if (active) {
+          setDetailLoading(false);
+          if (pending) void checkFile();
+        }
+      }
+    };
+    const stopUpdates = useAppStore.subscribe((state, previous) => {
+      if (state.authenticated && state.mediaRefresh !== previous.mediaRefresh) {
+        pending = true;
+        void checkFile();
+      }
+    });
+    const stopVisibility = observeVisibility(() => void checkFile());
+    void checkFile();
     return () => {
       active = false;
       stop();
       stopBatches();
+      stopUpdates();
+      stopVisibility();
       controller.abort();
       clearLongPress();
     };
@@ -935,10 +973,11 @@ export const Lightbox: React.FC = () => {
   // JPEG XL, Live Photo bundles) comes back from the server as a full-resolution JPEG.
   const fullResUrl = useMemo(() => {
     if (!activeDetail || !displayedAssetId || isVideo) return null;
+    const original = activeDetail.playback.original_url || mediaOriginalUrl(displayedAssetId);
     if (rawDemosaic || (primaryExt !== '' && !browserNativeOriginal)) {
-      return mediaOriginalUrl(displayedAssetId, { mode: 'raw_demosaic' });
+      return `${original}${original.includes('?') ? '&' : '?'}mode=raw_demosaic`;
     }
-    return mediaOriginalUrl(displayedAssetId);
+    return original;
   }, [activeDetail, browserNativeOriginal, displayedAssetId, isVideo, primaryExt, rawDemosaic]);
 
   // Zero-flash stacked hi-res / RAW overlay:
@@ -1131,7 +1170,8 @@ export const Lightbox: React.FC = () => {
     '\u00A0';
 
   const previewUrl = previewUrlFor(activeDetail?.playback.preview_url, displayedAssetId);
-  const thumbUrl = viewerThumbUrl(displayedAssetId);
+  const currentThumb = activeDetail?.playback.thumb_url;
+  const thumbUrl = currentThumb?.includes('?v=') ? currentThumb : viewerThumbUrl(displayedAssetId);
   const previewIsReady = previewLoadedUrl === previewUrl || decodedUrlSet.has(previewUrl);
   const showUnderlay = !previewIsReady || underlayDismissedUrl !== previewUrl;
   const effectiveZoom = mediaStateAssetId === displayedAssetId ? zoom : 1;
@@ -1400,8 +1440,9 @@ export const Lightbox: React.FC = () => {
     const targetAssetId = displayedAssetId;
     const knownSize = titlePrimaryFile?.file_size ?? 0;
     // Avoid buffering huge videos or RAW files (>25 MB) into mobile JS memory / expiring user activation
-    if (isVideo || knownSize > 25 * 1024 * 1024) {
-      triggerAssetDownload(targetAssetId);
+    const maxShareBytes = 25 * 1024 * 1024;
+    if (isVideo || knownSize > maxShareBytes) {
+      triggerAssetDownload(targetAssetId, activeDetail?.playback.original_url);
       notifyInfo('Starting download…');
       return;
     }
@@ -1410,9 +1451,18 @@ export const Lightbox: React.FC = () => {
     shareAbortRef.current = controller;
     setSharing(true);
     try {
-      const url = mediaOriginalUrl(targetAssetId);
+      const url = activeDetail?.playback.original_url || mediaOriginalUrl(targetAssetId);
       const res = await fetch(url, { credentials: 'include', signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (controller.signal.aborted || activeAssetIdRef.current !== targetAssetId) return;
+      // A watched file may have grown since its details were read.
+      const length = Number(res.headers.get('content-length'));
+      if (!Number.isSafeInteger(length) || length <= 0 || length > maxShareBytes) {
+        void res.body?.cancel().catch(() => {});
+        triggerAssetDownload(targetAssetId, activeDetail?.playback.original_url);
+        notifyInfo('Starting download…');
+        return;
+      }
       const blob = await res.blob();
       if (controller.signal.aborted || activeAssetIdRef.current !== targetAssetId) return;
       const rawName =
@@ -1422,7 +1472,7 @@ export const Lightbox: React.FC = () => {
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({ files: [file], title: rawName });
       } else {
-        triggerAssetDownload(targetAssetId);
+        triggerAssetDownload(targetAssetId, activeDetail?.playback.original_url);
         notifyInfo('Starting download…');
       }
     } catch (err) {
@@ -1431,7 +1481,7 @@ export const Lightbox: React.FC = () => {
         activeAssetIdRef.current === targetAssetId &&
         (err as { name?: string })?.name !== 'AbortError'
       ) {
-        triggerAssetDownload(targetAssetId);
+        triggerAssetDownload(targetAssetId, activeDetail?.playback.original_url);
         notifyInfo('Starting download…');
       }
     } finally {
@@ -1558,7 +1608,7 @@ export const Lightbox: React.FC = () => {
         label: 'Download Original',
         icon: <Download size={14} />,
         onSelect: () => {
-          triggerAssetDownload(displayedAssetId);
+          triggerAssetDownload(displayedAssetId, activeDetail?.playback.original_url);
         },
       },
       ...(canMutate
@@ -1784,7 +1834,7 @@ export const Lightbox: React.FC = () => {
 
               <a
                 className="icon-button"
-                href={mediaOriginalUrl(displayedAssetId, { download: true })}
+                href={mediaDownloadUrl(displayedAssetId, activeDetail?.playback.original_url)}
                 download
                 aria-label="Download original"
                 title="Download original"
@@ -2244,7 +2294,7 @@ export const Lightbox: React.FC = () => {
           ) : (
             <a
               className="lightbox-mobile-action"
-              href={mediaOriginalUrl(displayedAssetId, { download: true })}
+              href={mediaDownloadUrl(displayedAssetId, activeDetail?.playback.original_url)}
               download
               aria-label="Download original"
               onClick={handleWebDownloadClick}

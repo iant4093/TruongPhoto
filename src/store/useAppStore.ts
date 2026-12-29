@@ -115,6 +115,8 @@ export interface AppState {
   /** True while background AI analysis is processing photos (cleared 30 s after the last batch). */
   aiBusy: boolean;
   libraryRevision: number;
+  /** Watched-folder changes or missed live updates, excluding local edits. */
+  mediaRefresh: number;
 
   // Phase 2 Search & AI state
   searchActive: boolean;
@@ -250,6 +252,7 @@ const initialDataState = {
   activeJobs: {} as Record<number, ActiveJobInfo>,
   aiBusy: false,
   libraryRevision: 0,
+  mediaRefresh: 0,
   searchActive: false,
   searchRequest: defaultSearchRequest(),
   searchResponse: null as SearchResponse | null,
@@ -450,6 +453,7 @@ const signedOutState = () => ({
   activeJobs: {} as Record<number, ActiveJobInfo>,
   aiBusy: false,
   libraryRevision: 0,
+  mediaRefresh: 0,
   searchActive: false,
   searchRequest: defaultSearchRequest(),
   searchResponse: null as SearchResponse | null,
@@ -1485,7 +1489,10 @@ export const useAppStore = create<AppState>((set, get) => {
             void get()
               .refreshFolders()
               .catch(() => {});
-            set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
+            set((state) => ({
+              libraryRevision: state.libraryRevision + 1,
+              mediaRefresh: state.mediaRefresh + 1,
+            }));
           }
           break;
         }
@@ -1610,7 +1617,10 @@ export const useAppStore = create<AppState>((set, get) => {
             folderChangedTimer = setTimeout(() => {
               folderChangedTimer = null;
               folderChangedReloadAt = Date.now();
-              set((state) => ({ libraryRevision: state.libraryRevision + 1 }));
+              set((state) => ({
+                libraryRevision: state.libraryRevision + 1,
+                mediaRefresh: state.mediaRefresh + 1,
+              }));
               void get()
                 .refreshFolders()
                 .catch(() => {});
