@@ -145,7 +145,7 @@ pub struct AiCoordinator {
     pub vision_requeue: Mutex<VisionRequeue>,
     pub(crate) cursor: Mutex<Option<(AnalysisQueue, AnalysisPosition)>>,
     pub wake: Arc<Notify>,
-    pub compact_retry: Mutex<Option<Instant>>,
+    compact_retry: Mutex<Option<Instant>>,
     pub auto_merge: Mutex<(Option<Instant>, bool)>,
     pub pending_faces: std::sync::atomic::AtomicBool,
     /// The worker lock covers journal writes and compaction. Cleanup from
@@ -361,6 +361,7 @@ impl AiCoordinator {
 
     pub fn reset_retries(&self) {
         self.decode_backoff.lock().clear();
+        self.compact_retry.lock().take();
         self.cursor.lock().take();
         *self.vision_requeue.lock() = VisionRequeue::Due;
     }
@@ -411,12 +412,28 @@ impl AiCoordinator {
             .count()
     }
 
+    pub(super) fn compaction_deferred(&self) -> bool {
+        self.compact_retry
+            .lock()
+            .is_some_and(|at| at > Instant::now())
+    }
+
+    // Rebuilding a large graph can take minutes. Do not restart it between
+    // adjacent chat turns or shorten the backoff for a real I/O failure.
+    pub(super) fn defer_compaction(&self, pause: Duration) {
+        let until = Instant::now() + pause;
+        let mut next = self.compact_retry.lock();
+        *next = Some(next.map_or(until, |at| at.max(until)));
+    }
+
     pub fn next_retry(&self) -> Option<Instant> {
         let now = Instant::now();
+        let compact = *self.compact_retry.lock();
         self.decode_backoff
             .lock()
             .values()
             .map(|(_, _, until)| *until)
+            .chain(compact)
             .filter(|until| *until > now)
             .min()
     }
@@ -623,6 +640,35 @@ mod tests {
         drop(ai.vision_for_search(tier, true).unwrap());
         ai.evict_idle_graphs(Duration::ZERO, true);
         assert!(ai.vision_indices.read().is_empty());
+    }
+
+    #[test]
+    fn interrupted_compaction_waits_without_delaying_decode_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let ai = AiCoordinator::new(
+            root.path().to_path_buf(),
+            root.path().join("models"),
+            Arc::new(AiPipeline::deterministic_test()),
+        );
+        assert!(!ai.compaction_deferred());
+        assert_eq!(ai.next_retry(), None);
+        ai.defer_compaction(Duration::from_secs(300));
+        let failure = ai.next_retry().unwrap();
+        ai.defer_compaction(Duration::from_secs(60));
+        assert!(ai.compaction_deferred());
+        assert_eq!(ai.next_retry(), Some(failure));
+
+        ai.record_decode_failure("missing-photo");
+        assert!(ai.next_retry().unwrap() < failure);
+        ai.reset_retries();
+        assert_eq!(ai.next_retry(), None);
+
+        ai.defer_compaction(Duration::from_secs(60));
+        assert!(ai.compaction_deferred());
+        assert!(ai.next_retry().is_some());
+        *ai.compact_retry.lock() = Some(Instant::now());
+        assert!(!ai.compaction_deferred());
+        assert_eq!(ai.next_retry(), None);
     }
 
     #[test]

@@ -844,7 +844,11 @@ async fn process_staging_tier_batch(
         .await?;
     let staging_model_ready = state.ai.pipeline().vision.is_tier_available(staging_tier);
 
-    if !analysis_interrupted(state, epoch) && staging_model_ready && remaining.is_empty() {
+    if !analysis_interrupted(state, epoch)
+        && staging_model_ready
+        && remaining.is_empty()
+        && !state.ai.compaction_deferred()
+    {
         // Don't switch if the staged data is missing or the derived graph
         // could not be built. A database-only restore can leave mappings to
         // slots that do not exist in the restored store.
@@ -879,8 +883,15 @@ async fn process_staging_tier_batch(
             }
             if invalid.is_empty() && (idx.delta_len() > 0 || idx.needs_compaction()) {
                 match idx.rebuild_until(|| analysis_interrupted(&monitor, epoch)) {
-                    Err(AiError::Cancelled) => return Ok(None),
-                    result => result?,
+                    Err(AiError::Cancelled) => {
+                        monitor.ai.defer_compaction(Duration::from_secs(60));
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        monitor.ai.defer_compaction(Duration::from_secs(300));
+                        return Err(err);
+                    }
+                    Ok(()) => {}
                 }
             }
             Ok(Some(invalid))
@@ -1017,7 +1028,8 @@ async fn process_active_stage2_batch(
     // Check the missing graph even if the analysis queue is empty, without
     // creating an empty store or warming any inference sessions.
     let need_index = available.vision
-        && (!asset_ids.is_empty() || state.ai.vision_needs_maintenance(active_tier));
+        && (!asset_ids.is_empty()
+            || (!state.ai.compaction_deferred() && state.ai.vision_needs_maintenance(active_tier)));
     let epoch = state
         .resources
         .analysis_epoch
@@ -1025,6 +1037,7 @@ async fn process_active_stage2_batch(
     let vision_idx = if need_index {
         let monitor = state.clone();
         let next = tokio::task::spawn_blocking(move || -> Result<_, AiError> {
+            let _priority = truongphoto_core::process::background_priority();
             let idx = monitor.ai.vision_index(active_tier)?;
             idx.prepare_updates(|| analysis_interrupted(&monitor, epoch))?;
             Ok(idx)
@@ -1441,12 +1454,7 @@ async fn process_active_stage2_batch(
     if !super::journal::drain(state).await? || is_paused_by_power_or_throttle(state) {
         return Ok(processed);
     }
-    if !state
-        .ai
-        .compact_retry
-        .lock()
-        .is_some_and(|at| at > std::time::Instant::now())
-    {
+    if !state.ai.compaction_deferred() {
         for idx in vision_idx.into_iter().chain(std::iter::once(faces_idx)) {
             if !idx.needs_compaction() {
                 continue;
@@ -1456,16 +1464,17 @@ async fn process_active_stage2_batch(
             }
             let monitor = state.clone();
             if let Err(err) = tokio::task::spawn_blocking(move || {
+                let _priority = truongphoto_core::process::background_priority();
                 idx.rebuild_until(|| analysis_interrupted(&monitor, epoch))
             })
             .await?
             {
-                if matches!(err, truongphoto_ai::AiError::Cancelled) {
+                if matches!(err, AiError::Cancelled) {
+                    state.ai.defer_compaction(Duration::from_secs(60));
                     break;
                 }
                 tracing::warn!(error=%err,"Deferring vector index compaction after failure");
-                *state.ai.compact_retry.lock() =
-                    Some(std::time::Instant::now() + Duration::from_secs(300));
+                state.ai.defer_compaction(Duration::from_secs(300));
                 break;
             }
         }
