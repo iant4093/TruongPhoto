@@ -673,6 +673,10 @@ pub async fn delete_session(
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LibraryQuestion {
+    Welcome,
+    Thanks,
+    Gear,
+    Overview,
     Totals,
     MediaTotals,
     Peak(CalendarPeriod, ChatMedia),
@@ -682,6 +686,39 @@ enum LibraryQuestion {
 /// "photos of Morgan", "in April" and "of these" on the filtered path.
 fn library_question(lower: &str) -> Option<LibraryQuestion> {
     let request = lower.trim().trim_end_matches(['?', '.', '!']).trim_end();
+    match request {
+        "hi" | "hello" | "hey" | "yo" | "sup" | "help" | "what can you do" => {
+            return Some(LibraryQuestion::Welcome);
+        }
+        "thanks" | "thank you" => return Some(LibraryQuestion::Thanks),
+        "what cameras do i use"
+        | "which cameras do i use"
+        | "what camera do i use"
+        | "what lenses do i use"
+        | "which lenses do i use"
+        | "what gear do i use"
+        | "what equipment do i use"
+        | "what is my most used camera"
+        | "what is my most used lens"
+        | "which camera do i use the most"
+        | "which lens do i use the most" => return Some(LibraryQuestion::Gear),
+        "who is in my photos"
+        | "who's in my photos"
+        | "who is in my library"
+        | "who are in my pics"
+        | "who are the people in my library"
+        | "list people in my library"
+        | "what's in my library"
+        | "what is in my library"
+        | "tell me about my photos"
+        | "summarize my library"
+        | "which folders are in my library"
+        | "what folders are in my library"
+        | "list folders in my library"
+        | "what trips or folders do i have"
+        | "what folders do i have" => return Some(LibraryQuestion::Overview),
+        _ => {}
+    }
     if let Some(what) = request.strip_prefix("how many ") {
         let what = what.strip_suffix(" in total").unwrap_or(what);
         let subject = [
@@ -761,12 +798,8 @@ fn peak_reply(media: ChatMedia, peak: Option<PeakPeriod>) -> String {
 /// ordinary search scan the whole library before it can start matching.
 fn needs_library_overview(lower: &str) -> bool {
     let request = lower.trim_matches(|c: char| !c.is_alphanumeric());
-    if matches!(
-        request,
-        "hi" | "hello" | "hey" | "yo" | "sup" | "thanks" | "thank you" | "help"
-    ) || library_question(lower).is_some()
-    {
-        return false;
+    if let Some(question) = library_question(lower) {
+        return question == LibraryQuestion::Overview;
     }
     if request.starts_with("how many ")
         && [" from ", " with ", " of ", " in "]
@@ -870,7 +903,7 @@ fn synthesize_grounded_answer(
             );
         }
         return format!(
-            "Here are the named people in your library: {}. Ask me to show photos of any of them!",
+            "Named people in your library include {}. Each count is the number of items featuring that person.",
             people_list.join(", ")
         );
     }
@@ -880,33 +913,36 @@ fn synthesize_grounded_answer(
         || lower.contains("gear")
         || lower.contains("equipment")
     {
-        let cam_str = if !summary.camera_counts.is_empty() {
-            summary
-                .camera_counts
+        let ranked = |counts: &[(String, i64)], fallback: &[String]| {
+            if counts.is_empty() {
+                return fallback
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            }
+            counts
                 .iter()
                 .take(8)
-                .map(|(name, cnt)| format!("{name} ({cnt})"))
+                .map(|(name, n)| format!("{name} ({n})"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        } else if cameras.is_empty() {
-            "none detected".to_string()
-        } else {
-            cameras.join(", ")
         };
-        let lens_str = if !summary.lens_counts.is_empty() {
-            summary
-                .lens_counts
-                .iter()
-                .take(8)
-                .map(|(name, cnt)| format!("{name} ({cnt})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else if lenses.is_empty() {
-            "none detected".to_string()
+        let cameras = ranked(&summary.camera_counts, cameras);
+        let lenses = ranked(&summary.lens_counts, lenses);
+        let mut details = Vec::new();
+        if !cameras.is_empty() {
+            details.push(format!("Your most used cameras include {cameras}."));
+        }
+        if !lenses.is_empty() {
+            details.push(format!("Your most used lenses include {lenses}."));
+        }
+        return if details.is_empty() {
+            "I couldn’t find camera or lens details in your library.".into()
         } else {
-            lenses.join(", ")
+            details.join(" ")
         };
-        return format!("Your library uses camera(s): {cam_str}, with lens(es): {lens_str}.");
     }
 
     if lower.contains("month")
@@ -1311,6 +1347,10 @@ pub async fn send_message(
             } else {
                 repo::search::quick_chat_summary(conn, &scope)?
             };
+            let names =
+                |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
+            let cameras = names(&library_summary.camera_counts);
+            let lenses = names(&library_summary.lens_counts);
             let mut answer_override = match question {
                 Some(LibraryQuestion::Peak(period, media)) if !cancel.is_cancelled() => {
                     let peak = repo::search::peak_chat_period(
@@ -1321,6 +1361,13 @@ pub async fn send_message(
                         clamped_tz_offset_min.unwrap_or_default(),
                     )?;
                     Some(peak_reply(media, peak))
+                }
+                Some(LibraryQuestion::Welcome) if direct_answer => Some(
+                    "I can find photos by person, date, place or camera. Try “Show my newest still photos” or ask “Which year had the most photos?”".into(),
+                ),
+                Some(LibraryQuestion::Thanks) if direct_answer => Some("You’re welcome!".into()),
+                Some(LibraryQuestion::Gear | LibraryQuestion::Overview) if direct_answer => {
+                    Some(synthesize_grounded_answer(&lower, &library_summary, &cameras, &lenses))
                 }
                 Some(LibraryQuestion::Totals) => Some(library_totals(&library_summary, false)),
                 Some(LibraryQuestion::MediaTotals) => Some(library_totals(&library_summary, true)),
@@ -1342,10 +1389,6 @@ pub async fn send_message(
             } else {
                 repo::people::named_people(conn, &scope)?
             };
-            let names =
-                |pairs: &[(String, i64)]| pairs.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>();
-            let cameras = names(&library_summary.camera_counts);
-            let lenses = names(&library_summary.lens_counts);
             let ai_state = repo::ai::get_ai_index_state(conn)?;
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
             Ok((
@@ -2474,6 +2517,39 @@ fn only_overview_prompts_scan_the_library() {
         "hello!",
     ] {
         assert!(!needs_library_overview(query), "{query}");
+    }
+}
+
+#[test]
+fn only_unqualified_library_facts_bypass_chat() {
+    for (request, topic) in [
+        ("hello!", LibraryQuestion::Welcome),
+        ("what can you do?", LibraryQuestion::Welcome),
+        ("thank you", LibraryQuestion::Thanks),
+        ("what gear do i use?", LibraryQuestion::Gear),
+        ("which camera do i use the most?", LibraryQuestion::Gear),
+        (
+            "which folders are in my library?",
+            LibraryQuestion::Overview,
+        ),
+        ("who is in my photos?", LibraryQuestion::Overview),
+        ("what's in my library?", LibraryQuestion::Overview),
+    ] {
+        assert_eq!(library_question(request), Some(topic), "{request}");
+        assert_eq!(
+            needs_library_overview(request),
+            topic == LibraryQuestion::Overview,
+            "{request}"
+        );
+    }
+    for request in [
+        "who is in my photos from portland?",
+        "which lens do i use the most in winter?",
+        "what cameras do i use for portraits?",
+        "list folders in my library without videos",
+        "what can you do with photos of dogs?",
+    ] {
+        assert_eq!(library_question(request), None, "{request}");
     }
 }
 
