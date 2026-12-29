@@ -317,14 +317,21 @@ jobs:
             fi
           fi
 
-      - name: Release notes from commit messages
+      - name: Prepare release notes
         if: env.SKIP != '1'
         shell: bash
         run: |
           prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
           range="${prev:+$prev..}HEAD"
-          git log "$range" --no-merges --pretty='- %s' -n 60 \
-            | grep -viE '^- (merge|wip|bump version)\b' > release-notes.txt || true
+          # The updater displays this text directly. Do not repeat old notes
+          # if the next release doesn't include a new entry.
+          if [ -n "$prev" ] && [ -s docs/desktop-update.md ] &&
+             git diff --name-only "$prev" HEAD -- docs/desktop-update.md | grep -Fxq docs/desktop-update.md; then
+            cp docs/desktop-update.md release-notes.txt
+          else
+            git log "$range" --no-merges --pretty='- %s' -n 60 \
+              | grep -viE '^- (merge|wip|bump version)\b' > release-notes.txt || true
+          fi
           [ -s release-notes.txt ] || echo "- Maintenance release" > release-notes.txt
           {
             echo "## What's new"

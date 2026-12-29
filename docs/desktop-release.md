@@ -89,4 +89,6 @@ The synthetic review includes 24,000 profiles. It expects 100 matches and checks
 
 ## Before publishing
 
+Summarize the changes for users in [desktop-update.md](desktop-update.md). The updater shows plain text, so keep each bullet short. A release uses the file only if its contents changed since the last tag. If it did not change, the workflow falls back to commit subjects.
+
 Verify that the packaged app launches and that the bundled helpers and map work on each supported operating system. Confirm installer checksums, signed updater artifacts and an update from the last public version. Keep the build logs, versions and rollback result with the release record. Leave private paths, photo names and embeddings out of shared logs.
