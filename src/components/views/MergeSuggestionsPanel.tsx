@@ -201,7 +201,7 @@ export const MergeSuggestionsPanel: React.FC = () => {
     const ok = await confirmAction(
       `Merge ${plural(plannedCount, 'selected group')}?`,
       'Merge all',
-      `Only ticked groups on the ${plural(shown.length, 'displayed card')} will merge. All other matches stay available for review. Undo restores this batch.`,
+      `Only ticked groups on the ${plural(shown.length, 'displayed card')} will merge. All other matches stay available for review. Undo restores the whole batch.`,
     );
     if (!ok) return;
     setBulk(true);
