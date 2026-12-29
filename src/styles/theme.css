@@ -3948,6 +3948,28 @@ input[type='number'].text-input { width: 90px; }
   background: rgba(255, 255, 255, 0.07);
 }
 
+@media (max-width: 767px) {
+  .chat-active-filters-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px;
+    padding: 2px 6px 2px 2px;
+    max-height: none;
+    overflow: visible;
+  }
+  .chat-active-filters-label { display: none; }
+  .chat-active-filters-bar .chat-filter-chips {
+    padding: 4px;
+    max-height: max(44px, 16dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+  .chat-active-filters-bar .chat-filter-chip.is-removable { padding-inline: 7px; }
+  .chat-active-filters-bar .chat-filter-chip:focus-visible { outline-offset: 1px; }
+  .chat-active-filters-bar .chat-clear-filters-btn { padding-inline: 4px; }
+}
+
 .chat-stop-btn {
   background: rgba(239, 68, 68, 0.16);
   color: #f87171;

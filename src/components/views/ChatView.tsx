@@ -1426,7 +1426,11 @@ export const ChatView: React.FC = () => {
 
         <div className="chat-composer-dock">
           {activeFilterBarChips.length > 0 && (
-            <div className="chat-active-filters-bar" aria-label="Active conversation filters">
+            <div
+              className="chat-active-filters-bar"
+              role="group"
+              aria-label="Active conversation filters"
+            >
               <span className="chat-active-filters-label">Active:</span>
               <div className="chat-filter-chips" style={{ marginTop: 0 }}>
                 {activeFilterBarChips.map((chip) => (
