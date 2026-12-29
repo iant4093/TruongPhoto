@@ -116,54 +116,33 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
   const [tagBusyFor, setTagBusyFor] = useState<string | null>(null);
   const tagBusy = tagBusyFor === assetId;
 
-  // What the form was last filled with, and what it holds now: newer details (the viewer may
-  // show cached ones first) refill the form only while the user hasn't changed anything.
-  const formBaseRef = React.useRef<ReturnType<typeof formValuesFromDetail> | null>(null);
-  const formNowRef = React.useRef({
-    title,
-    description,
-    captureInput,
-    rating,
-    geoCity,
-    geoCountry,
-  });
-  formNowRef.current = { title, description, captureInput, rating, geoCity, geoCountry };
-  const formUntouched = () => {
-    const base = formBaseRef.current;
-    const now = formNowRef.current;
-    return (
-      base !== null &&
-      base.title === now.title &&
-      base.description === now.description &&
-      base.captureInput === now.captureInput &&
-      base.rating === now.rating &&
-      base.geoCity === now.geoCity &&
-      base.geoCountry === now.geoCountry
-    );
-  };
-
-  const syncFormFromDetail = useCallback((next: AssetDetail) => {
-    const v = formValuesFromDetail(next);
-    formBaseRef.current = v;
-    setTitle(v.title);
-    setDescription(v.description);
-    setCaptureInput(v.captureInput);
-    setRating(v.rating);
-    setGeoCity(v.geoCity);
-    setGeoCountry(v.geoCountry);
+  // A refreshed file or a newer copy of a cached detail may arrive mid-edit.
+  // Only keep the fields the user changed. Keeping the whole form would save
+  // the old date, rating or location as overrides when just editing the title.
+  const formBaseRef = React.useRef<{
+    id: string;
+    fields: ReturnType<typeof formValuesFromDetail>;
+  } | null>(null);
+  const syncFormFromDetail = useCallback((next: AssetDetail, saved = false) => {
+    const id = next.summary.id;
+    const previous = formBaseRef.current;
+    const base = !saved && previous?.id === id ? previous.fields : null;
+    const fields = formValuesFromDetail(next);
+    formBaseRef.current = { id, fields };
+    setTitle((value) => (base && value !== base.title ? value : fields.title));
+    setDescription((value) => (base && value !== base.description ? value : fields.description));
+    setCaptureInput((value) => (base && value !== base.captureInput ? value : fields.captureInput));
+    setRating((value) => (base && value !== base.rating ? value : fields.rating));
+    setGeoCity((value) => (base && value !== base.geoCity ? value : fields.geoCity));
+    setGeoCountry((value) => (base && value !== base.geoCountry ? value : fields.geoCountry));
   }, []);
-
-  const lastSyncedAssetIdRef = React.useRef<string | null>(null);
 
   useEffect(() => {
     if (initialDetail && initialDetail.summary.id === assetId) {
       setDetail(initialDetail);
       setLoading(false);
       setError(null);
-      if (lastSyncedAssetIdRef.current !== assetId || formUntouched()) {
-        lastSyncedAssetIdRef.current = assetId;
-        syncFormFromDetail(initialDetail);
-      }
+      syncFormFromDetail(initialDetail);
       return;
     }
 
@@ -183,7 +162,6 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
       .then((res) => {
         if (!active) return;
         setDetail(res);
-        lastSyncedAssetIdRef.current = assetId;
         syncFormFromDetail(res);
         setLoading(false);
       })
@@ -214,19 +192,24 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
     return activeDetail.tags.filter((t) => t.state === 'active');
   }, [activeDetail]);
 
+  const currentDetail = React.useRef(activeDetail);
+  currentDetail.current = activeDetail;
   const activeAssetIdRef = React.useRef(assetId);
   activeAssetIdRef.current = assetId;
 
   const [checkingFile, setCheckingFile] = useState<string | null>(null);
+  const checkingThisAsset =
+    !!checkingFile && activeDetail?.files.some((f) => f.id === checkingFile);
+  const savingDetails = savingOverrides || tagBusy || checkingThisAsset;
   const refreshFromDisk = async (file: AssetFileView) => {
-    if (user?.role !== 'admin' || file.is_missing || checkingFile) return;
+    if (user?.role !== 'admin' || file.is_missing || checkingFile || savingDetails) return;
     const target = assetId;
     const epoch = profileGeneration();
     const name = file.rel_path.split(/[\\/]/).pop() || 'this file';
     const ok = await confirmAction(
       'Refresh from disk?',
       'Refresh file',
-      `Check “${name}” against the original. If the file changed or a match is uncertain, TruongPhoto rebuilds its preview and reads its metadata again. You may need to review faces and indexed text. Your original, favorites, albums and saved edits stay intact.`,
+      `Check “${name}” for changes. If the file changed or we can’t confirm a match, TruongPhoto rebuilds its preview and reads its metadata again. You may need to review faces and indexed text. Your original, favorites, albums and saved edits stay intact.`,
       'primary',
     );
     if (!ok || profileGeneration() !== epoch || activeAssetIdRef.current !== target) return;
@@ -245,7 +228,7 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
           if (profileGeneration() !== epoch) return;
           if (activeAssetIdRef.current === target) {
             setDetail(updated);
-            if (formUntouched()) syncFormFromDetail(updated);
+            syncFormFromDetail(updated);
             onAssetUpdated?.(updated);
           }
         } catch {
@@ -264,8 +247,9 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
 
   const handleSaveOverrides = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!canEdit || !activeDetail) return;
+    if (!canEdit || !activeDetail || savingDetails) return;
     const targetAssetId = assetId;
+    const epoch = profileGeneration();
 
     // Only fields the user actually changed are sent: the form is pre-filled from the photo's
     // own data (the date box drops seconds), and re-sending it would quietly turn camera
@@ -304,9 +288,10 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
         .filter(([, v]) => v === null)
         .map(([k]) => k);
       const updated = await updateAssetOverrides(targetAssetId, { ...fields, clear });
+      if (profileGeneration() !== epoch) return;
       if (activeAssetIdRef.current === targetAssetId) {
         setDetail(updated);
-        syncFormFromDetail(updated);
+        syncFormFromDetail(updated, true);
         onAssetUpdated?.(updated);
       }
       if ('capture_at_ms' in fields) {
@@ -318,7 +303,7 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
       }
       notifySuccess('Saved metadata overrides');
     } catch (err) {
-      notifyError(err, 'Could not save overrides');
+      if (profileGeneration() === epoch) notifyError(err, 'Could not save overrides');
     } finally {
       // Always clear: moving to the next photo mid-save must not leave the panel stuck.
       setSavingOverridesFor((cur) => (cur === targetAssetId ? null : cur));
@@ -337,24 +322,23 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
   const handleAddTag = async (event: React.FormEvent) => {
     event.preventDefault();
     const cleaned = tagInput.trim();
-    if (!canEdit || !cleaned || !activeDetail) return;
+    if (!canEdit || !cleaned || !activeDetail || savingDetails) return;
     const targetAssetId = assetId;
+    const epoch = profileGeneration();
     setTagBusyFor(targetAssetId);
     try {
       const nextTags = await addAssetTag(targetAssetId, cleaned);
-      if (activeAssetIdRef.current === targetAssetId) {
-        setDetail((prev) => {
-          if (!prev || prev.summary.id !== targetAssetId) return prev;
-          const updated = { ...prev, tags: nextTags };
-          onAssetUpdated?.(updated);
-          return updated;
-        });
+      if (profileGeneration() !== epoch) return;
+      if (currentDetail.current?.summary.id === targetAssetId) {
+        const updated = { ...currentDetail.current, tags: nextTags };
+        setDetail(updated);
+        onAssetUpdated?.(updated);
         setTagInput('');
       }
       refreshTagSearch();
       notifySuccess(`Added tag "${cleaned}"`);
     } catch (err) {
-      notifyError(err, 'Could not add tag');
+      if (profileGeneration() === epoch) notifyError(err, 'Could not add tag');
     } finally {
       // Always clear: moving to the next photo mid-save must not leave the panel stuck.
       setTagBusyFor((cur) => (cur === targetAssetId ? null : cur));
@@ -362,23 +346,22 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
   };
 
   const handleRemoveTag = async (tag: string) => {
-    if (!canEdit || !activeDetail) return;
+    if (!canEdit || !activeDetail || savingDetails) return;
     const targetAssetId = assetId;
+    const epoch = profileGeneration();
     setTagBusyFor(targetAssetId);
     try {
       const nextTags = await removeAssetTag(targetAssetId, tag);
-      if (activeAssetIdRef.current === targetAssetId) {
-        setDetail((prev) => {
-          if (!prev || prev.summary.id !== targetAssetId) return prev;
-          const updated = { ...prev, tags: nextTags };
-          onAssetUpdated?.(updated);
-          return updated;
-        });
+      if (profileGeneration() !== epoch) return;
+      if (currentDetail.current?.summary.id === targetAssetId) {
+        const updated = { ...currentDetail.current, tags: nextTags };
+        setDetail(updated);
+        onAssetUpdated?.(updated);
       }
       refreshTagSearch();
       notifySuccess(`Removed tag "${tag}"`);
     } catch (err) {
-      notifyError(err, 'Could not remove tag');
+      if (profileGeneration() === epoch) notifyError(err, 'Could not remove tag');
     } finally {
       // Always clear: moving to the next photo mid-save must not leave the panel stuck.
       setTagBusyFor((cur) => (cur === targetAssetId ? null : cur));
@@ -662,7 +645,7 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
         </div>
 
         {canEdit && (
-          <button type="submit" className="button button-primary" disabled={savingOverrides}>
+          <button type="submit" className="button button-primary" disabled={savingDetails}>
             {savingOverrides ? 'Saving…' : 'Save Overrides'}
           </button>
         )}
@@ -686,7 +669,7 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
                   <button
                     type="button"
                     aria-label={`Remove tag ${t.tag}`}
-                    disabled={tagBusy}
+                    disabled={savingDetails}
                     onClick={() => void handleRemoveTag(t.tag)}
                   >
                     <X size={12} />
@@ -705,10 +688,10 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
               placeholder="Add tag…"
               aria-label="Add tag"
               value={tagInput}
-              disabled={tagBusy}
+              disabled={savingDetails}
               onChange={(e) => setTagInput(e.target.value)}
             />
-            <button type="submit" className="button" disabled={tagBusy || !tagInput.trim()}>
+            <button type="submit" className="button" disabled={savingDetails || !tagInput.trim()}>
               <Plus size={14} />
               Add
             </button>
@@ -747,10 +730,10 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
             {user?.role === 'admin' && !file.is_missing && (
               <button
                 type="button"
-                className="button"
-                style={{ marginTop: 8, minHeight: 36, width: '100%', justifyContent: 'center' }}
+                className="button refresh-original"
+                aria-busy={checkingFile === file.id}
                 aria-label={`Refresh from disk, ${file.rel_path}`}
-                disabled={!!checkingFile || savingOverrides || tagBusy}
+                disabled={!!checkingFile || savingDetails}
                 onClick={() => void refreshFromDisk(file)}
               >
                 <RefreshCw

@@ -304,8 +304,16 @@ describe('AssetInspector RBAC', () => {
   it('checks the selected companion after confirmation and preserves edits in progress', async () => {
     useAppStore.setState({ user: sampleAdmin, initialized: true, authenticated: true });
     const writes: string[] = [];
+    const patches: unknown[] = [];
     const fresh = {
       ...rawLiveDetail,
+      overrides: {
+        ...rawLiveDetail.overrides!,
+        capture_at_ms: 1750000000000,
+        geo_city: 'Lima',
+        geo_country: 'Peru',
+        rating: 2,
+      },
       playback: {
         ...rawLiveDetail.playback,
         preview_url: '/api/media/asset-raw-live/preview?rev=1',
@@ -318,6 +326,10 @@ describe('AssetInspector RBAC', () => {
         if (init?.method === 'POST') {
           writes.push(url);
           return jsonResponse({ changed: true });
+        }
+        if (init?.method === 'PATCH') {
+          patches.push(JSON.parse(String(init.body)));
+          return jsonResponse(fresh);
         }
         if (url === '/api/assets/asset-raw-live') return jsonResponse(fresh);
         return jsonResponse({ items: [] });
@@ -345,6 +357,49 @@ describe('AssetInspector RBAC', () => {
     expect(writes).toEqual(['/api/assets/asset-raw-live/files/file-2/refresh']);
     expect((screen.getByLabelText('Override title') as HTMLInputElement).value).toBe(
       'A title I am still writing',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Save Overrides' }));
+    await waitFor(() =>
+      expect(patches).toEqual([{ title: 'A title I am still writing', clear: [] }]),
+    );
+  });
+
+  it('keeps an explicit clear and a rating draft while accepting new values for other fields', () => {
+    useAppStore.setState({ user: sampleAdmin, initialized: true, authenticated: true });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ items: [] })),
+    );
+    const renderInfo = (detail: AssetDetail) => (
+      <AssetInspector assetId={detail.summary.id} initialDetail={detail} />
+    );
+    const { rerender } = render(renderInfo(rawLiveDetail));
+    const field = (name: string) => screen.getByLabelText('Override ' + name) as HTMLInputElement;
+    fireEvent.change(field('city'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rate 1 star' }));
+    const updated = {
+      ...rawLiveDetail,
+      overrides: {
+        ...rawLiveDetail.overrides!,
+        title: 'An edit from another window',
+        description: 'Train ride',
+        geo_city: 'New York',
+        geo_country: 'US',
+        rating: 5,
+      },
+    };
+    rerender(renderInfo(updated));
+    expect(field('title').value).toBe('An edit from another window');
+    expect(field('description').value).toBe('Train ride');
+    expect(field('city').value).toBe('');
+    expect(field('country').value).toBe('US');
+    expect(screen.getByRole('button', { name: 'Rate 2 stars' }).getAttribute('aria-pressed')).toBe(
+      'false',
+    );
+    rerender(renderInfo({ ...updated, summary: { ...updated.summary, id: 'another-photo' } }));
+    expect(field('city').value).toBe('New York');
+    expect(screen.getByRole('button', { name: 'Rate 5 stars' }).getAttribute('aria-pressed')).toBe(
+      'true',
     );
   });
 
