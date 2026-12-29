@@ -2894,8 +2894,7 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .chat-bubble .chat-review-skip {
-  display: flex;
-  margin-top: 8px;
+  align-self: flex-start;
   min-height: 44px;
 }
 

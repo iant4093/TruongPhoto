@@ -489,6 +489,9 @@ export const ChatView: React.FC = () => {
   );
   const runtime = useRuntime(chatSending, false, currentChatRequest);
 
+  const reviewId =
+    chatSending && runtime?.reviewId === currentChatRequest() ? runtime?.reviewId : undefined;
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const lastAssistantRef = useRef<HTMLDivElement>(null);
@@ -647,6 +650,14 @@ export const ChatView: React.FC = () => {
       setPaging(false);
     }
   };
+
+  // The review action can appear long after the first thinking bubble.
+  // Keep it visible at the end without pulling a reader away from history.
+  useLayoutEffect(() => {
+    const scroller = scrollContainerRef.current;
+    if (reviewId && scroller && stickToBottomRef.current)
+      scroller.scrollTop = scroller.scrollHeight;
+  }, [reviewId]);
 
   // Smooth auto-scroll: follow thinking bubble to bottom, and frame new photo-heavy replies at their header.
   useLayoutEffect(() => {
@@ -1322,9 +1333,7 @@ export const ChatView: React.FC = () => {
                     key={chatPendingStartedAt}
                     activeTier={activeTier}
                     startedAt={chatPendingStartedAt}
-                    reviewId={
-                      runtime?.reviewId === currentChatRequest() ? runtime?.reviewId : undefined
-                    }
+                    reviewId={reviewId}
                   />
                 )}
 
