@@ -403,6 +403,26 @@ const ThinkingIndicator: React.FC<{
   );
 };
 
+// A photo grid can be several times taller than the offscreen estimate.
+// Cache a real fallback for just the incoming page, before measuring the
+// old row. Keep all other messages skippable, including while typing.
+function measureEarlierMessages(anchor: Element, count: number) {
+  if (!('contentVisibility' in document.documentElement.style)) return;
+  const rows: HTMLElement[] = [];
+  let item = anchor.previousElementSibling;
+  while (item instanceof HTMLElement && rows.length < count) {
+    rows.push(item);
+    item.style.contentVisibility = 'visible';
+    item = item.previousElementSibling;
+  }
+  // Read together so the whole page needs just one measurement pass.
+  const heights = rows.map((row) => row.getBoundingClientRect().height);
+  rows.forEach((row, i) => {
+    if (heights[i] > 0) row.style.containIntrinsicHeight = `auto ${heights[i]}px`;
+    row.style.removeProperty('content-visibility');
+  });
+}
+
 export const ChatView: React.FC = () => {
   const chatSessions = useAppStore((s) => s.chatSessions);
   const activeChatSessionId = useAppStore((s) => s.activeChatSessionId);
@@ -684,6 +704,7 @@ export const ChatView: React.FC = () => {
         // distance before paint, even if they scrolled while waiting for the page.
         const el = scrollContainerRef.current;
         if (el && page.anchor?.isConnected) {
+          measureEarlierMessages(page.anchor, added);
           const delta = page.anchor.getBoundingClientRect().top - page.top;
           if (Math.abs(delta) > 0.5) el.scrollTop += delta;
         }
