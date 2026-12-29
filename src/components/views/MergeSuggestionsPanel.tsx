@@ -379,7 +379,6 @@ export const MergeSuggestionsPanel: React.FC = () => {
     <section className="merge-suggestions" aria-label="Suggested merges">
       <div className="merge-suggestions-head">
         <div>
-          <strong>Same person?</strong>
           <span className="merge-suggestions-sub">
             {groups.length > shown.length
               ? `Showing ${shown.length} of ${groups.length} profiles. `

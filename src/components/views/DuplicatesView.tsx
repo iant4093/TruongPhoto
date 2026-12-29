@@ -398,26 +398,94 @@ export const DuplicatesView: React.FC = () => {
     ['deleted', 'Recently deleted'],
   ];
   const current = tab === 'people' && !isAdmin ? 'duplicates' : tab;
+  const [focused, setFocused] = useState<CleanupTab | null>(null);
+  // Focusing another tab should not start a scan or discard an unfinished review.
+  // Let the button's native Enter and Space handling activate it.
+  const moveFocus = (event: React.KeyboardEvent<HTMLButtonElement>, i: number) => {
+    const count = tabs.length;
+    let target: number;
+    switch (event.key) {
+      case 'ArrowLeft':
+        target = (i + count - 1) % count;
+        break;
+      case 'ArrowRight':
+        target = (i + 1) % count;
+        break;
+      case 'Home':
+        target = 0;
+        break;
+      case 'End':
+        target = count - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.currentTarget.parentElement
+      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+      [target]?.focus();
+  };
   return (
     <div>
-      <div className="cleanup-tabs" role="tablist" aria-label="Clean up">
-        {tabs.map(([key, label]) => (
+      <div
+        className="cleanup-tabs"
+        role="tablist"
+        aria-label="Clean up"
+        onBlur={(event) => {
+          if (
+            !(event.relatedTarget instanceof Node) ||
+            !event.currentTarget.contains(event.relatedTarget)
+          )
+            setFocused(null);
+        }}
+      >
+        {tabs.map(([key, label], i) => (
           <button
             key={key}
+            id={`cleanup-tab-${key}`}
             type="button"
             role="tab"
             aria-selected={current === key}
+            aria-controls={`cleanup-panel-${key}`}
+            tabIndex={(focused ?? current) === key ? 0 : -1}
             className={`year-chip${current === key ? ' is-active' : ''}`}
             onClick={() => setTab(key)}
+            onFocus={() => setFocused(key)}
+            onKeyDown={(event) => moveFocus(event, i)}
           >
             {label}
           </button>
         ))}
       </div>
-      {current === 'duplicates' && <DuplicateGroupsPanel />}
-      {current === 'blurry' && <BlurryPanel />}
-      {current === 'people' && <MergeSuggestionsPanel />}
-      {current === 'deleted' && <TrashView />}
+      {tabs.map(([key]) => (
+        <div
+          key={key}
+          role="tabpanel"
+          id={`cleanup-panel-${key}`}
+          aria-labelledby={`cleanup-tab-${key}`}
+          hidden={current !== key}
+          tabIndex={current === key ? 0 : -1}
+        >
+          {current === key && (
+            <>
+              {key === 'duplicates' && <DuplicateGroupsPanel />}
+              {key === 'blurry' && (
+                <>
+                  <ViewHeader title="Possibly blurry photos" />
+                  <BlurryPanel />
+                </>
+              )}
+              {key === 'people' && (
+                <>
+                  <ViewHeader title="Review possible matches" />
+                  <MergeSuggestionsPanel />
+                </>
+              )}
+              {key === 'deleted' && <TrashView />}
+            </>
+          )}
+        </div>
+      ))}
     </div>
   );
 };

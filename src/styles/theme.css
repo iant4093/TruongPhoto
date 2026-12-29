@@ -138,8 +138,8 @@ button svg { flex-shrink: 0; }
 .button-primary:hover:not(:disabled) { background: var(--accent-hover, #fff); border-color: var(--accent-hover, #fff); }
 .button-quiet { background: transparent; border-color: transparent; color: var(--text-secondary); }
 .button-quiet:hover:not(:disabled) { background: var(--n-30, #303030); border-color: var(--border-button); }
-.button-danger { background: #c25b5b; border-color: #c25b5b; color: #fff; font-weight: 500; }
-.button-danger:hover:not(:disabled) { background: #d46a6a; border-color: #d46a6a; }
+.button-danger { background: #ad4548; border-color: #ad4548; color: #fff; font-weight: 500; }
+.button-danger:hover:not(:disabled) { background: #b94d50; border-color: #b94d50; }
 .button-danger-quiet { color: var(--danger-text); }
 input.button, textarea.button { background: var(--surface-input); font-weight: 400; color: var(--text-primary); }
 input.button { cursor: text; }
@@ -5487,6 +5487,30 @@ input[type="search"]::-webkit-search-decoration {
   white-space: nowrap;
   flex-shrink: 0;
   min-height: 36px;
+}
+
+.cleanup-tabs > [role='tab']:focus-visible { outline-offset: -3px; }
+@media (max-width: 520px) {
+  .cleanup-tabs { flex-wrap: wrap; }
+  .cleanup-tabs[role='tablist'] > [role='tab'] {
+    flex: 1 1 calc(50% - 3px);
+    min-width: 0;
+    min-height: 44px;
+    white-space: normal;
+    line-height: 1.25;
+  }
+  .cleanup-tabs ~ [role='tabpanel'] > .view-header { margin-bottom: 12px; }
+  .confirm-actions { flex-wrap: wrap; }
+  .confirm-actions .button,
+  .merge-suggestions .button,
+  .match-card .button,
+  .match-card .face-samples summary,
+  .guided-people .button {
+    min-height: 44px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .match-card .face-samples summary { align-content: center; }
 }
 
 /* Same person? cards fit a phone screen. */
