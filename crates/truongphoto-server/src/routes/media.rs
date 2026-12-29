@@ -448,6 +448,7 @@ pub(crate) async fn generate_missing_thumb(
                 previous_thumb.as_deref(),
                 &rel_path,
                 &stats,
+                generated.dhash64,
             )
         })
         .await;

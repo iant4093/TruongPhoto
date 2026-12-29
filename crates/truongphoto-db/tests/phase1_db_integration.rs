@@ -978,6 +978,97 @@ async fn same_size_edits_refresh_while_known_copies_and_unverified_trash_stay_sa
 }
 
 #[tokio::test]
+async fn replacement_drops_obsolete_embedded_metadata_but_keeps_user_edits() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::reconcile_ingested_file;
+        seed_folder(conn, "f1", "Folder1", "/tmp/f1", false);
+        let mut data = make_still_ingest("f1", "trip.jpg", "jpg", 1000, None, false);
+        let meta = data.photo_meta.as_mut().unwrap();
+        meta.gps_lat = Some(-12.5);
+        meta.gps_lon = Some(40.25);
+        data.embedded_video_offset = Some(3072);
+        data.embedded_video_length = Some(1024);
+        data.duration_ms = Some(3000);
+        data.dhash64 = Some(3);
+        data.capture_tz_offset_m = Some(90);
+        let id = reconcile_ingested_file(conn, &data)?;
+        let mapped = || {
+            conn.query_row(
+                "SELECT COUNT(*) FROM asset_geo_index WHERE asset_id=?1",
+                [&id],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(mapped()?, 1);
+        conn.execute(
+            "INSERT INTO user_overrides (asset_id,title,rating,updated_at_ms)
+             VALUES (?1,'Keepsake',4,2)",
+            [&id],
+        )?;
+        conn.execute(
+            "UPDATE assets SET is_favorite=1,sharpness=40,avg_rgb=1,thumbhash=x'11' WHERE id=?1",
+            [&id],
+        )?;
+
+        data.partial_blake3 = "replacement".into();
+        data.photo_meta = None;
+        data.embedded_video_offset = None;
+        data.embedded_video_length = None;
+        data.duration_ms = None;
+        data.capture_at_ms = 2000;
+        data.mtime_ms = 2000;
+        data.capture_tz_offset_m = None;
+        data.width = None;
+        data.height = None;
+        data.thumb_ready = false;
+        data.thumb_rel_path = None;
+        data.dhash64 = None;
+        assert_eq!(reconcile_ingested_file(conn, &data)?, id);
+        let summary = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?
+            .unwrap()
+            .summary;
+        assert!(summary.is_favorite);
+        assert_eq!(summary.title.as_deref(), Some("Keepsake"));
+        assert_eq!(summary.rating, Some(4));
+        assert_eq!(summary.kind, AssetKind::Photo);
+        assert_eq!(summary.duration_ms, None);
+        assert_eq!(summary.capture_at_ms, 2000);
+        assert_eq!(summary.camera_model, None);
+        assert_eq!((summary.gps_lat, summary.gps_lon), (None, None));
+        assert_eq!(mapped()?, 0);
+        let cleared = conn.query_row(
+            "SELECT sharpness IS NULL AND avg_rgb IS NULL AND thumbhash IS NULL
+             AND dhash64 IS NULL AND width IS NULL AND height IS NULL
+             AND aspect_ratio IS NULL AND capture_tz_offset_m IS NULL FROM assets WHERE id=?1",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )?;
+        assert!(cleared);
+
+        conn.execute(
+            "UPDATE user_overrides SET gps_lat=55.75,gps_lon=2.5,capture_at_ms=1234
+             WHERE asset_id=?1",
+            [&id],
+        )?;
+        data.partial_blake3 = "third".into();
+        data.capture_at_ms = 3000;
+        data.mtime_ms = 3000;
+        assert_eq!(reconcile_ingested_file(conn, &data)?, id);
+        let summary = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?
+            .unwrap()
+            .summary;
+        assert_eq!(summary.capture_at_ms, 1234);
+        assert_eq!((summary.gps_lat, summary.gps_lon), (Some(55.75), Some(2.5)));
+        assert_eq!(mapped()?, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cross_folder_move_relinks_and_recent_missing_files_survive_cleanup() {
     let tmp = TempDir::new();
     let db = DbHandle::open(tmp.path().join("library.db")).expect("open db");

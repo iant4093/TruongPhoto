@@ -1134,9 +1134,54 @@ pub(crate) fn forget_vision_results(
     )?;
     conn.execute(
         "UPDATE assets SET ai_stage=MIN(ai_stage,1),updated_at_ms=?2,media_revision=media_revision+1,
-            thumb_ready=0,thumb_rel_path=NULL WHERE id=?1",
+            thumb_ready=0,thumb_rel_path=NULL,thumbhash=NULL,avg_rgb=NULL,
+            sharpness=NULL,dhash64=NULL WHERE id=?1",
         params![asset_id, now_ms],
     )?;
+    Ok(())
+}
+
+/// A replacement with no EXIF must not inherit the previous date or map
+/// position. Keep user_overrides and the other half of a Live Photo intact.
+fn retire_replaced_metadata(
+    conn: &Connection,
+    id: &str,
+    role: &str,
+    data: &IngestedFileData,
+) -> DbResult<()> {
+    // Upserts deliberately keep existing raw probe/EXIF fields on partial
+    // updates. For a different file, those fields are no longer valid.
+    if !data.is_video && role != FileRole::Raw.as_str() {
+        // A paired RAW without readable EXIF uses its JPEG companion.
+        conn.execute(
+            "DELETE FROM deterministic_photo_meta WHERE asset_id=?1",
+            [id],
+        )?;
+    }
+    if data.is_video || data.is_livp {
+        conn.execute(
+            "DELETE FROM deterministic_video_meta WHERE asset_id=?1",
+            [id],
+        )?;
+    } else if role == FileRole::Primary.as_str() {
+        conn.execute(
+            "DELETE FROM deterministic_video_meta WHERE asset_id=?1 AND EXISTS
+              (SELECT 1 FROM assets WHERE id=?1 AND kind='motion_photo')",
+            [id],
+        )?;
+    }
+    if role == FileRole::Primary.as_str() {
+        // The new main file can lose an embedded motion clip. A Live Photo
+        // with a separate movie retains the movie's duration.
+        conn.execute(
+            "UPDATE assets SET width=NULL,height=NULL,aspect_ratio=NULL,capture_tz_offset_m=NULL,
+              duration_ms=CASE WHEN kind='live_photo' AND NOT ?2 THEN duration_ms END,
+              kind=CASE WHEN kind='motion_photo' THEN 'photo' ELSE kind END WHERE id=?1",
+            params![id, data.is_livp],
+        )?;
+    } else if role == FileRole::LiveVideo.as_str() {
+        conn.execute("UPDATE assets SET duration_ms=NULL WHERE id=?1", [id])?;
+    }
     Ok(())
 }
 
@@ -1163,6 +1208,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
         let existing_asset_id = existing.asset_id;
         let existing_role = existing.file_role;
         if comparison != ContentMatch::Same {
+            retire_replaced_metadata(conn, &existing_asset_id, &existing_role, data)?;
             if matches!(existing_role.as_str(), "primary" | "raw" | "jpeg_companion") {
                 forget_vision_results(conn, &existing_asset_id, now)?;
             } else {
@@ -1265,9 +1311,10 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                 "UPDATE assets
                      SET thumb_rel_path = COALESCE(?1, thumb_rel_path),
                          thumb_ready = 1,
+                         dhash64 = ?4,
                          updated_at_ms = ?2
                      WHERE id = ?3",
-                params![data.thumb_rel_path, now, existing_asset_id],
+                params![data.thumb_rel_path, now, existing_asset_id, data.dhash64],
             )?;
         } else if duration_ms.is_some() {
             conn.execute(

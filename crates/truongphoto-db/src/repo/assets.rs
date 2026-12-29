@@ -1058,11 +1058,12 @@ pub fn record_generated_thumb(
     previous_thumb: Option<&str>,
     rel_path: &str,
     stats: &ThumbStatsRow,
+    dhash64: i64,
 ) -> DbResult<()> {
     let recorded = conn.execute(
         "UPDATE assets
          SET thumb_rel_path=?1, thumb_ready=1, updated_at_ms=?2,
-             avg_rgb=?3, thumbhash=?4, sharpness=?5
+             avg_rgb=?3, thumbhash=?4, sharpness=?5, dhash64=?12
          WHERE id=?6 AND thumb_rel_path IS ?7
            AND EXISTS (SELECT 1 FROM asset_files
                        WHERE asset_id=?6 AND id=?8 AND is_missing=0 AND partial_blake3=?9
@@ -1078,7 +1079,8 @@ pub fn record_generated_thumb(
             source.id,
             source.partial_blake3,
             source.content_blake3,
-            source.mtime_ms
+            source.mtime_ms,
+            dhash64,
         ],
     )?;
     if recorded == 0 {
@@ -2281,13 +2283,13 @@ mod tests {
             params![[1u8; 32]],
         )?;
         assert!(matches!(
-            record_generated_thumb(&conn, &source, None, "old.webp", &stats),
+            record_generated_thumb(&conn, &source, None, "old.webp", &stats, 5),
             Err(DbError::NotFound(_))
         ));
         let fresh = load_asset_files(&conn, "a")?.remove(0);
-        record_generated_thumb(&conn, &fresh, None, "new.webp", &stats)?;
+        record_generated_thumb(&conn, &fresh, None, "new.webp", &stats, 6)?;
         assert!(matches!(
-            record_generated_thumb(&conn, &fresh, None, "other.webp", &stats),
+            record_generated_thumb(&conn, &fresh, None, "other.webp", &stats, 7),
             Err(DbError::NotFound(_))
         ));
         assert_eq!(
@@ -2295,6 +2297,11 @@ mod tests {
                 r.get::<_, String>(0)
             })?,
             "new.webp"
+        );
+        assert_eq!(
+            conn.query_row("SELECT dhash64 FROM assets WHERE id='a'", [], |r| r
+                .get::<_, i64>(0))?,
+            6
         );
         Ok(())
     }
