@@ -569,7 +569,7 @@ fn direct_place(rest: String, original: &str, folders: &[String]) -> (bool, Stri
     let Some((start, end)) = find_word_phrase_ci(original, &place) else {
         return (false, rest);
     };
-    let prep = original[..start].trim_end();
+    let prep = without_article(original[..start].trim_end());
     if !["in", "from", "at"]
         .iter()
         .any(|p| prep.strip_suffix_ci_word(p).is_some())
@@ -769,12 +769,16 @@ fn parse_month_name(token: &str) -> Option<u32> {
     }
 }
 
-fn strip_optional_leading_prep(text: &str, match_start: usize) -> usize {
-    let prefix = text[..match_start].trim_end();
-    let prefix = prefix
-        .strip_suffix_ci_word("the")
+fn without_article(prefix: &str) -> &str {
+    ["the", "my", "our"]
+        .iter()
+        .find_map(|w| prefix.strip_suffix_ci_word(w))
         .unwrap_or(prefix)
-        .trim_end();
+        .trim_end()
+}
+
+fn strip_optional_leading_prep(text: &str, match_start: usize) -> usize {
+    let prefix = without_article(text[..match_start].trim_end());
     for prep in ["during", "from", "in", "on", "of", "since", "past", "over"] {
         if let Some(stripped) = prefix.strip_suffix_ci_word(prep) {
             return stripped.len();
@@ -2741,6 +2745,17 @@ fn is_plausible_location(place: &str, known_folders: &[String]) -> bool {
     true
 }
 
+// The noun after a title belongs to the location clause. Leaving
+// "folder" as its own semantic search loses every otherwise valid hit.
+fn location_end(text: &str, end: usize) -> usize {
+    let rest = text[end..].trim_start();
+    if let Some((0, n)) = find_word_phrase_ci(rest, "folder") {
+        text.len() - rest.len() + n
+    } else {
+        end
+    }
+}
+
 fn extract_location(text: &str, known_folders: &[String]) -> (Option<String>, String) {
     // 1. Direct match against known library folder names (longest-first, count-stripped).
     let mut clean_folders: Vec<&str> = known_folders
@@ -2755,7 +2770,7 @@ fn extract_location(text: &str, known_folders: &[String]) -> (Option<String>, St
             let span_start = strip_optional_leading_prep(text, start);
             return (
                 Some((*folder).to_string()),
-                remove_span(text, span_start, end),
+                remove_span(text, span_start, location_end(text, end)),
             );
         }
     }
@@ -2775,7 +2790,7 @@ fn extract_location(text: &str, known_folders: &[String]) -> (Option<String>, St
                     let span_start = strip_optional_leading_prep(text, s);
                     return (
                         Some((*folder).to_string()),
-                        remove_span(text, span_start, e),
+                        remove_span(text, span_start, location_end(text, e)),
                     );
                 }
             }
@@ -2793,7 +2808,7 @@ fn extract_location(text: &str, known_folders: &[String]) -> (Option<String>, St
             if is_plausible_location(&place, known_folders) {
                 return (
                     Some(place),
-                    remove_span(text, start, after_offset + consumed),
+                    remove_span(text, start, location_end(text, after_offset + consumed)),
                 );
             }
         }
@@ -2813,6 +2828,7 @@ fn extract_semantic_query(text: &str) -> Option<String> {
         "give",
         "all",
         "my",
+        "our",
         "the",
         "a",
         "an",
@@ -3453,6 +3469,24 @@ mod tests {
                 .as_deref(),
             Some("San Francisco")
         );
+        for p in [
+            "Find photos in the Hawaii Trip folder",
+            "Find photos from my Hawaii Trip",
+            "Show photos in our Hawaii folder",
+        ] {
+            assert_eq!(direct(p).location_query.as_deref(), Some("Hawaii"));
+        }
+        let mut known = input("Find photos in the Hawaii Trip folder");
+        known.library.known_folders = vec!["Hawaii Trip (12)".into()];
+        assert!(is_filter_only_request(&known));
+        let found = router.parse_turn(&known);
+        assert_eq!(found.location_query.as_deref(), Some("Hawaii Trip"));
+        assert_eq!(found.semantic_query, None);
+        let beach = router.parse_turn(&input(
+            "Show me my favorite photos from our beach trip last summer",
+        ));
+        assert_eq!(beach.semantic_query.as_deref(), Some("beach"));
+        assert_eq!(beach.location_query, None);
         let camera = router.parse_turn(&input("Photos taken with 富士フイルム"));
         assert_eq!(camera.camera_model.as_deref(), Some("富士フイルム"));
         let scene = router.parse_turn(&input("Find photos of blue herons in the reeds at sunset"));
