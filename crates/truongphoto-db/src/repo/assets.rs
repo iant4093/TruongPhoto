@@ -1464,13 +1464,13 @@ pub fn export_sources(
          WHERE a.deleted_at_ms IS NULL AND a.is_hidden = 0 AND {visible}
            AND (file.file_role IN ('primary','jpeg_companion','live_video')
                 OR (?2 AND file.file_role = 'raw'))
-         ORDER BY picked.key, file.file_role, file.rel_path"
+         ORDER BY picked.key, (file.file_role = 'primary') DESC, file.file_role, file.rel_path"
     );
     let mut groups: Vec<_> = (0..ids.len()).map(|_| Vec::new()).collect();
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(values))?;
     while let Some(row) = rows.next()? {
-        let index: usize = row.get(0)?;
+        let index = row.get::<_, u32>(0)? as usize;
         groups[index].push(ExportSource {
             root: row.get(1)?,
             relative: row.get(2)?,
