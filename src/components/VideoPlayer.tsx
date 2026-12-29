@@ -72,9 +72,9 @@ const VideoSource: React.FC<VideoPlayerProps> = ({
     let activePlayer: import('hls.js').default | null = null;
     const abort = new AbortController();
     let retryWait: number | undefined;
-    let startupDeadline: number | undefined;
     let pauseRequested = shouldPause(video);
-    let prepareTimer: number | undefined;
+    const prepareTimer = hlsUrl ? window.setTimeout(() => setPreparing(true), 700) : undefined;
+    const startupDeadline = hlsUrl ? window.setTimeout(fail, CONVERSION_WAIT_MS) : undefined;
 
     const handleHidden = () => {
       if (shouldPause(video)) {
@@ -147,8 +147,6 @@ const VideoSource: React.FC<VideoPlayerProps> = ({
       return detach;
     }
 
-    prepareTimer = window.setTimeout(() => setPreparing(true), 700);
-    startupDeadline = window.setTimeout(fail, CONVERSION_WAIT_MS);
     const native = !!video.canPlayType('application/vnd.apple.mpegurl');
     const airplay = 'WebKitPlaybackTargetAvailabilityEvent' in window;
     const mse = 'MediaSource' in window || 'ManagedMediaSource' in window;
