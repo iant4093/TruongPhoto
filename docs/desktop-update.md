@@ -1,7 +1,8 @@
-- Browse Ask AI and run common searches in Balanced mode without loading a chat model. Choose Show results now to skip an optional photo check.
+- Before upgrading, back up your data folder and originals separately. Rollback needs the matching pre-upgrade data.
+- Check earlier uploads of same-name edits against your originals. Older versions could skip a change inside a file of the same size.
+- Uploads now compare the entire file. After an interruption, check affected filenames and continue with unsent files.
+- Browse Ask AI and run common searches in Balanced mode without loading a chat model. Use Show results now to skip a photo check.
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.
-- People counts a stack, copies of the same file or a continuous burst once. Smaller groups stay in Discover. Bulk review merges only ticked groups on displayed cards.
-- Browse large albums with less memory. Switch years in Memories without loading every trip again. Video conversion starts on Play.
-- Idle models release more reliably when you close to the tray. On Mac, the model process also stops if the app quits unexpectedly.
-- Uploads check the entire file before reusing a copy. If an upload stops, see which files to check and continue with the unsent ones.
-- Keep a copy of your current data folder and originals before upgrading. Rollback needs the matching pre-upgrade data.
+- People counts stacks, copies and continuous bursts once. Smaller groups stay in Discover. Preview repairs before merging.
+- Browse large albums with less memory. Favorites sync across open windows. Switch years in Memories without reloading every trip.
+- Video conversion starts on Play. Idle models release more reliably when you close to the tray. On Mac, the model also stops if the app quits unexpectedly.

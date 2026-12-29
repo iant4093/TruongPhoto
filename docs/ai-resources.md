@@ -86,7 +86,7 @@ When adding or removing thousands of photos, TruongPhoto updates the album in ba
 
 Browser tabs at the same address share a sign-in. With browser storage enabled, signing out hides the library in those tabs, including when the server is offline. If you see **Sign-out not confirmed**, reconnect and choose **Retry sign-out** before leaving the device. Closing a tab alone does not end a session. After a different person signs in, existing tabs ask before opening the current library.
 
-A saved favorite updates other connected views of the same library. Each account receives changes only for photos it can see. The Timeline can update stars directly. A filtered Favorites list may need to load a new page when a photo joins it.
+A saved favorite updates other connected views of the same library. Each account receives changes only for photos it can see. The Timeline can update stars directly. A filtered Favorites list may need to load a new page when a photo joins it. **Connecting…** means live updates are pending. Photos can already be visible. The library catches up when the connection recovers.
 
 ## Browsing Memories
 
@@ -97,6 +97,8 @@ Month totals include photos and videos, using the recorded time zone when availa
 ## Retrying uploads
 
 After an interrupted upload, **Continue** sends only files that have not been submitted. Choose **Show files to check** to see or copy the affected filenames before closing the window. Check the Timeline for unconfirmed items before retrying them. When the same filename arrives again in the same upload folder and month, TruongPhoto checks the full contents before reusing a photo. An edited copy gets a different filename. If a previous copy is in Trash, uploading again keeps the new copy separate.
+
+**Earlier uploads** could miss edits when the new file had the same name, size, beginning and end as the existing copy. Compare those uploads with your originals before deleting a source copy. Upload any missing version again after updating.
 
 ## Emptying Trash
 
