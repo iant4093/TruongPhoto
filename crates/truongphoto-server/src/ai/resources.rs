@@ -418,7 +418,15 @@ impl Resources {
         let gpu_weights = weights.saturating_mul(u64::from(options.gpu_layers).min(24)) / 24;
         let gpu_cost = gpu_weights + overhead;
         let repack = std::env::var("LLAMA_ARG_REPACK").ok();
-        let ram_cost = weights + overhead + repack_budget(weights, repack.as_deref());
+        // On CPU, Smart peaked above 5.2 GiB in both 4k and 8k prompts.
+        // Its file size plus the ordinary 4k buffers is only about 5 GiB.
+        // Leave working space for that peak without inflating the GPU cost.
+        let workspace = if tier == truongphoto_core::ChatTier::Tier2 {
+            384 << 20
+        } else {
+            0
+        };
+        let ram_cost = weights + overhead + workspace + repack_budget(weights, repack.as_deref());
         let ram_low =
             available != 0 && available < ram_cost + policy.ram_reserve(host.total_ram_bytes);
         let gpu_low = options.gpu_layers > 0
@@ -1044,6 +1052,22 @@ mod tests {
         check(6, ChatTier::Tier2);
         r.policy.write().context = 32768;
         check(6, ChatTier::Tier1);
+    }
+
+    #[test]
+    fn smart_has_room_for_the_observed_cpu_peak_before_dipping_into_the_reserve() {
+        let r = Resources::default();
+        let host = host();
+        let reserve = r.policy.read().ram_reserve(host.total_ram_bytes);
+        r.policy.write().gpu_layers = 0;
+        for (context, peak_mib) in [(4096, 5326u64), (8192, 5378)] {
+            r.policy.write().context = context;
+            r.available
+                .store(reserve + (peak_mib << 20), Ordering::Relaxed);
+            assert!(r.cold_start_limited(&host, ChatTier::Tier2, false, false));
+            r.available.store(reserve + (6 << 30), Ordering::Relaxed);
+            assert!(!r.cold_start_limited(&host, ChatTier::Tier2, false, false));
+        }
     }
 
     #[test]
