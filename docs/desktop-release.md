@@ -78,6 +78,13 @@ For each library, the new app must accept the same login, keep those records and
 
 - On a group photo, check that low-quality unassigned detections appear under **Show possible faces**. Verify their thumbnails are requested only on expansion. Try Ignore, Undo and assigning a name. Verify named faces remain visible when collapsed and a viewer can inspect without editing.
 
+## Check edits to watched files
+
+- Use a disposable library. Edit just the middle of a photo, keeping its size and timestamp. Leave a second copy untouched. Check both the open viewer and a fresh window, at normal size and while zoomed. Compare the bytes of the downloaded original. Repeat with a movie and verify the next playback uses only the new frames.
+- Replace a photo that has camera and location tags with an untagged photo. Check the date and map. Set a manual date, position and rating, then replace the photo again and confirm the manual choices are still there.
+- In a library upgraded from a previous release, change a large file that is in Trash. For an uncertain edit, check the Protected badge. Select protected items and restore them. Check that just those originals are rechecked and that the preview updates. Avoid testing deletion on personal files.
+- After changing or evicting previews, compare the value in `cache_usage.total_bytes` with the sum of `lru_cache_entries.size_bytes`. Repeat after a failed edit or a rollback.
+
 ## Check exporting to a folder
 
 - From the desktop app, export a Live Photo and a RAW pair to a test folder with a previous copy of just the still. Confirm the original remains intact and the new files in each pair share a suffix. Repeat two exports at once and check the file contents.

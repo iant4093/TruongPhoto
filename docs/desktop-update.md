@@ -1,9 +1,11 @@
 - Before upgrading, back up your data folder and originals separately. Rollback needs the matching pre-upgrade data.
-- Check earlier uploads of same-name edits against your originals. Older versions could skip a change inside a file of the same size.
+- Check earlier uploads and exports against your originals. Older versions could skip a same-size edit or leave a folder export incomplete.
+- Before emptying Trash, check any files saved under reused names. Older entries may still show the previous photo, date or location. Review these before sharing.
+- Open photos refresh when a watched file changes. In Recently deleted, use Select protected and Restore to recheck uncertain edits. Cleanup skips them.
 - Uploads now compare the entire file. After an interruption, check affected filenames and continue with unsent files.
 - Browse Ask AI and run common searches in Balanced mode without loading a chat model. Use Show results now to skip a photo check.
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.
 - People counts stacks, copies and continuous bursts once. Preview repairs before merging. In photo details, expand possible faces to review weak detections.
-- Folder exports keep paired filenames together, report missing originals and delay automatic restarts while copying. Retry skipped items in Server Status.
+- Folder exports keep pairs together and delay automatic restarts while copying. Retry skipped items in Server Status.
 - Browse large albums with less memory. Favorites sync across open windows. Switch years in Memories without reloading every trip.
 - Video conversion starts on Play. Idle models release more reliably when you close to the tray. On Mac, the model also stops if the app quits unexpectedly.
