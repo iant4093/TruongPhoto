@@ -1010,6 +1010,38 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert_eq!(&range_bytes[..], &tokyo_bytes[..1024]);
     let cr = hdrs.get(header::CONTENT_RANGE).unwrap().to_str().unwrap();
     assert_eq!(cr, format!("bytes 0-1023/{}", tokyo_bytes.len()));
+    assert_eq!(
+        hdrs.get(header::CACHE_CONTROL).unwrap(),
+        "private, no-cache"
+    );
+    let old_etag = hdrs.get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+    let edited_id = tokyo_id.clone();
+    app.db
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE assets SET media_revision=media_revision+1 WHERE id=?1",
+                [edited_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Same file ID, length and clock. Never concatenate old ranges with new pixels.
+    let (s, new_headers, new_bytes) = app
+        .send_raw(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/media/{tokyo_id}/original"),
+            &[&contrib_cookie],
+            &[("Range", "bytes=0-1023"), ("If-Range", &old_etag)],
+            None,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(
+        new_headers.get(header::ETAG).unwrap().to_str().unwrap(),
+        old_etag
+    );
+    assert_eq!(new_bytes, tokyo_bytes);
 
     // 5d. RAW demosaic + download header
     let (s, hdrs, demosaic_bytes) = app
@@ -1089,7 +1121,35 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     );
     let m3u8 = String::from_utf8(m3u8_bytes).unwrap();
     assert!(m3u8.contains("#EXTM3U"));
-    assert!(m3u8.contains("seg_0000.ts"));
+    assert!(m3u8.contains("seg_0000.ts?v="));
+    let chunk_url = m3u8
+        .lines()
+        .find(|line| line.starts_with("seg_0000.ts?v="))
+        .unwrap();
+    let (s, headers, versioned_chunk) = app
+        .send_raw(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/media/{video_id}/hls/{chunk_url}"),
+            &[&contrib_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=86400"
+    );
+    let (s, _, _) = app
+        .send_raw(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/media/{video_id}/hls/seg_0000.ts?v=-1"),
+            &[&contrib_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     let (s, hdrs, seg_bytes) = app
         .send_raw(TestHarness::req_json(
@@ -1103,6 +1163,11 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(hdrs.get(header::CONTENT_TYPE).unwrap(), "video/mp2t");
     assert!(!seg_bytes.is_empty());
+    assert_eq!(
+        hdrs.get(header::CACHE_CONTROL).unwrap(),
+        "private, no-cache"
+    );
+    assert_eq!(versioned_chunk, seg_bytes);
 
     for bad_seg in ["..%2F..%2Fsecret", "evil.ts", "seg_001.ts"] {
         let (s, _, _) = app

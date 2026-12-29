@@ -628,47 +628,87 @@ pub struct PreviewQuery {
     pub size: Option<u32>,
 }
 
-/// Path of the cached preview of `asset_id` with long edge `edge` ([`PREVIEW_EDGE`] or
-/// [`PHONE_PREVIEW_EDGE`]), generating it first if needed.
-pub(crate) fn preview_name(asset_id: &str, revision: i64) -> String {
-    if revision == 0 {
-        format!("{asset_id}.webp")
-    } else {
-        format!("{asset_id}-r{revision}.webp")
-    }
+struct MediaSource {
+    asset: repo::assets::AssetWithFiles,
+    settings: truongphoto_core::AppSettings,
+    revision: i64,
 }
 
+/// Keep file IDs, source metadata and cache generation from one read.
+/// Decoding and streaming happen after this short transaction ends.
+async fn media_source(
+    state: &AppState,
+    scope: RbacScope,
+    asset_id: &str,
+    include_trashed: bool,
+) -> Result<MediaSource, AppError> {
+    let id = asset_id.to_owned();
+    let default_paths = state.default_paths.clone();
+    state
+        .db
+        .read(move |conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let Some(asset) = repo::assets::get_asset_with_files_filtered(
+                &snapshot,
+                &scope,
+                &id,
+                include_trashed,
+            )?
+            else {
+                return Ok(None);
+            };
+            let settings = repo::settings::load_app_settings(&snapshot, &default_paths)?;
+            let revision = repo::ingest::media_revision(&snapshot, &id)?;
+            snapshot.commit()?;
+            Ok(Some(MediaSource {
+                asset,
+                settings,
+                revision,
+            }))
+        })
+        .await?
+        .ok_or_else(|| AppError::not_found("Asset not found."))
+}
+
+// A conversion started before an edit can finish after it. Isolate its
+// output, failure backoff and waiters from the current file. Revision zero
+// keeps existing cache paths after an upgrade.
+fn cache_stem(asset_id: &str, revision: i64) -> String {
+    if revision == 0 {
+        asset_id.to_owned()
+    } else {
+        format!("{asset_id}-r{revision}")
+    }
+}
+pub(crate) fn preview_name(asset_id: &str, revision: i64) -> String {
+    format!("{}.webp", cache_stem(asset_id, revision))
+}
+
+async fn cached_file(path: &Path) -> bool {
+    tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file())
+}
+
+fn modified_ns(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// Path of the cached preview of `asset_id` with long edge `edge`, generating it if needed.
 pub(crate) async fn ensure_preview(
     state: &Arc<AppState>,
     scope: RbacScope,
     include_trashed: bool,
     asset_id: &str,
     edge: u32,
-) -> Result<PathBuf, AppError> {
+) -> Result<(PathBuf, i64), AppError> {
+    let MediaSource {
+        asset: (summary, files, folder, _),
+        settings,
+        revision,
+    } = media_source(state, scope, asset_id, include_trashed).await?;
     let asset_id = asset_id.to_string();
-    let aid_lookup = asset_id.clone();
-    let default_paths = state.default_paths.clone();
-
-    let (asset_opt, settings, revision) = state
-        .db
-        .read(move |conn| {
-            let asset = repo::assets::get_asset_with_files_filtered(
-                conn,
-                &scope,
-                &aid_lookup,
-                include_trashed,
-            )?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((
-                asset,
-                settings,
-                repo::ingest::media_revision(conn, &aid_lookup)?,
-            ))
-        })
-        .await?;
-
-    let (summary, files, folder, _) =
-        asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let p0 = asset_prefix(&asset_id);
     let file_name = preview_name(&asset_id, revision);
@@ -684,9 +724,9 @@ pub(crate) async fn ensure_preview(
         format!("preview_{edge}:{asset_id}:r{revision}")
     };
 
-    if dest_path.is_file() {
+    if cached_file(&dest_path).await {
         state.cache_mgr.touch_throttled(&cache_key).await;
-        return Ok(dest_path);
+        return Ok((dest_path, revision));
     }
     // A file that couldn't be turned into a preview isn't decoded again on every open.
     let failure_key = cache_key.clone();
@@ -709,11 +749,12 @@ pub(crate) async fn ensure_preview(
     let dest_clone = dest_path.clone();
     tokio::spawn(async move {
         let _guard = st.cache_mgr.singleflight_lock(&cache_key).await;
-        if dest_clone.is_file() {
+        if cached_file(&dest_clone).await {
             st.cache_mgr.touch_throttled(&cache_key).await;
             return Ok(());
         }
-        let from_cache = (edge < PREVIEW_EDGE && full_preview.is_file()).then_some(full_preview);
+        let from_cache =
+            (edge < PREVIEW_EDGE && cached_file(&full_preview).await).then_some(full_preview);
         let out = dest_clone.clone();
         let _decode_permit = st.cache_mgr.acquire_image_decode_permit().await;
         let _activity = st.resources.activity.thumbs.start();
@@ -759,7 +800,7 @@ pub(crate) async fn ensure_preview(
     .await
     .map_err(|e| AppError::internal(format!("Preview task stopped: {e}")))??;
 
-    Ok(dest_path)
+    Ok((dest_path, revision))
 }
 
 /// Serves (generating if needed) the preview of `asset_id` visible within `scope`.
@@ -771,17 +812,16 @@ pub(crate) async fn preview_response(
     edge: u32,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let dest_path = ensure_preview(&state, scope, include_trashed, &asset_id, edge).await?;
+    let (dest_path, revision) =
+        ensure_preview(&state, scope, include_trashed, &asset_id, edge).await?;
     let meta = tokio::fs::metadata(&dest_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to stat preview: {e}")))?;
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let etag = format!("\"{asset_id}-preview-{}-{mtime_ms}\"", meta.len());
+    let etag = format!(
+        "\"{asset_id}-preview-{edge}-r{revision}-{}-{}\"",
+        meta.len(),
+        modified_ns(&meta)
+    );
     serve_file_slice_with_range(
         ServeSliceOptions {
             path: &dest_path,
@@ -827,25 +867,12 @@ pub(crate) async fn original_response(
     query: OriginalQuery,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    let aid_lookup = asset_id.clone();
-    let default_paths = state.default_paths.clone();
-
-    let (asset_opt, settings) = state
-        .db
-        .read(move |conn| {
-            let asset = repo::assets::get_asset_with_files_filtered(
-                conn,
-                &scope,
-                &aid_lookup,
-                include_trashed,
-            )?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((asset, settings))
-        })
-        .await?;
-
-    let (_summary, files, folder, _) =
-        asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
+    let MediaSource {
+        asset: (_, files, folder, _),
+        settings,
+        revision,
+    } = media_source(&state, scope, &asset_id, include_trashed).await?;
+    let stem = cache_stem(&asset_id, revision);
 
     let want_download = matches!(
         query.download.as_deref(),
@@ -880,34 +907,26 @@ pub(crate) async fn original_response(
         let src_path = resolve_asset_file_path_async(&folder, raw_file).await?;
         let cache_dir = PathBuf::from(&settings.cache_dir);
         let p0 = asset_prefix(&asset_id);
-        let rel_dir = format!("raw/{p0}/{asset_id}");
+        let rel_dir = format!("raw/{p0}/{stem}");
         let entry_dir = cache_dir.join(&rel_dir);
         // RAW and full-size (HEIC, TIFF, ...) conversions keep separate files and cache keys, so a
         // RAW that joins the photo later isn't served the earlier non-RAW conversion.
         let (jpeg_name, decoder_name_file, cache_key) = if is_raw {
-            (
-                "demosaic.jpg",
-                "decoder.txt",
-                format!("raw_full:{asset_id}"),
-            )
+            ("demosaic.jpg", "decoder.txt", format!("raw_full:{stem}"))
         } else {
-            (
-                "full.jpg",
-                "full-decoder.txt",
-                format!("full_jpeg:{asset_id}"),
-            )
+            ("full.jpg", "full-decoder.txt", format!("full_jpeg:{stem}"))
         };
         let jpeg_path = entry_dir.join(jpeg_name);
         let decoder_path = entry_dir.join(decoder_name_file);
 
-        let decoder_name = if jpeg_path.is_file() {
+        let decoder_name = if cached_file(&jpeg_path).await {
             state.cache_mgr.touch_throttled(&cache_key).await;
             tokio::fs::read_to_string(&decoder_path)
                 .await
                 .unwrap_or_else(|_| "embedded_preview".to_string())
         } else {
             let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
-            if jpeg_path.is_file() {
+            if cached_file(&jpeg_path).await {
                 state.cache_mgr.touch_throttled(&cache_key).await;
                 tokio::fs::read_to_string(&decoder_path)
                     .await
@@ -969,12 +988,7 @@ pub(crate) async fn original_response(
         let meta = tokio::fs::metadata(&jpeg_path)
             .await
             .map_err(|e| AppError::internal(format!("Failed to stat demosaiced JPEG: {e}")))?;
-        let modified_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_millis());
-        let etag = format!("\"{asset_id}-raw-{}-{modified_ms}\"", meta.len());
+        let etag = format!("\"{stem}-raw-{}-{}\"", meta.len(), modified_ns(&meta));
         let dl_name = if want_download {
             let raw_stem = Path::new(&raw_file.rel_path)
                 .file_stem()
@@ -1022,11 +1036,13 @@ pub(crate) async fn original_response(
     let meta = tokio::fs::metadata(&src_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to stat original file: {e}")))?;
+    // An editor may replace a photo without changing its size or time.
+    // The file record keeps the same ID but the media revision advances.
     let etag = format!(
-        "\"{}-{}-{}\"",
+        "\"{}-r{revision}-{}-{}\"",
         target_file.id,
         meta.len(),
-        target_file.mtime_ms
+        modified_ns(&meta)
     );
     let dl_name = if want_download {
         Some(sanitize_download_filename(&target_file.rel_path))
@@ -1041,7 +1057,7 @@ pub(crate) async fn original_response(
             slice_len: meta.len(),
             content_type: &target_file.mime_type,
             etag: &etag,
-            cache_control: Some("private, max-age=3600"),
+            cache_control: Some("private, no-cache"),
             download_filename: dl_name.as_deref(),
             extra_header: None,
         },
@@ -1064,25 +1080,12 @@ pub async fn get_live_video(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let include_trashed = rbac.auth.user.role.can_contribute();
     let scope = rbac.scope.clone();
-    let aid_lookup = asset_id.clone();
-    let default_paths = state.default_paths.clone();
-
-    let (asset_opt, settings) = state
-        .db
-        .read(move |conn| {
-            let asset = repo::assets::get_asset_with_files_filtered(
-                conn,
-                &scope,
-                &aid_lookup,
-                include_trashed,
-            )?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((asset, settings))
-        })
-        .await?;
-
-    let (_summary, files, folder, _) =
-        asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
+    let MediaSource {
+        asset: (_, files, folder, _),
+        settings,
+        revision,
+    } = media_source(&state, scope, &asset_id, include_trashed).await?;
+    let stem = cache_stem(&asset_id, revision);
 
     // 1. Apple Live Photo companion video file (transcode non-MP4 `.mov` to universal H.264/AAC MP4
     // unless `?raw=1` is requested, with seamless fallback to the raw clip when FFmpeg is absent).
@@ -1094,16 +1097,16 @@ pub async fn get_live_video(
         if !wants_raw && !live_file.extension.eq_ignore_ascii_case("mp4") {
             let cache_dir = PathBuf::from(&settings.cache_dir);
             let p0 = asset_prefix(&asset_id);
-            let rel_dir = format!("live/{p0}/{asset_id}");
+            let rel_dir = format!("live/{p0}/{stem}");
             let mp4_path = cache_dir.join(&rel_dir).join("live.mp4");
-            let cache_key = format!("live_proxy_mp4:{asset_id}");
+            let cache_key = format!("live_proxy_mp4:{stem}");
 
-            let mut proxy_ready = mp4_path.is_file();
+            let mut proxy_ready = cached_file(&mp4_path).await;
             if proxy_ready {
                 state.cache_mgr.touch_throttled(&cache_key).await;
             } else {
                 let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
-                if mp4_path.is_file() {
+                if cached_file(&mp4_path).await {
                     state.cache_mgr.touch_throttled(&cache_key).await;
                     proxy_ready = true;
                 } else {
@@ -1132,14 +1135,19 @@ pub async fn get_live_video(
                                 settings.cache_limit_gb,
                             )
                             .await;
-                        proxy_ready = mp4_path.is_file();
+                        proxy_ready = cached_file(&mp4_path).await;
                     }
                 }
             }
 
             if proxy_ready {
                 if let Ok(meta) = tokio::fs::metadata(&mp4_path).await {
-                    let etag = format!("\"{}-live-mp4-{}\"", live_file.id, meta.len());
+                    let etag = format!(
+                        "\"{}-live-mp4-r{revision}-{}-{}\"",
+                        live_file.id,
+                        meta.len(),
+                        modified_ns(&meta)
+                    );
                     return serve_file_slice_with_range(
                         ServeSliceOptions {
                             path: &mp4_path,
@@ -1147,7 +1155,7 @@ pub async fn get_live_video(
                             slice_len: meta.len(),
                             content_type: "video/mp4",
                             etag: &etag,
-                            cache_control: Some("private, max-age=86400"),
+                            cache_control: Some("private, no-cache"),
                             download_filename: None,
                             extra_header: None,
                         },
@@ -1161,7 +1169,12 @@ pub async fn get_live_video(
         let meta = tokio::fs::metadata(&src_path)
             .await
             .map_err(|e| AppError::internal(format!("Failed to stat live video: {e}")))?;
-        let etag = format!("\"{}-live-{}\"", live_file.id, meta.len());
+        let etag = format!(
+            "\"{}-live-r{revision}-{}-{}\"",
+            live_file.id,
+            meta.len(),
+            modified_ns(&meta)
+        );
         return serve_file_slice_with_range(
             ServeSliceOptions {
                 path: &src_path,
@@ -1169,7 +1182,7 @@ pub async fn get_live_video(
                 slice_len: meta.len(),
                 content_type: &live_file.mime_type,
                 etag: &etag,
-                cache_control: Some("private, max-age=86400"),
+                cache_control: Some("private, no-cache"),
                 download_filename: None,
                 extra_header: None,
             },
@@ -1189,21 +1202,21 @@ pub async fn get_live_video(
         let src_path = resolve_asset_file_path_async(&folder, primary).await?;
         let cache_dir = PathBuf::from(&settings.cache_dir);
         let p0 = asset_prefix(&asset_id);
-        let rel_dir = format!("live/{p0}/{asset_id}");
+        let rel_dir = format!("live/{p0}/{stem}");
         let entry_dir = cache_dir.join(&rel_dir);
         let video_cache_path = entry_dir.join("live.mov");
         let mp4_cache_path = entry_dir.join("live.mp4");
         let mime_cache_path = entry_dir.join("mime.txt");
-        let cache_key = format!("live_proxy:{asset_id}");
+        let cache_key = format!("live_proxy:{stem}");
 
-        let mime_type = if video_cache_path.is_file() {
+        let mime_type = if cached_file(&video_cache_path).await {
             state.cache_mgr.touch_throttled(&cache_key).await;
             tokio::fs::read_to_string(&mime_cache_path)
                 .await
                 .unwrap_or_else(|_| "video/quicktime".to_string())
         } else {
             let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
-            if video_cache_path.is_file() {
+            if cached_file(&video_cache_path).await {
                 state.cache_mgr.touch_throttled(&cache_key).await;
                 tokio::fs::read_to_string(&mime_cache_path)
                     .await
@@ -1265,17 +1278,19 @@ pub async fn get_live_video(
             }
         };
 
-        let (serve_path, serve_mime, suffix) =
-            if !wants_raw && mime_type.trim() != "video/mp4" && mp4_cache_path.is_file() {
-                (&mp4_cache_path, "video/mp4", "livp-mp4")
-            } else {
-                (&video_cache_path, mime_type.trim(), "livp-video")
-            };
+        let (serve_path, serve_mime, suffix) = if !wants_raw
+            && mime_type.trim() != "video/mp4"
+            && cached_file(&mp4_cache_path).await
+        {
+            (&mp4_cache_path, "video/mp4", "livp-mp4")
+        } else {
+            (&video_cache_path, mime_type.trim(), "livp-video")
+        };
 
         let meta = tokio::fs::metadata(serve_path)
             .await
             .map_err(|e| AppError::internal(format!("Failed to stat live cache: {e}")))?;
-        let etag = format!("\"{asset_id}-{suffix}-{}\"", meta.len());
+        let etag = format!("\"{stem}-{suffix}-{}-{}\"", meta.len(), modified_ns(&meta));
         return serve_file_slice_with_range(
             ServeSliceOptions {
                 path: serve_path,
@@ -1283,7 +1298,7 @@ pub async fn get_live_video(
                 slice_len: meta.len(),
                 content_type: serve_mime,
                 etag: &etag,
-                cache_control: Some("private, max-age=86400"),
+                cache_control: Some("private, no-cache"),
                 download_filename: None,
                 extra_header: None,
             },
@@ -1306,7 +1321,11 @@ pub async fn get_live_video(
                     "Embedded motion video range exceeds file length.",
                 ));
             }
-            let etag = format!("\"{}-motion-{offset}-{length}\"", primary.id);
+            let etag = format!(
+                "\"{}-motion-r{revision}-{offset}-{length}-{}\"",
+                primary.id,
+                modified_ns(&meta)
+            );
             return serve_file_slice_with_range(
                 ServeSliceOptions {
                     path: &src_path,
@@ -1314,7 +1333,7 @@ pub async fn get_live_video(
                     slice_len: length,
                     content_type: "video/mp4",
                     etag: &etag,
-                    cache_control: Some("private, max-age=86400"),
+                    cache_control: Some("private, no-cache"),
                     download_filename: None,
                     extra_header: None,
                 },
@@ -1338,25 +1357,13 @@ pub async fn get_hls_playlist(
 ) -> Result<Response, AppError> {
     let scope = rbac.scope.clone();
     let include_trashed = rbac.auth.user.role.can_contribute();
-    let aid_lookup = asset_id.clone();
-    let default_paths = state.default_paths.clone();
+    let MediaSource {
+        asset: (summary, files, folder, video_meta),
+        settings,
+        revision,
+    } = media_source(&state, scope, &asset_id, include_trashed).await?;
+    let stem = cache_stem(&asset_id, revision);
 
-    let (asset_opt, settings) = state
-        .db
-        .read(move |conn| {
-            let asset = repo::assets::get_asset_with_files_filtered(
-                conn,
-                &scope,
-                &aid_lookup,
-                include_trashed,
-            )?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((asset, settings))
-        })
-        .await?;
-
-    let (summary, files, folder, video_meta) =
-        asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
     if !matches!(summary.kind, AssetKind::Video | AssetKind::LivePhoto) {
         return Err(AppError::not_found("Asset is not a video."));
     }
@@ -1377,12 +1384,12 @@ pub async fn get_hls_playlist(
     let src_path = resolve_asset_file_path_async(&folder, video_file).await?;
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let p0 = asset_prefix(&asset_id);
-    let rel_dir = format!("hls/{p0}/{asset_id}");
+    let rel_dir = format!("hls/{p0}/{stem}");
     let hls_dir = cache_dir.join(&rel_dir);
     let playlist_path = hls_dir.join("index.m3u8");
-    let cache_key = format!("hls_proxy:{asset_id}");
+    let cache_key = format!("hls_proxy:{stem}");
 
-    if playlist_path.is_file() {
+    if cached_file(&playlist_path).await {
         state.cache_mgr.touch_throttled(&cache_key).await;
     } else {
         // Converted in a task of its own: if the player gives up waiting (long videos take
@@ -1395,7 +1402,7 @@ pub async fn get_hls_playlist(
         let aid = asset_id.clone();
         tokio::spawn(async move {
             let _guard = st.cache_mgr.singleflight_lock(&cache_key).await;
-            if playlist.is_file() {
+            if cached_file(&playlist).await {
                 st.cache_mgr.touch_throttled(&cache_key).await;
                 return Ok(());
             }
@@ -1441,17 +1448,14 @@ pub async fn get_hls_playlist(
         .map_err(|e| AppError::internal(format!("HLS task stopped: {e}")))??;
     }
 
-    let bytes = tokio::fs::read(&playlist_path)
+    let playlist = tokio::fs::read_to_string(&playlist_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to read HLS playlist: {e}")))?;
-    let mtime_secs = tokio::fs::metadata(&playlist_path)
+    let timestamp = tokio::fs::metadata(&playlist_path)
         .await
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let etag = format!("\"hls-{asset_id}-{}-{mtime_secs}\"", bytes.len());
+        .as_ref()
+        .map_or(0, modified_ns);
+    let etag = format!("\"hls-{stem}-{}-{timestamp}\"", playlist.len());
     if check_etag_match(&req_headers, &etag) {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -1467,7 +1471,7 @@ pub async fn get_hls_playlist(
         .header(ETAG, etag)
         // Always asked again: its segments can be evicted from the cache and remade.
         .header(CACHE_CONTROL, "private, no-cache")
-        .body(Body::from(bytes))
+        .body(Body::from(versioned_playlist(&playlist, revision)))
         .map_err(|e| AppError::internal(format!("Failed to build HLS playlist response: {e}")))
 }
 
@@ -1484,11 +1488,32 @@ fn is_valid_hls_segment(name: &str) -> bool {
         && matches!(ext, "ts" | "m4s")
 }
 
+// The same segment name in two versions of a movie can contain very
+// different frames. Keep the cached VOD chunks, but never combine them.
+fn versioned_playlist(playlist: &str, revision: i64) -> String {
+    let query = format!("?v={revision}");
+    let mut out = String::with_capacity(playlist.len());
+    for line in playlist.lines() {
+        out.push_str(line);
+        if is_valid_hls_segment(line) {
+            out.push_str(&query);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SegmentQuery {
+    pub v: Option<i64>,
+}
+
 /// `GET /api/media/{id}/hls/{segment}` (Authenticated + RbacContext; strict segment filename validation).
 pub async fn get_hls_segment(
     rbac: RbacContext,
     State(state): State<Arc<AppState>>,
     AxumPath((asset_id, segment)): AxumPath<(String, String)>,
+    Query(query): Query<SegmentQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     if !is_valid_hls_segment(&segment) {
@@ -1498,38 +1523,32 @@ pub async fn get_hls_segment(
     let scope = rbac.scope.clone();
     let include_trashed = rbac.auth.user.role.can_contribute();
     let aid_lookup = asset_id.clone();
-    let default_paths = state.default_paths.clone();
-
-    let (asset_opt, settings) = state
+    let location = state
         .db
-        .read(move |conn| {
-            let asset = repo::assets::get_asset_with_files_filtered(
-                conn,
-                &scope,
-                &aid_lookup,
-                include_trashed,
-            )?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((asset, settings))
-        })
-        .await?;
-
-    if asset_opt.is_none() {
-        return Err(AppError::not_found("Asset not found."));
+        .read(move |conn| repo::assets::stream_location(conn, &scope, &aid_lookup, include_trashed))
+        .await?
+        .ok_or_else(|| AppError::not_found("Asset not found."))?;
+    if query.v.is_some_and(|v| v != location.revision) {
+        return Err(AppError::not_found(
+            "The video changed. Reopen it to resume playback.",
+        ));
     }
-
-    let cache_dir = PathBuf::from(&settings.cache_dir);
-    let p0 = asset_prefix(&asset_id);
+    let cache_dir = location
+        .directory
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.default_paths.cache_dir.clone());
+    let stem = cache_stem(&asset_id, location.revision);
     let segment_path = cache_dir
         .join("hls")
-        .join(p0)
-        .join(&asset_id)
+        .join(asset_prefix(&asset_id))
+        .join(&stem)
         .join(&segment);
-    if !segment_path.is_file() {
-        return Err(AppError::not_found("HLS segment not found."));
-    }
-
-    let cache_key = format!("hls_proxy:{asset_id}");
+    let meta = tokio::fs::metadata(&segment_path)
+        .await
+        .ok()
+        .filter(|m| m.is_file())
+        .ok_or_else(|| AppError::not_found("HLS segment not found."))?;
+    let cache_key = format!("hls_proxy:{stem}");
     state.cache_mgr.touch_throttled(&cache_key).await;
 
     let mime = if segment.ends_with(".m4s") {
@@ -1537,10 +1556,12 @@ pub async fn get_hls_segment(
     } else {
         "video/mp2t"
     };
-    let meta = tokio::fs::metadata(&segment_path)
-        .await
-        .map_err(|e| AppError::internal(format!("Failed to stat HLS segment: {e}")))?;
-    let etag = format!("\"{asset_id}-{segment}-{}\"", meta.len());
+    let etag = format!("\"{stem}-{segment}-{}-{}\"", meta.len(), modified_ns(&meta));
+    let policy = if query.v.is_some() {
+        "private, max-age=86400"
+    } else {
+        "private, no-cache"
+    };
 
     serve_file_slice_with_range(
         ServeSliceOptions {
@@ -1549,11 +1570,27 @@ pub async fn get_hls_segment(
             slice_len: meta.len(),
             content_type: mime,
             etag: &etag,
-            cache_control: Some("private, max-age=86400"),
+            cache_control: Some(policy),
             download_filename: None,
             extra_header: None,
         },
         &req_headers,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_movies_do_not_reuse_previous_segments_or_conversion_paths() {
+        let raw="#EXTM3U\r\n#EXTINF:2.5,\r\nseg_0000.ts\r\n#EXTINF:1.3,\r\nseg_10000.m4s\r\n#EXT-X-ENDLIST\r\n";
+        let fresh = versioned_playlist(raw, 4);
+        assert_eq!(fresh,"#EXTM3U\n#EXTINF:2.5,\nseg_0000.ts?v=4\n#EXTINF:1.3,\nseg_10000.m4s?v=4\n#EXT-X-ENDLIST\n");
+        assert_ne!(versioned_playlist(raw, 0), fresh);
+        assert_eq!(cache_stem("sample", 0), "sample");
+        assert_eq!(cache_stem("sample", 1), "sample-r1");
+        assert_eq!(preview_name("sample", 1), "sample-r1.webp");
+    }
 }
