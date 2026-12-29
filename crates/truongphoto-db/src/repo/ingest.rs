@@ -4,7 +4,7 @@ use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExten
 use std::collections::HashMap;
 use truongphoto_core::models::{AssetKind, FileRole, PhotoMetaView, VideoMetaView};
 
-/// In-memory index entry for an `asset_files` row during incremental folder scans.
+/// Detailed record for one file when reconciling a change or move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingFileEntry {
     pub file_id: String,
@@ -101,35 +101,36 @@ fn compute_aspect_ratio(width: Option<u32>, height: Option<u32>) -> Option<f64> 
     }
 }
 
-/// Loads `rel_path -> ExistingFileEntry` for `folder_id` to enable O(1) `(size, mtime_ms)` skips.
+/// Just the metadata used during a directory walk. Keep one copy of each
+/// relative path as the map key. Fetch fingerprints only for changed files.
+#[derive(Debug)]
+pub struct IndexedFile {
+    pub file_id: String,
+    pub file_size: u64,
+    pub mtime_ms: i64,
+    pub is_missing: bool,
+}
+
 pub fn list_folder_file_index(
     conn: &Connection,
     folder_id: &str,
-) -> DbResult<HashMap<String, ExistingFileEntry>> {
+) -> DbResult<HashMap<String, IndexedFile>> {
     let mut stmt = conn.prepare(
-        "SELECT id, asset_id, rel_path, file_size, mtime_ms, partial_blake3, is_missing
-         FROM asset_files
-         WHERE folder_id = ?1",
+        "SELECT rel_path, id, file_size, mtime_ms, is_missing
+         FROM asset_files WHERE folder_id = ?1",
     )?;
     let rows = stmt.query_map(params![folder_id], |row| {
-        let size: i64 = row.get(3)?;
-        Ok(ExistingFileEntry {
-            file_id: row.get(0)?,
-            asset_id: row.get(1)?,
-            rel_path: row.get(2)?,
-            file_size: u64::try_from(size).unwrap_or(0),
-            mtime_ms: row.get(4)?,
-            partial_blake3: row.get(5)?,
-            is_missing: row.get::<_, i64>(6)? != 0,
-        })
+        Ok((
+            row.get(0)?,
+            IndexedFile {
+                file_id: row.get(1)?,
+                file_size: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                mtime_ms: row.get(3)?,
+                is_missing: row.get(4)?,
+            },
+        ))
     })?;
-
-    let mut map = HashMap::new();
-    for row in rows {
-        let entry = row?;
-        map.insert(entry.rel_path.clone(), entry);
-    }
-    Ok(map)
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// `O(log N)` lookup of a single indexed file by `(folder_id, rel_path)` using the unique index.

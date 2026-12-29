@@ -3,7 +3,7 @@ use crate::state::AppState;
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -485,18 +485,22 @@ async fn run_folder_scan(
 
     let root_path = PathBuf::from(&folder.root_path);
     let skip_dirs = app_owned_dirs_inside(state, &root_path).await?;
-    // The index moves into the walk and back (no copy of a possibly 100k-entry map).
+    // Consume the map on the blocking worker. The import phase needs
+    // just the changed files and the ids left over after a complete walk.
     let walk_cancel = cancel.clone();
     let walk_shutdown = state.shutdown_token.clone();
-    let (candidates, seen_rel_paths, walk_had_errors, existing_index) =
-        tokio::task::spawn_blocking(move || {
-            let _background = truongphoto_core::process::background_priority();
-            let stop = || walk_cancel.is_cancelled() || walk_shutdown.is_cancelled();
-            let (c, seen, errs) =
-                walk_folder_candidates(&root_path, &existing_index, &skip_dirs, &stop);
-            (c, seen, errs, existing_index)
-        })
-        .await?;
+    let FolderWalk {
+        candidates,
+        missing_ids,
+        saw_file,
+        present,
+        walk_had_errors,
+    } = tokio::task::spawn_blocking(move || {
+        let _background = truongphoto_core::process::background_priority();
+        let stop = || walk_cancel.is_cancelled() || walk_shutdown.is_cancelled();
+        walk_folder_candidates(&root_path, existing_index, &skip_dirs, &stop)
+    })
+    .await?;
     // Removing the folder (or quitting) stops a long walk of a slow drive part way.
     if state.shutdown_token.is_cancelled() || cancel.is_cancelled() {
         let _ = mark_job_cancelled(state, job_id).await;
@@ -512,19 +516,12 @@ async fn run_folder_scan(
     let mut marked_missing_at: Option<i64> = None;
     // Pass 1: mark disappeared paths missing ONLY if root walk had zero I/O errors.
     if !walk_had_errors {
-        let missing_ids: Vec<String> = existing_index
-            .values()
-            .filter(|e| !e.is_missing && !seen_rel_paths.contains(&e.rel_path))
-            .map(|e| e.file_id.clone())
-            .collect();
-        let present = existing_index.values().filter(|e| !e.is_missing).count();
         // A drive with no volume id (network shares, some external drives) can't be told apart
         // from an empty folder left at the same path after an unclean unmount. If a scan of such
         // a folder sees *nothing at all* where there used to be photos, don't treat them as
         // deleted: that would drop favourites, albums and faces. (Moves and partial deletions
         // still go through normally: files are seen elsewhere in the folder then.)
-        let suspicious_mass_loss =
-            folder.volume_uuid.is_none() && present > 20 && seen_rel_paths.is_empty();
+        let suspicious_mass_loss = folder.volume_uuid.is_none() && present > 20 && !saw_file;
         if suspicious_mass_loss {
             tracing::warn!(
                 folder = %folder.root_path,
@@ -955,58 +952,74 @@ pub(crate) async fn app_owned_dirs_inside(
     .await?)
 }
 
+struct FolderWalk {
+    candidates: Vec<CandidateFile>,
+    missing_ids: Vec<String>,
+    saw_file: bool,
+    present: usize,
+    walk_had_errors: bool,
+}
+
+fn include_entry(
+    entry: &walkdir::DirEntry,
+    existing_index: &HashMap<String, repo::ingest::IndexedFile>,
+    root_path: &Path,
+    skip_dirs: &[PathBuf],
+) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    if is_ignored_entry(name) {
+        return false;
+    }
+    // Another app's library: skipped, unless photos from it were already imported
+    // (skipping those would mark them missing and drop their albums and faces).
+    if entry.file_type().is_dir() && truongphoto_media::classify::is_other_app_library(name) {
+        let Some(rel) = compute_rel_path(root_path, entry.path()) else {
+            return false;
+        };
+        let prefix = format!("{rel}/");
+        if !existing_index.keys().any(|k| k.starts_with(&prefix)) {
+            return false;
+        }
+    }
+    !(entry.file_type().is_dir()
+        && !skip_dirs.is_empty()
+        && entry
+            .path()
+            .strip_prefix(root_path)
+            .is_ok_and(|rel| skip_dirs.iter().any(|d| d == rel)))
+}
+
 fn walk_folder_candidates(
     root_path: &Path,
-    existing_index: &HashMap<String, repo::ingest::ExistingFileEntry>,
+    mut existing_index: HashMap<String, repo::ingest::IndexedFile>,
     skip_dirs: &[PathBuf],
     stop: &dyn Fn() -> bool,
-) -> (Vec<CandidateFile>, HashSet<String>, bool) {
+) -> FolderWalk {
     let mut candidates = Vec::new();
-    let mut seen_rel_paths = HashSet::new();
+    let mut saw_file = false;
+    let present = existing_index
+        .values()
+        .filter(|entry| !entry.is_missing)
+        .count();
     let mut walk_had_errors = false;
 
-    let walker = WalkDir::new(root_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let Some(name) = entry.file_name().to_str() else {
-                return false;
-            };
-            if is_ignored_entry(name) {
-                return false;
-            }
-            // Another app's library: skipped, unless photos from it were already imported
-            // (skipping those would mark them missing and drop their albums and faces).
-            if entry.file_type().is_dir() && truongphoto_media::classify::is_other_app_library(name)
-            {
-                let Some(rel) = compute_rel_path(root_path, entry.path()) else {
-                    return false;
-                };
-                let prefix = format!("{rel}/");
-                if !existing_index.keys().any(|k| k.starts_with(&prefix)) {
-                    return false;
-                }
-            }
-            !(entry.file_type().is_dir()
-                && !skip_dirs.is_empty()
-                && entry
-                    .path()
-                    .strip_prefix(root_path)
-                    .is_ok_and(|rel| skip_dirs.iter().any(|d| d == rel)))
-        });
-
+    let mut walker = WalkDir::new(root_path).follow_links(false).into_iter();
     // One summary line per walk: an unplugged drive would otherwise log one line per file.
     let mut walk_errors = 0usize;
     let mut first_walk_error: Option<String> = None;
-    for (visited, item) in walker.enumerate() {
+    let mut visited = 0usize;
+    while let Some(item) = walker.next() {
         // A partial walk must not mark the rest missing; the caller drops it anyway.
         if visited % 256 == 0 && stop() {
             walk_had_errors = true;
             break;
         }
+        visited += 1;
         let entry = match item {
             Ok(e) => e,
             Err(err) => {
@@ -1019,6 +1032,12 @@ fn walk_folder_candidates(
             }
         };
 
+        if !include_entry(&entry, &existing_index, root_path, skip_dirs) {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1044,7 +1063,8 @@ fn walk_folder_candidates(
         };
         // Seen even when empty: a file caught mid-copy (0 bytes for a moment) must not be
         // treated as deleted, which would drop the photo's favourites, albums and faces.
-        seen_rel_paths.insert(rel_path.clone());
+        saw_file = true;
+        let known = existing_index.remove(&rel_path);
 
         let file_size = meta.len();
         if file_size == 0 {
@@ -1053,7 +1073,7 @@ fn walk_folder_candidates(
 
         let mtime_ms = system_time_to_ms(meta.modified().ok());
 
-        if let Some(ex) = existing_index.get(&rel_path) {
+        if let Some(ex) = known {
             if !ex.is_missing && ex.file_size == file_size && ex.mtime_ms == mtime_ms {
                 continue;
             }
@@ -1076,7 +1096,22 @@ fn walk_folder_candidates(
         );
     }
 
-    (candidates, seen_rel_paths, walk_had_errors)
+    let missing_ids = if walk_had_errors {
+        Vec::new()
+    } else {
+        existing_index
+            .into_values()
+            .filter(|entry| !entry.is_missing)
+            .map(|entry| entry.file_id)
+            .collect()
+    };
+    FolderWalk {
+        candidates,
+        missing_ids,
+        saw_file,
+        present,
+        walk_had_errors,
+    }
 }
 
 /// Reusable single-file ingest entry point used by folder scanner, FS watcher, and streaming uploads.
@@ -1764,6 +1799,50 @@ async fn read_backfill_updates(
 #[cfg(test)]
 mod scan_turn_tests {
     use super::ScanCoordinator;
+
+    #[test]
+    fn walk_retains_empty_files_and_never_marks_missing_on_an_incomplete_pass() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("writing.jpg"), []).unwrap();
+        std::fs::write(root.join("saved.jpg"), [1, 2, 3]).unwrap();
+        std::fs::write(root.join("returned.jpg"), [1, 2, 3]).unwrap();
+        std::fs::create_dir(root.join("cache")).unwrap();
+        std::fs::write(root.join("cache/skip.jpg"), [1, 2, 3]).unwrap();
+        let mtime = system_time_to_ms(
+            std::fs::metadata(root.join("saved.jpg"))
+                .unwrap()
+                .modified()
+                .ok(),
+        );
+        let index = || {
+            ["writing", "saved", "returned", "gone", "old"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        format!("{id}.jpg"),
+                        repo::ingest::IndexedFile {
+                            file_id: id.into(),
+                            file_size: 3,
+                            mtime_ms: mtime,
+                            is_missing: matches!(id, "old" | "returned"),
+                        },
+                    )
+                })
+                .collect()
+        };
+        let pass = walk_folder_candidates(root, index(), &[PathBuf::from("cache")], &|| false);
+        assert!(pass.saw_file && !pass.walk_had_errors);
+        assert_eq!(pass.present, 3);
+        assert_eq!(pass.missing_ids, ["gone"]);
+        assert_eq!(pass.candidates.len(), 1);
+        assert_eq!(pass.candidates[0].rel_path, "returned.jpg");
+
+        let partial = walk_folder_candidates(root, index(), &[], &|| true);
+        assert!(partial.walk_had_errors);
+        assert!(partial.missing_ids.is_empty());
+    }
 
     #[test]
     fn idle_turn_is_refused_while_a_scan_runs_or_waits() {
