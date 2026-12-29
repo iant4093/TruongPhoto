@@ -1,5 +1,7 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Play } from 'lucide-react';
 import type { PlaybackInfo } from '../types/api';
+import { desktopWindowHidden, observeVisibilitySignals } from '../lib/pageVisibility';
 import { isTauri } from '../lib/tauri';
 
 export interface VideoPlayerProps {
@@ -10,7 +12,36 @@ export interface VideoPlayerProps {
   className?: string;
 }
 
-export const VideoPlayer: React.FC<VideoPlayerProps> = ({
+const CONVERSION_WAIT_MS = 20 * 60 * 1000;
+
+function shouldPause(video: HTMLVideoElement): boolean {
+  if (document.pictureInPictureElement === video) return false;
+  const webkit = video as HTMLVideoElement & {
+    webkitCurrentPlaybackTargetIsWireless?: boolean;
+    webkitPresentationMode?: string;
+  };
+  if (
+    webkit.webkitCurrentPlaybackTargetIsWireless ||
+    webkit.webkitPresentationMode === 'picture-in-picture'
+  )
+    return false;
+
+  // Keep playing in covered desktop windows. A close to the tray is a separate signal,
+  // including on Windows where document.hidden can stay false.
+  return (
+    desktopWindowHidden() ||
+    (document.hidden && !isTauri() && !!window.matchMedia?.('(pointer: coarse)').matches)
+  );
+}
+
+// Remount the controls on a new movie. A previous play request must never opt the next
+// video into a potentially multi-minute server conversion.
+export const VideoPlayer: React.FC<VideoPlayerProps> = (props) => {
+  const { mode, hls_url, direct_url, original_url } = props.playback;
+  return <VideoSource key={JSON.stringify([mode, hls_url, direct_url, original_url])} {...props} />;
+};
+
+const VideoSource: React.FC<VideoPlayerProps> = ({
   playback,
   posterUrl,
   autoPlay = false,
@@ -18,8 +49,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   className,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-
-  const targetTimestampSec =
+  const hlsUrl = playback.mode === 'hls' ? playback.hls_url : null;
+  const directUrl =
+    playback.direct_url ?? (playback.mode === 'direct' ? playback.original_url : null);
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const wantsPlay = autoPlay || attempt > 0;
+  const waitingForPlay = !!hlsUrl && !wantsPlay;
+  const startSec =
     typeof initialTimestampSec === 'number' &&
     Number.isFinite(initialTimestampSec) &&
     initialTimestampSec > 0
@@ -28,275 +66,214 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video) {
-      return;
-    }
+    if (!video || waitingForPlay) return;
 
-    let didSeek = false;
-    const seekToInitial = () => {
-      if (didSeek || targetTimestampSec === null) return;
-      didSeek = true;
-      try {
-        video.currentTime = targetTimestampSec;
-      } catch {
-        // Ignore seek errors before media is seekable
-      }
-    };
-
-    const releaseVideoMedia = () => {
-      if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) return;
-      try {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      } catch {
-        // Ignore cleanup errors on detached media elements
-      }
-    };
-
-    const onLoadedMetadata = () => {
-      seekToInitial();
-    };
-
-    if (playback.mode !== 'hls' || !playback.hls_url) {
-      if (targetTimestampSec !== null) {
-        if (video.readyState >= 1) {
-          seekToInitial();
-        } else {
-          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        }
-      }
-      return () => {
-        video.removeEventListener('loadedmetadata', onLoadedMetadata);
-        releaseVideoMedia();
-      };
-    }
-
-    const hlsUrl = playback.hls_url;
-    const canPlayNativeHls = video.canPlayType('application/vnd.apple.mpegurl') !== '';
-    // Apple devices (Safari, iPhone, the macOS app) get the built-in HLS player, because only
-    // it can be sent to a TV with AirPlay; hls.js streams can't. Everywhere else hls.js plays it.
-    const airPlayCapable =
-      typeof window !== 'undefined' && 'WebKitPlaybackTargetAvailabilityEvent' in window;
-    const mseAvailable =
-      typeof window !== 'undefined' && ('MediaSource' in window || 'ManagedMediaSource' in window);
-
-    if (canPlayNativeHls && (airPlayCapable || !mseAvailable)) {
-      // The first play of a long video waits while the server converts it, and the built-in
-      // player gives up on a slow playlist. Wait for the playlist here first (the server keeps
-      // converting between tries), then hand the ready playlist to the player.
-      const abort = new AbortController();
-      let cancelled = false;
-      const startNative = () => {
-        if (cancelled) return;
-        if (targetTimestampSec !== null) {
-          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        }
-        video.src = hlsUrl;
-        if (autoPlay) {
-          void video.play().catch(() => {});
-        }
-      };
-      const waitForPlaylist = async () => {
-        const deadline = Date.now() + 20 * 60 * 1000;
-        while (!cancelled && Date.now() < deadline) {
-          try {
-            const res = await fetch(hlsUrl, { credentials: 'include', signal: abort.signal });
-            // Only a dropped or timed-out wait is tried again; any other answer (a failed
-            // conversion included, which a retry would only start over) goes to the player.
-            if (res.status !== 502 && res.status !== 503 && res.status !== 504) return;
-          } catch {
-            if (cancelled) return;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
-      };
-      void waitForPlaylist().then(startNative);
-      return () => {
-        cancelled = true;
-        abort.abort();
-        video.removeEventListener('loadedmetadata', onLoadedMetadata);
-        releaseVideoMedia();
-      };
-    }
-
-    // hls.js (~400 KB) loads the first time a streamed video plays.
-    if (mseAvailable) {
-      let cancelled = false;
-      let hls: import('hls.js').default | null = null;
-      // Without hls.js: the built-in HLS player if there is one, else the original file.
-      const playWithoutHlsJs = () => {
-        const src = canPlayNativeHls ? hlsUrl : playback.direct_url;
-        if (!src) return;
-        if (targetTimestampSec !== null) {
-          video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-        }
-        video.src = src;
-        if (autoPlay) {
-          void video.play().catch(() => {});
-        }
-      };
-      void import('hls.js')
-        .then(({ default: Hls }) => {
-          if (cancelled) return;
-          if (!Hls.isSupported()) {
-            playWithoutHlsJs();
-            return;
-          }
-          const player = new Hls({
-            xhrSetup: (xhr) => {
-              xhr.withCredentials = true;
-            },
-            // The first play of a long video waits while the server converts it (minutes for
-            // a 4K clip without a hardware encoder): keep waiting instead of giving up after 20 s.
-            manifestLoadPolicy: {
-              default: {
-                maxTimeToFirstByteMs: Infinity,
-                maxLoadTimeMs: 20 * 60 * 1000,
-                timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
-                errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
-              },
-            },
-          });
-          hls = player;
-          if (targetTimestampSec !== null) {
-            video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-          }
-          player.loadSource(hlsUrl);
-          player.attachMedia(video);
-          let recoveryAttempts = 0;
-          player.on(Hls.Events.ERROR, (_event, data) => {
-            if (!data.fatal) return;
-            if (recoveryAttempts < 2) {
-              recoveryAttempts += 1;
-              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                player.startLoad();
-                return;
-              }
-              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                player.recoverMediaError();
-                return;
-              }
-            }
-            player.destroy();
-            hls = null;
-            playWithoutHlsJs();
-          });
-          player.on(Hls.Events.MANIFEST_PARSED, () => {
-            if (targetTimestampSec !== null && video.readyState >= 1) {
-              seekToInitial();
-            } else if (targetTimestampSec !== null) {
-              try {
-                video.currentTime = targetTimestampSec;
-                didSeek = true;
-              } catch {
-                // Will seek on loadedmetadata once init segment parses
-              }
-            }
-            if (autoPlay) {
-              void video.play().catch(() => {});
-            }
-          });
-        })
-        .catch(() => {
-          // The streaming library could not load (offline, or files changed by an update).
-          if (cancelled) return;
-          playWithoutHlsJs();
-        });
-      return () => {
-        cancelled = true;
-        video.removeEventListener('loadedmetadata', onLoadedMetadata);
-        hls?.destroy();
-        releaseVideoMedia();
-      };
-    }
-
-    if (playback.direct_url) {
-      if (targetTimestampSec !== null) {
-        video.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
-      }
-      video.src = playback.direct_url;
-      if (video.readyState >= 1) {
-        seekToInitial();
-      }
-      return () => {
-        video.removeEventListener('loadedmetadata', onLoadedMetadata);
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      };
-    }
-
-    return undefined;
-  }, [playback.mode, playback.hls_url, playback.direct_url, autoPlay, targetTimestampSec]);
-
-  // A window closed to the tray (or a phone tab in the background) keeps playing sound
-  // otherwise. Picture in picture and AirPlay are left alone, since those are watched elsewhere.
-  useEffect(() => {
-    const onVisibilityChange = () => {
-      const video = videoRef.current;
-      if (!document.hidden || !video || video.paused) return;
-      if (document.pictureInPictureElement === video) return;
-      const webkit = video as HTMLVideoElement & {
-        webkitCurrentPlaybackTargetIsWireless?: boolean;
-        webkitPresentationMode?: string;
-      };
-      if (webkit.webkitCurrentPlaybackTargetIsWireless) return;
-      if (webkit.webkitPresentationMode === 'picture-in-picture') return;
-      if (!isTauri()) {
-        // Phone browsers: a tab in the background. Desktop browsers count a covered or
-        // minimized window as hidden too, and someone may be listening there.
-        if (window.matchMedia?.('(pointer: coarse)').matches) video.pause();
-        return;
-      }
-      // The desktop window also counts as hidden when another window covers it (Mac) or it is
-      // minimized; only a window closed to the tray stops the sound.
-      void import('@tauri-apps/api/window')
-        .then(({ getCurrentWindow }) => getCurrentWindow().isVisible())
-        .then((visible) => {
-          if (!visible && document.hidden) video.pause();
-        })
-        .catch(() => {});
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    // Windows doesn't report a window hidden to the tray as hidden, so the app says so itself.
     let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    if (isTauri()) {
-      void import('@tauri-apps/api/event')
-        .then(({ listen }) =>
-          listen('main-window-hidden', () => {
-            const video = videoRef.current;
-            if (!video || video.paused || document.pictureInPictureElement === video) return;
-            video.pause();
-          }),
-        )
-        .then((fn) => {
-          if (cancelled) fn();
-          else unlisten = fn;
-        })
-        .catch(() => {});
-    }
-    return () => {
-      cancelled = true;
-      unlisten?.();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, []);
+    let activePlayer: import('hls.js').default | null = null;
+    const abort = new AbortController();
+    let retryWait: number | undefined;
+    let startupDeadline: number | undefined;
+    let pauseRequested = shouldPause(video);
+    let prepareTimer: number | undefined;
 
-  const directSrc =
-    playback.mode === 'direct' ? (playback.direct_url ?? playback.original_url) : undefined;
+    const handleHidden = () => {
+      if (shouldPause(video)) {
+        pauseRequested = true;
+        if (!video.paused) video.pause();
+      }
+    };
+    const unobserve = observeVisibilitySignals(handleHidden);
+    const tryPlaying = () => {
+      if (wantsPlay && !pauseRequested && !cancelled && !shouldPause(video)) {
+        // A slow conversion can outlive the user gesture on iOS. Keep native Play available.
+        void video.play().catch(() => {});
+      }
+    };
+    const clearWaiting = () => {
+      window.clearTimeout(prepareTimer);
+      window.clearTimeout(startupDeadline);
+      window.clearTimeout(retryWait);
+    };
+    const ready = () => {
+      clearWaiting();
+      if (!cancelled) setPreparing(false);
+    };
+    const seek = () => {
+      if (startSec !== null) {
+        try {
+          video.currentTime = startSec;
+        } catch {
+          // A stream without a seekable range can still play from the beginning.
+        }
+      }
+    };
+    const detach = () => {
+      if (cancelled) return;
+      cancelled = true;
+      clearWaiting();
+      abort.abort();
+      unobserve();
+      video.removeEventListener('play', handleHidden);
+      video.removeEventListener('loadedmetadata', seek);
+      video.removeEventListener('loadedmetadata', ready);
+      video.removeEventListener('error', fail);
+      activePlayer?.destroy();
+      const simulated = /jsdom/i.test(navigator.userAgent);
+      if (!simulated) video.pause();
+      video.removeAttribute('src');
+      if (!simulated) video.load();
+    };
+    function fail() {
+      if (cancelled) return;
+      detach();
+      setPreparing(false);
+      setFailed(true);
+    }
+    const playNative = (url: string | null) => {
+      if (cancelled) return;
+      if (!url) return fail();
+      video.addEventListener('error', fail);
+      video.src = url;
+      tryPlaying();
+    };
+    video.addEventListener('play', handleHidden);
+    video.addEventListener('loadedmetadata', seek, { once: true });
+    video.addEventListener('loadedmetadata', ready, { once: true });
+
+    if (!hlsUrl) {
+      // Assign and detach in the same effect. Changing a search timestamp or a StrictMode
+      // remount otherwise removes a src that React has already committed.
+      playNative(directUrl);
+      return detach;
+    }
+
+    prepareTimer = window.setTimeout(() => setPreparing(true), 700);
+    startupDeadline = window.setTimeout(fail, CONVERSION_WAIT_MS);
+    const native = !!video.canPlayType('application/vnd.apple.mpegurl');
+    const airplay = 'WebKitPlaybackTargetAvailabilityEvent' in window;
+    const mse = 'MediaSource' in window || 'ManagedMediaSource' in window;
+
+    // Native players can time out well before the server finishes the first conversion.
+    // Wait for a playlist, retrying only transient gateway errors and interrupted requests.
+    const waitForNative = async () => {
+      while (!cancelled) {
+        try {
+          const res = await fetch(hlsUrl, { credentials: 'include', signal: abort.signal });
+          void res.body?.cancel().catch(() => {});
+          if (res.ok) return playNative(hlsUrl);
+          if (![502, 503, 504].includes(res.status)) return fail();
+        } catch {
+          if (cancelled) return;
+        }
+        await new Promise<void>((resolve) => {
+          retryWait = window.setTimeout(resolve, 2000);
+        });
+      }
+    };
+    const fallback = () => {
+      if (cancelled) return;
+      activePlayer?.destroy();
+      activePlayer = null;
+      if (native) void waitForNative();
+      else playNative(directUrl);
+    };
+    if (!mse || (native && airplay)) {
+      fallback();
+      return detach;
+    }
+
+    void import('hls.js')
+      .then(({ default: Hls }) => {
+        if (cancelled) return;
+        if (!Hls.isSupported()) return fallback();
+        const player = new Hls({
+          xhrSetup: (xhr) => {
+            xhr.withCredentials = true;
+          },
+          // Bound the media kept behind the playhead, even during long recordings.
+          backBufferLength: 15,
+          maxMaxBufferLength: 60,
+          startPosition: startSec ?? -1,
+          manifestLoadPolicy: {
+            default: {
+              maxTimeToFirstByteMs: Infinity,
+              maxLoadTimeMs: CONVERSION_WAIT_MS,
+              timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+              errorRetry: { maxNumRetry: 1, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+            },
+          },
+        });
+        activePlayer = player;
+        let recoveryAttempts = 0;
+        let parsed = false;
+        player.on(Hls.Events.ERROR, (_event, data) => {
+          if (cancelled || player !== activePlayer || !data.fatal) return;
+          // startLoad can only retry segments after the manifest has been parsed.
+          if (parsed && recoveryAttempts < 2) {
+            recoveryAttempts += 1;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              player.startLoad(video.currentTime);
+              return;
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+              player.recoverMediaError();
+              return;
+            }
+          }
+          fallback();
+        });
+        player.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (cancelled || player !== activePlayer || parsed) return;
+          parsed = true;
+          tryPlaying();
+        });
+        player.attachMedia(video);
+        player.loadSource(hlsUrl);
+      })
+      .catch(fallback);
+    return detach;
+  }, [hlsUrl, directUrl, wantsPlay, waitingForPlay, attempt, startSec]);
+
+  const requestPlay = () => {
+    setFailed(false);
+    setAttempt((n) => n + 1);
+    videoRef.current?.focus({ preventScroll: true });
+  };
 
   return (
-    <video
-      ref={videoRef}
-      src={directSrc}
-      poster={posterUrl}
-      controls
-      playsInline
-      x-webkit-airplay="allow"
-      autoPlay={autoPlay}
-      className={className}
-    />
+    <>
+      <video
+        ref={videoRef}
+        poster={posterUrl}
+        preload="metadata"
+        controls={!waitingForPlay && !failed}
+        playsInline
+        x-webkit-airplay="allow"
+        className={className}
+        tabIndex={waitingForPlay || failed ? -1 : 0}
+      />
+      {waitingForPlay ? (
+        <button
+          type="button"
+          data-video-start
+          className="lightbox-video-play"
+          onClick={requestPlay}
+          aria-label="Play video"
+        >
+          <Play size={28} fill="currentColor" aria-hidden="true" />
+        </button>
+      ) : failed ? (
+        <div className="lightbox-recovery is-video">
+          <span role="alert">This video couldn’t play. Try again or download the original.</span>
+          <button className="button" data-video-start type="button" onClick={requestPlay}>
+            Retry video
+          </button>
+        </div>
+      ) : preparing ? (
+        <div className="lightbox-recovery is-video" role="status">
+          Preparing video… Long videos can take a few minutes.
+        </div>
+      ) : null}
+    </>
   );
 };

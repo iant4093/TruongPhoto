@@ -871,6 +871,12 @@ export const Lightbox: React.FC = () => {
             });
             break;
           }
+          const start = stageRef.current?.querySelector<HTMLButtonElement>('[data-video-start]');
+          if (start) {
+            event.preventDefault();
+            if (!event.repeat) start.click();
+            break;
+          }
           const videoEl = stageRef.current?.querySelector('video');
           if (videoEl) {
             event.preventDefault();

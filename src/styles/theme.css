@@ -716,6 +716,30 @@ input[type='number'].text-input { width: 90px; }
   touch-action: auto;
 }
 
+.lightbox-video-play {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  padding-left: 4px;
+  border: 1px solid #ffffff8a;
+  border-radius: 50%;
+  background: #101010d9;
+  color: white;
+  box-shadow: 0 2px 12px #0005;
+  cursor: pointer;
+}
+.lightbox-video-play:hover { background: #101010; }
+.lightbox-video-play:focus-visible { outline: 3px solid white; outline-offset: 4px; }
+.lightbox-stage .lightbox-recovery.is-video {
+  bottom: auto;
+  max-width: min(440px, calc(100% - 110px));
+  max-height: 90%;
+  overflow: auto;
+}
+.lightbox-recovery.is-video[role="status"] { pointer-events: none; }
+
 /* Phones open their own image menu on a long press, which steals hold-to-play for Live Photos.
    Other photos keep it (Save to Photos, Copy). */
 .lightbox-stage.is-live img,

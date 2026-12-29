@@ -3,6 +3,10 @@
 let desktopHidden = false;
 const desktopListeners = new Set<() => void>();
 
+export function desktopWindowHidden(): boolean {
+  return desktopHidden;
+}
+
 export function pageHidden(): boolean {
   return (
     desktopHidden ||
@@ -24,6 +28,12 @@ export function observeVisibility(change: () => void): () => void {
     previous = hidden;
     change();
   };
+  return observeVisibilitySignals(refresh);
+}
+
+// Media playback distinguishes a covered desktop window from one hidden to the tray.
+// It needs both signals even when their combined visibility has not changed.
+export function observeVisibilitySignals(refresh: () => void): () => void {
   desktopListeners.add(refresh);
   document.addEventListener('visibilitychange', refresh);
   return () => {
