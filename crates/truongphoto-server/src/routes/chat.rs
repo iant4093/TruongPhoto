@@ -1703,6 +1703,14 @@ pub async fn send_message(
         )
     {
         let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
+        // Pick the first usable images within the same ten search hits.
+        // On a CPU the full input can outlast the review timeout.
+        let image_limit =
+            if policy.mode == crate::ai::resources::Mode::Balanced && policy.gpu_layers == 0 {
+                usize::from(policy.cpu_threads).saturating_add(1).min(4)
+            } else {
+                MAX_VLM_RERANK_CANDIDATES
+            };
         let candidate_meta: Vec<(String, f32, Option<String>, Option<String>)> = search_resp
             .items
             .iter()
@@ -1745,19 +1753,19 @@ pub async fn send_message(
             let candidates: Vec<RerankCandidate> = candidate_meta
                 .into_iter()
                 .take_while(|_| lease.reviewing())
-                .map(|(asset_id, score, thumb_rel, caption_hint)| {
+                .filter_map(|(asset_id, score, thumb_rel, caption_hint)| {
                     let thumb_bytes = thumb_rel
                         .as_deref()
                         .and_then(|rel| safe_join_relative(&thumbs_dir, rel))
-                        .and_then(read_vlm_thumbnail)
-                        .unwrap_or_default();
-                    RerankCandidate {
+                        .and_then(read_vlm_thumbnail)?;
+                    Some(RerankCandidate {
                         asset_id,
                         score,
                         thumb_bytes,
                         caption_hint,
-                    }
+                    })
                 })
+                .take(image_limit)
                 .collect();
             if !lease.reviewing()
                 || host.resources.visual_limited(

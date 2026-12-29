@@ -169,6 +169,8 @@ describe('Installed application', () => {
           '--cache-ram',
           '128',
           '--no-repack',
+          '--image-max-tokens',
+          '70',
           '-b',
           '512',
           '-ub',
