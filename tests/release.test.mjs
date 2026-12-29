@@ -168,6 +168,11 @@ describe('Installed application', () => {
         expect(flags).toEqual([
           '--cache-ram',
           '128',
+          '--no-repack',
+          '-b',
+          '512',
+          '-ub',
+          '256',
           '--no-warmup',
           '--poll',
           '0',

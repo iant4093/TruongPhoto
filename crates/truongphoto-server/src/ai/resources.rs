@@ -125,6 +125,36 @@ impl Policy {
     }
 }
 
+/// Keep the same model of the compute buffers for cold and resident
+/// checks. The larger models also need room for longer contexts and a
+/// separate image encoder workspace, on top of the projector file.
+fn chat_buffers(large: bool, context: u32, projector: Option<u64>) -> u64 {
+    let (fixed, per_token) = if large {
+        (768 << 20, 96 << 10)
+    } else {
+        (512 << 20, 64 << 10)
+    };
+    let images = projector.map_or(0, |bytes| bytes.max(256 << 20) + (512 << 20));
+    fixed + u64::from(context) * per_token + images
+}
+
+// A user override can restore CPU repacking. Allow for both the original
+// mapping and the reformatted weights while the runtime is loading.
+fn repack_budget(weights: u64, setting: Option<&str>) -> u64 {
+    match setting {
+        None => 0,
+        Some(value)
+            if matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            ) =>
+        {
+            0
+        }
+        Some(_) => weights,
+    }
+}
+
 type QueueSample = (
     std::time::Instant,
     u64,
@@ -357,19 +387,18 @@ impl Resources {
             .first()
             .map_or(spec.approx_bytes, |f| f.approx_bytes);
         let projector = if options.visual {
-            spec.files
-                .get(1)
-                .map_or(0, |f| f.approx_bytes.max(256 << 20))
+            spec.files.get(1).map(|f| f.approx_bytes)
         } else {
-            0
+            None
         };
-        let overhead = (512 << 20) + u64::from(options.context) * (64 * 1024) + projector;
+        let overhead = chat_buffers(tier.is_large_model(), options.context, projector);
         let available = self.available.load(Ordering::Relaxed);
         // Partial offload still needs staging buffers and context. Budget a
         // conservative 24-layer model and allow for larger non-uniform layers.
         let gpu_weights = weights.saturating_mul(u64::from(options.gpu_layers).min(24)) / 24;
         let gpu_cost = gpu_weights + overhead;
-        let ram_cost = weights + overhead;
+        let repack = std::env::var("LLAMA_ARG_REPACK").ok();
+        let ram_cost = weights + overhead + repack_budget(weights, repack.as_deref());
         let ram_low =
             available != 0 && available < ram_cost + policy.ram_reserve(host.total_ram_bytes);
         let gpu_low = options.gpu_layers > 0
@@ -403,10 +432,10 @@ impl Resources {
             .chat_model_id()
             .and_then(truongphoto_ai::find_model_spec)
             .and_then(|spec| spec.files.get(1))
-            .map_or(0, |p| p.approx_bytes);
-        let extra = projector
-            + (512 << 20)
-            + u64::from(16384_u32.saturating_sub(policy.context)) * (64 * 1024);
+            .map(|p| p.approx_bytes);
+        let large = tier.is_large_model();
+        let extra = chat_buffers(large, policy.options(true).context, projector)
+            .saturating_sub(chat_buffers(large, policy.context, None));
         let free = self.available.load(Ordering::Relaxed);
         (free > 0 && free < extra + policy.ram_reserve(host.total_ram_bytes))
             || (policy.gpu_layers > 0
@@ -976,6 +1005,35 @@ mod tests {
         assert!(limited());
         assert!(!r.cold_start_limited(&host(), ChatTier::Tier0, false, false));
     }
+    #[test]
+    fn visual_admission_reserves_the_same_buffers_before_and_after_routing() {
+        let r = Resources::default();
+        let host = host();
+        let tier = ChatTier::Tier2Plus;
+        let spec = truongphoto_ai::find_model_spec(tier.chat_model_id().unwrap()).unwrap();
+        let weights = spec.files[0].approx_bytes;
+        let reserve = r.policy.read().ram_reserve(host.total_ram_bytes);
+        r.policy.write().gpu_layers = 0;
+        r.policy.write().context = 4096;
+        let text = weights + chat_buffers(true, 4096, None);
+        let visual = weights + chat_buffers(true, 16384, Some(spec.files[1].approx_bytes));
+        // Both include a margin over startup and generation on a 16 GiB
+        // CPU-only Windows runner, using the packaged 12B model.
+        assert!(text > (7400 << 20));
+        assert!(visual > (8600 << 20));
+        for (free, limited) in [(visual - 1, true), (visual, false)] {
+            r.available.store(free + reserve, Ordering::Relaxed);
+            assert!(!r.cold_start_limited(&host, tier, false, false));
+            assert_eq!(r.visual_limited(&host, tier, false), limited);
+            r.available.store(free + reserve - text, Ordering::Relaxed);
+            assert_eq!(r.visual_limited(&host, tier, true), limited);
+        }
+        for disabled in [None, Some("0"), Some("false"), Some("OFF")] {
+            assert_eq!(repack_budget(weights, disabled), 0);
+        }
+        assert_eq!(repack_budget(weights, Some("1")), weights);
+    }
+
     #[test]
     fn a_resident_text_model_does_not_guarantee_room_for_visual_reranking() {
         let host = host();

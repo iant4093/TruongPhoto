@@ -28,7 +28,20 @@ export async function verifyRuntime(source, installed, signedMac) {
   return entries.length;
 }
 
-const balancedFlags = ['--cache-ram', '128', '--no-warmup', '--poll', '0', '--poll-batch', '0'];
+const balancedFlags = [
+  '--cache-ram',
+  '128',
+  '--no-repack',
+  '-b',
+  '512',
+  '-ub',
+  '256',
+  '--no-warmup',
+  '--poll',
+  '0',
+  '--poll-batch',
+  '0',
+];
 
 // The desktop uses the launcher on macOS. Probe that signed path too. execFile
 // keeps stdin open while --version runs, unlike a synchronous spawn with EOF.

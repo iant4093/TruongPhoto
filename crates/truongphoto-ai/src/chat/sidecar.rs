@@ -80,7 +80,13 @@ fn inference_threads(options: ChatOptions, available: usize) -> usize {
     }
 }
 
-fn tune_inference(cmd: &mut Command, options: ChatOptions, direct_load: bool, packaged: bool) {
+fn tune_inference(
+    cmd: &mut Command,
+    tier: ChatTier,
+    options: ChatOptions,
+    direct_load: bool,
+    packaged: bool,
+) {
     if direct_load {
         cmd.args(["--load-mode", "dio"]);
     }
@@ -99,7 +105,17 @@ fn tune_inference(cmd: &mut Command, options: ChatOptions, direct_load: bool, pa
     if std::env::var_os("LLAMA_ARG_THREADS_HTTP").is_none() {
         cmd.env("LLAMA_ARG_THREADS_HTTP", "2");
     }
-    if !options.visual {
+    // Repacking Q4_0 can briefly keep a second copy of the CPU weights.
+    // On a 16 GiB Windows host the 12B model alone peaked above 12 GiB.
+    // Keep user overrides and avoid passing new flags to older servers.
+    if tier.is_large_model() && std::env::var_os("LLAMA_ARG_REPACK").is_none() {
+        if packaged {
+            cmd.arg("--no-repack");
+        } else {
+            cmd.env("LLAMA_ARG_REPACK", "0");
+        }
+    }
+    if !options.visual || packaged {
         cmd.args(["-b", "512", "-ub", "256"]);
     }
     // A real prompt is already waiting. Skip the dummy run and sleep
@@ -503,7 +519,7 @@ impl SidecarLlamaRouter {
                 .env("LLAMA_SERVER_CHILD_ROLE", "instance")
                 .stdin(Stdio::piped());
         }
-        tune_inference(&mut cmd, options, direct_load, packaged);
+        tune_inference(&mut cmd, tier, options, direct_load, packaged);
         // On a Mac the GPU shares the computer's memory, so the attention cache for the long
         // contexts above comes out of RAM: keep it 8-bit (about half the default, with no visible
         // change in answers; needs flash attention, which GPU runs use). On Windows it lives in
@@ -4102,7 +4118,7 @@ mod tests {
                 balanced,
                 ..Default::default()
             };
-            tune_inference(&mut cmd, options, direct, packaged);
+            tune_inference(&mut cmd, ChatTier::Tier1, options, direct, packaged);
             cmd.get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -4123,6 +4139,45 @@ mod tests {
         assert!(args(true, false, true)
             .windows(2)
             .any(|pair| pair == ["--load-mode", "dio"]));
+    }
+
+    #[test]
+    fn large_balanced_models_do_not_duplicate_cpu_weights_during_startup() {
+        for tier in [ChatTier::Tier2Plus, ChatTier::Tier3] {
+            for visual in [false, true] {
+                for balanced in [false, true] {
+                    for packaged in [false, true] {
+                        let mut cmd = Command::new("llama-server");
+                        let options = ChatOptions {
+                            balanced,
+                            visual,
+                            ..Default::default()
+                        };
+                        tune_inference(&mut cmd, tier, options, false, packaged);
+                        let args = cmd
+                            .get_args()
+                            .map(|arg| arg.to_str().unwrap())
+                            .collect::<Vec<_>>();
+                        let default_repack = std::env::var_os("LLAMA_ARG_REPACK").is_none();
+                        assert_eq!(
+                            args.contains(&"--no-repack"),
+                            balanced && packaged && default_repack
+                        );
+                        assert_eq!(
+                            cmd.get_envs()
+                                .any(|(name, value)| name == "LLAMA_ARG_REPACK"
+                                    && value.is_some_and(|v| v == "0")),
+                            balanced && !packaged && default_repack,
+                        );
+                        assert_eq!(
+                            args.windows(4)
+                                .any(|pair| pair == ["-b", "512", "-ub", "256"]),
+                            balanced && (!visual || packaged)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
