@@ -3,6 +3,7 @@ import { Play, X } from 'lucide-react';
 import { getOnThisDay, mediaThumbUrl } from '../lib/api';
 import { getSetting, setSetting } from '../lib/appSettings';
 import { observeAssetsTrashed } from '../lib/assetPatches';
+import { observeVisibility, pageHidden } from '../lib/pageVisibility';
 import { plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { OnThisDayYear } from '../types/api';
@@ -14,10 +15,6 @@ export const DISMISS_KEY = 'ui.onThisDay.hiddenDate';
 
 const localDateKey = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-
-function readHiddenToday(): boolean {
-  return getSetting<string | null>(DISMISS_KEY, null) === localDateKey(new Date());
-}
 
 /** `years` without the trashed photos (a year left with none goes); `years` itself if none shown. */
 export function dropTrashedFromYears(
@@ -40,25 +37,57 @@ export const OnThisDay: React.FC = () => {
   const openLightbox = useAppStore((s) => s.openLightbox);
   const libraryRevision = useAppStore((s) => s.libraryRevision);
   const [years, setYears] = useState<OnThisDayYear[]>([]);
-  const [hidden, setHidden] = useState(readHiddenToday);
+  const [date, setDate] = useState(() => new Date());
+  const [dismissed, setDismissed] = useState(() => getSetting<string | null>(DISMISS_KEY, null));
+  const day = localDateKey(date);
+  const hidden = dismissed === day;
 
   useEffect(() => {
-    if (hidden) return;
-    let cancelled = false;
-    getOnThisDay(new Date())
-      .then((res) => {
-        if (!cancelled) {
+    let timer: number | undefined;
+    let pending: AbortController | undefined;
+    let loaded = false;
+
+    const refresh = () => {
+      window.clearTimeout(timer);
+      if (pageHidden()) {
+        pending?.abort();
+        pending = undefined;
+        return;
+      }
+      const now = new Date();
+      if (day !== localDateKey(now)) {
+        setYears([]);
+        setDate(now);
+        return;
+      }
+      // Recompute local midnight on resume, including across a daylight-saving change.
+      const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      timer = window.setTimeout(refresh, Math.max(1, tomorrow.getTime() - now.getTime()));
+      if (hidden || loaded || pending) return;
+      pending = new AbortController();
+      const { signal } = pending;
+      getOnThisDay(now, signal)
+        .then((res) => {
+          if (signal.aborted) return;
+          loaded = true;
           const list = Array.isArray(res?.years) ? res.years : [];
           setYears(list.filter((y) => Array.isArray(y?.items) && y.items.length > 0));
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setYears([]);
-      });
-    return () => {
-      cancelled = true;
+        })
+        .catch(() => {
+          if (!signal.aborted) setYears([]);
+        })
+        .finally(() => {
+          if (!signal.aborted) pending = undefined;
+        });
     };
-  }, [hidden, libraryRevision]);
+    refresh();
+    const unsubscribe = observeVisibility(refresh);
+    return () => {
+      unsubscribe();
+      window.clearTimeout(timer);
+      pending?.abort();
+    };
+  }, [day, hidden, libraryRevision]);
 
   // Photos trashed in place (the timeline doesn't reload for them) leave here too.
   useEffect(
@@ -68,7 +97,7 @@ export const OnThisDay: React.FC = () => {
 
   if (hidden || years.length === 0) return null;
 
-  const today = new Date().toLocaleDateString(undefined, { month: 'long', day: 'numeric' });
+  const today = date.toLocaleDateString(undefined, { month: 'long', day: 'numeric' });
 
   return (
     <section className="on-this-day" aria-label="On this day">
@@ -106,8 +135,9 @@ export const OnThisDay: React.FC = () => {
           aria-label="Hide On this day until tomorrow"
           title="Hide until tomorrow"
           onClick={() => {
-            setSetting(DISMISS_KEY, localDateKey(new Date()));
-            setHidden(true);
+            setSetting(DISMISS_KEY, day);
+            setDismissed(day);
+            setYears([]);
           }}
         >
           <X size={14} />

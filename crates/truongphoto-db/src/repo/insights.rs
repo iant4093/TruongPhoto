@@ -4,7 +4,7 @@ use crate::error::DbResult;
 use crate::repo::assets::{build_asset_list_filter, row_to_asset_summary, AssetListQuery};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use truongphoto_core::models::AssetSummary;
+use truongphoto_core::models::{AssetSummary, OnThisDayYear};
 use truongphoto_core::rbac::RbacScope;
 
 /// Near-identical photos must differ in at most this many of the 64 dHash bits.
@@ -292,65 +292,113 @@ pub fn try_group_duplicates<E>(
     Ok(out)
 }
 
-/// Visible photo tiles (stacks collapsed) taken on `month`/`day` in years before `before_year`,
-/// newest first, as `(year, summary)`. Dates use each photo's own recorded time zone.
+/// Count the whole anniversary but only read full metadata and stack details
+/// for the page of photos we actually return. Ingest and date edits keep
+/// `assets.capture_at_ms` synchronized with the effective date used by the timeline.
 pub fn list_on_this_day(
     conn: &Connection,
     scope: &RbacScope,
     month: u32,
     day: u32,
     before_year: i32,
-) -> DbResult<Vec<(i32, AssetSummary)>> {
+    items_per_year: usize,
+) -> DbResult<Vec<OnThisDayYear>> {
+    use chrono::{Datelike, NaiveDate};
+    const DAY: i64 = 86_400_000;
+    let snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = snapshot.as_deref().unwrap_or(conn);
+    let mut folders = Vec::new();
+    let scope_sql = crate::rbac_sql::folder_clause("a", scope, &mut folders);
+    let visible = format!("a.deleted_at_ms IS NULL AND a.is_hidden=0 AND {scope_sql}");
+    // Two index seeks cover both bounds. Pad by one day because an
+    // offset can move the first or last UTC capture across New Year's midnight.
+    let bounds = format!(
+        "SELECT (SELECT a.capture_at_ms FROM assets a WHERE {visible} ORDER BY a.capture_at_ms LIMIT 1),
+                (SELECT a.capture_at_ms FROM assets a WHERE {visible} ORDER BY a.capture_at_ms DESC LIMIT 1)"
+    );
+    let (Some(first), Some(last)) = conn.query_row(&bounds, params_from_iter(&folders), |r| {
+        Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+    })?
+    else {
+        return Ok(Vec::new());
+    };
+    let first_year = chrono::DateTime::from_timestamp_millis(first.saturating_sub(DAY))
+        .map_or(-4713, |d| d.year().max(-4713));
+    let last_year = chrono::DateTime::from_timestamp_millis(last.saturating_add(DAY))
+        .map_or(9999, |d| d.year().min(9999))
+        .min(before_year.saturating_sub(1));
     let query = AssetListQuery {
         collapse_stacks: true,
         ..AssetListQuery::default()
     };
-    let Some((mut params, where_sql)) = build_asset_list_filter(scope, &query)? else {
+    let Some((mut args, filter)) = build_asset_list_filter(scope, &query)? else {
         return Ok(Vec::new());
     };
-    let md_idx = params.len() + 1;
-    params.push(Value::Text(format!("{month:02}-{day:02}")));
-    // Photos from 29 February show on the 28th in years without one.
-    let leap = |y: i32| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let md2_idx = params.len() + 1;
-    params.push(Value::Text(
-        if month == 2 && day == 28 && !leap(before_year) {
-            "02-29".to_string()
-        } else {
-            format!("{month:02}-{day:02}")
-        },
-    ));
-    let year_idx = params.len() + 1;
-    params.push(Value::Integer(i64::from(before_year)));
-    let local_secs =
-        "(COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms) / 1000 \
-                      + COALESCE(a.capture_tz_offset_m, 0) * 60)";
+    let joins = if matches!(scope, RbacScope::AdminAll) {
+        ""
+    } else {
+        // Restricted viewers need to elect a visible cover for each stack.
+        "LEFT JOIN deterministic_photo_meta p ON p.asset_id=a.id
+         LEFT JOIN asset_files af ON af.id=a.primary_file_id"
+    };
+    let lo = args.len() + 1;
+    let hi = lo + 1;
+    args.extend([Value::Null, Value::Null]);
+    // The first pair of comparisons uses the capture index. Only this short
+    // window needs an exact check against the photo's own time zone.
     let sql = format!(
-        "SELECT {cols}, CAST(strftime('%Y', {local_secs}, 'unixepoch') AS INTEGER) AS local_year
-         FROM assets a
-         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
-         LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
-         LEFT JOIN user_overrides o ON o.asset_id = a.id
-         LEFT JOIN asset_files af ON af.id = a.primary_file_id
-         WHERE {where_sql}
-           AND strftime('%m-%d', {local_secs}, 'unixepoch') IN (?{md_idx}, ?{md2_idx})
-           AND CAST(strftime('%Y', {local_secs}, 'unixepoch') AS INTEGER) < ?{year_idx}
-         ORDER BY a.capture_at_ms DESC, a.id DESC",
-        cols = crate::repo::assets::ASSET_SUMMARY_JOIN_COLUMNS,
+        "SELECT a.id FROM assets a {joins}
+         WHERE {filter}
+           AND a.capture_at_ms >= ?{lo} - {DAY} AND a.capture_at_ms < ?{hi} + {DAY}
+           AND a.capture_at_ms + COALESCE(a.capture_tz_offset_m,0)*60000 >= ?{lo}
+           AND a.capture_at_ms + COALESCE(a.capture_tz_offset_m,0)*60000 < ?{hi}
+         ORDER BY a.capture_at_ms DESC,a.id DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |row| {
-        let summary = row_to_asset_summary(row)?;
-        let year: i64 = row.get(21)?;
-        Ok((i32::try_from(year).unwrap_or(0), summary))
-    })?;
-    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
-    let mut summaries: Vec<AssetSummary> = out.iter().map(|(_, s)| s.clone()).collect();
-    crate::repo::stacks::hydrate_stack_summaries(conn, scope, &mut summaries)?;
-    for ((_, s), hydrated) in out.iter_mut().zip(summaries) {
-        *s = hydrated;
+    let include_leap_day =
+        month == 2 && day == 28 && NaiveDate::from_ymd_opt(before_year, 2, 29).is_none();
+    let mut years = Vec::new();
+    for year in (first_year..=last_year).rev() {
+        let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
+            continue;
+        };
+        let Some(midnight) = date.and_hms_opt(0, 0, 0) else {
+            continue;
+        };
+        let start = midnight.and_utc().timestamp_millis();
+        let days = if include_leap_day && NaiveDate::from_ymd_opt(year, 2, 29).is_some() {
+            2
+        } else {
+            1
+        };
+        args[lo - 1] = Value::Integer(start);
+        args[hi - 1] = Value::Integer(start + days * DAY);
+        let mut rows = stmt.query(params_from_iter(&args))?;
+        let mut total = 0;
+        let mut ids = Vec::<String>::new();
+        while let Some(row) = rows.next()? {
+            total += 1;
+            if ids.len() < items_per_year {
+                ids.push(row.get(0)?);
+            }
+        }
+        if total == 0 {
+            continue;
+        }
+        let mut map = crate::repo::search::load_asset_summaries_by_ids(conn, scope, &ids)?;
+        let mut items: Vec<_> = ids.iter().filter_map(|id| map.remove(id)).collect();
+        crate::repo::stacks::hydrate_stack_summaries(conn, scope, &mut items)?;
+        years.push(OnThisDayYear {
+            year,
+            years_ago: before_year.saturating_sub(year),
+            total,
+            items,
+        });
     }
-    Ok(out)
+    Ok(years)
 }
 
 /// A visible timeline tile reduced to what trips and year-in-review need.
@@ -370,8 +418,8 @@ pub struct TileMoment {
     pub geo_country: Option<String>,
 }
 
-/// Visit visible tiles once in effective capture order. Break ties in timeline order
-/// so favourites and trip covers remain stable when dates are edited.
+/// Stream in the same indexed order as the timeline. Ingest and edits maintain
+/// the effective capture time on the asset, including photo and video overrides.
 pub fn visit_tile_moments(
     conn: &Connection,
     scope: &RbacScope,
@@ -386,10 +434,10 @@ pub fn visit_tile_moments(
     };
     let sql = format!(
         "SELECT a.id,
-                COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms) AS effective_ms,
+                a.capture_at_ms,
                 COALESCE(a.capture_tz_offset_m, 0),
                 af.rel_path,
-                a.kind,
+                a.kind='video',
                 a.is_favorite,
                 a.sharpness,
                 p.camera_model,
@@ -401,19 +449,18 @@ pub fn visit_tile_moments(
          LEFT JOIN user_overrides o ON o.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
          WHERE {where_sql}
-         ORDER BY effective_ms, a.capture_at_ms, a.id"
+         ORDER BY a.capture_at_ms, a.id"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params), |row| {
         let capture_at_ms: i64 = row.get(1)?;
         let offset_m: i64 = row.get(2)?;
-        let kind: String = row.get(4)?;
         Ok(TileMoment {
             id: row.get(0)?,
             capture_at_ms,
             local_ms: capture_at_ms.saturating_add(offset_m.saturating_mul(60_000)),
             rel_path: row.get(3)?,
-            is_video: kind == "video",
+            is_video: row.get(4)?,
             is_favorite: row.get::<_, i64>(5)? != 0,
             sharpness: row.get::<_, Option<f64>>(6)?.map(|v| v as f32),
             camera_model: row.get(7)?,
@@ -457,8 +504,7 @@ pub fn list_tiles_in_range(
          LEFT JOIN user_overrides o ON o.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
          WHERE {where_sql}
-           AND COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms)
-               BETWEEN ?{start_idx} AND ?{end_idx}
+           AND a.capture_at_ms BETWEEN ?{start_idx} AND ?{end_idx}
          ORDER BY a.capture_at_ms DESC, a.id DESC
          LIMIT ?{limit_idx}",
         cols = crate::repo::assets::ASSET_SUMMARY_JOIN_COLUMNS,
@@ -486,15 +532,12 @@ pub fn people_by_local_year(
     let sql = format!(
         "WITH counts AS (
             SELECT f.person_id,
-                   CAST(strftime('%Y', (COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms)
-                        + COALESCE(a.capture_tz_offset_m, 0) * 60000) / 1000.0, 'unixepoch') AS INTEGER) AS yr,
+                   CAST(strftime('%Y', (a.capture_at_ms + COALESCE(a.capture_tz_offset_m, 0) * 60000)
+                        / 1000.0, 'unixepoch') AS INTEGER) AS yr,
                    COUNT(DISTINCT f.asset_id) AS n
             FROM faces f
             JOIN assets a ON a.id = f.asset_id
             JOIN people pe ON pe.id = f.person_id
-            LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
-            LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
-            LEFT JOIN user_overrides o ON o.asset_id = a.id
             WHERE f.person_id IS NOT NULL AND f.ignored = 0 AND pe.is_hidden = 0
               AND a.deleted_at_ms IS NULL AND a.is_hidden = 0 AND {rbac_clause}
             GROUP BY f.person_id, yr
@@ -874,6 +917,77 @@ mod tests {
         );
         assert_eq!(event_folder("JPEG/2026/IMG_1.JPG"), None);
         assert_eq!(event_folder("IMG_1.JPG"), None);
+    }
+
+    #[test]
+    fn daily_memories_count_before_limiting_and_use_the_visible_stack_cover() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch(
+            "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+             VALUES ('one','One','/one',1,1),('two','Two','/two',1,1);
+             INSERT INTO users(id, username, display_name, role, pin_hash, created_at_ms, updated_at_ms)
+              VALUES('owner','owner','Owner','admin','test',1,1);
+             INSERT INTO assets(id,folder_id,kind,capture_at_ms,capture_tz_offset_m,stack_group_id,stack_rank,created_at_ms,updated_at_ms)
+             VALUES('east','one','photo',-1,60,NULL,0,1,1),('west','two','photo',0,-60,NULL,0,1,1),
+                   ('file','one','photo',1,0,'s',0,1,1),('edit','two','photo',2,0,'s',1,1,1),
+                   ('leap','two','photo',1582934400000,0,NULL,0,1,1),
+                   ('next','one','photo',1583020800000,0,NULL,0,1,1);"
+        )?;
+        let admin = RbacScope::AdminAll;
+        let viewer = RbacScope::RestrictedFolders(vec!["one".to_owned()]);
+        let jan = list_on_this_day(&db, &admin, 1, 1, 2024, 1)?;
+        assert_eq!(jan.len(), 1);
+        assert_eq!(
+            (jan[0].year, jan[0].total, jan[0].items.len()),
+            (1970, 2, 1)
+        );
+        assert_eq!(jan[0].items[0].id, "edit");
+        assert_eq!(jan[0].items[0].stack_count, 2);
+        let scoped = list_on_this_day(&db, &viewer, 1, 1, 2024, 10)?;
+        assert_eq!(
+            scoped[0]
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["file", "east"]
+        );
+        assert_eq!(scoped[0].items[0].stack_count, 1);
+        assert_eq!(
+            list_on_this_day(&db, &admin, 12, 31, 2024, 1)?[0].year,
+            1969
+        );
+        assert!(list_on_this_day(&db, &viewer, 12, 31, 2024, 1)?.is_empty());
+        assert!(list_on_this_day(&db, &admin, 1, 1, 1970, 1)?.is_empty());
+        assert!(list_on_this_day(&db, &admin, 2, 28, 2024, 1)?.is_empty());
+        assert_eq!(
+            list_on_this_day(&db, &admin, 2, 28, 2023, 1)?[0].items[0].id,
+            "leap"
+        );
+        assert_eq!(
+            list_on_this_day(&db, &admin, 2, 29, 2024, 1)?[0].items[0].id,
+            "leap"
+        );
+        crate::repo::assets::upsert_user_overrides(
+            &db,
+            &admin,
+            "next",
+            "owner",
+            &truongphoto_core::models::UpdateOverridesRequest {
+                capture_at_ms: Some(100),
+                ..Default::default()
+            },
+        )?;
+        let moved = list_on_this_day(&db, &admin, 1, 1, 2024, 1)?;
+        assert_eq!(moved[0].items[0].id, "next");
+        assert_eq!(moved[0].total, 3);
+        assert_eq!(list_tiles_in_range(&db, &admin, 100, 100, 1)?[0].id, "next");
+        let mut times = Vec::new();
+        visit_tile_moments(&db, &admin, |m| times.push(m.capture_at_ms))?;
+        assert_eq!(times, [-1, 0, 2, 100, 1582934400000]);
+        Ok(())
     }
 
     #[test]

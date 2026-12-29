@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OnThisDay, DISMISS_KEY } from '../src/components/OnThisDay';
+import { setDesktopHidden } from '../src/lib/pageVisibility';
+import { setSetting } from '../src/lib/appSettings';
 import { MemoriesView } from '../src/components/views/MemoriesView';
 import { useAppStore } from '../src/store/useAppStore';
 
@@ -152,5 +155,64 @@ describe('Memories', () => {
     await screen.findByText('26');
     expect(radio(2026).getAttribute('aria-checked')).toBe('true');
     expect(lists).toBe(3);
+  });
+});
+
+describe('On this day', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    setDesktopHidden(false);
+    setSetting(DISMISS_KEY, null);
+  });
+
+  it('cancels an unfinished read on hide and waits for the window to return', () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+      signals.push(init.signal!);
+      return new Promise<Response>(() => {});
+    });
+    const { unmount } = render(<OnThisDay />);
+    expect(signals).toHaveLength(1);
+    act(() => setDesktopHidden(true));
+    expect(signals[0].aborted).toBe(true);
+    act(() => useAppStore.getState().bumpLibraryRevision());
+    expect(signals).toHaveLength(1);
+    act(() => setDesktopHidden(false));
+    expect(signals).toHaveLength(2);
+    unmount();
+    expect(signals[1].aborted).toBe(true);
+  });
+
+  it('shows the next date after dismissal without restarting or reading in the tray', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 59));
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      requests.push(url);
+      return json({
+        years: [
+          { year: 2020, years_ago: requests.length + 5, total: 1, items: [{ id: 'sample' }] },
+        ],
+      });
+    });
+    let remove: () => void = () => {};
+    await act(async () => {
+      remove = render(<OnThisDay />).unmount;
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Hide On this day until tomorrow' }));
+    expect(screen.queryByRole('region', { name: 'On this day' })).toBeNull();
+    act(() => setDesktopHidden(true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requests).toHaveLength(1);
+    await act(async () => setDesktopHidden(false));
+    expect(requests[1]).toContain('year=2027&month=1&day=1');
+    expect(screen.getByRole('button', { name: /7 years ago/ })).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+    });
+    expect(requests[2]).toContain('year=2027&month=1&day=2');
+    remove();
   });
 });

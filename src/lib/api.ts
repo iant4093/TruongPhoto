@@ -1294,7 +1294,10 @@ export const dismissDuplicates = (assetIds: string[]): Promise<void> =>
   });
 
 /** Photos taken on `date`'s month and day in earlier years (viewer's local date). */
-export const getOnThisDay = (date: Date = new Date()): Promise<OnThisDayResponse> => {
+export const getOnThisDay = (
+  date: Date = new Date(),
+  signal?: AbortSignal,
+): Promise<OnThisDayResponse> => {
   const query = new URLSearchParams({
     year: String(date.getFullYear()),
     month: String(date.getMonth() + 1),
@@ -1302,6 +1305,7 @@ export const getOnThisDay = (date: Date = new Date()): Promise<OnThisDayResponse
   });
   return request<OnThisDayResponse>(`/api/memories/on-this-day?${query.toString()}`, {
     method: 'GET',
+    signal,
   });
 };
 

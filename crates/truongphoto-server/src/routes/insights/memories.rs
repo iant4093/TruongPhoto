@@ -11,8 +11,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{atomic::Ordering, Arc};
 use truongphoto_core::{
-    NamedCount, OnThisDayResponse, OnThisDayYear, RangeAssetsResponse, RbacScope, TripSummary,
-    TripsResponse, YearInReviewResponse, YearPerson,
+    NamedCount, OnThisDayResponse, RangeAssetsResponse, RbacScope, TripSummary, TripsResponse,
+    YearInReviewResponse, YearPerson,
 };
 use truongphoto_db::{repo, repo::insights::TileMoment, rusqlite::Connection, DbResult};
 
@@ -34,8 +34,8 @@ pub async fn on_this_day(
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(q): Query<OnThisDayQuery>,
 ) -> Result<axum::response::Response, AppError> {
-    if !(1..=12).contains(&q.month) || !(1..=31).contains(&q.day) {
-        return Err(AppError::validation("month must be 1-12 and day 1-31."));
+    if chrono::NaiveDate::from_ymd_opt(q.year, q.month, q.day).is_none() {
+        return Err(AppError::validation("Choose a valid calendar date."));
     }
     let etag = crate::routes::etag::library_etag(
         &rbac,
@@ -48,41 +48,19 @@ pub async fn on_this_day(
     }
     let scope = rbac.scope;
     let (year, month, day) = (q.year, q.month, q.day);
-    let rows = state
+    let years = state
         .db
-        .read(move |conn| repo::insights::list_on_this_day(conn, &scope, month, day, year))
+        .read(move |conn| {
+            repo::insights::list_on_this_day(
+                conn,
+                &scope,
+                month,
+                day,
+                year,
+                MAX_ON_THIS_DAY_ITEMS_PER_YEAR,
+            )
+        })
         .await?;
-
-    let mut years: Vec<OnThisDayYear> = Vec::new();
-    for (photo_year, summary) in rows {
-        if years.last().map(|y| y.year) != Some(photo_year) {
-            years.push(OnThisDayYear {
-                year: photo_year,
-                years_ago: year - photo_year,
-                total: 0,
-                items: Vec::new(),
-            });
-        }
-        if let Some(entry) = years.last_mut() {
-            entry.total += 1;
-            if entry.items.len() < MAX_ON_THIS_DAY_ITEMS_PER_YEAR {
-                entry.items.push(summary);
-            }
-        }
-    }
-    years.sort_by_key(|row| std::cmp::Reverse(row.year));
-    // Rows are ordered by capture time, so a year could appear twice only if local and UTC
-    // years disagree around midnight; merge such neighbours.
-    years.dedup_by(|later, earlier| {
-        if later.year == earlier.year {
-            earlier.total += later.total;
-            earlier.items.append(&mut later.items);
-            earlier.items.truncate(MAX_ON_THIS_DAY_ITEMS_PER_YEAR);
-            true
-        } else {
-            false
-        }
-    });
 
     Ok(crate::routes::etag::tagged_json(
         OnThisDayResponse { month, day, years },
