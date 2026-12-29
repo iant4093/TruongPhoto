@@ -551,9 +551,10 @@ pub fn people_by_local_year(
     let mut rows = stmt.query(params_from_iter(params))?;
     let mut out = YearLeaders::new();
     while let Some(row) = rows.next()? {
+        let count: i64 = row.get(2)?;
         out.entry(row.get(0)?)
             .or_default()
-            .push((row.get(1)?, row.get(2)?));
+            .push((row.get(1)?, u64::try_from(count).unwrap_or(0)));
     }
     Ok(out)
 }
