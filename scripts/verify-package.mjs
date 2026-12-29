@@ -1,7 +1,8 @@
 // Run against the installed resources on the desktop build runner. All
 // helper commands stop at version output. No model or photo is needed.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { readFileSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { basemap, fileDigest } from './runtime-cache.mjs';
@@ -27,6 +28,29 @@ export async function verifyRuntime(source, installed, signedMac) {
   return entries.length;
 }
 
+const balancedFlags = ['--cache-ram', '128', '--no-warmup', '--poll', '0', '--poll-batch', '0'];
+
+// The desktop uses the launcher on macOS. Probe that signed path too. execFile
+// keeps stdin open while --version runs, unlike a synchronous spawn with EOF.
+export async function verifyMacChatLauncher(installed, run = promisify(execFile)) {
+  const cwd = resolve(installed);
+  const { stdout, stderr } = await run(
+    join(cwd, 'tp-chat-launcher'),
+    [...balancedFlags, '--version'],
+    {
+      cwd,
+      timeout: 30_000,
+      killSignal: 'SIGKILL',
+      env: { ...process.env, LLAMA_SERVER_ROUTER_PORT: '0', LLAMA_SERVER_CHILD_ROLE: 'instance' },
+    },
+  );
+  assert.match(
+    `${stdout}\n${stderr}`,
+    /version/i,
+    'Packaged Mac chat launcher returned no version',
+  );
+}
+
 export function verifyToolVersion(installed, tool, flag, run = spawnSync) {
   // The workflow passes a relative macOS bundle path. Resolve it before
   // switching to the helper directory for its adjacent dynamic libraries.
@@ -34,9 +58,7 @@ export function verifyToolVersion(installed, tool, flag, run = spawnSync) {
   // Place the current Balanced arguments before --version so an incompatible
   // bundled CLI can reject unknown options before we ship a new runtime.
   const flags =
-    tool === 'llama-server' || tool === 'llama-server.exe'
-      ? ['--cache-ram', '128', '--no-warmup', '--poll', '0', '--poll-batch', '0', flag]
-      : [flag];
+    tool === 'llama-server' || tool === 'llama-server.exe' ? [...balancedFlags, flag] : [flag];
   const probe = run(join(cwd, tool), flags, {
     cwd,
     timeout: 30_000,
@@ -65,6 +87,7 @@ export async function verifyResources(stagedRoot, resourceRoot) {
         name === 'llama' ? '--version' : '-version',
       );
     }
+    if (mac && name === 'llama') await verifyMacChatLauncher(installed);
     console.log(`Validated ${count} installed ${name} files and version output`);
   }
   assert.equal(

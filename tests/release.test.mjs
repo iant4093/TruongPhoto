@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
-import { verifyRuntime, verifyToolVersion, verifyWebApp } from '../scripts/verify-package.mjs';
+import {
+  verifyMacChatLauncher,
+  verifyRuntime,
+  verifyToolVersion,
+  verifyWebApp,
+} from '../scripts/verify-package.mjs';
 import { runtimeCache } from '../scripts/runtime-cache.mjs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -173,6 +178,21 @@ describe('Installed application', () => {
         return { status: 0, stdout: 'version 1', stderr: '' };
       });
     }
+  });
+  it('exercises the installed Mac launcher with version flags and no weights', async () => {
+    const dir = join('TruongPhoto.app', 'Contents', 'Resources', 'llama');
+    await verifyMacChatLauncher(dir, async (exe, flags, options) => {
+      expect(exe).toBe(resolve(dir, 'tp-chat-launcher'));
+      expect(options.cwd).toBe(resolve(dir));
+      expect(options.env.LLAMA_SERVER_CHILD_ROLE).toBe('instance');
+      expect(options.env.LLAMA_SERVER_ROUTER_PORT).toBe('0');
+      expect(flags.at(-1)).toBe('--version');
+      expect(flags).not.toContain('--model');
+      return { stdout: '', stderr: 'version: b12596' };
+    });
+    await expect(
+      verifyMacChatLauncher(dir, async () => ({ stdout: '', stderr: '' })),
+    ).rejects.toThrow(/no version/);
   });
   it('rejects a missing or modified helper even if the directory and manifest are present', async () => {
     const root = temporaryRoot();
