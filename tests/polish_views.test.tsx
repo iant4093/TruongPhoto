@@ -196,6 +196,64 @@ describe('Polished Native UX Features', () => {
     },
   );
 
+  it('keeps the last reply in view as a draft grows without moving a reader up the thread', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ items: [] })),
+    );
+    const disconnect = vi.fn();
+    let resize!: () => void;
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private onResize: () => void) {}
+        observe(el: Element) {
+          if (el.matches('.chat-stream-scroll')) resize = this.onResize;
+        }
+        disconnect = disconnect;
+      },
+    );
+    const available = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(500);
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(1300);
+    const { container, unmount } = render(<ChatView />);
+    await screen.findByLabelText('Ask AI prompt');
+    const stream = container.querySelector('.chat-stream-scroll')!;
+    available.mockReturnValue(400);
+    resize();
+    expect(stream.scrollTop).toBe(0);
+    await act(async () => {
+      useAppStore.setState({
+        activeChatSessionId: 'history',
+        chatMessages: [
+          {
+            id: 'last',
+            session_id: 'history',
+            role: 'assistant',
+            content: 'Latest reply',
+            plan: null,
+            hits: [],
+            reranked: false,
+            planner_mode: null,
+            elapsed_ms: null,
+            created_at_ms: 1,
+          },
+        ],
+      });
+    });
+    stream.scrollTop = 899.5;
+    available.mockReturnValue(290);
+    resize();
+    expect(stream.scrollTop).toBe(1300);
+    // A small intentional scroll up is inside the normal follow distance.
+    stream.scrollTop = 975;
+    fireEvent.scroll(stream);
+    available.mockReturnValue(240);
+    resize();
+    expect(stream.scrollTop).toBe(975);
+    unmount();
+    expect(disconnect).toHaveBeenCalled();
+  });
+
   it.each([false, true])(
     'keeps the right position when late model status arrives, scrolled up = %s',
     async (reading) => {

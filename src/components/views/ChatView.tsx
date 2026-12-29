@@ -675,6 +675,28 @@ export const ChatView: React.FC = () => {
     }
   };
 
+  // A growing draft or an on-screen keyboard can shrink the reading area.
+  // Follow only if the reader was at the very end before that resize. The
+  // taller threshold for new replies would pull someone reading nearby.
+  useLayoutEffect(() => {
+    const stream = scrollContainerRef.current;
+    if (!stream || typeof ResizeObserver === 'undefined') return;
+    let previousHeight = stream.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const height = stream.clientHeight;
+      if (!height || height === previousHeight) return;
+      const oldHeight = previousHeight;
+      previousHeight = height;
+      if (height >= oldHeight || pendingPage.current) return;
+      const end = stream.scrollHeight;
+      if (end - stream.scrollTop - oldHeight <= 2 && stream.querySelector('.chat-bubble-row')) {
+        stream.scrollTop = end;
+      }
+    });
+    observer.observe(stream);
+    return () => observer.disconnect();
+  }, []);
+
   // When returning from Timeline the status (and any memory advice) can
   // arrive after the saved messages. Follow it once, never on every poll.
   const runtimeReady = !!runtime;

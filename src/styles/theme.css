@@ -2730,6 +2730,9 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .chat-main-pane {
+  /* The workspace sets both dimensions. Keep a keystroke in the composer
+     from making WebKit remeasure every loaded conversation row. */
+  contain: size layout;
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -3931,7 +3934,7 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .chat-bubble-row {
-  animation: tp-fade-up 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: tp-fade-up 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 @keyframes tp-bulk-bar-in {
