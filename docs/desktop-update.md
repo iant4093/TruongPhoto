@@ -1,4 +1,4 @@
-- Browse Ask AI without loading a chat model. In Balanced mode, common searches and library totals can also stay unloaded.
+- Browse Ask AI and run common searches in Balanced mode without loading a chat model. Choose Show results now to skip an optional photo check.
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.
 - People counts a stack, copies of the same file or a continuous burst once. Smaller groups stay in Discover. Bulk review merges only ticked groups on displayed cards.
 - Browse large albums with less memory, retry missing previews and start video conversion only when you press Play.
