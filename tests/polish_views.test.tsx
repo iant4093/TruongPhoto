@@ -196,41 +196,60 @@ describe('Polished Native UX Features', () => {
     },
   );
 
-  it('opens new chats at the resource status and existing threads at their most recent message', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => jsonResponse({ items: [] })),
-    );
-    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(1200);
-    const { container } = render(<ChatView />);
-    await screen.findByLabelText('Ask AI prompt');
-    const stream = container.querySelector('.chat-stream-scroll')!;
-    expect(stream.scrollTop).toBe(0);
-    await act(async () => {
-      useAppStore.setState({
-        activeChatSessionId: 'history',
-        chatMessages: [
-          {
-            id: 'm1',
-            session_id: 'history',
-            role: 'user',
-            content: 'summer',
-            plan: null,
-            hits: [],
-            reranked: false,
-            planner_mode: null,
-            elapsed_ms: null,
-            created_at_ms: 1,
-          },
-        ],
+  it.each([false, true])(
+    'keeps the right position when late model status arrives, scrolled up = %s',
+    async (reading) => {
+      let reply!: (response: Response) => void;
+      const status = new Promise<Response>((resolve) => {
+        reply = resolve;
       });
-    });
-    expect(stream.scrollTop).toBe(1200);
-    await act(async () => {
-      useAppStore.setState({ activeChatSessionId: null, chatMessages: [] });
-    });
-    expect(stream.scrollTop).toBe(0);
-  });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) =>
+          String(input).startsWith('/api/chat/runtime?') ? status : jsonResponse({ items: [] }),
+        ),
+      );
+      const height = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(1200);
+      const { container } = render(<ChatView />);
+      await screen.findByLabelText('Ask AI prompt');
+      const stream = container.querySelector('.chat-stream-scroll')!;
+      expect(stream.scrollTop).toBe(0);
+      await act(async () => {
+        useAppStore.setState({
+          activeChatSessionId: 'history',
+          chatMessages: [
+            {
+              id: 'm1',
+              session_id: 'history',
+              role: 'user',
+              content: 'summer',
+              plan: null,
+              hits: [],
+              reranked: false,
+              planner_mode: null,
+              elapsed_ms: null,
+              created_at_ms: 1,
+            },
+          ],
+        });
+      });
+      expect(stream.scrollTop).toBe(1200);
+      if (reading) {
+        stream.scrollTop = 200;
+        fireEvent.scroll(stream);
+      }
+      height.mockReturnValue(1235);
+      await act(async () => {
+        reply(jsonResponse({ phase: 'unloaded' }));
+      });
+      expect(await screen.findByText('Model loads when needed')).toBeTruthy();
+      expect(stream.scrollTop).toBe(reading ? 200 : 1235);
+      await act(async () => {
+        useAppStore.setState({ activeChatSessionId: null, chatMessages: [] });
+      });
+      expect(stream.scrollTop).toBe(0);
+    },
+  );
 
   it('follows new replies without animation when reduced motion is requested', async () => {
     vi.stubGlobal(

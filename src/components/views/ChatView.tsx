@@ -675,6 +675,15 @@ export const ChatView: React.FC = () => {
     }
   };
 
+  // When returning from Timeline the status (and any memory advice) can
+  // arrive after the saved messages. Follow it once, never on every poll.
+  const runtimeReady = !!runtime;
+  useLayoutEffect(() => {
+    if (!runtimeReady || !stickToBottomRef.current) return;
+    const scroller = scrollContainerRef.current;
+    if (scroller?.querySelector('.chat-bubble-row')) scroller.scrollTop = scroller.scrollHeight;
+  }, [runtimeReady]);
+
   // The review action can appear long after the first thinking bubble.
   // Keep it visible at the end without pulling a reader away from history.
   useLayoutEffect(() => {
