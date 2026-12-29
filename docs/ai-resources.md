@@ -86,6 +86,12 @@ When adding or removing thousands of photos, TruongPhoto updates the album in ba
 
 Browser tabs at the same address share a sign-in. With browser storage enabled, signing out hides the library in those tabs, including when the server is offline. If you see **Sign-out not confirmed**, reconnect and choose **Retry sign-out** before leaving the device. Closing a tab alone does not end a session. After a different person signs in, existing tabs ask before opening the current library.
 
+## Browsing Memories
+
+Use the year buttons to switch reviews. With a year focused, press an arrow key to move to the next or previous choice. Home selects the newest year and End selects the oldest. The profile and theme pickers use the same keys.
+
+Month totals include photos and videos, using the recorded time zone when available. A trip that crosses New Year belongs to the year it began. The list below the review includes trips from every year. **Show more trips** adds another set. Opening a trip and returning to Memories keeps your place. If the review or trip list fails to load, **Retry** refreshes that section.
+
 ## Emptying Trash
 
 Recently deleted items normally stay in Trash for 30 days. Restore an item there before cleanup to bring it back into the library. If you choose **Remove from Trash** or **Empty Trash**, read the confirmation first. It groups items by what will happen to the originals.
