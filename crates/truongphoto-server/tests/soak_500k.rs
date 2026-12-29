@@ -747,6 +747,103 @@ async fn soak_500k() {
     );
     assert!(avg_recall >= 0.95);
 
+    // A daily memory uses the indexed dates and returns at most 60 tiles
+    // per year with a count of all visible photos for that day.
+    for scope in [
+        RbacScope::AdminAll,
+        RbacScope::RestrictedFolders(vec![folder_ids[0].clone()]),
+    ] {
+        let restricted = matches!(scope, RbacScope::RestrictedFolders(_));
+        let start = Instant::now();
+        let years = db
+            .read(move |conn| repo::insights::list_on_this_day(conn, &scope, 1, 1, 2026, 60))
+            .await
+            .expect("anniversary");
+        let time = start.elapsed();
+        assert_eq!(years.len(), 3);
+        for year in &years {
+            assert_eq!(year.items.len(), (year.total as usize).min(60));
+            assert!(year
+                .items
+                .windows(2)
+                .all(|rows| rows[0].capture_at_ms >= rows[1].capture_at_ms));
+            if restricted {
+                assert!(year.items.iter().all(|item| item.folder_id == "folder-0"));
+            }
+        }
+        let total = years.iter().map(|y| y.total).sum::<u64>();
+        assert_eq!(total, if restricted { 15 } else { 1371 });
+        println!("[soak_500k] On this day, restricted {restricted}, {total} matches in {time:.2?}");
+    }
+
+    // Exercise searches from foreground work while a replacement graph is
+    // under construction. Cancel at different points and verify the original
+    // index, including its delta and exclusions, survives a cold reopen.
+    let base_len = std::fs::metadata(index.base_path()).unwrap().len();
+    let delta = index.delta_len();
+    for until in [8500usize, 16250, 4096] {
+        let polls = AtomicUsize::new(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                index.rebuild_until(|| {
+                    polls.fetch_add(1, Ordering::Relaxed);
+                    stop.load(Ordering::Acquire) || started.elapsed().as_secs() > 65
+                })
+            });
+            while polls.load(Ordering::Relaxed) < until && !task.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            let reading = Instant::now();
+            println!(
+                "[foreground] Starting live queries at {} checks after {:.2?}",
+                polls.load(Ordering::Acquire),
+                started.elapsed()
+            );
+            for _ in 0..3 {
+                let (results, mode) = index.search_hybrid(&query, &allowed_50pct, 10).unwrap();
+                assert_eq!(mode, PlannerMode::Hnsw);
+                assert_eq!(results, hits_50pct);
+            }
+            let ms = reading.elapsed().as_secs_f64() * 1000.0;
+            let exact = Instant::now();
+            let (small, mode) = index.search_hybrid(&query, &allowed_1pct, 10).unwrap();
+            assert_eq!(mode, PlannerMode::ExactSimd);
+            assert_eq!(small, hits_1pct);
+            let exact_ms = exact.elapsed().as_secs_f64() * 1000.0;
+            let still_running = !task.is_finished();
+            let cancelling = Instant::now();
+            stop.store(true, Ordering::Release);
+            let outcome = task.join().unwrap();
+            let wait = cancelling.elapsed().as_secs_f64() * 1000.0;
+            assert!(matches!(outcome, Err(truongphoto_ai::AiError::Cancelled)));
+            let observed = polls.load(Ordering::Relaxed);
+
+            println!("[foreground] Cancelled at {observed} checks, 3 overlapping reads {ms:.2} ms, one exact search {exact_ms:.2} ms, released after {wait:.2} ms");
+            assert!(observed >= until && still_running && started.elapsed().as_secs() < 65);
+            assert!(
+                ms + exact_ms < 2000.0,
+                "Search stalled behind index rebuild"
+            );
+        });
+        assert_eq!(
+            std::fs::metadata(index.base_path()).unwrap().len(),
+            base_len
+        );
+        assert_eq!(delta, index.delta_len());
+        index.release_graph();
+        assert!(!index.graph_loaded());
+        let (reopened, mode) = index.search_hybrid(&query, &allowed_50pct, 10).unwrap();
+        assert_eq!(mode, PlannerMode::Hnsw);
+        assert_eq!(reopened, hits_50pct);
+        assert_eq!(delta, index.delta_len());
+        for id in &tombstones {
+            assert!(!index.has_embedding(*id));
+        }
+    }
+    println!("[foreground] Restored search after all three cancelled rebuilds, including new and deleted entries");
+
     // SLO 6: 16 concurrent readers + 8 concurrent writers soak -> 0 SQLITE_BUSY errors
     let t5 = Instant::now();
     let busy_errors = run_concurrent_wal_soak(&db, total_assets).await;

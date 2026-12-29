@@ -10,6 +10,33 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+/// A rebuild or a large face comparison can occupy every indexing worker for
+/// minutes. A search must not wait for that pool while holding a flat-store
+/// read lock. Small candidate sets stay on the caller, as do nested Rayon jobs.
+/// Larger searches share at most two workers. If threads are scarce or cannot
+/// start, scan serially instead of falling back to the global Rayon pool.
+fn search_pool(rows: usize) -> Option<&'static rayon::ThreadPool> {
+    use std::sync::OnceLock;
+    static SEARCH: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    if rows <= 2048 || rayon::current_thread_index().is_some() {
+        return None;
+    }
+    SEARCH
+        .get_or_init(|| {
+            if std::thread::available_parallelism().map_or(1, |n| n.get()) < 4 {
+                return None;
+            }
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("tp-ai-search-{i}"))
+                .start_handler(|_| truongphoto_core::process::make_current_thread_background())
+                .build()
+                .map_err(|err| tracing::warn!(error=%err,"could not start vector search pool"))
+                .ok()
+        })
+        .as_ref()
+}
+
 /// 8-byte magic header for `vectors.f16` (`TPVEC16\0`).
 pub const FLAT_MAGIC: [u8; 8] = *b"TPVEC16\0";
 
@@ -290,35 +317,41 @@ impl FlatVectorStore {
             if ids.is_empty() {
                 return Ok(best);
             }
-            let blocks = crate::bounded_compute(|| {
-                ids.par_chunks(512)
-                    .map(|chunk| {
-                        if cancelled() {
-                            return Err(AiError::Cancelled);
+            let score_chunk = |chunk: &[u32]| {
+                if cancelled() {
+                    return Err(AiError::Cancelled);
+                }
+                let mut scratch = vec![0.0f32; dim];
+                let mut local = Vec::with_capacity(chunk.len());
+                for &id in chunk {
+                    let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
+                    if let Some(bytes) = mmap_bytes.get(start..start + row_bytes) {
+                        bytes_to_f16_slice(bytes).convert_to_f32_slice(&mut scratch);
+                        let score = dot_f32(&norm_query, &scratch);
+                        // A gap left by an incomplete restore is not a zero-score match.
+                        if score.is_finite() && (score != 0.0 || scratch.iter().any(|x| *x != 0.0))
+                        {
+                            local.push((id, score));
                         }
-                        let mut scratch = vec![0.0f32; dim];
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for &id in chunk {
-                            let start = FLAT_HEADER_BYTES + (id as usize) * row_bytes;
-                            if let Some(bytes) = mmap_bytes.get(start..start + row_bytes) {
-                                bytes_to_f16_slice(bytes).convert_to_f32_slice(&mut scratch);
-                                let score = dot_f32(&norm_query, &scratch);
-                                // A gap left by an incomplete restore is not a zero-score match.
-                                if score.is_finite()
-                                    && (score != 0.0 || scratch.iter().any(|x| *x != 0.0))
-                                {
-                                    local.push((id, score));
-                                }
-                            }
-                        }
-                        if local.len() > k {
-                            top_k_sort(&mut local, k);
-                        }
-                        Ok(local)
-                    })
-                    .collect::<Result<Vec<_>, AiError>>()
-            })?;
-            best.extend(blocks.into_iter().flatten());
+                    }
+                }
+                if local.len() > k {
+                    top_k_sort(&mut local, k);
+                }
+                Ok(local)
+            };
+            if let Some(pool) = search_pool(ids.len()) {
+                let blocks = pool.install(|| {
+                    ids.par_chunks(512)
+                        .map(score_chunk)
+                        .collect::<Result<Vec<_>, AiError>>()
+                })?;
+                best.extend(blocks.into_iter().flatten());
+            } else {
+                for chunk in ids.chunks(512) {
+                    best.extend(score_chunk(chunk)?);
+                }
+            }
             top_k_sort(&mut best, k);
         }
     }
@@ -467,6 +500,58 @@ fn read_header(file: &mut File) -> Result<(u32, u64), AiError> {
 #[cfg(test)]
 mod dot_tests {
     use super::dot_f32;
+
+    #[test]
+    fn searches_finish_while_index_workers_are_busy() {
+        use super::FlatVectorStore;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FlatVectorStore::open(&dir.path().join("search.f16"), 4).unwrap();
+        let query = [1., 0., 0., 0.];
+        store.write_vector(1, &query).unwrap();
+        store.write_vector(8191, &query).unwrap();
+        let small = (0..400).collect();
+        let large = (0..8192).collect();
+        let active = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        let (ready, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Simulate a rebuild without a timing race or a large on-disk graph.
+            // The timeout only frees the workers on a regression.
+            let work = scope.spawn(|| {
+                crate::bounded_compute(|| {
+                    rayon::broadcast(|ctx| {
+                        if active.fetch_add(1, Ordering::AcqRel) + 1 == ctx.num_threads() {
+                            let _ = ready.send(());
+                        }
+                        let start = Instant::now();
+                        while !done.load(Ordering::Acquire)
+                            && start.elapsed() < Duration::from_secs(5)
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        done.load(Ordering::Acquire)
+                    })
+                })
+            });
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            let started = Instant::now();
+            let recent = store.exact_top_k(&query, &small, 2);
+            let first = started.elapsed();
+            let filtered = store.exact_top_k(&query, &large, 2);
+            let both = started.elapsed();
+            done.store(true, Ordering::Release);
+            let stayed_busy = work.join().unwrap().into_iter().all(|ok| ok);
+            println!(
+                "[workers] Recent {first:?}, both {both:?}, completed during rebuild {stayed_busy}"
+            );
+            assert_eq!(recent, vec![(1, 1.)]);
+            assert_eq!(filtered, vec![(1, 1.), (8191, 1.)]);
+            assert!(stayed_busy, "search had to wait for the index worker pool");
+        });
+    }
 
     #[test]
     fn failed_growth_restores_mapping_and_sparse_search_skips_empty_slots() {

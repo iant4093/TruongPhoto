@@ -498,10 +498,11 @@ impl HybridVectorIndex {
                 }
             }
         } else {
-            crate::bounded_compute(|| {
-                active_ids
-                    .par_iter()
-                    .try_for_each(|&id| -> Result<(), AiError> {
+            // Return the pool to other work (e.g. manual People reviews) between
+            // batches. Per-vector cancellation also remains active inside each batch.
+            for batch in active_ids.chunks(128) {
+                crate::bounded_compute(|| {
+                    batch.par_iter().try_for_each(|&id| -> Result<(), AiError> {
                         if cancelled() {
                             return Err(AiError::Cancelled);
                         }
@@ -512,7 +513,8 @@ impl HybridVectorIndex {
                         }
                         Ok(())
                     })
-            })?;
+                })?;
+            }
         }
 
         if cancelled() {
