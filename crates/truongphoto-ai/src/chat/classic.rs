@@ -2502,6 +2502,40 @@ fn extract_kind(text: &str) -> (Option<AssetKind>, String) {
 }
 
 fn extract_favorite(text: &str) -> (Option<bool>, String) {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("fav") && !lower.contains("starred") {
+        return (None, text.to_owned());
+    }
+    // Match the negative form first. Otherwise "not favorites" is parsed as
+    // the opposite request and the remaining "not" becomes a visual subject.
+    for phrase in [
+        "not favorites",
+        "not favourites",
+        "not favorite",
+        "not favourite",
+        "not starred",
+        "unstarred",
+        "unfavorited",
+        "unfavourited",
+        "exclude favorites",
+        "exclude favourites",
+        "excluding favorites",
+        "excluding favourites",
+        "without favorites",
+        "without favourites",
+        "non-favorites",
+        "non-favourites",
+        "non-favorite",
+        "non-favourite",
+        "non favorites",
+        "non favourites",
+        "non favorite",
+        "non favourite",
+    ] {
+        if let Some((start, end)) = find_word_phrase_ci(text, phrase) {
+            return (Some(false), remove_span(text, start, end));
+        }
+    }
     for phrase in [
         "only favorites",
         "only favourites",
@@ -3179,6 +3213,64 @@ mod tests {
         let refined = merge_router_plan(&plan, &next);
         assert!(refined.exclude_person_names.is_empty());
         assert_eq!(refined.person_names.len(), 2);
+    }
+
+    #[test]
+    fn favorite_filters_and_focal_lengths_are_literal_even_when_the_router_guesses() {
+        for (prompt, expected) in [
+            (
+                "Show me my favorite photos from our beach trip last summer",
+                Some(true),
+            ),
+            ("Show starred photos of a sunset", Some(true)),
+            ("Find favourites with dogs", Some(true)),
+            ("Find photos of a forest excluding favorites", Some(false)),
+            ("Show photos of my favourite camera", None),
+            ("Show photos tagged favorites", None),
+            ("Look for signs with the exact words Favorite Place", None),
+        ] {
+            let mut plan = RouterPlan {
+                intent: Some("search".into()),
+                ..Default::default()
+            };
+            ground_filters(&test_input(prompt, RouterPlan::default()), &mut plan);
+            assert_eq!(plan.favorite, expected, "{prompt}");
+        }
+        for prompt in [
+            "Show photos that are not favorites",
+            "Show non-favourite photos",
+            "Find unstarred photos",
+            "Exclude favorites",
+        ] {
+            let input = test_input(prompt, RouterPlan::default());
+            let plan = ClassicChatRouter::new().parse_turn(&input);
+            assert_eq!(plan.favorite, Some(false), "{prompt}: {plan:?}");
+            assert_eq!(plan.semantic_query, None, "{prompt}");
+        }
+        let input = test_input(
+            "Find portraits taken at 56mm and f/1.4",
+            RouterPlan::default(),
+        );
+        for guessed in ["56mm", "56mm f/1.4"] {
+            let mut plan = RouterPlan {
+                intent: Some("search".into()),
+                lens_model: Some(guessed.into()),
+                ..Default::default()
+            };
+            ground_filters(&input, &mut plan);
+            assert_eq!(plan.lens_model, None);
+            assert_eq!(plan.focal_length_min_mm, Some(56.));
+            assert_eq!(plan.aperture_min_f, Some(1.4));
+        }
+        let mut named = input;
+        named.user_message = "Find portraits taken with my 56mm f/1.4 lens".into();
+        named.known_lenses = vec!["56mm f/1.4".into()];
+        let mut plan = RouterPlan {
+            intent: Some("search".into()),
+            ..Default::default()
+        };
+        ground_filters(&named, &mut plan);
+        assert_eq!(plan.lens_model.as_deref(), Some("56mm f/1.4"));
     }
 
     #[test]

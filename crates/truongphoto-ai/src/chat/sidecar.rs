@@ -830,9 +830,13 @@ impl ChatRouterBackend for SidecarLlamaRouter {
 
         let options = *self.options.lock();
         let compact = options.context <= 4096;
-        let search_only = compact && options.balanced && is_initial_photo_search(input);
+        // First-turn searches have no history to summarize. Fast and Smart
+        // benefit from the shorter filter prompt even at the default 8k.
+        let search_only = options.balanced
+            && (compact || matches!(tier, ChatTier::Tier1 | ChatTier::Tier2))
+            && is_initial_photo_search(input);
         let schema_val = router_schema(search_only)?;
-        let system_prompt = if compact {
+        let system_prompt = if compact || search_only {
             compact_router_prompt(input, search_only)
         } else {
             let concise = options.balanced
@@ -2011,6 +2015,9 @@ pub(crate) fn strip_semantic_filler(raw: &str) -> Option<String> {
 /// `"top"`, `"nice"`, `"cool"`, or `"tall"` never match inside `"summer"`, `"second"`, `"rooftop"`,
 /// `"Venice"`, `"school"`, or `"install"`.
 pub(crate) fn has_word(lower: &str, word: &str) -> bool {
+    let Some(first) = word.chars().next() else {
+        return false;
+    };
     let mut from = 0;
     while let Some(rel) = lower[from..].find(word) {
         let start = from + rel;
@@ -2026,7 +2033,8 @@ pub(crate) fn has_word(lower: &str, word: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        from = start + 1;
+        // The failed match may start with a multibyte name or place.
+        from = start + first.len_utf8();
     }
     false
 }
@@ -3339,6 +3347,13 @@ fn sanitize_sidecar_plan_with_tz(
         "desert",
         "island",
         "trail",
+        "trails",
+        "forests",
+        "lakes",
+        "rivers",
+        "parks",
+        "streets",
+        "gardens",
         "coast",
         "shore",
         "hills",
@@ -3513,6 +3528,39 @@ fn sanitize_sidecar_plan_with_tz(
         }
     }
 
+    // Small routers sometimes omit the scene in "our beach trip last
+    // summer", or guess a city from a different trip. Respect real place
+    // names, folder matches, inherited places and literal text searches.
+    if rolling_period.is_some() && plan.ocr_terms.is_none() && !lower.contains("without ") {
+        let mut previous = "";
+        for word in lower.split_whitespace() {
+            if matches!(word, "trip" | "vacation" | "holiday")
+                && GENERIC_SCENE_LOCATIONS.contains(&previous)
+            {
+                let folder = known_folders.iter().any(|name| {
+                    name.to_ascii_lowercase()
+                        .contains(&format!("{previous} {word}"))
+                });
+                if !folder {
+                    if plan.location_query.as_ref().is_some_and(|place| {
+                        (plan.clear_prior_filters || prior.location_query.as_ref() != Some(place))
+                            && (place
+                                .to_ascii_lowercase()
+                                .contains(&format!("{previous} {word}"))
+                                || !lower.contains(&place.to_ascii_lowercase()))
+                    }) {
+                        plan.location_query = None;
+                    }
+                    if plan.semantic_query.is_none() {
+                        plan.semantic_query = Some(previous.to_owned());
+                    }
+                }
+                break;
+            }
+            previous = word;
+        }
+    }
+
     if let Some(loc) = plan.location_query.as_deref() {
         let loc_trimmed = loc.trim().to_ascii_lowercase();
         let loc_low = loc_trimmed
@@ -3531,7 +3579,15 @@ fn sanitize_sidecar_plan_with_tz(
         });
         if GENERIC_SCENE_LOCATIONS.contains(&loc_low) && !matches_known_folder {
             let moved = plan.location_query.take();
-            if plan.semantic_query.is_none() {
+            if let Some(subject) = &mut plan.semantic_query {
+                if has_word(&lower, loc_low)
+                    && !has_word(&subject.to_ascii_lowercase(), loc_low)
+                    && !matches!(loc_low, "winter" | "spring" | "summer" | "fall" | "autumn")
+                {
+                    subject.push(' ');
+                    subject.push_str(loc_low);
+                }
+            } else {
                 plan.semantic_query = match loc_low {
                     "outdoor" | "outdoors" => Some("outdoor nature landscape".to_string()),
                     "indoor" | "indoors" => Some("indoor room interior".to_string()),
@@ -3688,6 +3744,16 @@ fn strip_applied_dates(plan: &mut RouterPlan, lower: &str, rolling_period: Optio
         if let Some((prefix, date)) = normalized.rsplit_once(" from ") {
             if is_period(date) && !prefix.trim().is_empty() {
                 subject.truncate(prefix.trim_end().len());
+            }
+        }
+        if let Some(period) = rolling_period {
+            if let Some(prefix) = normalized
+                .strip_suffix(period)
+                .and_then(|s| s.strip_suffix(' '))
+            {
+                if !prefix.trim().is_empty() {
+                    subject.truncate(prefix.trim_end().len());
+                }
             }
         }
     }
@@ -4144,6 +4210,80 @@ mod tests {
         assert!(!pid_file.exists());
         let status = child.wait().expect("wait");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn unicode_word_boundaries_after_a_partial_match() {
+        assert!(has_word("préå å", "å"));
+        assert!(has_word("東京駅 東京", "東京"));
+        assert!(!has_word("波東京湾", "東京"));
+        assert!(!has_word("hello", ""));
+    }
+
+    #[test]
+    fn scene_queries_keep_trails_and_holidays_out_of_the_place_filter() {
+        let route =
+            |prompt: &str, subject: Option<&str>, place: Option<&str>, folders: &[String]| {
+                let mut plan = RouterPlan {
+                    intent: Some("search".into()),
+                    clear_prior_filters: true,
+                    semantic_query: subject.map(str::to_owned),
+                    location_query: place.map(str::to_owned),
+                    ..Default::default()
+                };
+                sanitize_sidecar_plan_with_tz(
+                    prompt,
+                    &RouterPlan::default(),
+                    folders,
+                    &[],
+                    fixed_now(),
+                    None,
+                    &mut plan,
+                );
+                plan
+            };
+        let prompt = "Show me my favorite photos from our beach trip last summer";
+        for (subject, place) in [
+            (None, None),
+            (
+                Some("beach trip last summer"),
+                Some("beach trip last summer"),
+            ),
+            (None, Some("Portland")),
+        ] {
+            let result = route(prompt, subject, place, &[]);
+            assert!(
+                result
+                    .semantic_query
+                    .as_deref()
+                    .is_some_and(|s| s.contains("beach") && !s.contains("summer")),
+                "{result:?}"
+            );
+            assert_eq!(result.location_query, None);
+        }
+        let known = route(
+            prompt,
+            None,
+            Some("Beach Trip"),
+            &["Beach Trip (32)".into()],
+        );
+        assert_eq!(known.location_query.as_deref(), Some("Beach Trip"));
+        let explicit = route(
+            "Find beach trip photos in Portland last summer",
+            None,
+            Some("Portland"),
+            &[],
+        );
+        assert_eq!(explicit.location_query.as_deref(), Some("Portland"));
+        let trails = route(
+            "Find videos of trails with moss covered logs in December 2025",
+            Some("moss covered logs"),
+            Some("trails"),
+            &[],
+        );
+        assert_eq!(trails.location_query, None);
+        let scene = trails.semantic_query.unwrap();
+        assert!(scene.contains("moss") && scene.contains("trails"));
     }
 
     #[test]

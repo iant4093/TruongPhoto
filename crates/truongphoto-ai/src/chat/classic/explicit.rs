@@ -1,7 +1,7 @@
 //! Keep literal filter values when a small model only returns the subject.
 //! Run before merging the previous turn, so a user can refine a search.
 use super::{
-    extract_date_range, extract_exif_filters, extract_kind, extract_known_camera,
+    extract_date_range, extract_exif_filters, extract_favorite, extract_kind, extract_known_camera,
     extract_known_lens, extract_ocr, extract_orientation, extract_semantic_query, numbered_faces,
     parse_year_token, strip_phrase_ci, strip_semantic_filler, tokenize_with_spans, ChatTurnInput,
     StripSuffixWord,
@@ -41,6 +41,25 @@ pub(super) fn has_calendar_date(text: &str) -> bool {
 fn ground_camera(text: &str, input: &ChatTurnInput, plan: &mut RouterPlan) {
     let (lens, rest) = extract_known_lens(text, &input.known_lenses);
     let (camera, rest) = extract_known_camera(&rest, &input.known_cameras);
+    // "At 56mm and f/1.4" describes two settings. Searching the lens
+    // name for "56mm f/1.4" as well silently excludes zoom lenses.
+    if lens.is_none()
+        && !super::has_word(&text.to_ascii_lowercase(), "lens")
+        && (plan.clear_prior_filters || plan.lens_model != input.prior_filters.lens_model)
+        && plan.lens_model.as_deref().is_some_and(|model| {
+            let model = model.to_ascii_lowercase();
+            model.contains("mm")
+                && model.split_whitespace().all(|word| {
+                    let value = word
+                        .strip_suffix("mm")
+                        .or_else(|| word.strip_prefix("f/"))
+                        .or_else(|| word.strip_prefix('f'));
+                    value.is_some_and(|v| v.parse::<f64>().is_ok())
+                })
+        })
+    {
+        plan.lens_model = None;
+    }
     if lens.is_some() {
         plan.lens_model = lens;
     }
@@ -182,6 +201,31 @@ pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPl
     ]
     .iter()
     .any(|p| lower.contains(p));
+    // Preserve an explicit star constraint even when the model only
+    // returns the date or scene. Quoted text and tag labels are literal.
+    let star = if !lower.contains(['#', '"', '“', '‘'])
+        && ![
+            "tag ",
+            "tagged ",
+            "favorite camera",
+            "favourite camera",
+            "favorite lens",
+            "favourite lens",
+            "favorite place",
+            "favourite place",
+            "favorite person",
+            "favourite person",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        extract_favorite(&text).0
+    } else {
+        None
+    };
+    if star.is_some() {
+        plan.favorite = star;
+    }
     let mut clean = copied_location(&text, input, plan);
     if clean {
         plan.location_query = None;
@@ -243,7 +287,7 @@ pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPl
                 || plan.iso_max.is_some();
         }
     }
-    if !clean && !equipment && plan.ocr_terms.is_none() {
+    if !clean && !equipment && star.is_none() && plan.ocr_terms.is_none() {
         return;
     }
     // Remove metadata echoes from the embedding query. Keep actual subjects
@@ -256,6 +300,9 @@ pub(in crate::chat) fn ground_filters(input: &ChatTurnInput, plan: &mut RouterPl
             } else {
                 strip_phrase_ci(&subject, ocr).1
             };
+        }
+        if star.is_some() {
+            subject = extract_favorite(&subject).1;
         }
         if equipment {
             subject = strip_equipment(subject, plan);
