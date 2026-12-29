@@ -1020,7 +1020,7 @@ fn walk_folder_candidates(
     let mut visited = 0usize;
     while let Some(item) = walker.next() {
         // A partial walk must not mark the rest missing; the caller drops it anyway.
-        if visited % 256 == 0 && stop() {
+        if visited.is_multiple_of(256) && stop() {
             walk_had_errors = true;
             break;
         }

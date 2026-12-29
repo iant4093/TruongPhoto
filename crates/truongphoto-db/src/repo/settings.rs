@@ -23,11 +23,8 @@ pub struct NewAuditLog<'a> {
 /// Reads the raw JSON value stored for `key` in `settings`.
 pub fn get_setting_json(conn: &Connection, key: &str) -> DbResult<Option<String>> {
     let value = conn
-        .query_row(
-            "SELECT value_json FROM settings WHERE key = ?1",
-            params![key],
-            |row| row.get::<_, String>(0),
-        )
+        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
+        .query_row(params![key], |row| row.get::<_, String>(0))
         .optional()?;
     Ok(value)
 }

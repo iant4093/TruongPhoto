@@ -152,7 +152,7 @@ fn row_to_asset_file(row: &Row<'_>) -> rusqlite::Result<AssetFileView> {
 }
 
 fn load_asset_files(conn: &Connection, asset_id: &str) -> DbResult<Vec<AssetFileView>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT
             id, asset_id, folder_id, rel_path, file_role, mime_type, extension,
             file_size, mtime_ms, partial_blake3, content_identifier,
@@ -217,7 +217,7 @@ fn load_photo_meta(conn: &Connection, asset_id: &str) -> DbResult<Option<PhotoMe
 
 fn load_video_meta(conn: &Connection, asset_id: &str) -> DbResult<Option<VideoMetaView>> {
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT
                 duration_ms, video_codec, audio_codec, fps, bitrate_bps, bit_depth,
                 color_transfer, color_primaries, is_hdr, rotation,
@@ -225,31 +225,30 @@ fn load_video_meta(conn: &Connection, asset_id: &str) -> DbResult<Option<VideoMe
                 taken_at_ms
              FROM deterministic_video_meta
              WHERE asset_id = ?1",
-            params![asset_id],
-            |row| {
-                let bitrate: Option<i64> = row.get(4)?;
-                let bit_depth: Option<i64> = row.get(5)?;
-                Ok(VideoMetaView {
-                    duration_ms: row.get(0)?,
-                    video_codec: row.get(1)?,
-                    audio_codec: row.get(2)?,
-                    fps: row.get(3)?,
-                    bitrate_bps: bitrate.and_then(|v| u64::try_from(v).ok()),
-                    bit_depth: bit_depth.and_then(|v| u8::try_from(v).ok()),
-                    color_transfer: row.get(6)?,
-                    color_primaries: row.get(7)?,
-                    is_hdr: row.get::<_, i64>(8)? != 0,
-                    rotation: row.get::<_, Option<i32>>(9)?.unwrap_or(0),
-                    gps_lat: row.get(10)?,
-                    gps_lon: row.get(11)?,
-                    geo_city: row.get(12)?,
-                    geo_admin1: row.get(13)?,
-                    geo_country: row.get(14)?,
-                    geo_country_code: row.get(15)?,
-                    taken_at_ms: row.get(16)?,
-                })
-            },
-        )
+        )?
+        .query_row(params![asset_id], |row| {
+            let bitrate: Option<i64> = row.get(4)?;
+            let bit_depth: Option<i64> = row.get(5)?;
+            Ok(VideoMetaView {
+                duration_ms: row.get(0)?,
+                video_codec: row.get(1)?,
+                audio_codec: row.get(2)?,
+                fps: row.get(3)?,
+                bitrate_bps: bitrate.and_then(|v| u64::try_from(v).ok()),
+                bit_depth: bit_depth.and_then(|v| u8::try_from(v).ok()),
+                color_transfer: row.get(6)?,
+                color_primaries: row.get(7)?,
+                is_hdr: row.get::<_, i64>(8)? != 0,
+                rotation: row.get::<_, Option<i32>>(9)?.unwrap_or(0),
+                gps_lat: row.get(10)?,
+                gps_lon: row.get(11)?,
+                geo_city: row.get(12)?,
+                geo_admin1: row.get(13)?,
+                geo_country: row.get(14)?,
+                geo_country_code: row.get(15)?,
+                taken_at_ms: row.get(16)?,
+            })
+        })
         .optional()?;
     Ok(row)
 }
@@ -1577,7 +1576,8 @@ pub fn get_asset_with_files_filtered(
     );
 
     let Some(summary) = conn
-        .query_row(&sql, params_from_iter(params), row_to_asset_summary)
+        .prepare_cached(&sql)?
+        .query_row(params_from_iter(params), row_to_asset_summary)
         .optional()?
     else {
         return Ok(None);

@@ -190,11 +190,12 @@ pub fn get_folder_file_by_rel_path(
     rel_path: &str,
 ) -> DbResult<Option<ExistingFileEntry>> {
     let entry = conn
-        .query_row(
+        .prepare_cached(
             "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
                     af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required
              FROM asset_files af JOIN assets a ON a.id=af.asset_id
-             WHERE af.folder_id=?1 AND af.rel_path=?2",
+             WHERE af.folder_id=?1 AND af.rel_path=?2")?
+        .query_row(
             params![folder_id, rel_path],
             existing_file,
         )
@@ -243,7 +244,7 @@ pub fn find_missing_by_fingerprint(
 ) -> DbResult<Option<ExistingFileEntry>> {
     let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
     let entry = conn
-        .query_row(
+        .prepare_cached(
             "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
                     af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required
              FROM asset_files af
@@ -260,7 +261,8 @@ pub fn find_missing_by_fingerprint(
                AND a.purge_claim = 0
              ORDER BY (af.content_blake3 IS NOT NULL) DESC, (af.folder_id = ?1) DESC,
                       af.updated_at_ms DESC, af.id ASC
-             LIMIT 1",
+             LIMIT 1")?
+        .query_row(
             params![folder_id, partial_blake3, size_i64, full, COMPLETE_SAMPLE_BYTES as i64, mtime_ms],
             existing_file,
         )
@@ -286,7 +288,7 @@ pub fn list_present_by_fingerprint(
     mtime_ms: i64,
 ) -> DbResult<Vec<PresentFingerprintMatch>> {
     let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT af.id, f.root_path, af.rel_path
          FROM asset_files af
          JOIN assets a ON a.id = af.asset_id
@@ -1784,9 +1786,8 @@ pub fn cleanup_missing_files_matching(
 
 pub fn media_revision(conn: &Connection, id: &str) -> DbResult<i64> {
     Ok(conn
-        .query_row("SELECT media_revision FROM assets WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+        .prepare_cached("SELECT media_revision FROM assets WHERE id=?1")?
+        .query_row([id], |r| r.get(0))
         .optional()?
         .unwrap_or(0))
 }

@@ -70,19 +70,22 @@ pub fn needed(
     quality: OcrQuality,
     available: Engines,
 ) -> DbResult<Engines> {
-    Ok(db.query_row("SELECT COALESCE((SELECT refresh FROM analysis_status WHERE asset_id=?1),0),
+    let mut query = db.prepare_cached("SELECT COALESCE((SELECT refresh FROM analysis_status WHERE asset_id=?1),0),
         EXISTS(SELECT 1 FROM vision_embeddings WHERE model_tier=?2 AND asset_id=?1),
         EXISTS(SELECT 1 FROM faces WHERE asset_id=?1) OR EXISTS(SELECT 1 FROM analysis_status WHERE asset_id=?1 AND faces=1),
         EXISTS(SELECT 1 FROM ocr_documents WHERE asset_id=?1 AND model_id=?3) OR
-        EXISTS(SELECT 1 FROM analysis_status WHERE asset_id=?1 AND ocr=1 AND ocr_model=?3)",
-        params![id,tier.as_str(),quality.document_model_id()],|row|{
-            let refresh=row.get::<_,i64>(0)?;
-            Ok(Engines{
-                vision:available.vision && (refresh&1!=0 || !row.get::<_,bool>(1)?),
-                faces:available.faces && (refresh&2!=0 || !row.get::<_,bool>(2)?),
-                ocr:available.ocr && (refresh&4!=0 || !row.get::<_,bool>(3)?),
+        EXISTS(SELECT 1 FROM analysis_status WHERE asset_id=?1 AND ocr=1 AND ocr_model=?3)")?;
+    Ok(query.query_row(
+        params![id, tier.as_str(), quality.document_model_id()],
+        |row| {
+            let refresh = row.get::<_, i64>(0)?;
+            Ok(Engines {
+                vision: available.vision && (refresh & 1 != 0 || !row.get::<_, bool>(1)?),
+                faces: available.faces && (refresh & 2 != 0 || !row.get::<_, bool>(2)?),
+                ocr: available.ocr && (refresh & 4 != 0 || !row.get::<_, bool>(3)?),
             })
-        })?)
+        },
+    )?)
 }
 
 pub fn record(
@@ -121,11 +124,40 @@ pub fn record(
     Ok(())
 }
 
-/// A watcher may have replaced this file while the decoder was running.
-pub fn still_current(db: &Connection, id: &str, source: &(String, String)) -> DbResult<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM asset_files af JOIN assets a ON af.asset_id=a.id
-      WHERE af.id=?1 AND af.partial_blake3=?2 AND af.asset_id=?3 AND af.is_missing=0 AND a.deleted_at_ms IS NULL)",
-        params![source.0,source.1,id],|r|r.get(0))?)
+/// The on-disk file and stack revision used by one decode. A saved edit
+/// can preserve both the partial fingerprint and its original timestamp.
+#[derive(Clone)]
+pub struct AnalysisSource {
+    file_id: String,
+    sample: String,
+    content: Option<[u8; 32]>,
+    revision: i64,
+}
+
+impl AnalysisSource {
+    pub fn new(file: &truongphoto_core::models::AssetFileView, revision: i64) -> Self {
+        Self {
+            file_id: file.id.clone(),
+            sample: file.partial_blake3.clone(),
+            content: file.content_blake3,
+            revision,
+        }
+    }
+
+    /// Apply the same check to a successful result and to a failure which
+    /// would permanently skip the file. Both runs can outlive the photo.
+    pub fn still_current(&self, db: &Connection, id: &str) -> DbResult<bool> {
+        let mut stmt = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM asset_files af JOIN assets a ON af.asset_id=a.id
+              WHERE af.id=?1 AND af.partial_blake3=?2 AND af.content_blake3 IS ?3
+                AND af.asset_id=?4 AND af.is_missing=0 AND a.media_revision=?5
+                AND a.deleted_at_ms IS NULL AND a.is_hidden=0)",
+        )?;
+        Ok(stmt.query_row(
+            params![self.file_id, self.sample, self.content, id, self.revision],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 pub fn progress(db: &Connection, tier: AiTier, quality: OcrQuality) -> DbResult<serde_json::Value> {
@@ -203,9 +235,26 @@ mod tests {
           INSERT INTO vision_embeddings VALUES('tier1',10,'a',0,1);
           INSERT INTO vector_log(namespace,slot,payload) VALUES('faces',9,X'1234');
           UPDATE asset_files SET partial_blake3='new' WHERE id='af'")?;
-        assert!(!still_current(&db, "a", &("af".into(), "old".into()))?);
-        assert!(still_current(&db, "a", &("af".into(), "new".into()))?);
+        let mut source = AnalysisSource {
+            file_id: "af".into(),
+            sample: "old".into(),
+            content: None,
+            revision: 0,
+        };
+        assert!(!source.still_current(&db, "a")?);
+        source.sample = "new".into();
+        assert!(source.still_current(&db, "a")?);
+        db.execute(
+            "UPDATE asset_files SET content_blake3=zeroblob(32) WHERE id='af'",
+            [],
+        )?;
+        assert!(!source.still_current(&db, "a")?);
+        source.content = Some([0; 32]);
+        assert!(source.still_current(&db, "a")?);
         crate::repo::ingest::forget_vision_results(&db, "a", 2)?;
+        assert!(!source.still_current(&db, "a")?);
+        source.revision += 1;
+        assert!(source.still_current(&db, "a")?);
         // A second file save before the worker catches up.
         crate::repo::ingest::forget_vision_results(&db, "a", 3)?;
         assert_eq!(

@@ -19,7 +19,10 @@ use truongphoto_core::{
     AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole, FolderRecord,
     JobStatus, OcrQuality, RbacScope, WsServerEvent,
 };
-use truongphoto_db::repo::{self, analysis::Engines};
+use truongphoto_db::repo::{
+    self,
+    analysis::{AnalysisSource, Engines},
+};
 use truongphoto_media::decode::{decode_image_max_edge, decode_image_to_srgb};
 use truongphoto_media::video::video_capabilities;
 use uuid::Uuid;
@@ -172,7 +175,7 @@ fn file_is_readable(path: &Path) -> bool {
 async fn note_decode_failure(
     state: &AppState,
     asset_id: &str,
-    source: &(String, String),
+    source: &AnalysisSource,
     path: PathBuf,
 ) {
     let readable = tokio::task::spawn_blocking(move || {
@@ -193,7 +196,7 @@ async fn note_decode_failure(
     let result = state
         .db
         .write(move |db| {
-            if repo::analysis::still_current(db, &id, &source)? {
+            if source.still_current(db, &id)? {
                 repo::ai::mark_asset_ai_skipped(db, &id, Utc::now().timestamp_millis())?;
             }
             Ok(())
@@ -679,13 +682,10 @@ async fn process_staging_tier_batch(
             let (asset_opt, revision) = state
                 .db
                 .read(move |conn| {
+                    let tx = conn.unchecked_transaction()?;
                     Ok((
-                        repo::assets::get_asset_with_files(
-                            conn,
-                            &RbacScope::AdminAll,
-                            &aid_lookup,
-                        )?,
-                        repo::ingest::media_revision(conn, &aid_lookup)?,
+                        repo::assets::get_asset_with_files(&tx, &RbacScope::AdminAll, &aid_lookup)?,
+                        repo::ingest::media_revision(&tx, &aid_lookup)?,
                     ))
                 })
                 .await?;
@@ -701,7 +701,7 @@ async fn process_staging_tier_batch(
                 continue;
             };
 
-            let source = (src_file.id.clone(), src_file.partial_blake3.clone());
+            let source = AnalysisSource::new(src_file, revision);
             let pipe = Arc::clone(&pipeline);
             let kind = summary.kind;
             let preview_path = cached_preview_path(cache_dir, &asset_id, revision);
@@ -784,9 +784,7 @@ async fn process_staging_tier_batch(
             state
                 .db
                 .write_batched_analysis(move |tx| {
-                    if !repo::analysis::still_current(tx, &aid_write, &source)?
-                        || repo::ingest::media_revision(tx, &aid_write)? != revision
-                    {
+                    if !source.still_current(tx, &aid_write)? {
                         return Ok(());
                     }
                     repo::ai::delete_vision_embeddings_for_asset(tx, staging_tier, &aid_write)?;
@@ -1077,14 +1075,18 @@ async fn process_active_stage2_batch(
         let (asset_opt, needed, revision) = state
             .db
             .read(move |conn| {
-                let asset =
-                    repo::assets::get_asset_with_files(conn, &RbacScope::AdminAll, &aid_lookup)?;
+                let tx = conn.unchecked_transaction()?;
                 let needed =
-                    repo::analysis::needed(conn, &aid_lookup, active_tier, ocr_quality, available)?;
+                    repo::analysis::needed(&tx, &aid_lookup, active_tier, ocr_quality, available)?;
+                let asset = if needed.any() {
+                    repo::assets::get_asset_with_files(&tx, &RbacScope::AdminAll, &aid_lookup)?
+                } else {
+                    None
+                };
                 Ok((
                     asset,
                     needed,
-                    repo::ingest::media_revision(conn, &aid_lookup)?,
+                    repo::ingest::media_revision(&tx, &aid_lookup)?,
                 ))
             })
             .await?;
@@ -1092,7 +1094,26 @@ async fn process_active_stage2_batch(
             state
                 .db
                 .write_batched_analysis(move |tx| {
-                    repo::ai::mark_asset_ai_stage(tx, &asset_id, 2, Utc::now().timestamp_millis())
+                    // A newly edited file must keep its pending stage. A
+                    // concurrent refresh can also make an engine necessary.
+                    if repo::ingest::media_revision(tx, &asset_id)? == revision
+                        && !repo::analysis::needed(
+                            tx,
+                            &asset_id,
+                            active_tier,
+                            ocr_quality,
+                            available,
+                        )?
+                        .any()
+                    {
+                        repo::ai::mark_asset_ai_stage(
+                            tx,
+                            &asset_id,
+                            2,
+                            Utc::now().timestamp_millis(),
+                        )?;
+                    }
+                    Ok(())
                 })
                 .await?;
             processed += 1;
@@ -1109,7 +1130,7 @@ async fn process_active_stage2_batch(
             continue;
         };
 
-        let source = (src_file.id.clone(), src_file.partial_blake3.clone());
+        let source = AnalysisSource::new(src_file, revision);
         let pipe = Arc::clone(&pipeline);
         let kind = summary.kind;
         let preview_path = cached_preview_path(cache_dir, &asset_id, revision);
@@ -1272,7 +1293,7 @@ async fn process_active_stage2_batch(
         state
             .db
             .write_batched_ai(move |tx| {
-                if !repo::analysis::still_current(tx,&aid_write,&source)? || repo::ingest::media_revision(tx,&aid_write)?!=revision {
+                if !source.still_current(tx,&aid_write)? {
                     return Ok(());
                 }
                 repo::analysis::record(tx,&aid_write,ocr_quality,needed,completed)?;

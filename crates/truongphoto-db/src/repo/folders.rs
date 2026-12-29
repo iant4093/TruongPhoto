@@ -121,7 +121,8 @@ pub fn managed_upload_roots(conn: &Connection) -> DbResult<Vec<String>> {
 pub fn get_folder_by_id(conn: &Connection, folder_id: &str) -> DbResult<Option<FolderRecord>> {
     let sql = format!("SELECT {FOLDER_COLUMNS} FROM folders WHERE id = ?1");
     let folder = conn
-        .query_row(&sql, params![folder_id], row_to_folder_record)
+        .prepare_cached(&sql)?
+        .query_row(params![folder_id], row_to_folder_record)
         .optional()?;
     Ok(folder)
 }
