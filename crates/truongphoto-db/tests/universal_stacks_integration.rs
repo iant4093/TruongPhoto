@@ -111,6 +111,7 @@ fn ingest_photo(
         extension: ext.to_string(),
         file_size: if is_raw { 35_000_000 } else { 8_000_000 },
         mtime_ms,
+        content_blake3: None,
         partial_blake3: format!("b3-{folder_id}-{rel_path}"),
         capture_at_ms: taken_at_ms,
         capture_tz_offset_m: tz_offset_m,

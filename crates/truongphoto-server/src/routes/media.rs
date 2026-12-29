@@ -406,9 +406,12 @@ pub(crate) async fn generate_missing_thumb(
     let src_path = resolve_asset_file_path_async(folder, src_file).await?;
 
     let (p0, p1) = asset_prefix_two(asset_id);
-    let source = (src_file.id.clone(), src_file.partial_blake3.clone());
-    let digest = blake3::hash(source.1.as_bytes()).to_hex();
-    let rel_path = format!("{p0}/{p1}/{asset_id}-{}.webp", &digest[..16]);
+    // A superseded request can safely discard its own output without
+    // touching an adopted thumbnail from the scanner or another request.
+    let rel_path = format!(
+        "{p0}/{p1}/{asset_id}-{}.webp",
+        uuid::Uuid::new_v4().simple()
+    );
     let dest_path = thumbs_dir.join(&rel_path);
     let dest_clone = dest_path.clone();
 
@@ -428,28 +431,32 @@ pub(crate) async fn generate_missing_thumb(
         }
     };
 
-    let aid_upd = asset_id.to_string();
+    let source = src_file.clone();
+    let previous_thumb = summary.thumb_rel_path.clone();
     let stats = repo::assets::ThumbStatsRow {
         avg_rgb: generated.avg_rgb,
         thumbhash: generated.thumbhash,
         sharpness: generated.sharpness,
     };
-    let now_ms = Utc::now().timestamp_millis();
-    state
+    let result = state
         .db
         .write_thumbnails(move |conn| {
-            let tx = conn.transaction()?;
-            if tx.execute(
-                "UPDATE assets
-                 SET thumb_rel_path = ?1, thumb_ready = 1, updated_at_ms = ?2
-                 WHERE id = ?3 AND EXISTS(SELECT 1 FROM asset_files WHERE asset_id=?3 AND id=?4 AND partial_blake3=?5 AND is_missing=0)",
-                truongphoto_db::rusqlite::params![rel_path, now_ms, aid_upd,source.0,source.1],
-            )?==0{return Err(truongphoto_db::DbError::NotFound("Photo changed during thumbnail generation.".into()));}
-            repo::assets::set_asset_thumb_stats(&tx, &aid_upd, &stats)?;
-            tx.commit()?;
-            Ok(())
+            repo::assets::record_generated_thumb(
+                conn,
+                &source,
+                previous_thumb.as_deref(),
+                &rel_path,
+                &stats,
+            )
         })
-        .await?;
+        .await;
+    if matches!(result, Err(truongphoto_db::DbError::NotFound(_))) {
+        let _ = tokio::fs::remove_file(&dest_path).await;
+        return Err(AppError::not_found(
+            "Photo changed during thumbnail generation.",
+        ));
+    }
+    result?;
 
     Ok(dest_path)
 }
@@ -508,8 +515,7 @@ pub(crate) async fn thumb_response(
         })
         .await?;
 
-    let (summary, files, folder, _) =
-        asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
+    let (summary, _, _, _) = asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
     let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
 
     let existing_thumb = summary
@@ -544,8 +550,15 @@ pub(crate) async fn thumb_response(
         match generated_meanwhile {
             Some(p) => p,
             None => {
-                generate_missing_thumb(&state, &asset_id, &summary, &files, &folder, &thumbs_dir)
-                    .await?
+                generate_missing_thumb(
+                    &state,
+                    &asset_id,
+                    &refreshed.0,
+                    &refreshed.1,
+                    &refreshed.2,
+                    &thumbs_dir,
+                )
+                .await?
             }
         }
     };

@@ -135,6 +135,7 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (19, "0019_runtime_compatibility".to_string()),
             (20, "0020_people_review".to_string()),
             (21, "0021_library_facets".to_string()),
+            (22, "0022_scanned_content".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

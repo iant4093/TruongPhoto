@@ -94,6 +94,7 @@ fn make_still_ingest(
         extension: ext.to_string(),
         file_size: 4096,
         mtime_ms: capture_at_ms,
+        content_blake3: None,
         partial_blake3: format!("blake3-{rel_path}"),
         capture_at_ms,
         capture_tz_offset_m: None,
@@ -148,6 +149,7 @@ fn make_video_ingest(
         extension: ext.to_string(),
         file_size: 16_384,
         mtime_ms: capture_at_ms,
+        content_blake3: None,
         partial_blake3: format!("blake3-{rel_path}"),
         capture_at_ms,
         capture_tz_offset_m: None,
@@ -217,6 +219,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (19, "0019_runtime_compatibility".to_string()),
             (20, "0020_people_review".to_string()),
             (21, "0021_library_facets".to_string()),
+            (22, "0022_scanned_content".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");
@@ -567,9 +570,15 @@ async fn move_rename_relinking_preserves_asset_id_and_user_data() {
             1_700_000_010_000,
         )?;
 
-        let missing =
-            repo::ingest::find_missing_by_fingerprint(conn, "f1", "deadbeef-partial-hash", 98_765)?
-                .expect("find missing by partial_blake3 + size");
+        let missing = repo::ingest::find_missing_by_fingerprint(
+            conn,
+            "f1",
+            "deadbeef-partial-hash",
+            98_765,
+            None,
+            0,
+        )?
+        .expect("find missing by partial_blake3 + size");
         let relinked_asset_id = repo::ingest::relink_moved_file(
             conn,
             &missing.file_id,
@@ -877,6 +886,96 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
 }
 
 #[tokio::test]
+async fn same_size_edits_refresh_while_known_copies_and_unverified_trash_stay_safe() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::{
+            find_missing_by_fingerprint, get_folder_file_by_rel_path, list_present_by_fingerprint,
+            reconcile_ingested_file, touch_unchanged_file, ContentMatch,
+        };
+        seed_folder(conn, "f1", "Folder1", "/tmp/f1", false);
+        let mut data = make_still_ingest("f1", "one.jpg", "jpg", 1000, None, false);
+        data.file_size = 500_000;
+        data.content_blake3 = Some([1; 32]);
+        let id = reconcile_ingested_file(conn, &data)?;
+        let get = || get_folder_file_by_rel_path(conn, "f1", "one.jpg").map(|f| f.unwrap());
+        let old = get()?;
+        let sample = &data.partial_blake3;
+        assert_eq!(
+            old.compare(data.file_size, sample, data.content_blake3),
+            ContentMatch::Same
+        );
+        assert_eq!(
+            old.compare(data.file_size, sample, Some([2; 32])),
+            ContentMatch::Different
+        );
+        assert_eq!(
+            old.compare(data.file_size, sample, None),
+            ContentMatch::Unverified
+        );
+        assert!(
+            list_present_by_fingerprint(conn, sample, data.file_size, Some([2; 32]), 1000)?
+                .is_empty()
+        );
+        assert_eq!(
+            list_present_by_fingerprint(conn, sample, data.file_size, data.content_blake3, 3000)?
+                .len(),
+            1
+        );
+        assert_eq!(touch_unchanged_file(conn, &old, 2000)?.as_ref(), Some(&id));
+        assert!(touch_unchanged_file(conn, &old, 3000)?.is_none());
+        conn.execute("UPDATE assets SET deleted_at_ms=123 WHERE id=?1", [&id])?;
+        data.content_blake3 = Some([2; 32]);
+        data.mtime_ms = 4000;
+        data.thumb_rel_path = Some("th/new.webp".into());
+        let rev = || {
+            conn.query_row(
+                "SELECT media_revision FROM assets WHERE id=?1",
+                [&id],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        let before = rev()?;
+        assert_eq!(reconcile_ingested_file(conn, &data)?, id);
+        assert_eq!(rev()?, before + 1);
+        assert!(!get()?.trashed);
+        let detail = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?.unwrap();
+        assert_eq!(detail.files[0].content_blake3, data.content_blake3);
+        assert_eq!(get()?.mtime_ms, 4000);
+        conn.execute("UPDATE assets SET deleted_at_ms=456 WHERE id=?1", [&id])?;
+        conn.execute(
+            "UPDATE asset_files SET content_blake3=NULL WHERE asset_id=?1",
+            [&id],
+        )?;
+        data.mtime_ms = 5000;
+        assert_eq!(reconcile_ingested_file(conn, &data)?, id);
+        assert!(get()?.trashed);
+        assert_eq!(get()?.mtime_ms, 4000);
+        assert!(touch_unchanged_file(conn, &get()?, 5000)?.is_none());
+        conn.execute("UPDATE assets SET deleted_at_ms=NULL WHERE id=?1", [&id])?;
+        assert_eq!(reconcile_ingested_file(conn, &data)?, id);
+        assert_eq!(get()?.mtime_ms, 5000);
+        assert_eq!(rev()?, before + 2);
+        repo::ingest::mark_files_missing(conn, &[old.file_id], 6000)?;
+        let find =
+            |key, time| find_missing_by_fingerprint(conn, "f1", sample, data.file_size, key, time);
+        assert!(find(Some([1; 32]), 5000)?.is_none());
+        assert_eq!(find(Some([2; 32]), 7000)?.unwrap().asset_id, id);
+        conn.execute(
+            "UPDATE asset_files SET content_blake3=NULL WHERE asset_id=?1",
+            [&id],
+        )?;
+        assert!(find(data.content_blake3, 7000)?.is_none());
+        assert_eq!(find(data.content_blake3, 5000)?.unwrap().asset_id, id);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cross_folder_move_relinks_and_recent_missing_files_survive_cleanup() {
     let tmp = TempDir::new();
     let db = DbHandle::open(tmp.path().join("library.db")).expect("open db");
@@ -903,13 +1002,20 @@ async fn cross_folder_move_relinks_and_recent_missing_files_survive_cleanup() {
         assert!(repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &asset_id)?.is_some());
 
         // The destination folder finds it across folders, but not out of an offline folder.
-        let found = repo::ingest::find_missing_by_fingerprint(conn, "f2", "hash-moved", 1234)?
-            .expect("found in another online folder");
+        let found =
+            repo::ingest::find_missing_by_fingerprint(conn, "f2", "hash-moved", 1234, None, 0)?
+                .expect("found in another online folder");
         assert_eq!(found.file_id, file_id);
         repo::folders::set_folder_offline(conn, "f1", true, 7_000)?;
-        assert!(
-            repo::ingest::find_missing_by_fingerprint(conn, "f2", "hash-moved", 1234)?.is_none()
-        );
+        assert!(repo::ingest::find_missing_by_fingerprint(
+            conn,
+            "f2",
+            "hash-moved",
+            1234,
+            None,
+            0
+        )?
+        .is_none());
         repo::folders::set_folder_offline(conn, "f1", false, 7_000)?;
 
         assert_eq!(

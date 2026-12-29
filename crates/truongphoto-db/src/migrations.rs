@@ -116,6 +116,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0021_library_facets",
         sql: include_str!("../migrations/0021_library_facets.sql"),
     },
+    Migration {
+        version: 22,
+        name: "0022_scanned_content",
+        sql: include_str!("../migrations/0022_scanned_content.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.
@@ -393,7 +398,7 @@ mod tests {
         // Fail while recording the final step, after all of its SQL has run.
         db.execute_batch(
             "CREATE TRIGGER fail_upgrade BEFORE INSERT ON schema_migrations
-            WHEN NEW.version=21 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+            WHEN NEW.version=22 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
         )?;
         let err = run_migrations(&mut db).unwrap_err();
         assert!(err.to_string().contains("synthetic failure"), "{err}");
@@ -413,6 +418,7 @@ mod tests {
         db.execute_batch("DROP TRIGGER fail_upgrade;")?;
         run_migrations(&mut db)?;
         db.prepare("SELECT ignored FROM faces")?;
+        db.prepare("SELECT content_blake3 FROM asset_files")?;
         Ok(())
     }
 

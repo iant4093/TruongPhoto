@@ -819,6 +819,9 @@ pub struct AssetFileView {
     pub file_size: u64,
     pub mtime_ms: i64,
     pub partial_blake3: String,
+    /// Local change detection only. Never include this in the API.
+    #[serde(skip)]
+    pub content_blake3: Option<[u8; 32]>,
     pub content_identifier: Option<String>,
     pub embedded_video_offset: Option<u64>,
     pub embedded_video_length: Option<u64>,
@@ -2335,6 +2338,7 @@ mod tests {
                 file_size: 2_345_678,
                 mtime_ms: 1_700_000_000_000,
                 partial_blake3: "deadbeef".to_string(),
+                content_blake3: None,
                 content_identifier: Some("CID-123".to_string()),
                 embedded_video_offset: None,
                 embedded_video_length: None,

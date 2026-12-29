@@ -733,7 +733,7 @@ pub fn spawn_trash_gc_task(state: Arc<AppState>) -> tokio::task::JoinHandle<()> 
 
 /// Whether the file on disk still is the one recorded (same size and modified time; FAT and
 /// network drives round times to 2 s).
-fn file_matches_record(meta: &std::fs::Metadata, size: u64, mtime_ms: i64) -> bool {
+fn file_matches_record(meta: &std::fs::Metadata, file: &AssetFileView) -> bool {
     let disk_mtime = meta
         .modified()
         .ok()
@@ -742,11 +742,18 @@ fn file_matches_record(meta: &std::fs::Metadata, size: u64, mtime_ms: i64) -> bo
     // FAT/exFAT store local time, so a daylight-saving change can shift a file's time by
     // exactly an hour or two without it changing.
     let same_time = |m: i64| {
-        let diff = m.abs_diff(mtime_ms);
+        let diff = m.abs_diff(file.mtime_ms);
+        // An old or very large record with only the ends sampled cannot
+        // distinguish a date change from a same-length edit in the middle.
+        if file.content_blake3.is_none()
+            && file.file_size > truongphoto_core::fingerprint::COMPLETE_SAMPLE_BYTES
+        {
+            return diff == 0;
+        }
         let off_hour = diff % 3_600_000;
         diff <= 2_000 || (diff <= 7_202_000 && (off_hour <= 2_000 || 3_600_000 - off_hour <= 2_000))
     };
-    meta.is_file() && meta.len() == size && disk_mtime.is_some_and(same_time)
+    meta.is_file() && meta.len() == file.file_size && disk_mtime.is_some_and(same_time)
 }
 
 /// Library folders whose root contains, or sits inside, another library folder. `None` when the
@@ -799,15 +806,25 @@ fn verified_file(root: &Path, file: &AssetFileView) -> std::io::Result<Option<Pa
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if !file_matches_record(&metadata, file.file_size, file.mtime_ms)
-        || (!file.partial_blake3.is_empty()
-            && truongphoto_core::fingerprint::partial_blake3_path(&path)
-                .map_err(std::io::Error::other)?
-                != file.partial_blake3)
+    let changed = || {
+        std::io::Error::other(
+        "the file changed after it was moved to Trash. Restore it and rescan its folder before trying again",
+    )
+    };
+    if !file_matches_record(&metadata, file) || file.partial_blake3.is_empty() {
+        return Err(changed());
+    }
+    if let Some(expected) = file.content_blake3 {
+        let found = truongphoto_core::fingerprint::scan_content(&path, file.file_size)
+            .map_err(std::io::Error::other)?;
+        if found.full != Some(expected) || found.sample != file.partial_blake3 {
+            return Err(changed());
+        }
+    } else if truongphoto_core::fingerprint::partial_blake3_path(&path)
+        .map_err(std::io::Error::other)?
+        != file.partial_blake3
     {
-        return Err(std::io::Error::other(
-            "the file changed after it was moved to Trash",
-        ));
+        return Err(changed());
     }
     Ok(Some(path))
 }
@@ -1016,6 +1033,7 @@ mod purge_tests {
             extension: "jpg".into(),
             file_size: 5,
             mtime_ms: modified,
+            content_blake3: None,
             partial_blake3: truongphoto_core::fingerprint::partial_blake3_path(&original).unwrap(),
             content_identifier: None,
             embedded_video_offset: None,
@@ -1044,6 +1062,38 @@ mod purge_tests {
         assert!(verified_file(root, &file).is_err());
         assert!(prepare_disk_move(&candidate).is_err());
         assert_eq!(std::fs::read(&original).unwrap(), b"other");
+        // The changed pixel can be outside both samples, even with the
+        // same length and timestamp. This test never calls the system trash.
+        let mut larger = file.clone();
+        let mut pixels = vec![3u8; 192 * 1024];
+        std::fs::write(&original, &pixels).unwrap();
+        larger.file_size = pixels.len() as u64;
+        let keys =
+            truongphoto_core::fingerprint::scan_content(&original, larger.file_size).unwrap();
+        larger.partial_blake3 = keys.sample;
+        larger.content_blake3 = keys.full;
+        let disk_time = || {
+            original
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        };
+        larger.mtime_ms = disk_time();
+        assert!(verified_file(root, &larger).unwrap().is_some());
+        pixels[96 * 1024] ^= 1;
+        std::fs::write(&original, &pixels).unwrap();
+        larger.mtime_ms = disk_time();
+        assert!(verified_file(root, &larger).is_err());
+        larger.content_blake3 = None;
+        larger.mtime_ms -= 1;
+        assert!(verified_file(root, &larger).is_err());
+        larger.mtime_ms = disk_time() - 3_600_000;
+        assert!(verified_file(root, &larger).is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), pixels);
         let mut folder = file;
         folder.rel_path = "folder.jpg".into();
         std::fs::create_dir(root.join(&folder.rel_path)).unwrap();

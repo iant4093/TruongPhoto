@@ -321,7 +321,7 @@ async function checkProfile(root, stage, schema) {
         );
       } else {
         assert.equal(stage, 'upgrade');
-        assert.ok(version >= 21, `The new desktop app left the library at schema ${version}`);
+        assert.ok(version >= 22, `The new desktop app left the library at schema ${version}`);
       }
       checkFixtureVector(root, false);
       const person = db

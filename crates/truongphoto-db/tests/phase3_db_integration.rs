@@ -97,6 +97,7 @@ fn make_photo_ingest(
         extension: "jpg".to_string(),
         file_size: 2048,
         mtime_ms: capture_at_ms,
+        content_blake3: None,
         partial_blake3: format!("b3-{folder_id}-{rel_path}"),
         capture_at_ms,
         capture_tz_offset_m: None,
@@ -261,6 +262,7 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
             (19, "0019_runtime_compatibility".to_string()),
             (20, "0020_people_review".to_string()),
             (21, "0021_library_facets".to_string()),
+            (22, "0022_scanned_content".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

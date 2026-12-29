@@ -43,6 +43,68 @@ pub fn partial_blake3_path(path: &Path) -> Result<String, CoreError> {
     partial_blake3_reader(&mut file)
 }
 
+/// Up to this size the two existing windows cover all bytes, including
+/// the overlap in a 65–127 KiB file. No extra database storage is needed.
+pub const COMPLETE_SAMPLE_BYTES: u64 = 2 * PARTIAL_BLAKE3_CHUNK_BYTES as u64;
+
+/// Bound extra scanner I/O for high resolution RAW files and long videos.
+/// This limit does not apply to uploads, whose bytes already stream through us.
+pub const FULL_SCAN_LIMIT: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedContent {
+    pub sample: String,
+    pub full: Option<[u8; 32]>,
+}
+
+/// Keep the original move/rename index usable. Compute its value and a
+/// full comparison key in one sequential pass using a single 64 KiB buffer.
+/// Ordinary rescans of unchanged files never call this function.
+pub fn scan_content(path: &Path, expected_size: u64) -> Result<ScannedContent, CoreError> {
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
+    let changed = || std::io::Error::other("File changed during import");
+    if metadata.len() != expected_size {
+        return Err(changed().into());
+    }
+    let content = scan_reader(&mut file, expected_size)?;
+    let after = file.metadata()?;
+    if after.len() != expected_size || after.modified().ok() != metadata.modified().ok() {
+        return Err(changed().into());
+    }
+    Ok(content)
+}
+
+fn scan_reader<R: Read + Seek>(file: &mut R, len: u64) -> Result<ScannedContent, CoreError> {
+    if len <= COMPLETE_SAMPLE_BYTES || len > FULL_SCAN_LIMIT {
+        return Ok(ScannedContent {
+            sample: partial_blake3_reader(file)?,
+            full: None,
+        });
+    }
+    let mut sample = blake3::Hasher::new();
+    let mut full = blake3::Hasher::new();
+    let mut block = vec![0u8; PARTIAL_BLAKE3_CHUNK_BYTES];
+    file.read_exact(&mut block)?;
+    sample.update(&block);
+    full.update(&block);
+    let mut middle = len - COMPLETE_SAMPLE_BYTES;
+    while middle > 0 {
+        let count = middle.min(block.len() as u64) as usize;
+        file.read_exact(&mut block[..count])?;
+        full.update(&block[..count]);
+        middle -= count as u64;
+    }
+    file.read_exact(&mut block)?;
+    full.update(&block);
+    sample.update(&block);
+    sample.update(&len.to_le_bytes());
+    Ok(ScannedContent {
+        sample: sample.finalize().to_hex().to_string(),
+        full: Some(*full.finalize().as_bytes()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +196,35 @@ mod tests {
             baseline,
             partial_blake3_reader(&mut Cursor::new(&size_mut)).unwrap()
         );
+    }
+
+    #[test]
+    fn scanner_keeps_the_move_index_and_compares_all_ordinary_photo_bytes() {
+        for size in [
+            0,
+            64 * 1024,
+            65 * 1024,
+            128 * 1024,
+            128 * 1024 + 1,
+            240 * 1024 + 73,
+            1024 * 1024,
+        ] {
+            let mut bytes = make_pattern(size);
+            let key = scan_reader(&mut Cursor::new(&bytes), size as u64).unwrap();
+            assert_eq!(
+                key.sample,
+                partial_blake3_reader(&mut Cursor::new(&bytes)).unwrap()
+            );
+            if size as u64 <= COMPLETE_SAMPLE_BYTES {
+                assert_eq!(key.full, None);
+            } else {
+                assert_eq!(key.full.as_ref(), Some(blake3::hash(&bytes).as_bytes()));
+                bytes[size / 2] ^= 1;
+                let change = scan_reader(&mut Cursor::new(&bytes), size as u64).unwrap();
+                assert_eq!(key.sample, change.sample);
+                assert_ne!(key.full, change.full);
+            }
+        }
     }
 
     #[test]

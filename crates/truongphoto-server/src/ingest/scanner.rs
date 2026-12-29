@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use truongphoto_core::{partial_blake3_path, FolderRecord, JobStatus, PowerState, WsServerEvent};
+use truongphoto_core::fingerprint::scan_content;
+use truongphoto_core::{FolderRecord, JobStatus, PowerState, WsServerEvent};
+use truongphoto_db::repo::ingest::ContentMatch;
 use truongphoto_db::{repo, rusqlite::params};
 use truongphoto_media::{
     classify::{
@@ -1204,11 +1206,15 @@ async fn claim_moved_away_file(
     folder_id: &str,
     partial_blake3: &str,
     file_size: u64,
+    full: Option<[u8; 32]>,
+    mtime_ms: i64,
 ) -> anyhow::Result<Option<repo::ingest::ExistingFileEntry>> {
     let hash = partial_blake3.to_string();
     let present = state
         .db
-        .read(move |conn| repo::ingest::list_present_by_fingerprint(conn, &hash, file_size))
+        .read(move |conn| {
+            repo::ingest::list_present_by_fingerprint(conn, &hash, file_size, full, mtime_ms)
+        })
         .await?;
     if present.is_empty() {
         return Ok(None);
@@ -1220,7 +1226,7 @@ async fn claim_moved_away_file(
                 let root = Path::new(&m.root_path);
                 let mut abs = root.to_path_buf();
                 abs.extend(m.rel_path.split('/').filter(|s| !s.is_empty()));
-                root.is_dir() && !abs.exists()
+                root.is_dir() && matches!(abs.try_exists(), Ok(false))
             })
             .map(|m| m.file_id)
             .collect()
@@ -1237,7 +1243,9 @@ async fn claim_moved_away_file(
     let (fid, hash) = (folder_id.to_string(), partial_blake3.to_string());
     Ok(state
         .db
-        .read(move |conn| repo::ingest::find_missing_by_fingerprint(conn, &fid, &hash, file_size))
+        .read(move |conn| {
+            repo::ingest::find_missing_by_fingerprint(conn, &fid, &hash, file_size, full, mtime_ms)
+        })
         .await?)
 }
 
@@ -1254,103 +1262,102 @@ async fn process_candidate_file(
         .cache_mgr
         .singleflight_lock(&format!("ingest:{}:{}", folder.id, cand.rel_path))
         .await;
-    {
-        let (fid, rel) = (folder.id.clone(), cand.rel_path.clone());
-        let recorded = state
-            .db
-            .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
-            .await?;
-        if let Some(ex) = recorded {
-            if !ex.is_missing && ex.file_size == cand.file_size && ex.mtime_ms == cand.mtime_ms {
-                return Ok(Some(ex.asset_id));
-            }
+    let (fid, rel) = (folder.id.clone(), cand.rel_path.clone());
+    let recorded = state
+        .db
+        .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
+        .await?;
+    let (size, mtime) = (cand.file_size, cand.mtime_ms);
+    if let Some(ex) = &recorded {
+        if ex.purge_claimed || (!ex.is_missing && ex.file_size == size && ex.mtime_ms == mtime) {
+            return Ok(Some(ex.asset_id.clone()));
         }
     }
 
     let abs_for_hash = cand.abs_path.clone();
-    let partial_blake3 = tokio::task::spawn_blocking(move || {
+    let keys = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let _background = truongphoto_core::process::background_priority();
-        partial_blake3_path(&abs_for_hash)
+        let keys = scan_content(&abs_for_hash, size)?;
+        // A replacement by rename can leave our original handle unchanged.
+        let current = std::fs::symlink_metadata(&abs_for_hash)?;
+        if !current.is_file()
+            || current.len() != size
+            || current
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_millis() as i64 != mtime)
+        {
+            anyhow::bail!("File changed during import");
+        }
+        Ok(keys)
     })
     .await??;
+    let partial_blake3 = keys.sample;
+    let content_blake3 = keys.full;
 
-    // A different file saved where a deleted photo was, before the deleted photo's grace period
-    // ran out, is a new photo: remove the old one now (as the end of its grace period would)
-    // so the new file doesn't inherit its favourite, albums and faces.
-    {
-        let (fid, rel) = (folder.id.clone(), cand.rel_path.clone());
-        let stale = state
-            .db
-            .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
-            .await?
-            .filter(|e| {
-                e.is_missing
-                    && (e.partial_blake3 != partial_blake3 || e.file_size != cand.file_size)
-            });
-        if let Some(stale) = stale {
-            purge_missing_files_matching(state, &folder.id, i64::MAX, Some(stale.file_id)).await?;
+    let mut replaced_asset = None;
+    let mut vacant = recorded.is_none();
+    if let Some(old) = recorded {
+        let comparison = old.compare(size, &partial_blake3, content_blake3);
+        if old.trashed && comparison == ContentMatch::Unverified {
+            // The old date is part of the guard against emptying Trash over
+            // a different file. Do not advance it until the item is restored.
+            return Ok(Some(old.asset_id));
         }
-    }
-
-    // Same bytes, new date only: record the date and skip the decode (on a hard drive a full
-    // re-decode of every photo after a clock change would take hours).
-    {
-        let (fid, rel, hash) = (
-            folder.id.clone(),
-            cand.rel_path.clone(),
-            partial_blake3.clone(),
-        );
-        let (size, mtime) = (cand.file_size, cand.mtime_ms);
-        // Read first: new files (the whole first import) cost no extra write.
-        let (fid_r, rel_r, hash_r) = (fid.clone(), rel.clone(), hash.clone());
-        let unchanged = state
-            .db
-            .read(move |conn| {
-                repo::ingest::find_unchanged_file(conn, &fid_r, &rel_r, size, &hash_r)
-            })
-            .await?;
-        if unchanged.is_some() {
-            if let Some(asset_id) = state
-                .db
-                .write_bookkeeping(move |conn| {
-                    repo::ingest::touch_unchanged_file(conn, &fid, &rel, size, &hash, mtime)
-                })
-                .await?
-            {
+        if old.is_missing && comparison == ContentMatch::Different {
+            // A new photo saved at a recently removed path should not inherit
+            // the old file's favourite, albums or people.
+            purge_missing_files_matching(state, &folder.id, i64::MAX, Some(old.file_id)).await?;
+            vacant = true;
+        } else if comparison == ContentMatch::Same {
+            // Only a date change or a reappearing file. Skip the image decoder.
+            let reappeared = old.is_missing;
+            let touch = move |conn: &mut truongphoto_db::rusqlite::Connection| {
+                repo::ingest::touch_unchanged_file(conn, &old, mtime)
+            };
+            let touched = if reappeared {
+                state.db.write(touch).await?
+            } else {
+                state.db.write_bookkeeping(touch).await?
+            };
+            if let Some(asset_id) = touched {
                 return Ok(Some(asset_id));
             }
+        } else {
+            replaced_asset = Some(old.asset_id);
         }
     }
 
-    // A file edited or replaced in place: its photo's previews, video stream and AI results
-    // describe the old picture and are redone below.
-    let replaced_asset = {
-        let (fid, rel, hash) = (
-            folder.id.clone(),
-            cand.rel_path.clone(),
-            partial_blake3.clone(),
-        );
-        state
+    // A file already recorded at the destination is an edit, not a move.
+    let mut missing_match = None;
+    if vacant {
+        let blake_lookup = partial_blake3.clone();
+        let folder_lookup = folder.id.clone();
+        missing_match = state
             .db
-            .read(move |conn| repo::ingest::recorded_main_file(conn, &fid, &rel))
-            .await?
-            .filter(|(_, old_hash)| *old_hash != hash)
-            .map(|(asset_id, _)| asset_id)
-    };
-
-    // Move/rename re-linking check against missing asset_files (this folder first, then other
-    // online library folders).
-    let blake_lookup = partial_blake3.clone();
-    let folder_lookup = folder.id.clone();
-    let fsize = cand.file_size;
-    let mut missing_match = state
-        .db
-        .read(move |conn| {
-            repo::ingest::find_missing_by_fingerprint(conn, &folder_lookup, &blake_lookup, fsize)
-        })
-        .await?;
-    if missing_match.is_none() && replaced_asset.is_none() {
-        missing_match = claim_moved_away_file(state, &folder.id, &partial_blake3, fsize).await?;
+            .read(move |conn| {
+                repo::ingest::find_missing_by_fingerprint(
+                    conn,
+                    &folder_lookup,
+                    &blake_lookup,
+                    size,
+                    content_blake3,
+                    mtime,
+                )
+            })
+            .await?;
+        if missing_match.is_none() {
+            missing_match = claim_moved_away_file(
+                state,
+                &folder.id,
+                &partial_blake3,
+                size,
+                content_blake3,
+                mtime,
+            )
+            .await?;
+        }
     }
 
     if let Some(missing) = missing_match {
@@ -1472,6 +1479,7 @@ async fn process_candidate_file(
         file_size: cand.file_size,
         mtime_ms: cand.mtime_ms,
         partial_blake3,
+        content_blake3,
         capture_at_ms,
         capture_tz_offset_m,
         width: meta.width.or(thumb_w),

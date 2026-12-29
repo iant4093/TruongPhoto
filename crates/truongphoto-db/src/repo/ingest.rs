@@ -2,6 +2,7 @@ use crate::error::{DbError, DbResult};
 use crate::repo::{bool_to_int, now_ms, with_savepoint};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::HashMap;
+use truongphoto_core::fingerprint::COMPLETE_SAMPLE_BYTES;
 use truongphoto_core::models::{AssetKind, FileRole, PhotoMetaView, VideoMetaView};
 
 /// Detailed record for one file when reconciling a change or move.
@@ -13,7 +14,51 @@ pub struct ExistingFileEntry {
     pub file_size: u64,
     pub mtime_ms: i64,
     pub partial_blake3: String,
+    pub content_blake3: Option<[u8; 32]>,
     pub is_missing: bool,
+    pub file_role: String,
+    pub trashed: bool,
+    pub purge_claimed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentMatch {
+    Same,
+    Different,
+    Unverified,
+}
+
+impl ExistingFileEntry {
+    /// Matching edges do not prove that the middle of a larger file is unchanged.
+    pub fn compare(&self, size: u64, sample: &str, full: Option<[u8; 32]>) -> ContentMatch {
+        if self.file_size != size || self.partial_blake3 != sample {
+            return ContentMatch::Different;
+        }
+        if size <= COMPLETE_SAMPLE_BYTES {
+            return ContentMatch::Same;
+        }
+        match (self.content_blake3, full) {
+            (Some(old), Some(new)) if old == new => ContentMatch::Same,
+            (Some(_), Some(_)) => ContentMatch::Different,
+            _ => ContentMatch::Unverified,
+        }
+    }
+}
+
+fn existing_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExistingFileEntry> {
+    Ok(ExistingFileEntry {
+        file_id: row.get(0)?,
+        asset_id: row.get(1)?,
+        rel_path: row.get(2)?,
+        file_size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+        mtime_ms: row.get(4)?,
+        partial_blake3: row.get(5)?,
+        is_missing: row.get(6)?,
+        content_blake3: row.get(7)?,
+        file_role: row.get(8)?,
+        trashed: row.get(9)?,
+        purge_claimed: row.get(10)?,
+    })
 }
 
 /// Complete extracted file & metadata payload produced by Stage 1 ingestion.
@@ -27,6 +72,7 @@ pub struct IngestedFileData {
     pub file_size: u64,
     pub mtime_ms: i64,
     pub partial_blake3: String,
+    pub content_blake3: Option<[u8; 32]>,
     pub capture_at_ms: i64,
     pub capture_tz_offset_m: Option<i32>,
     pub width: Option<u32>,
@@ -141,23 +187,12 @@ pub fn get_folder_file_by_rel_path(
 ) -> DbResult<Option<ExistingFileEntry>> {
     let entry = conn
         .query_row(
-            "SELECT id, asset_id, rel_path, file_size, mtime_ms, partial_blake3, is_missing
-             FROM asset_files
-             WHERE folder_id = ?1 AND rel_path = ?2
-             LIMIT 1",
+            "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
+                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0
+             FROM asset_files af JOIN assets a ON a.id=af.asset_id
+             WHERE af.folder_id=?1 AND af.rel_path=?2",
             params![folder_id, rel_path],
-            |row| {
-                let sz: i64 = row.get(3)?;
-                Ok(ExistingFileEntry {
-                    file_id: row.get(0)?,
-                    asset_id: row.get(1)?,
-                    rel_path: row.get(2)?,
-                    file_size: u64::try_from(sz).unwrap_or(0),
-                    mtime_ms: row.get(4)?,
-                    partial_blake3: row.get(5)?,
-                    is_missing: row.get::<_, i64>(6)? != 0,
-                })
-            },
+            existing_file,
         )
         .optional()?;
     Ok(entry)
@@ -193,40 +228,37 @@ pub fn mark_files_missing(conn: &Connection, file_ids: &[String], now_ms: i64) -
 /// re-linking: in `folder_id` first, else in any other online folder (a photo moved between two
 /// library folders keeps its favourite, albums and faces). Never relinks into hidden/trashed
 /// assets or out of an offline folder (an unplugged drive's photos are not "moved").
+/// For older records with only a partial fingerprint, also require the same timestamp.
 pub fn find_missing_by_fingerprint(
     conn: &Connection,
     folder_id: &str,
     partial_blake3: &str,
     file_size: u64,
+    full: Option<[u8; 32]>,
+    mtime_ms: i64,
 ) -> DbResult<Option<ExistingFileEntry>> {
     let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
     let entry = conn
         .query_row(
-            "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing
+            "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
+                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0
              FROM asset_files af
              JOIN assets a ON a.id = af.asset_id
              JOIN folders f ON f.id = af.folder_id
              WHERE af.partial_blake3 = ?2
                AND af.file_size = ?3
+               AND (af.content_blake3 = ?4 OR
+                    (af.content_blake3 IS NULL AND (af.file_size <= ?5 OR af.mtime_ms = ?6)))
                AND af.is_missing = 1
                AND (af.folder_id = ?1 OR f.is_offline = 0)
                AND a.deleted_at_ms IS NULL
                AND a.is_hidden = 0
-             ORDER BY (af.folder_id = ?1) DESC, af.updated_at_ms DESC, af.id ASC
+               AND a.purge_claim = 0
+             ORDER BY (af.content_blake3 IS NOT NULL) DESC, (af.folder_id = ?1) DESC,
+                      af.updated_at_ms DESC, af.id ASC
              LIMIT 1",
-            params![folder_id, partial_blake3, size_i64],
-            |row| {
-                let sz: i64 = row.get(3)?;
-                Ok(ExistingFileEntry {
-                    file_id: row.get(0)?,
-                    asset_id: row.get(1)?,
-                    rel_path: row.get(2)?,
-                    file_size: u64::try_from(sz).unwrap_or(0),
-                    mtime_ms: row.get(4)?,
-                    partial_blake3: row.get(5)?,
-                    is_missing: row.get::<_, i64>(6)? != 0,
-                })
-            },
+            params![folder_id, partial_blake3, size_i64, full, COMPLETE_SAMPLE_BYTES as i64, mtime_ms],
+            existing_file,
         )
         .optional()?;
     Ok(entry)
@@ -246,6 +278,8 @@ pub fn list_present_by_fingerprint(
     conn: &Connection,
     partial_blake3: &str,
     file_size: u64,
+    full: Option<[u8; 32]>,
+    mtime_ms: i64,
 ) -> DbResult<Vec<PresentFingerprintMatch>> {
     let size_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare(
@@ -255,19 +289,31 @@ pub fn list_present_by_fingerprint(
          JOIN folders f ON f.id = af.folder_id
          WHERE af.partial_blake3 = ?1
            AND af.file_size = ?2
+           AND (af.content_blake3 = ?3 OR
+                (af.content_blake3 IS NULL AND (af.file_size <= ?4 OR af.mtime_ms = ?5)))
            AND af.is_missing = 0
            AND f.is_offline = 0
            AND a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
+           AND a.purge_claim = 0
          LIMIT 8",
     )?;
-    let rows = stmt.query_map(params![partial_blake3, size_i64], |row| {
-        Ok(PresentFingerprintMatch {
-            file_id: row.get(0)?,
-            root_path: row.get(1)?,
-            rel_path: row.get(2)?,
-        })
-    })?;
+    let rows = stmt.query_map(
+        params![
+            partial_blake3,
+            size_i64,
+            full,
+            COMPLETE_SAMPLE_BYTES as i64,
+            mtime_ms
+        ],
+        |row| {
+            Ok(PresentFingerprintMatch {
+                file_id: row.get(0)?,
+                root_path: row.get(1)?,
+                rel_path: row.get(2)?,
+            })
+        },
+    )?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -317,7 +363,9 @@ pub fn relink_moved_file(
                  mtime_ms = ?3,
                  is_missing = 0,
                  updated_at_ms = ?4
-             WHERE id = ?5 AND is_missing = 1",
+             WHERE id = ?5 AND is_missing = 1
+               AND EXISTS (SELECT 1 FROM assets a WHERE a.id=asset_files.asset_id
+                           AND a.deleted_at_ms IS NULL AND a.purge_claim=0 AND a.is_hidden=0)",
             params![new_folder_id, new_rel_path, new_mtime_ms, now_ms, file_id],
         )?;
         if updated == 0 {
@@ -566,9 +614,9 @@ fn insert_asset_file_row(conn: &Connection, row: NewAssetFileRow<'_>) -> DbResul
             id, asset_id, folder_id, rel_path, file_role, mime_type, extension,
             file_size, mtime_ms, partial_blake3, content_identifier,
             embedded_video_offset, embedded_video_length, is_missing,
-            created_at_ms, updated_at_ms
+            created_at_ms, updated_at_ms, content_blake3
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?14
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?14, ?15
          )",
         params![
             row.file_id,
@@ -585,6 +633,7 @@ fn insert_asset_file_row(conn: &Connection, row: NewAssetFileRow<'_>) -> DbResul
             emb_off,
             emb_len,
             row.now,
+            row.data.content_blake3,
         ],
     )?;
     Ok(())
@@ -994,65 +1043,34 @@ pub fn current_thumbs(
     Ok(out)
 }
 
-/// When a file's modified time changed but its size and content fingerprint did not (a drive
-/// re-dating files after a daylight-saving change, a copy tool touching dates), records the new
-/// time and returns its asset id, so nothing is decoded again. `None` when the file is new or
-/// really changed.
+/// Update the clock only after comparing all bytes. If a concurrent change
+/// won the race, let the normal reconciliation path re-check the current row.
 pub fn touch_unchanged_file(
     conn: &Connection,
-    folder_id: &str,
-    rel_path: &str,
-    file_size: u64,
-    partial_blake3: &str,
+    old: &ExistingFileEntry,
     mtime_ms: i64,
 ) -> DbResult<Option<String>> {
-    let size = i64::try_from(file_size).unwrap_or(i64::MAX);
+    let size = i64::try_from(old.file_size).unwrap_or(i64::MAX);
     Ok(conn
         .query_row(
-            "UPDATE asset_files SET mtime_ms = ?5
-             WHERE folder_id = ?1 AND rel_path = ?2 AND file_size = ?3
-               AND partial_blake3 = ?4 AND is_missing = 0
+            "UPDATE asset_files SET mtime_ms = ?1, is_missing = 0
+             WHERE id = ?2 AND asset_id = ?3 AND file_size = ?4 AND mtime_ms = ?5
+               AND partial_blake3 = ?6 AND content_blake3 IS ?7 AND is_missing = ?9 AND rel_path=?10
+               AND (file_size <= ?8 OR content_blake3 IS NOT NULL)
              RETURNING asset_id",
-            params![folder_id, rel_path, size, partial_blake3, mtime_ms],
+            params![
+                mtime_ms,
+                old.file_id,
+                old.asset_id,
+                size,
+                old.mtime_ms,
+                old.partial_blake3,
+                old.content_blake3,
+                COMPLETE_SAMPLE_BYTES as i64,
+                old.is_missing,
+                old.rel_path
+            ],
             |row| row.get(0),
-        )
-        .optional()?)
-}
-
-/// The asset whose file at `rel_path` still has this size and content fingerprint (only its
-/// modified time changed), if any. A read-only check, so new files cost no extra write.
-pub fn find_unchanged_file(
-    conn: &Connection,
-    folder_id: &str,
-    rel_path: &str,
-    file_size: u64,
-    partial_blake3: &str,
-) -> DbResult<Option<String>> {
-    let size = i64::try_from(file_size).unwrap_or(i64::MAX);
-    Ok(conn
-        .query_row(
-            "SELECT asset_id FROM asset_files
-             WHERE folder_id = ?1 AND rel_path = ?2 AND file_size = ?3
-               AND partial_blake3 = ?4 AND is_missing = 0",
-            params![folder_id, rel_path, size, partial_blake3],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
-/// The photo and content fingerprint currently recorded at `(folder_id, rel_path)`, for files
-/// whose role decides the photo's picture (main file or RAW).
-pub fn recorded_main_file(
-    conn: &Connection,
-    folder_id: &str,
-    rel_path: &str,
-) -> DbResult<Option<(String, String)>> {
-    Ok(conn
-        .query_row(
-            "SELECT asset_id, partial_blake3 FROM asset_files
-             WHERE folder_id = ?1 AND rel_path = ?2 AND file_role IN ('primary', 'raw', 'jpeg_companion')",
-            params![folder_id, rel_path],
-            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
 }
@@ -1110,29 +1128,32 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
     let now = now_ms();
 
     // Idempotent update if `(folder_id, rel_path)` already exists in `asset_files`.
-    let existing: Option<(String, String, String, Option<String>)> = conn
-        .query_row(
-            "SELECT id, asset_id, file_role, partial_blake3
-                 FROM asset_files
-                 WHERE folder_id = ?1 AND rel_path = ?2",
-            params![data.folder_id, data.rel_path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-
-    if let Some((existing_file_id, existing_asset_id, existing_role, old_hash)) = existing {
-        // New content at the path of a photo in Trash (for example a new photo saved under the
-        // same name): bring the asset back rather than leave the new file hidden in Trash,
-        // where emptying Trash would delete it.
-        if old_hash.as_deref() != Some(data.partial_blake3.as_str()) {
+    if let Some(existing) = get_folder_file_by_rel_path(conn, &data.folder_id, &data.rel_path)? {
+        let comparison =
+            existing.compare(data.file_size, &data.partial_blake3, data.content_blake3);
+        // Never bless an uncertain replacement for disk removal. A restore and
+        // rescan can refresh older records without a whole-library conversion.
+        if existing.purge_claimed || (existing.trashed && comparison == ContentMatch::Unverified) {
+            return Ok(existing.asset_id);
+        }
+        let existing_file_id = existing.file_id;
+        let existing_asset_id = existing.asset_id;
+        let existing_role = existing.file_role;
+        if comparison != ContentMatch::Same {
             if matches!(existing_role.as_str(), "primary" | "raw" | "jpeg_companion") {
                 forget_vision_results(conn, &existing_asset_id, now)?;
+            } else {
+                conn.execute("UPDATE assets SET media_revision=media_revision+1,updated_at_ms=?1 WHERE id=?2",params![now,existing_asset_id])?;
             }
-            conn.execute(
-                "UPDATE assets SET deleted_at_ms = NULL, deleted_by = NULL, updated_at_ms = ?1
-                 WHERE id = ?2 AND deleted_at_ms IS NOT NULL AND purge_claim = 0",
-                params![now, existing_asset_id],
-            )?;
+            // A positively identified replacement is a new file. Do not leave
+            // it behind in Trash where it could be permanently removed.
+            if existing.trashed {
+                conn.execute(
+                    "UPDATE assets SET deleted_at_ms = NULL, deleted_by = NULL, updated_at_ms = ?1
+                     WHERE id = ?2 AND deleted_at_ms IS NOT NULL AND purge_claim = 0",
+                    params![now, existing_asset_id],
+                )?;
+            }
         }
         let size_i64 = i64::try_from(data.file_size).unwrap_or(i64::MAX);
         let emb_off = data
@@ -1153,7 +1174,8 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                      embedded_video_offset = ?7,
                      embedded_video_length = ?8,
                      is_missing = 0,
-                     updated_at_ms = ?9
+                     updated_at_ms = ?9,
+                     content_blake3 = ?11
                  WHERE id = ?10",
             params![
                 data.mime_type,
@@ -1166,6 +1188,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                 emb_len,
                 now,
                 existing_file_id,
+                data.content_blake3,
             ],
         )?;
 

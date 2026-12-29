@@ -142,6 +142,7 @@ fn row_to_asset_file(row: &Row<'_>) -> rusqlite::Result<AssetFileView> {
         file_size: u64::try_from(file_size).unwrap_or(0),
         mtime_ms: row.get(8)?,
         partial_blake3: row.get(9)?,
+        content_blake3: row.get(14)?,
         content_identifier: row.get(10)?,
         embedded_video_offset: emb_off.and_then(|v| u64::try_from(v).ok()),
         embedded_video_length: emb_len.and_then(|v| u64::try_from(v).ok()),
@@ -154,7 +155,7 @@ fn load_asset_files(conn: &Connection, asset_id: &str) -> DbResult<Vec<AssetFile
         "SELECT
             id, asset_id, folder_id, rel_path, file_role, mime_type, extension,
             file_size, mtime_ms, partial_blake3, content_identifier,
-            embedded_video_offset, embedded_video_length, is_missing
+            embedded_video_offset, embedded_video_length, is_missing, content_blake3
          FROM asset_files
          WHERE asset_id = ?1
          ORDER BY CASE file_role
@@ -1049,21 +1050,42 @@ pub struct ThumbStatsRow {
     pub sharpness: f32,
 }
 
-/// Stores thumbnail statistics for `asset_id`.
-pub fn set_asset_thumb_stats(
+/// Commit the placeholder and the image together. The decoder may have
+/// started before a rescan or another member of the same stack was adopted.
+pub fn record_generated_thumb(
     conn: &Connection,
-    asset_id: &str,
+    source: &AssetFileView,
+    previous_thumb: Option<&str>,
+    rel_path: &str,
     stats: &ThumbStatsRow,
 ) -> DbResult<()> {
-    conn.execute(
-        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2, sharpness = ?3 WHERE id = ?4",
+    let recorded = conn.execute(
+        "UPDATE assets
+         SET thumb_rel_path=?1, thumb_ready=1, updated_at_ms=?2,
+             avg_rgb=?3, thumbhash=?4, sharpness=?5
+         WHERE id=?6 AND thumb_rel_path IS ?7
+           AND EXISTS (SELECT 1 FROM asset_files
+                       WHERE asset_id=?6 AND id=?8 AND is_missing=0 AND partial_blake3=?9
+                         AND content_blake3 IS ?10 AND mtime_ms=?11)",
         params![
+            rel_path,
+            now_ms(),
             i64::from(stats.avg_rgb),
             stats.thumbhash,
             f64::from(stats.sharpness),
-            asset_id
+            source.asset_id,
+            previous_thumb,
+            source.id,
+            source.partial_blake3,
+            source.content_blake3,
+            source.mtime_ms
         ],
     )?;
+    if recorded == 0 {
+        return Err(DbError::NotFound(
+            "Photo changed during thumbnail generation.".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -2006,7 +2028,7 @@ pub fn load_purge_files(conn: &Connection, candidates: &mut [PurgeCandidate]) ->
             "SELECT
                 id, asset_id, folder_id, rel_path, file_role, mime_type, extension,
                 file_size, mtime_ms, partial_blake3, content_identifier,
-                embedded_video_offset, embedded_video_length, is_missing
+                embedded_video_offset, embedded_video_length, is_missing, content_blake3
              FROM asset_files
              WHERE asset_id IN ({})
              ORDER BY rel_path ASC, id ASC",
@@ -2094,6 +2116,44 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn slow_thumbnail_does_not_overwrite_newer_pixels_or_a_new_stack_cover() -> DbResult<()> {
+        let conn = sample_library()?;
+        conn.execute_batch(
+            "INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,
+             file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms,content_blake3)
+             VALUES ('x','a','f','a.bmp','primary','image/bmp','bmp',200000,10,'sample',1,1,zeroblob(32));",
+        )?;
+        let source = load_asset_files(&conn, "a")?.remove(0);
+        let stats = ThumbStatsRow {
+            avg_rgb: 10,
+            thumbhash: vec![1, 2],
+            sharpness: 1.0,
+        };
+        assert_eq!(source.content_blake3, Some([0; 32]));
+        conn.execute(
+            "UPDATE asset_files SET content_blake3=?1 WHERE id='x'",
+            params![[1u8; 32]],
+        )?;
+        assert!(matches!(
+            record_generated_thumb(&conn, &source, None, "old.webp", &stats),
+            Err(DbError::NotFound(_))
+        ));
+        let fresh = load_asset_files(&conn, "a")?.remove(0);
+        record_generated_thumb(&conn, &fresh, None, "new.webp", &stats)?;
+        assert!(matches!(
+            record_generated_thumb(&conn, &fresh, None, "other.webp", &stats),
+            Err(DbError::NotFound(_))
+        ));
+        assert_eq!(
+            conn.query_row("SELECT thumb_rel_path FROM assets WHERE id='a'", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            "new.webp"
+        );
+        Ok(())
     }
 
     #[test]
