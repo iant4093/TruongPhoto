@@ -47,13 +47,23 @@ if (isMac && process.arch === 'arm64') {
   process.exit(0);
 }
 
+// Build the Mac lifetime watcher with the same local toolchain as the
+// desktop app. Include its source in the cache key alongside the archive.
+const launcher = 'tp-chat-launcher';
+const launcherSource = join(root, 'scripts', 'mac-chat-launcher.c');
+const pin = isMac
+  ? createHash('sha256')
+      .update(ARCHIVE_SHA256[archiveName])
+      .update(readFileSync(launcherSource))
+      .digest('hex')
+  : ARCHIVE_SHA256[archiveName];
 const runtime = runtimeCache(
   root,
   'llama',
-  ARCHIVE_SHA256[archiveName],
+  pin,
   isWin
     ? [serverBin, 'llama-server-impl.dll', 'llama.dll', 'ggml.dll', 'ggml-vulkan.dll', 'mtmd.dll']
-    : [serverBin],
+    : [serverBin, launcher],
 );
 if (await runtime.ready()) {
   console.log(`[llama-runtime] Verified ${archiveName} at ${runtime.dest}`);
@@ -126,6 +136,30 @@ try {
   };
 
   await runtime.stage(archiveName, (destDir) => {
+    if (isMac) {
+      const output = join(destDir, launcher);
+      const build = spawnSync(
+        '/usr/bin/clang',
+        [
+          '-std=c11',
+          '-D_DARWIN_C_SOURCE',
+          '-arch',
+          'arm64',
+          '-mmacosx-version-min=11.0',
+          '-Os',
+          '-Wall',
+          '-Wextra',
+          '-Werror',
+          launcherSource,
+          '-o',
+          output,
+        ],
+        { stdio: 'inherit' },
+      );
+      if (build.error) throw build.error;
+      if (build.status !== 0) throw new Error('Failed to build the Mac chat launcher');
+      chmodSync(output, 0o755);
+    }
     for (const name of readdirSync(binDir)) {
       if (!keepFile(name)) continue;
       const src = join(binDir, name);

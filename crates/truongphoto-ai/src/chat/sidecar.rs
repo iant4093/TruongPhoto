@@ -434,7 +434,25 @@ impl SidecarLlamaRouter {
             .map(|n| inference_threads(options, n.get()))
             .unwrap_or(usize::from(options.cpu_threads))
             .to_string();
-        let mut cmd = Command::new(bin_path);
+        // Only the packaged runtime has the option set verified in CI.
+        let packaged = bin_path
+            .parent()
+            .is_some_and(|dir| dir.join("runtime-info.json").is_file());
+        let executable = bin_path;
+        #[cfg(target_os = "macos")]
+        let launcher = bin_path.with_file_name("tp-chat-launcher");
+        #[cfg(target_os = "macos")]
+        let executable = if packaged
+            && bin_path.file_name().is_some_and(|n| n == "llama-server")
+            && launcher.is_file()
+        {
+            // execv replaces the launcher in place. All PID, resource and
+            // cancellation tracking below still refers to llama-server.
+            launcher.as_path()
+        } else {
+            executable
+        };
+        let mut cmd = Command::new(executable);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -473,15 +491,11 @@ impl SidecarLlamaRouter {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        // Only the packaged runtime has the option set verified in CI.
-        let packaged = bin_path
-            .parent()
-            .is_some_and(|dir| dir.join("runtime-info.json").is_file());
         #[cfg(unix)]
         if packaged {
-            // The pinned llama-server b12596 instance role monitors stdin
-            // after loading. The write end lives in Child.stdin, so even
-            // SIGKILL of the desktop app closes it and frees the model.
+            // Child.stdin closes even on SIGKILL of the desktop. On macOS
+            // the launcher watches this pipe from the start. The pinned
+            // b12596 instance can watch it itself after loading on Unix.
             // No router listens on this port. Its presence enables the
             // built-in parent lifecycle in server-common.cpp. Recheck this
             // contract when updating the runtime. Windows uses a Job Object.
