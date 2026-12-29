@@ -622,7 +622,7 @@ export const Lightbox: React.FC = () => {
 
   const handleInspectorAssetUpdated = useCallback((updated: AssetDetail) => {
     setCachedDetail(updated.summary.id, updated);
-    setDetail(updated);
+    setDetail((current) => (current?.summary.id === updated.summary.id ? updated : current));
   }, []);
 
   const toggleBeforeAfterVersion = useCallback(() => {

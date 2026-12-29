@@ -1124,11 +1124,14 @@ fn walk_folder_candidates(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IngestOrigin {
+pub(crate) enum IngestOrigin<'a> {
     Scan,
     Upload,
     Watcher,
     Restore,
+    /// Explicitly re-read exactly one existing, visible file, even if an
+    /// editor preserved the length and modified date while the app was shut.
+    Recheck(&'a truongphoto_core::AssetFileView),
 }
 
 pub(crate) struct Ingested {
@@ -1199,12 +1202,12 @@ pub(crate) async fn refresh_restored_files(
     }
 }
 
-/// Imports a single upload or an explicit change reported by the filesystem.
+/// Imports a single upload, a requested refresh or a change reported by the filesystem.
 pub(crate) async fn ingest_single_file(
     state: &Arc<AppState>,
     folder: &FolderRecord,
     abs_path: &Path,
-    origin: IngestOrigin,
+    origin: IngestOrigin<'_>,
 ) -> anyhow::Result<Option<Ingested>> {
     let sym_meta = match tokio::fs::symlink_metadata(abs_path).await {
         Ok(m) => m,
@@ -1325,7 +1328,7 @@ async fn process_candidate_file(
     folder: &FolderRecord,
     thumbs_dir: &Path,
     cand: CandidateFile,
-    origin: IngestOrigin,
+    origin: IngestOrigin<'_>,
 ) -> anyhow::Result<Option<Ingested>> {
     // One import per file at a time: an upload and the watcher's event for the same new file
     // would otherwise both decode it. The second one finds it recorded and stops here.
@@ -1338,6 +1341,23 @@ async fn process_candidate_file(
         .db
         .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
         .await?;
+    let recheck = if let IngestOrigin::Recheck(selected) = origin {
+        // A queued request must not follow a move, import a new path or
+        // restore a photo that someone has since moved to Trash.
+        if !recorded.as_ref().is_some_and(|file| {
+            file.asset_id == selected.asset_id
+                && file.file_id == selected.id
+                && file.rel_path == selected.rel_path
+                && !file.is_missing
+                && !file.trashed
+                && !file.purge_claimed
+        }) {
+            return Ok(None);
+        }
+        Some((selected.clone(), folder.root_path.clone()))
+    } else {
+        None
+    };
     if origin == IngestOrigin::Restore
         && !recorded
             .as_ref()
@@ -1352,7 +1372,10 @@ async fn process_candidate_file(
         // walks still skip unchanged files without opening the originals.
         let metadata_matches =
             !ex.is_missing && !ex.rescan_required && ex.file_size == size && ex.mtime_ms == mtime;
-        if ex.purge_claimed || (origin != IngestOrigin::Watcher && metadata_matches) {
+        if ex.purge_claimed
+            || (!matches!(origin, IngestOrigin::Watcher | IngestOrigin::Recheck(_))
+                && metadata_matches)
+        {
             return Ok(Some(Ingested::unchanged(ex.asset_id.clone())));
         }
         if ex.trashed
@@ -1511,13 +1534,28 @@ async fn process_candidate_file(
     let abs_for_media = cand.abs_path.clone();
     let thumb_out = thumb_abs.clone();
     let _thumbnail = state.resources.activity.thumbs.start();
+    let check_after_decode = recheck.as_ref().map(|_| partial_blake3.clone());
     let (meta, thumb_res) = tokio::task::spawn_blocking(move || {
         let _background = truongphoto_core::process::background_priority();
         let meta = extract_metadata(&abs_for_media);
         let thumb = generate_thumb_and_histogram(&abs_for_media, &thumb_out);
-        (meta, thumb)
+        if let Some(sample) = check_after_decode {
+            // An explicit refresh must not replace a working preview and
+            // its face assignments with an unreadable or mid-save file.
+            let stable = thumb.is_ok()
+                && scan_content(&abs_for_media, size)
+                    .is_ok_and(|keys| keys.sample == sample && keys.full == content_blake3)
+                && std::fs::symlink_metadata(&abs_for_media).is_ok_and(|m| {
+                    m.is_file() && m.len() == size && system_time_to_ms(m.modified().ok()) == mtime
+                });
+            if !stable {
+                let _ = std::fs::remove_file(&thumb_out);
+                anyhow::bail!("Could not read a stable preview of the selected original");
+            }
+        }
+        Ok::<_, anyhow::Error>((meta, thumb))
     })
-    .await?;
+    .await??;
 
     let meta = match meta {
         Ok(m) => m,
@@ -1594,6 +1632,22 @@ async fn process_candidate_file(
     };
 
     let write_file = move |tx: &truongphoto_db::rusqlite::Transaction<'_>| {
+        if let Some((selected, root)) = &recheck {
+            // Decoding can take time. Revalidate the selection in the write
+            // transaction, including its folder, media state and visibility.
+            let current = repo::assets::get_asset_with_files(
+                tx,
+                &truongphoto_core::RbacScope::AdminAll,
+                &selected.asset_id,
+            )?;
+            if !current.is_some_and(|(_, files, folder, _)| {
+                folder.root_path == *root && !folder.is_offline && files.contains(selected)
+            }) {
+                return Err(truongphoto_db::DbError::Transaction(
+                    "Photo changed during refresh".into(),
+                ));
+            }
+        }
         repo::ingest::reconcile_scanned_file(
             tx,
             &ingest_data,

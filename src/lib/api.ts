@@ -638,6 +638,17 @@ export const getAssetDetail = (id: string, signal?: AbortSignal): Promise<AssetD
     'Loading photo details timed out. Try again.',
   );
 
+export const refreshOriginalFile = (assetId: string, fileId: string) =>
+  withDeadline(
+    (signal) =>
+      request<{ changed: boolean }>(
+        `/api/assets/${encodeURIComponent(assetId)}/files/${encodeURIComponent(fileId)}/refresh`,
+        { method: 'POST', signal },
+      ),
+    90_000,
+    'The server did not confirm the refresh. Reopen the photo to check it before trying again.',
+  );
+
 // A dropped connection must not hold the photo's edit queue forever.
 // A lost response can mean a committed update. Never replay it automatically.
 const saveFavorite = <T>(path: string, body: unknown) =>

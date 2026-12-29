@@ -348,6 +348,68 @@ pub async fn get_asset_detail(
     Ok(Json(with_histogram(&state, detail).await))
 }
 
+/// A regular scan skips files whose size and timestamp have not changed.
+/// An admin may ask for one file to be checked without walking the library.
+pub async fn refresh_file(
+    RequireAdmin(_): RequireAdmin,
+    State(state): State<Arc<AppState>>,
+    AxumPath((asset_id, file_id)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    use crate::ingest::scanner::{ingest_single_file, verify_volume_online, IngestOrigin};
+    let (_, files, folder, _) = state
+        .db
+        .read(move |conn| {
+            repo::assets::get_asset_with_files(
+                conn,
+                &truongphoto_core::RbacScope::AdminAll,
+                &asset_id,
+            )
+        })
+        .await?
+        .ok_or_else(|| AppError::not_found("Photo not found."))?;
+    let file = files
+        .iter()
+        .find(|f| f.id == file_id && f.folder_id == folder.id && !f.is_missing)
+        .ok_or_else(|| {
+            AppError::not_found("File not found. Check the original and rescan its folder.")
+        })?;
+
+    let lock = state.scanner.folder_lock(&folder.id);
+    let _guard = lock
+        .try_lock()
+        .map_err(|_| AppError::conflict("A scan is in progress. Try again when it finishes."))?;
+    if !matches!(verify_volume_online(&state, &folder).await, Ok(true)) {
+        return Err(AppError::conflict(
+            "Reconnect the original drive before refreshing this file.",
+        ));
+    }
+    let root = folder.root_path.clone();
+    let rel = file.rel_path.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        crate::ingest::cache_mgr::safe_join_no_symlinks(Path::new(&root), &rel)
+    })
+    .await
+    .map_err(|_| AppError::internal("Could not check the original file."))?
+    .ok_or_else(|| {
+        AppError::conflict(
+            "The original file has moved or is unavailable. Check the folder and rescan.",
+        )
+    })?;
+    let refreshed = ingest_single_file(&state,&folder,&path,IngestOrigin::Recheck(file))
+        .await.map_err(|err| {
+            tracing::warn!(file_id=%file.id,error=%err,"could not refresh saved original");
+            AppError::conflict("Could not refresh this file. Check that the original opens and is no longer being edited.")
+        })?
+        .ok_or_else(|| AppError::conflict("The original has changed or is unavailable. Check the folder and rescan."))?;
+    if refreshed.changed {
+        let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+            folder_id: folder.id,
+            action: "scanned".into(),
+        });
+    }
+    Ok(Json(serde_json::json!({"changed":refreshed.changed})))
+}
+
 /// Fills in the detail panel's histogram from the asset's 400 px thumbnail (histograms are not
 /// stored); left empty when there is no thumbnail yet.
 async fn with_histogram(state: &Arc<AppState>, mut detail: AssetDetail) -> AssetDetail {

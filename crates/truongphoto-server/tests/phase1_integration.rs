@@ -646,6 +646,90 @@ fn generate_test_mp4(dest: &Path) {
 }
 
 #[tokio::test]
+async fn recheck_one_original_after_an_offline_edit_without_a_folder_walk() {
+    let app = TestHarness::new();
+    let (_, cookie) = app.initialize_admin().await;
+    let root = app._tmp.path().join("offline");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("Sunset.bmp");
+    let mut photo = image::RgbImage::from_pixel(440, 300, image::Rgb([240, 240, 240]));
+    photo.save(&file).unwrap();
+    let old = std::fs::read(&file).unwrap();
+    let previous = truongphoto_core::fingerprint::scan_content(&file, old.len() as u64).unwrap();
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let mtime = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    photo.put_pixel(220, 150, image::Rgb([202, 2, 16]));
+    photo.save(&file).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let edited = std::fs::read(&file).unwrap();
+    assert_ne!(old, edited);
+    assert_eq!(old.len(), edited.len());
+    assert_eq!(&old[..65536], &edited[..65536]);
+    assert_eq!(&old[old.len() - 65536..], &edited[edited.len() - 65536..]);
+    app.db.write(move|conn|{
+        conn.execute("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms) VALUES('f','Family',?1,1,1)",[root.to_string_lossy().into_owned()])?;
+        conn.execute_batch("INSERT INTO assets(id,folder_id,kind,capture_at_ms,is_favorite,created_at_ms,updated_at_ms)
+            VALUES('a','f','photo',1,1,1,1);
+            INSERT INTO user_overrides(asset_id,title,updated_at_ms) VALUES('a','Vacation',1);")?;
+        conn.execute("INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,content_blake3,created_at_ms,updated_at_ms)
+            VALUES('p','a','f','Sunset.bmp','primary','image/bmp','bmp',?1,?2,?3,?4,1,1)",params![old.len() as i64,mtime,previous.sample,previous.full])?;
+        Ok(())
+    }).await.unwrap();
+    let refresh = || {
+        app.send(TestHarness::req_json(
+            Method::POST,
+            "/api/assets/a/files/p/refresh",
+            &[&cookie],
+            &[],
+            None,
+        ))
+    };
+    let detail = || {
+        app.send(TestHarness::req_json(
+            Method::GET,
+            "/api/assets/a",
+            &[&cookie],
+            &[],
+            None,
+        ))
+    };
+    let (status, _, res) = refresh().await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["changed"], true);
+    let (_, _, saved) = detail().await;
+    assert_eq!(saved["summary"]["title"], "Vacation");
+    assert_eq!(saved["summary"]["is_favorite"], true);
+    assert_eq!(saved["summary"]["thumb_ready"], true);
+    assert!(saved["playback"]["preview_url"]
+        .as_str()
+        .unwrap()
+        .contains("?rev="));
+    assert_eq!(std::fs::read(&file).unwrap(), edited);
+    assert_eq!(refresh().await.2["changed"], false);
+    assert_eq!(detail().await.2["summary"], saved["summary"]);
+    std::fs::write(&file, b"incomplete image").unwrap();
+    assert_eq!(refresh().await.0, StatusCode::CONFLICT);
+    assert_eq!(detail().await.2["summary"], saved["summary"]);
+    app.db
+        .write(|conn| {
+            conn.execute("UPDATE assets SET deleted_at_ms=42 WHERE id='a'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(refresh().await.0, StatusCode::NOT_FOUND);
+    assert_eq!(std::fs::read(&file).unwrap(), b"incomplete image");
+}
+
+#[tokio::test]
 async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     let app = TestHarness::new();
     let (_admin_id, admin_cookie) = app.initialize_admin().await;

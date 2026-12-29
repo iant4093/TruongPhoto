@@ -301,6 +301,53 @@ describe('Lightbox', () => {
 });
 
 describe('AssetInspector RBAC', () => {
+  it('checks the selected companion after confirmation and preserves edits in progress', async () => {
+    useAppStore.setState({ user: sampleAdmin, initialized: true, authenticated: true });
+    const writes: string[] = [];
+    const fresh = {
+      ...rawLiveDetail,
+      playback: {
+        ...rawLiveDetail.playback,
+        preview_url: '/api/media/asset-raw-live/preview?rev=1',
+      },
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'POST') {
+          writes.push(url);
+          return jsonResponse({ changed: true });
+        }
+        if (url === '/api/assets/asset-raw-live') return jsonResponse(fresh);
+        return jsonResponse({ items: [] });
+      }),
+    );
+    const update = vi.fn();
+    render(
+      <AssetInspector
+        assetId="asset-raw-live"
+        initialDetail={rawLiveDetail}
+        onAssetUpdated={update}
+      />,
+    );
+    const button = screen.getByRole('button', { name: /Refresh from disk.*IMG_001.JPG/ });
+    fireEvent.click(button);
+    expect(useFeedback.getState().confirm?.message).toContain('IMG_001.JPG');
+    await act(async () => useFeedback.getState().answer(false));
+    expect(writes).toEqual([]);
+    fireEvent.change(screen.getByLabelText('Override title'), {
+      target: { value: 'A title I am still writing' },
+    });
+    fireEvent.click(button);
+    await act(async () => useFeedback.getState().answer(true));
+    await waitFor(() => expect(update).toHaveBeenCalledWith(fresh));
+    expect(writes).toEqual(['/api/assets/asset-raw-live/files/file-2/refresh']);
+    expect((screen.getByLabelText('Override title') as HTMLInputElement).value).toBe(
+      'A title I am still writing',
+    );
+  });
+
   it('disables and hides Override & Tag editing for viewer and enables it for contributor and admin', async () => {
     vi.stubGlobal(
       'fetch',
@@ -322,6 +369,7 @@ describe('AssetInspector RBAC', () => {
     expect(screen.queryByRole('button', { name: 'Save Overrides' })).toBeNull();
     expect(screen.queryByLabelText('Add tag')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Remove tag tokyo' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Refresh from disk/ })).toBeNull();
     viewerView.unmount();
 
     // 2. Contributor & Admin: fully interactive
@@ -332,6 +380,9 @@ describe('AssetInspector RBAC', () => {
       expect(titleInput.disabled).toBe(false);
       expect(screen.getByRole('button', { name: 'Save Overrides' })).toBeTruthy();
       expect(screen.getByLabelText('Add tag')).toBeTruthy();
+      expect(screen.queryAllByRole('button', { name: /Refresh from disk/ })).toHaveLength(
+        editor.role === 'admin' ? 2 : 0,
+      );
       expect(screen.getByRole('button', { name: 'Remove tag tokyo' })).toBeTruthy();
       view.unmount();
     }

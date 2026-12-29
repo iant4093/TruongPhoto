@@ -2,6 +2,7 @@
 - Check earlier uploads and exports against your originals. Older versions could skip a same-size edit or leave a folder export incomplete.
 - Before emptying Trash, check any files saved under reused names. Older entries may still show the previous photo, date or location. Review these before sharing.
 - Open photos refresh when a watched file changes. In Recently deleted, use Select protected and Restore to recheck uncertain edits. Cleanup skips them.
+- For an edit missed while the app was closed, an administrator can choose Refresh from disk in photo details.
 - Uploads now compare the entire file. After an interruption, check affected filenames and continue with unsent files.
 - Browse Ask AI and run common searches in Balanced mode without loading a chat model. Use Show results now to skip a photo check.
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.

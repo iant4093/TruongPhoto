@@ -1,12 +1,19 @@
 import { FaceReview } from './FaceReview';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, Star, X } from 'lucide-react';
-import { addAssetTag, getAssetDetail, removeAssetTag, updateAssetOverrides } from '../lib/api';
+import { Plus, RefreshCw, Star, X } from 'lucide-react';
+import {
+  addAssetTag,
+  getAssetDetail,
+  refreshOriginalFile,
+  removeAssetTag,
+  updateAssetOverrides,
+} from '../lib/api';
 import { publishAssetPatch } from '../lib/assetPatches';
 import { formatBytes, formatDateTime } from '../lib/format';
-import { notifyError, notifySuccess } from '../store/feedback';
+import { profileGeneration } from '../lib/profileCache';
+import { confirmAction, notifyError, notifySuccess } from '../store/feedback';
 import { errorMessage, useAppStore } from '../store/useAppStore';
-import type { AssetDetail, MediaTagView } from '../types/api';
+import type { AssetDetail, AssetFileView, MediaTagView } from '../types/api';
 import { HistogramChart } from './HistogramChart';
 import { Badge } from './ui';
 
@@ -210,6 +217,51 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
   const activeAssetIdRef = React.useRef(assetId);
   activeAssetIdRef.current = assetId;
 
+  const [checkingFile, setCheckingFile] = useState<string | null>(null);
+  const refreshFromDisk = async (file: AssetFileView) => {
+    if (user?.role !== 'admin' || file.is_missing || checkingFile) return;
+    const target = assetId;
+    const epoch = profileGeneration();
+    const name = file.rel_path.split(/[\\/]/).pop() || 'this file';
+    const ok = await confirmAction(
+      'Refresh from disk?',
+      'Refresh file',
+      `Check “${name}” against the original. If the file changed or a match is uncertain, TruongPhoto rebuilds its preview and reads its metadata again. You may need to review faces and indexed text. Your original, favorites, albums and saved edits stay intact.`,
+      'primary',
+    );
+    if (!ok || profileGeneration() !== epoch || activeAssetIdRef.current !== target) return;
+    setCheckingFile(file.id);
+    try {
+      const { changed } = await refreshOriginalFile(target, file.id);
+      if (profileGeneration() !== epoch) return;
+      if (!changed) {
+        notifySuccess('The original matches the saved file');
+        return;
+      }
+      bumpLibraryRevision();
+      if (activeAssetIdRef.current === target) {
+        try {
+          const updated = await getAssetDetail(target);
+          if (profileGeneration() !== epoch) return;
+          if (activeAssetIdRef.current === target) {
+            setDetail(updated);
+            if (formUntouched()) syncFormFromDetail(updated);
+            onAssetUpdated?.(updated);
+          }
+        } catch {
+          if (profileGeneration() === epoch)
+            notifyError(new Error('File refreshed. Reopen it to see the new details.'));
+          return;
+        }
+      }
+      notifySuccess('Refreshed from disk');
+    } catch (err) {
+      if (profileGeneration() === epoch) notifyError(err, 'Could not refresh this file');
+    } finally {
+      setCheckingFile((cur) => (cur === file.id ? null : cur));
+    }
+  };
+
   const handleSaveOverrides = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!canEdit || !activeDetail) return;
@@ -397,7 +449,13 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
       aria-busy={stale ? true : undefined}
       inert={stale ? true : undefined}
     >
-      {!stale && <FaceReview key={assetId} assetId={assetId} admin={user?.role === 'admin'} />}
+      {!stale && (
+        <FaceReview
+          key={shown.playback?.preview_url || assetId}
+          assetId={assetId}
+          admin={user?.role === 'admin'}
+        />
+      )}
       <div className="stack" style={{ gap: 6 }}>
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
           <strong style={{ fontSize: 14, overflowWrap: 'anywhere' }}>
@@ -660,19 +718,49 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
 
       <div className="stack" style={{ gap: 6 }}>
         <div className="workspace-label">Stacked Files ({files.length})</div>
+        {user?.role === 'admin' && files.some((f) => !f.is_missing) && (
+          <div className="view-subtitle" style={{ marginTop: 0 }}>
+            Edited a file while TruongPhoto was closed? Check just that file for changes.
+          </div>
+        )}
         {files.map((file) => (
           <div
             key={file.id}
             className="card"
-            style={{ padding: '8px 10px', background: '#222', borderColor: 'var(--border-subtle)' }}
+            style={{
+              padding: '8px 10px',
+              background: 'var(--n-22, #222)',
+              borderColor: 'var(--border-subtle)',
+              minWidth: 0,
+            }}
           >
             <div className="row" style={{ justifyContent: 'space-between', gap: 6 }}>
               <Badge>{file.file_role}</Badge>
               <span className="property-value">{formatBytes(file.file_size)}</span>
             </div>
-            <div className="view-subtitle" style={{ marginTop: 4, fontSize: 11 }}>
+            <div
+              className="view-subtitle"
+              style={{ marginTop: 4, fontSize: 12, overflowWrap: 'anywhere' }}
+            >
               {file.rel_path}
             </div>
+            {user?.role === 'admin' && !file.is_missing && (
+              <button
+                type="button"
+                className="button"
+                style={{ marginTop: 8, minHeight: 36, width: '100%', justifyContent: 'center' }}
+                aria-label={`Refresh from disk, ${file.rel_path}`}
+                disabled={!!checkingFile || savingOverrides || tagBusy}
+                onClick={() => void refreshFromDisk(file)}
+              >
+                <RefreshCw
+                  size={14}
+                  aria-hidden="true"
+                  className={checkingFile === file.id ? 'spin-icon' : undefined}
+                />
+                {checkingFile === file.id ? 'Checking original…' : 'Refresh from disk'}
+              </button>
+            )}
             {file.is_missing && (
               <div style={{ marginTop: 4 }}>
                 <Badge tone="warn">Missing on disk</Badge>

@@ -118,7 +118,9 @@ Saving changes to a photo refreshes its preview and queues fresh analysis. Reope
 
 A routine scan skips files whose size and modification time match the library. When your computer reports an individual write, TruongPhoto checks it even if those values stayed the same. It compares all bytes of newly indexed files up to 32 MiB. For larger files it checks the size, time and the first and last 64 KiB. Older entries gain the full comparison as files change. The upgrade does not reread every photo.
 
-If an editor preserves both size and time and the app missed the write, a scan can still miss the edit. To keep two versions, save the edit under a new name. Before emptying Trash, check the original folder for files saved over old names, especially ones edited before this update. Older entries might still have the previous photo’s date or location. Check those details before sharing.
+If an editor keeps the size and time unchanged and the app missed the write, a scan can miss the edit. As an administrator, open the photo’s details, find the original in **Stacked Files** and choose **Refresh from disk** beside that file. A confirmed match keeps its existing preview and faces. A changed file or one without enough information for a full comparison gets a new preview and metadata. Check face assignments again after indexing. Your original, albums, favorites and saved edits stay intact. Only the selected file is checked. To keep both versions, save the edit under a new name.
+
+Before emptying Trash, check the original folder for files saved over old names, especially ones edited before this update. Older entries might still have the previous photo’s date or location. Check those details before sharing.
 
 ## Emptying Trash
 
