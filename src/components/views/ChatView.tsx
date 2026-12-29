@@ -1315,7 +1315,7 @@ export const ChatView: React.FC = () => {
               <div className="runtime-line" role="status">
                 {runtimeLabel(runtime)}
                 {runtime.chat_bytes
-                  ? ` · ${(runtime.chat_bytes / 1073741824).toFixed(1)} GiB RAM`
+                  ? ` · ${(runtime.chat_bytes / 1073741824).toFixed(1)} GiB chat RAM`
                   : ''}
               </div>
             )}

@@ -14,6 +14,8 @@ Open **Settings → Local AI & Models → AI resources** as an admin. These sett
 
 Gaming keeps ordinary browsing, metadata filters and searches of previously indexed text available. Visual similarity searches and automatic update restarts wait until Gaming ends. Scanning folders, generating thumbnails, backups and manual cleanup can still use CPU or disk. Quit from the tray to stop the desktop server entirely.
 
+In Server Status, **Server + chat RAM** includes the local server and the chat model process. **Chat RAM** is the chat process alone. The browser or desktop window uses additional memory for the interface and previews. **Available RAM** is measured across your computer. GPU 0 usage includes other apps.
+
 ## What loads and when
 
 Closing to the tray stops AI status polling, preview preloading and slideshow playback until the window returns. Opening Ask AI checks model status. The conversation list loads the newest 50 titles when visible. On a phone, tap **Show conversations** to load it. Use **Earlier conversations** for more. If history is unavailable, choose **Retry conversations**. A slow history request times out after 15 seconds. This limit does not apply to generating a reply. Selecting a past conversation fetches the newest 20 messages and up to eight preview results per reply. Use **Earlier messages** or **Show all results** to see more. A new question uses a six-message history window and saved filters. There is one active chat slot for the server.

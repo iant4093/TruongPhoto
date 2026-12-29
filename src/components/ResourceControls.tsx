@@ -203,7 +203,14 @@ export function ResourceControls({
           </span>
         )}
       </div>
-      {variant === 'settings' && <ActivityDetails status={status} />}
+      {variant === 'settings' && (
+        <>
+          <small>
+            Chat RAM is included in the server total. The desktop window uses additional memory.
+          </small>
+          <ActivityDetails status={status} />
+        </>
+      )}
       {status.automatic && (
         <small>
           Gaming was activated automatically.{' '}

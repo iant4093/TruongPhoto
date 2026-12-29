@@ -129,16 +129,14 @@ describe('folder export receipts', () => {
   });
 
   it('limits recent results to five and drops an older delayed lookup', async () => {
-    const detail = vi
-      .spyOn(api, 'getExportReceipt')
-      .mockResolvedValue({
-        job_id: -18,
-        status: 'failed',
-        processed: 0,
-        total: 1,
-        message: null,
-        skipped: [0],
-      });
+    const detail = vi.spyOn(api, 'getExportReceipt').mockResolvedValue({
+      job_id: -18,
+      status: 'failed',
+      processed: 0,
+      total: 1,
+      message: null,
+      skipped: [0],
+    });
     claimExportJob(-18, 'Starting', ['private']);
     exportJobFinished(-18, { status: 'failed', processed: 0 });
     clearProfileMemory();

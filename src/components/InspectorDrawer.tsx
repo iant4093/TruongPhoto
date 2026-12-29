@@ -464,7 +464,7 @@ export const InspectorDrawer: React.FC<{
                 />
               </div>
               <div className="property-row">
-                <span>Memory</span>
+                <span>Server + chat RAM</span>
                 <span className="property-value">
                   {procRam > 0 ? formatBytes(procRam) : '—'}
                   {totalRam > 0 ? ` / ${formatBytes(totalRam)}` : ''}
@@ -473,6 +473,9 @@ export const InspectorDrawer: React.FC<{
               <div className="status-meter-track">
                 <div className="status-meter-fill" style={{ width: `${ramPct}%` }} />
               </div>
+              <small className="view-subtitle">
+                CPU and RAM cover the server and chat. The desktop window uses additional memory.
+              </small>
               {effectivePower?.on_battery && (
                 <div className="property-row">
                   <span>Power</span>
