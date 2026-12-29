@@ -94,7 +94,7 @@ Month totals include photos and videos, using the recorded time zone when availa
 
 ## Retrying uploads
 
-After an interrupted upload, **Continue** sends only the files that have not been submitted. Check the Timeline for unconfirmed items before retrying them. When the same filename arrives again in the same upload folder and month, TruongPhoto checks the full contents before reusing a photo. An edited copy gets a different filename. If a previous copy is in Trash, uploading again keeps the new copy separate.
+After an interrupted upload, **Continue** sends only files that have not been submitted. Choose **Show files to check** to see or copy the affected filenames before closing the window. Check the Timeline for unconfirmed items before retrying them. When the same filename arrives again in the same upload folder and month, TruongPhoto checks the full contents before reusing a photo. An edited copy gets a different filename. If a previous copy is in Trash, uploading again keeps the new copy separate.
 
 ## Emptying Trash
 

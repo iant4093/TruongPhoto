@@ -28,6 +28,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const receiptAction = useRef<HTMLButtonElement>(null);
   const uploadingRef = useRef(false);
   const mountedRef = useRef(true);
   const onCloseRef = useRef(onClose);
@@ -36,6 +37,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState<TransferProgress>({ percent: 0, saving: false });
   const [errorLimit, setErrorLimit] = useState(20);
+  const [showNames, setShowNames] = useState(false);
   const [selectedCount, setSelectedCount] = useState(0);
   const [result, setResult] = useState<UploadReport | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -64,6 +66,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       setResult(null);
       setError(null);
       setErrorLimit(20);
+      if (!previous) setShowNames(false);
       const generation = profileGeneration();
       const current = () => mountedRef.current && generation === profileGeneration();
       const controller = new AbortController();
@@ -80,6 +83,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           uploaded: (previous?.uploaded ?? 0) + batch.uploaded,
           errors: previous ? [...previous.errors, ...batch.errors] : batch.errors,
           unconfirmed: (previous?.unconfirmed ?? 0) + batch.unconfirmed,
+          filesToCheck: previous
+            ? [...previous.filesToCheck, ...batch.filesToCheck]
+            : batch.filesToCheck,
           unsent: batch.unsent,
         };
         setResult(summary);
@@ -144,11 +150,20 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
   }, [open, initialFiles, onFilesAccepted, runUpload]);
 
+  // When the cancel button disappears, keep keyboard focus inside the
+  // dialog. Do not move it away from someone reading a different control.
+  useEffect(() => {
+    if (open && result && !uploading && document.activeElement === document.body)
+      receiptAction.current?.focus();
+  }, [open, result, uploading]);
+
   if (!open) return null;
 
   return (
     <div
       className="modal-backdrop"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => e.preventDefault()}
       onClick={() => {
         if (!uploading) onClose();
       }}
@@ -180,6 +195,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           tabIndex={uploading ? -1 : 0}
           aria-disabled={uploading}
           className={`upload-dropzone${dragOver ? ' is-drag-over' : ''}`}
+          hidden={uploading || !!result?.unconfirmed || !!result?.unsent.length}
           aria-label="Select or drop files to upload"
           onClick={() => {
             if (!uploading) fileInputRef.current?.click();
@@ -277,6 +293,35 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               )}
               {result.unsent.length > 0 && <Badge>{result.unsent.length} not sent</Badge>}
             </div>
+            {result.filesToCheck.length > 0 && (
+              <div className="upload-check stack">
+                <button
+                  type="button"
+                  className="button"
+                  aria-expanded={showNames}
+                  onClick={() => setShowNames((v) => !v)}
+                >
+                  {showNames ? 'Hide file names' : 'Show files to check'} (
+                  {result.filesToCheck.length.toLocaleString()})
+                </button>
+                {showNames && (
+                  <>
+                    {result.filesToCheck.length > result.unconfirmed && (
+                      <span>
+                        The library confirmed some files without identifying each one. Check all
+                        names in the affected batches.
+                      </span>
+                    )}
+                    <textarea
+                      readOnly
+                      aria-label="Files to check in your library"
+                      rows={Math.min(5, result.filesToCheck.length)}
+                      value={result.filesToCheck.join('\n')}
+                    />
+                  </>
+                )}
+              </div>
+            )}
             {result.errors.length > 0 && (
               <div className="upload-errors stack">
                 {result.errors.slice(0, errorLimit).map((item, idx) => (
@@ -300,6 +345,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               <button
                 className="button button-primary"
                 type="button"
+                ref={receiptAction}
                 onClick={() => void runUpload(result.unsent, result)}
               >
                 Continue with {plural(result.unsent.length, 'unsent file')}
@@ -314,7 +360,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               Cancel upload
             </button>
           )}
-          <button type="button" className="button" disabled={uploading} onClick={onClose}>
+          <button
+            type="button"
+            className="button"
+            disabled={uploading}
+            ref={result?.unsent.length ? undefined : receiptAction}
+            onClick={onClose}
+          >
             {result ? 'Done' : 'Close'}
           </button>
         </div>

@@ -55,7 +55,13 @@ describe('Upload selection', () => {
       updates.push(p.percent),
     );
     expect(sent).toEqual([50, 1, 1, 50, 2]);
-    expect(report).toEqual({ uploaded: 104, errors: [], unconfirmed: 0, unsent: [] });
+    expect(report).toEqual({
+      uploaded: 104,
+      errors: [],
+      unconfirmed: 0,
+      filesToCheck: [],
+      unsent: [],
+    });
     expect(updates).toEqual([...updates].sort((a, b) => a - b));
     expect(updates.at(-1)).toBe(100);
   });
@@ -66,6 +72,7 @@ describe('Upload selection', () => {
     useUploads(send);
     const report = await uploadSelection(selection, new AbortController().signal, vi.fn());
     expect(report).toMatchObject({ uploaded: 98, unconfirmed: 2, unsent: [] });
+    expect(report.filesToCheck).toEqual(Array(100).fill('image.jpg'));
     expect(send).toHaveBeenCalledTimes(2);
   });
 
@@ -86,12 +93,26 @@ describe('Upload selection', () => {
     expect(screen.getByText('50 succeeded')).toBeTruthy();
     expect(screen.getByText('3 not sent')).toBeTruthy();
     expect(screen.queryByText('Upload finished')).toBeNull();
+    const reveal = screen.getByRole('button', { name: 'Show files to check (50)' });
+    expect(reveal.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(reveal);
+    const names = () =>
+      (
+        screen.getByRole('textbox', {
+          name: 'Files to check in your library',
+        }) as HTMLTextAreaElement
+      ).value;
+    expect(names().split('\n')).toEqual(batches[1]);
+    expect(screen.queryByRole('button', { name: 'Select or drop files to upload' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Continue with 3 unsent files' }));
     await screen.findByText('53 succeeded');
     expect(screen.getByRole('alert').textContent).toContain('50 unconfirmed files');
     expect(batches.map((b) => b.length)).toEqual([50, 50, 3]);
     expect(batches.at(-1)).toEqual(['photo-100.jpg', 'photo-101.jpg', 'photo-102.jpg']);
     expect(screen.queryByText('3 not sent')).toBeNull();
+    expect(names().split('\n')).toEqual(batches[1]);
+    fireEvent.click(screen.getByRole('button', { name: 'Hide file names (50)' }));
+    expect(screen.queryByRole('textbox')).toBeNull();
   });
 
   it('shows a cancellation without announcing completion and refreshes the library', async () => {
@@ -109,6 +130,9 @@ describe('Upload selection', () => {
     expect(active?.aborted).toBe(true);
     expect((await screen.findByRole('alert')).textContent).toContain('Upload cancelled');
     expect(screen.getByText('1 not sent')).toBeTruthy();
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Continue with 1 unsent file' }),
+    );
     expect(screen.queryByRole('progressbar')).toBeNull();
     expect(screen.queryByText('Upload finished')).toBeNull();
     expect(useAppStore.getState().libraryRevision).toBeGreaterThan(rev);

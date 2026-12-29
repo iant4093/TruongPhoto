@@ -3,4 +3,5 @@
 - People counts a stack, copies of the same file or a continuous burst once. Smaller groups stay in Discover. Bulk review merges only ticked groups on displayed cards.
 - Browse large albums with less memory. Switch years in Memories without loading every trip again. Video conversion starts on Play.
 - Idle models release more reliably when you close to the tray. On Mac, the model process also stops if the app quits unexpectedly.
+- Uploads check the entire file before reusing a copy. If an upload stops, see which files to check and continue with the unsent ones.
 - Keep a copy of your current data folder and originals before upgrading. Rollback needs the matching pre-upgrade data.

@@ -11,6 +11,8 @@ export interface UploadReport {
   uploaded: number;
   errors: UploadItemError[];
   unconfirmed: number;
+  /** Names only. A partial receipt cannot identify exactly which files are missing. */
+  filesToCheck: string[];
   unsent: File[];
   interruption?: unknown;
 }
@@ -30,7 +32,13 @@ export async function uploadSelection(
   progress: (value: TransferProgress) => void,
 ): Promise<UploadReport> {
   const generation = profileGeneration();
-  const report: UploadReport = { uploaded: 0, errors: [], unconfirmed: 0, unsent: [] };
+  const report: UploadReport = {
+    uploaded: 0,
+    errors: [],
+    unconfirmed: 0,
+    filesToCheck: [],
+    unsent: [],
+  };
   const total = files.reduce((sum, file) => sum + Math.max(1, file.size), 0);
   let sent = 0;
   for (let start = 0; start < files.length;) {
@@ -47,8 +55,14 @@ export async function uploadSelection(
       bytes += size;
       end++;
     }
+    const batch = files.slice(start, end);
+    const markUnconfirmed = (count: number) => {
+      if (!count) return;
+      report.unconfirmed += count;
+      report.filesToCheck.push(...batch.map((f) => f.name));
+    };
     try {
-      const res = await uploadMediaFiles(files.slice(start, end), {
+      const res = await uploadMediaFiles(batch, {
         signal,
         onProgress: (percent) => {
           if (signal.aborted || generation !== profileGeneration()) return;
@@ -67,14 +81,14 @@ export async function uploadSelection(
       }
       report.uploaded += res.uploaded.length;
       report.errors.push(...res.errors);
-      report.unconfirmed += end - start - res.uploaded.length - res.errors.length;
+      markUnconfirmed(batch.length - res.uploaded.length - res.errors.length);
       sent += bytes;
       start = end;
       if (start < files.length)
         progress({ percent: Math.floor((sent * 100) / total), saving: false });
     } catch (error) {
       report.interruption = error;
-      report.unconfirmed += end - start;
+      markUnconfirmed(batch.length);
       report.unsent = files.slice(end);
       break;
     }
