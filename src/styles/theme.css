@@ -5049,6 +5049,17 @@ input[type="search"]::-webkit-search-decoration {
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 10px;
 }
+.more-trips { display: flex; margin: 14px auto 0; }
+.memories-section .year-chip { min-height: 32px; }
+.memories-section .review-list li span:first-child { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .memories-section .year-chip { min-height: 40px; }
+  .review-stats { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .review-stat { padding: 12px; }
+  .review-stat strong { font-size: clamp(16px,4.8vw,20px); overflow-wrap: anywhere; }
+  .review-highlights { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .review-lists, .trip-grid { grid-template-columns: minmax(0,1fr); }
+}
 .trip-card {
   position: relative;
   aspect-ratio: 4 / 3;

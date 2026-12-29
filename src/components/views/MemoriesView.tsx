@@ -7,6 +7,7 @@ import {
   getYearInReview,
   mediaThumbUrl,
 } from '../../lib/api';
+import { moveRadioSelection } from '../../lib/radioKeys';
 import { plural } from '../../lib/format';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
 import type { AssetSummary, TripSummary, YearInReviewResponse } from '../../types/api';
@@ -32,96 +33,148 @@ const MONTH_NAMES = [
   'December',
 ];
 
+const tripDay = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const tripDate = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+});
 function formatTripDates(trip: TripSummary): string {
   const start = new Date(trip.start_ms);
   const end = new Date(trip.end_ms);
-  const sameYear = start.getFullYear() === end.getFullYear();
-  const startText = start.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    ...(sameYear ? {} : { year: 'numeric' }),
-  });
-  if (trip.days <= 1) {
-    return start.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-  }
-  const endText = end.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-  return `${startText} – ${endText}`;
+  if (trip.days <= 1) return tripDate.format(start);
+  const from = start.getFullYear() === end.getFullYear() ? tripDay : tripDate;
+  return `${from.format(start)} – ${tripDate.format(end)}`;
 }
 
-const TripCard: React.FC<{ trip: TripSummary; onOpen: (trip: TripSummary) => void }> = ({
-  trip,
-  onOpen,
-}) => (
-  <button type="button" className="trip-card" onClick={() => onOpen(trip)}>
-    <img src={mediaThumbUrl(trip.cover.id)} alt="" loading="lazy" decoding="async" />
-    <span className="trip-card-label">
-      <strong>{trip.title}</strong>
-      <span>
-        {formatTripDates(trip)} · {trip.days > 1 ? `${trip.days} days · ` : ''}
-        {plural(trip.total, 'photo')}
-      </span>
-    </span>
-  </button>
-);
-
-const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip, onBack }) => {
-  const [items, setItems] = useState<AssetSummary[]>([]);
-  const [truncated, setTruncated] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const libraryRevision = useAppStore((s) => s.libraryRevision);
-
-  // Reloaded quietly when the library changes (the first load shows "Loading photos…").
+// Keep the last successful result during background refresh. A new selection
+// cancels only its own request, and a slow response cannot overwrite a later one.
+function useMemoryQuery<T>(read: (signal: AbortSignal) => Promise<T>) {
+  const revision = useAppStore((s) => s.libraryRevision);
+  const [attempt, setAttempt] = useState(0);
+  const [data, setData] = useState<T>();
+  const [result, setResult] = useState<{ read: typeof read; attempt: number; error?: string }>();
   useEffect(() => {
-    let cancelled = false;
-    getRangeAssets(trip.start_ms, trip.end_ms)
-      .then((res) => {
-        if (cancelled) return;
-        setItems(res.items);
-        setTruncated(Boolean(res.truncated));
-        setError(null);
+    const controller = new AbortController();
+    const { signal } = controller;
+    read(signal)
+      .then((value) => {
+        if (signal.aborted) return;
+        setData(value);
+        setResult({ read, attempt });
       })
       .catch((err) => {
-        if (!cancelled) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) setResult({ read, attempt, error: errorMessage(err) });
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [trip.end_ms, trip.start_ms, libraryRevision]);
+    return () => controller.abort();
+  }, [read, attempt, revision]);
+  const loading = result?.read !== read || result.attempt !== attempt;
+  return {
+    data,
+    setData,
+    loading,
+    error: loading ? undefined : result?.error,
+    retry: () => setAttempt((n) => n + 1),
+  };
+}
 
-  const handleAssetsUpdated = useCallback((ids: string[], patch: Partial<AssetSummary>) => {
-    const changed = new Set(ids);
-    setItems((prev) => prev.map((a) => (changed.has(a.id) ? { ...a, ...patch } : a)));
+const LoadError: React.FC<{ label: string; message: string; onRetry: () => void }> = ({
+  label,
+  message,
+  onRetry,
+}) => (
+  <div className="error-banner error-banner-dismissible" role="alert">
+    <span>
+      {label} {message}
+    </span>
+    <button type="button" className="button" onClick={onRetry}>
+      Retry
+    </button>
+  </div>
+);
+
+const TripCard = React.memo(function TripCard({
+  trip,
+  onOpen,
+}: {
+  trip: TripSummary;
+  onOpen: (trip: TripSummary) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="trip-card"
+      data-trip-start={trip.start_ms}
+      onClick={() => onOpen(trip)}
+    >
+      <img src={mediaThumbUrl(trip.cover.id)} alt="" loading="lazy" decoding="async" />
+      <span className="trip-card-label">
+        <strong>{trip.title}</strong>
+        <span>
+          {formatTripDates(trip)} · {trip.days > 1 ? `${trip.days} days · ` : ''}
+          {plural(trip.total, 'photo')}
+        </span>
+      </span>
+    </button>
+  );
+});
+
+const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip, onBack }) => {
+  const back = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    back.current?.focus({ preventScroll: true });
   }, []);
+  const read = useCallback(
+    (signal: AbortSignal) => getRangeAssets(trip.start_ms, trip.end_ms, signal),
+    [trip.start_ms, trip.end_ms],
+  );
+  const { data, setData, loading, error, retry } = useMemoryQuery(read);
+  const { items = [], truncated } = data ?? {};
+
+  const handleAssetsUpdated = useCallback(
+    (ids: string[], patch: Partial<AssetSummary>) => {
+      const changed = new Set(ids);
+      setData(
+        (prev) =>
+          prev && {
+            ...prev,
+            items: prev.items.map((a) => (changed.has(a.id) ? { ...a, ...patch } : a)),
+          },
+      );
+    },
+    [setData],
+  );
   const handleAssetUpdated = useCallback(
     (id: string, patch: Partial<AssetSummary>) => {
       handleAssetsUpdated([id], patch);
     },
     [handleAssetsUpdated],
   );
-  const handleAssetsTrashed = useCallback((assetIds: string[]) => {
-    const gone = new Set(assetIds);
-    setItems((prev) => prev.filter((a) => !gone.has(a.id)));
-  }, []);
+  const handleAssetsTrashed = useCallback(
+    (assetIds: string[]) => {
+      const gone = new Set(assetIds);
+      setData((prev) => prev && { ...prev, items: prev.items.filter((a) => !gone.has(a.id)) });
+    },
+    [setData],
+  );
 
   return (
     <div>
       <div className="person-detail-header">
-        <button type="button" className="button" onClick={onBack}>
+        <button
+          ref={back}
+          aria-label="Back to Memories"
+          type="button"
+          className="button"
+          onClick={onBack}
+        >
           <ArrowLeft size={14} />
           <span>Memories</span>
         </button>
       </div>
       <ViewHeader
         title={trip.title}
-        subtitle={`${formatTripDates(trip)} · ${plural(trip.total, 'photo')}`}
+        subtitle={`${formatTripDates(trip)} · ${plural(data && !truncated ? items.length : trip.total, 'photo')}`}
         actions={
           items.length > 0 ? (
             <>
@@ -163,21 +216,24 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
           ) : undefined
         }
       />
-      {error && (
-        <div className="error-banner" role="alert">
-          {error}
-        </div>
-      )}
+      {error && <LoadError label="Couldn’t load trip photos." message={error} onRetry={retry} />}
       {!loading && truncated && (
         <div className="view-subtitle" role="note">
           Showing the first {items.length.toLocaleString()} photos of this trip. Open the Timeline
           to see the rest.
         </div>
       )}
-      {loading ? (
+      {loading && !data ? (
         <div className="view-loading" role="status">
           Loading photos…
         </div>
+      ) : items.length === 0 ? (
+        !error && (
+          <EmptyState
+            icon={<CalendarHeart size={28} strokeWidth={1.3} />}
+            title="No photos left in this trip"
+          />
+        )
       ) : (
         <JustifiedTimeline
           assets={items}
@@ -190,250 +246,301 @@ const TripDetail: React.FC<{ trip: TripSummary; onBack: () => void }> = ({ trip,
   );
 };
 
-export const MemoriesView: React.FC = () => {
+const YearReview: React.FC<{ review: YearInReviewResponse }> = ({ review }) => {
   const openLightbox = useAppStore((s) => s.openLightbox);
-  const libraryRevision = useAppStore((s) => s.libraryRevision);
-  const [review, setReview] = useState<YearInReviewResponse | null>(null);
-  const [year, setYear] = useState<number | undefined>(undefined);
-  const [trips, setTrips] = useState<TripSummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const maxMonth = Math.max(1, ...review.months);
+  const busiest = review.months.indexOf(maxMonth);
+  const highlightIds = review.highlights.map((a) => a.id);
+  return (
+    <>
+      <div className="review-stats">
+        <div className="review-stat">
+          <strong>{review.photos.toLocaleString()}</strong>
+          <span>photos</span>
+        </div>
+        <div className="review-stat">
+          <strong>{review.videos.toLocaleString()}</strong>
+          <span>videos</span>
+        </div>
+        <div className="review-stat">
+          <strong>{review.trips.length.toLocaleString()}</strong>
+          <span>{review.trips.length === 1 ? 'trip or day out' : 'trips and days out'}</span>
+        </div>
+        {busiest >= 0 && review.months[busiest] > 0 && (
+          <div className="review-stat">
+            <strong>{MONTH_NAMES[busiest]}</strong>
+            <span>busiest month</span>
+          </div>
+        )}
+      </div>
+
+      <div
+        className="review-months"
+        role="img"
+        aria-label={`Photos and videos per month. ${review.months.map((count, i) => MONTH_NAMES[i] + ': ' + count.toLocaleString()).join(', ')}`}
+      >
+        {review.months.map((count, i) => (
+          <div
+            key={MONTH_NAMES[i]}
+            className="review-month"
+            title={`${MONTH_NAMES[i]}: ${plural(count, 'item')}`}
+          >
+            <div className="review-month-bar">
+              <div
+                style={{
+                  height: `${Math.round((count / maxMonth) * 100)}%`,
+                  minHeight: count ? 2 : 0,
+                }}
+              />
+            </div>
+            <span>{MONTH_LABELS[i]}</span>
+          </div>
+        ))}
+      </div>
+
+      {review.top_people.length > 0 && (
+        <div className="review-block">
+          <h3>Most photographed</h3>
+          <div className="review-people">
+            {review.top_people.map(({ person, photos }) => (
+              <div key={person.id} className="review-person">
+                <div className="person-avatar" style={{ width: 56, height: 56 }}>
+                  {person.cover_face_id && (
+                    <img src={faceThumbUrl(person.cover_face_id)} alt="" loading="lazy" />
+                  )}
+                </div>
+                <span className="review-person-name">{person.name || 'Unnamed'}</span>
+                <span className="review-person-count">{plural(photos, 'photo')}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(review.top_cameras.length > 0 || review.top_places.length > 0) && (
+        <div className="review-lists">
+          {review.top_cameras.length > 0 && (
+            <div className="review-block">
+              <h3>Cameras</h3>
+              <ul className="review-list">
+                {review.top_cameras.map((c) => (
+                  <li key={c.name}>
+                    <span>{c.name}</span>
+                    <span>{c.count.toLocaleString()}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {review.top_places.length > 0 && (
+            <div className="review-block">
+              <h3>
+                <MapPin size={13} /> Places
+              </h3>
+              <ul className="review-list">
+                {review.top_places.map((c) => (
+                  <li key={c.name}>
+                    <span>{c.name}</span>
+                    <span>{c.count.toLocaleString()}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
+      {review.highlights.length > 0 && (
+        <div className="review-block">
+          <h3 style={{ justifyContent: 'space-between' }}>
+            <span>Highlights</span>
+            {review.highlights.some((item) => item.kind !== 'video') && (
+              <button
+                {...dialogTriggerProps}
+                type="button"
+                className="button"
+                onClick={() =>
+                  playSlideshow(
+                    review.highlights
+                      .filter((item) => item.kind !== 'video')
+                      .map((item) => item.id),
+                    `${review.year} highlights`,
+                  )
+                }
+              >
+                <Play size={13} />
+                <span>Play</span>
+              </button>
+            )}
+          </h3>
+          <div className="review-highlights">
+            {review.highlights.map((a, i) => (
+              <button
+                key={a.id}
+                type="button"
+                className="review-highlight"
+                aria-label={a.title || `Highlight ${i + 1} of ${highlightIds.length}`}
+                onClick={() => openLightbox(a.id, highlightIds)}
+              >
+                <img src={mediaThumbUrl(a.id)} alt="" loading="lazy" decoding="async" />
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
+const FIRST_TRIPS = 12;
+const MORE_TRIPS = 24;
+
+export const MemoriesView: React.FC = () => {
+  const [year, setYear] = useState<number>();
+  const readYear = useCallback((signal: AbortSignal) => getYearInReview(year, signal), [year]);
+  const annual = useMemoryQuery(readYear);
+  const outings = useMemoryQuery(getTrips);
   const [openTrip, setOpenTrip] = useState<TripSummary | null>(null);
-  const [showAllTrips, setShowAllTrips] = useState(false);
-
-  // Only the latest request may update the page (switching years quickly must never show one
-  // year's review under another).
-  const loadSeqRef = useRef(0);
-  const load = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    setError(null);
-    try {
-      const [r, t] = await Promise.all([getYearInReview(year), getTrips()]);
-      if (seq !== loadSeqRef.current) return;
-      setReview(r);
-      setTrips(Array.isArray(t?.trips) ? t.trips : []);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setError(errorMessage(err));
-    } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
-    }
-  }, [year]);
-
-  useEffect(() => {
-    void load();
-  }, [load, libraryRevision]);
-
-  // A trip opens at the top; Back returns to where Memories was scrolled.
-  const listScrollTopRef = useRef(0);
+  const [limit, setLimit] = useState(FIRST_TRIPS);
+  const all = outings.data?.trips ?? [];
+  const list = useRef<HTMLDivElement>(null);
+  const restore = useRef<{ scroll: number; start: number } | null>(null);
+  const reveal = useRef<number | null>(null);
   const showTrip = useCallback((trip: TripSummary) => {
-    listScrollTopRef.current = document.querySelector('.content-viewport')?.scrollTop ?? 0;
+    restore.current = {
+      scroll: document.querySelector('.content-viewport')?.scrollTop ?? 0,
+      start: trip.start_ms,
+    };
     setOpenTrip(trip);
   }, []);
   useLayoutEffect(() => {
     const viewport = document.querySelector('.content-viewport');
-    if (viewport) viewport.scrollTop = openTrip ? 0 : listScrollTopRef.current;
+    if (openTrip) {
+      if (viewport) viewport.scrollTop = 0;
+    } else if (restore.current) {
+      const { scroll, start } = restore.current;
+      restore.current = null;
+      if (viewport) viewport.scrollTop = scroll;
+      const card = list.current?.querySelector<HTMLButtonElement>(`[data-trip-start="${start}"]`);
+      (card ?? list.current)?.focus({ preventScroll: true });
+    }
   }, [openTrip]);
 
-  if (openTrip) {
-    return <TripDetail trip={openTrip} onBack={() => setOpenTrip(null)} />;
-  }
+  useLayoutEffect(() => {
+    if (reveal.current === null) return;
+    list.current
+      ?.querySelector<HTMLButtonElement>(`[data-trip-start="${reveal.current}"]`)
+      ?.focus();
+    reveal.current = null;
+  }, [limit]);
 
-  const maxMonth = Math.max(1, ...(review?.months ?? [0]));
-  const busiest = review?.months.indexOf(Math.max(...(review?.months ?? [0]))) ?? -1;
-  const highlightIds = review?.highlights.map((a) => a.id) ?? [];
-  const visibleTrips = showAllTrips ? trips : trips.slice(0, 12);
+  const years = annual.data?.years ?? [];
+  const selected = year ?? annual.data?.year;
+  // Deleting the last item in a year can also remove that year from the selector.
+  useEffect(() => {
+    if (
+      year !== undefined &&
+      !annual.loading &&
+      !annual.error &&
+      annual.data &&
+      !annual.data.years.includes(year)
+    )
+      setYear(undefined);
+  }, [year, annual.loading, annual.error, annual.data]);
+
+  if (openTrip) return <TripDetail trip={openTrip} onBack={() => setOpenTrip(null)} />;
 
   return (
-    <div>
+    <div ref={list} tabIndex={-1}>
       <ViewHeader title="Memories" />
-
-      {error && (
-        <div className="error-banner error-banner-dismissible" role="alert">
-          <span>{error}</span>
-          <button type="button" className="button" onClick={() => void load()}>
-            Retry
-          </button>
-        </div>
-      )}
-
-      {loading ? (
-        <div className="view-loading" role="status">
-          Gathering memories…
-        </div>
-      ) : !review || review.years.length === 0 ? (
-        <EmptyState icon={<CalendarHeart size={28} strokeWidth={1.3} />} title="No memories yet" />
-      ) : (
-        <>
-          <section className="memories-section" aria-label="Year in review">
-            <div className="memories-section-head">
-              <h2>{review.year} in review</h2>
-              <div className="year-chips" role="tablist" aria-label="Year">
-                {review.years.map((y) => (
-                  <button
-                    key={y}
-                    type="button"
-                    role="tab"
-                    aria-selected={y === review.year}
-                    className={`year-chip${y === review.year ? ' is-active' : ''}`}
-                    onClick={() => setYear(y)}
-                  >
-                    {y}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="review-stats">
-              <div className="review-stat">
-                <strong>{review.photos.toLocaleString()}</strong>
-                <span>photos</span>
-              </div>
-              <div className="review-stat">
-                <strong>{review.videos.toLocaleString()}</strong>
-                <span>videos</span>
-              </div>
-              <div className="review-stat">
-                <strong>{review.trips.length.toLocaleString()}</strong>
-                <span>{review.trips.length === 1 ? 'trip or day out' : 'trips and days out'}</span>
-              </div>
-              {busiest >= 0 && review.months[busiest] > 0 && (
-                <div className="review-stat">
-                  <strong>{MONTH_NAMES[busiest]}</strong>
-                  <span>busiest month</span>
-                </div>
-              )}
-            </div>
-
-            <div className="review-months" aria-label="Photos per month">
-              {review.months.map((count, i) => (
-                <div
-                  key={MONTH_NAMES[i]}
-                  className="review-month"
-                  title={`${MONTH_NAMES[i]}: ${plural(count, 'photo')}`}
+      <section className="memories-section" aria-label="Year in review">
+        {years.length > 0 && (
+          <div className="memories-section-head">
+            <h2>{selected} in review</h2>
+            <div className="year-chips" role="radiogroup" aria-label="Year">
+              {years.map((y) => (
+                <button
+                  key={y}
+                  type="button"
+                  role="radio"
+                  aria-checked={y === selected}
+                  tabIndex={y === selected ? 0 : -1}
+                  onKeyDown={moveRadioSelection}
+                  className={`year-chip${y === selected ? ' is-active' : ''}`}
+                  onClick={() => {
+                    if (y !== selected) setYear(y);
+                  }}
                 >
-                  <div className="review-month-bar">
-                    <div style={{ height: `${Math.round((count / maxMonth) * 100)}%` }} />
-                  </div>
-                  <span>{MONTH_LABELS[i]}</span>
-                </div>
+                  {y}
+                </button>
               ))}
             </div>
+          </div>
+        )}
+        {annual.error && (
+          <LoadError
+            label="Couldn’t load the year in review."
+            message={annual.error}
+            onRetry={annual.retry}
+          />
+        )}
+        {annual.loading ? (
+          <div className="view-loading" role="status">
+            {year === undefined ? 'Gathering memories…' : `Loading ${year}…`}
+          </div>
+        ) : annual.data && years.length > 0 && annual.data.year === selected ? (
+          <YearReview review={annual.data} />
+        ) : !annual.error && !outings.loading && !outings.error && all.length === 0 ? (
+          <EmptyState
+            icon={<CalendarHeart size={28} strokeWidth={1.3} />}
+            title="No memories yet"
+          />
+        ) : null}
+      </section>
 
-            {review.top_people.length > 0 && (
-              <div className="review-block">
-                <h3>Most photographed</h3>
-                <div className="review-people">
-                  {review.top_people.map(({ person, photos }) => (
-                    <div key={person.id} className="review-person">
-                      <div className="person-avatar" style={{ width: 56, height: 56 }}>
-                        {person.cover_face_id && (
-                          <img src={faceThumbUrl(person.cover_face_id)} alt="" loading="lazy" />
-                        )}
-                      </div>
-                      <span className="review-person-name">{person.name || 'Unnamed'}</span>
-                      <span className="review-person-count">{plural(photos, 'photo')}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
+      {outings.error && (
+        <LoadError label="Couldn’t load trips." message={outings.error} onRetry={outings.retry} />
+      )}
+      {outings.loading && !annual.loading && (
+        <div className="view-loading" role="status">
+          Loading trips…
+        </div>
+      )}
+      {all.length > 0 && (
+        <section className="memories-section" aria-label="Trips and days out">
+          <div className="memories-section-head">
+            <h2>Trips and days out</h2>
+            {limit > FIRST_TRIPS && all.length > FIRST_TRIPS && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => {
+                  reveal.current = all[0].start_ms;
+                  setLimit(FIRST_TRIPS);
+                }}
+              >
+                Show fewer
+              </button>
             )}
-
-            {(review.top_cameras.length > 0 || review.top_places.length > 0) && (
-              <div className="review-lists">
-                {review.top_cameras.length > 0 && (
-                  <div className="review-block">
-                    <h3>Cameras</h3>
-                    <ul className="review-list">
-                      {review.top_cameras.map((c) => (
-                        <li key={c.name}>
-                          <span>{c.name}</span>
-                          <span>{c.count.toLocaleString()}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {review.top_places.length > 0 && (
-                  <div className="review-block">
-                    <h3>
-                      <MapPin size={13} /> Places
-                    </h3>
-                    <ul className="review-list">
-                      {review.top_places.map((c) => (
-                        <li key={c.name}>
-                          <span>{c.name}</span>
-                          <span>{c.count.toLocaleString()}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {review.highlights.length > 0 && (
-              <div className="review-block">
-                <h3 style={{ justifyContent: 'space-between' }}>
-                  <span>Highlights</span>
-                  {review.highlights.some((item) => item.kind !== 'video') && (
-                    <button
-                      {...dialogTriggerProps}
-                      type="button"
-                      className="button"
-                      onClick={() =>
-                        playSlideshow(
-                          review.highlights
-                            .filter((item) => item.kind !== 'video')
-                            .map((item) => item.id),
-                          `${review.year} highlights`,
-                        )
-                      }
-                    >
-                      <Play size={13} />
-                      <span>Play</span>
-                    </button>
-                  )}
-                </h3>
-                <div className="review-highlights">
-                  {review.highlights.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      className="review-highlight"
-                      aria-label={a.title || 'Highlight photo'}
-                      onClick={() => openLightbox(a.id, highlightIds)}
-                    >
-                      <img src={mediaThumbUrl(a.id)} alt="" loading="lazy" decoding="async" />
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </section>
-
-          {trips.length > 0 && (
-            <section className="memories-section" aria-label="Trips and days out">
-              <div className="memories-section-head">
-                <h2>Trips and days out</h2>
-                {trips.length > 12 && (
-                  <button
-                    type="button"
-                    className="button"
-                    onClick={() => setShowAllTrips((v) => !v)}
-                  >
-                    {showAllTrips ? 'Show fewer' : `Show all ${trips.length}`}
-                  </button>
-                )}
-              </div>
-              <div className="trip-grid">
-                {visibleTrips.map((trip) => (
-                  <TripCard key={`${trip.start_ms}-${trip.end_ms}`} trip={trip} onOpen={showTrip} />
-                ))}
-              </div>
-            </section>
+          </div>
+          <div className="trip-grid">
+            {all.slice(0, limit).map((trip) => (
+              <TripCard key={`${trip.start_ms}-${trip.end_ms}`} trip={trip} onOpen={showTrip} />
+            ))}
+          </div>
+          {all.length > limit && (
+            <button
+              type="button"
+              className="button more-trips"
+              onClick={() => {
+                reveal.current = all[limit].start_ms;
+                setLimit((n) => n + MORE_TRIPS);
+              }}
+            >
+              Show more trips ({limit.toLocaleString()} of {all.length.toLocaleString()})
+            </button>
           )}
-        </>
+        </section>
       )}
     </div>
   );

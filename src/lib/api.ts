@@ -1168,20 +1168,28 @@ export const getSimilarAssets = (
     method: 'GET',
   });
 
-export const getTrips = (): Promise<TripsResponse> =>
-  request<TripsResponse>('/api/memories/trips', { method: 'GET' });
+export const getTrips = (signal?: AbortSignal): Promise<TripsResponse> =>
+  request<TripsResponse>('/api/memories/trips', { method: 'GET', signal });
 
-export const getRangeAssets = (startMs: number, endMs: number): Promise<RangeAssetsResponse> =>
+export const getRangeAssets = (
+  startMs: number,
+  endMs: number,
+  signal?: AbortSignal,
+): Promise<RangeAssetsResponse> =>
   request<RangeAssetsResponse>(`/api/memories/range?start_ms=${startMs}&end_ms=${endMs}`, {
     method: 'GET',
+    signal,
   });
 
-export const getYearInReview = (year?: number): Promise<YearInReviewResponse> =>
+export const getYearInReview = (
+  year?: number,
+  signal?: AbortSignal,
+): Promise<YearInReviewResponse> =>
   request<YearInReviewResponse>(
     year === undefined
       ? '/api/memories/year-in-review'
       : `/api/memories/year-in-review?year=${year}`,
-    { method: 'GET' },
+    { method: 'GET', signal },
   );
 
 export const getAlbumLink = (albumId: string): Promise<AlbumLinkResponse> =>
