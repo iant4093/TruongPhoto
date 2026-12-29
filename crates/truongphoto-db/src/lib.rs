@@ -120,6 +120,15 @@ impl DbHandle {
             .wrapping_add(self.ai_generation.load(Acquire))
     }
 
+    /// Trip covers and highlight rankings include background sharpness updates.
+    /// Face assignments and conversation history cannot change those choices.
+    pub fn memory_generation(&self) -> u64 {
+        self.write_generation().wrapping_add(
+            self.analysis_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
     /// Only for thumbnail paths, ready flags and statistics on existing photos.
     /// Still invalidates the timeline, insight data, and backup snapshots.
     pub async fn write_thumbnails<F>(&self, f: F) -> DbResult<()>

@@ -3,7 +3,7 @@
 use crate::error::DbResult;
 use crate::repo::assets::{build_asset_list_filter, row_to_asset_summary, AssetListQuery};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use truongphoto_core::models::AssetSummary;
 use truongphoto_core::rbac::RbacScope;
 
@@ -370,18 +370,23 @@ pub struct TileMoment {
     pub geo_country: Option<String>,
 }
 
-/// Every visible timeline tile (stacks collapsed) as a [`TileMoment`], oldest first.
-pub fn list_tile_moments(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<TileMoment>> {
+/// Visit visible tiles once in effective capture order. Break ties in timeline order
+/// so favourites and trip covers remain stable when dates are edited.
+pub fn visit_tile_moments(
+    conn: &Connection,
+    scope: &RbacScope,
+    mut visit: impl FnMut(TileMoment),
+) -> DbResult<()> {
     let query = AssetListQuery {
         collapse_stacks: true,
         ..AssetListQuery::default()
     };
     let Some((params, where_sql)) = build_asset_list_filter(scope, &query)? else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let sql = format!(
         "SELECT a.id,
-                COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms),
+                COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms) AS effective_ms,
                 COALESCE(a.capture_tz_offset_m, 0),
                 af.rel_path,
                 a.kind,
@@ -396,7 +401,7 @@ pub fn list_tile_moments(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<T
          LEFT JOIN user_overrides o ON o.asset_id = a.id
          LEFT JOIN asset_files af ON af.id = a.primary_file_id
          WHERE {where_sql}
-         ORDER BY a.capture_at_ms ASC, a.id ASC"
+         ORDER BY effective_ms, a.capture_at_ms, a.id"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params), |row| {
@@ -406,7 +411,7 @@ pub fn list_tile_moments(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<T
         Ok(TileMoment {
             id: row.get(0)?,
             capture_at_ms,
-            local_ms: capture_at_ms + offset_m * 60_000,
+            local_ms: capture_at_ms.saturating_add(offset_m.saturating_mul(60_000)),
             rel_path: row.get(3)?,
             is_video: kind == "video",
             is_favorite: row.get::<_, i64>(5)? != 0,
@@ -416,9 +421,10 @@ pub fn list_tile_moments(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<T
             geo_country: row.get(9)?,
         })
     })?;
-    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
-    out.sort_by_key(|m| m.capture_at_ms);
-    Ok(out)
+    for row in rows {
+        visit(row?);
+    }
+    Ok(())
 }
 
 /// Visible tiles (stacks collapsed) captured between `start_ms` and `end_ms` inclusive, newest
@@ -465,45 +471,48 @@ pub fn list_tiles_in_range(
     Ok(items)
 }
 
-/// People appearing in the most photos taken in local calendar `year` (the same capture
-/// time and time-zone rule as [`list_tile_moments`]), as `(person_id, photo_count)`
-/// (unhidden people only).
-pub fn top_people_in_local_year(
+/// Most photographed visible people by the photo's local year. Return only
+/// the leading IDs per year, then hydrate just the selected year's profiles.
+pub type YearLeaders = BTreeMap<i32, Vec<(String, u64)>>;
+
+pub fn people_by_local_year(
     conn: &Connection,
     scope: &RbacScope,
-    year: i32,
     limit: usize,
-) -> DbResult<Vec<(String, u64)>> {
-    let mut params: Vec<Value> = vec![
-        Value::Text(format!("{year:04}")),
-        Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
-    ];
+) -> DbResult<YearLeaders> {
+    let mut params = vec![Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX))];
     let rbac_clause = crate::rbac_sql::folder_clause("a", scope, &mut params);
+    // Floating-point seconds preserve pre-1970 dates right up to midnight.
     let sql = format!(
-        "SELECT f.person_id, COUNT(DISTINCT f.asset_id) AS n
-         FROM faces f
-         JOIN assets a ON a.id = f.asset_id
-         JOIN people pe ON pe.id = f.person_id
-         LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
-         LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
-         LEFT JOIN user_overrides o ON o.asset_id = a.id
-         WHERE f.person_id IS NOT NULL
-           AND pe.is_hidden = 0
-           AND a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND strftime('%Y', (COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms)
-                               + COALESCE(a.capture_tz_offset_m, 0) * 60000) / 1000, 'unixepoch') = ?1
-           AND {rbac_clause}
-         GROUP BY f.person_id
-         ORDER BY n DESC
-         LIMIT ?2"
+        "WITH counts AS (
+            SELECT f.person_id,
+                   CAST(strftime('%Y', (COALESCE(o.capture_at_ms, p.taken_at_ms, v.taken_at_ms, a.capture_at_ms)
+                        + COALESCE(a.capture_tz_offset_m, 0) * 60000) / 1000.0, 'unixepoch') AS INTEGER) AS yr,
+                   COUNT(DISTINCT f.asset_id) AS n
+            FROM faces f
+            JOIN assets a ON a.id = f.asset_id
+            JOIN people pe ON pe.id = f.person_id
+            LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+            LEFT JOIN deterministic_video_meta v ON v.asset_id = a.id
+            LEFT JOIN user_overrides o ON o.asset_id = a.id
+            WHERE f.person_id IS NOT NULL AND f.ignored = 0 AND pe.is_hidden = 0
+              AND a.deleted_at_ms IS NULL AND a.is_hidden = 0 AND {rbac_clause}
+            GROUP BY f.person_id, yr
+         ), ranked AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY yr ORDER BY n DESC, person_id) AS pos
+            FROM counts WHERE yr IS NOT NULL
+         )
+         SELECT yr,person_id,n FROM ranked WHERE pos <= ?1 ORDER BY yr,pos"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |row| {
-        let n: i64 = row.get(1)?;
-        Ok((row.get::<_, String>(0)?, u64::try_from(n).unwrap_or(0)))
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut rows = stmt.query(params_from_iter(params))?;
+    let mut out = YearLeaders::new();
+    while let Some(row) = rows.next()? {
+        out.entry(row.get(0)?)
+            .or_default()
+            .push((row.get(1)?, row.get(2)?));
+    }
+    Ok(out)
 }
 
 /// Visible photo tiles (stacks collapsed, videos excluded) whose sharpness is below
@@ -687,24 +696,6 @@ pub const EVENT_GAP_MS: i64 = 30 * 60 * 60 * 1000;
 /// Events need at least this many photos to be listed.
 pub const EVENT_MIN_PHOTOS: usize = 30;
 
-/// Splits `moments` (oldest first) into events separated by more than [`EVENT_GAP_MS`] without
-/// photos, keeping those with at least [`EVENT_MIN_PHOTOS`]. Returns index ranges.
-pub fn detect_events(moments: &[TileMoment]) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for i in 1..=moments.len() {
-        let split = i == moments.len()
-            || moments[i].capture_at_ms - moments[i - 1].capture_at_ms > EVENT_GAP_MS;
-        if split {
-            if i - start >= EVENT_MIN_PHOTOS {
-                out.push(start..i);
-            }
-            start = i;
-        }
-    }
-    out
-}
-
 fn is_generic_folder(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     if n.is_empty() {
@@ -749,21 +740,12 @@ fn is_generic_folder(name: &str) -> bool {
         || n.starts_with("dcim")
 }
 
-/// Names an event after the deepest non-generic folder most of its photos live in (for
-/// example "Prague 2026" for ".../Prague 2026/Day 7 - Last Day/JPEG/x.jpg").
-pub fn event_folder_title<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for path in paths {
-        let mut segments: Vec<&str> = path.split(['/', '\\']).collect();
-        segments.pop(); // file name
-        if let Some(name) = segments.into_iter().rev().find(|s| !is_generic_folder(s)) {
-            *counts.entry(name).or_insert(0) += 1;
-        }
-    }
-    counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
-        .map(|(name, _)| name.trim().to_string())
+/// Deepest non-generic parent for an event (e.g. Prague 2026 in
+/// `Prague 2026/Day 7 - Last Day/JPEG/x.jpg`).
+pub fn event_folder(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\'])
+        .skip(1)
+        .find(|s| !is_generic_folder(s))
 }
 
 /// The Map tab follows the same active, geotagged items and folders as
@@ -881,46 +863,50 @@ mod tests {
     }
 
     #[test]
-    fn names_events_after_their_folder_and_splits_on_long_breaks() {
+    fn event_folders_skip_file_names_and_generic_parents() {
         assert_eq!(
-            event_folder_title([
-                "Photo Dump/2026/Prague 2026/Day 7 - Last Day/JPEG/4K1A1551.JPG",
-                "Photo Dump/2026/Prague 2026/Day 6/JPEG/4K1A1400.JPG",
-                "Edited Photos/2026/Hikes/Stagman Ridge 10-3/20261003-4K1A1697.jpg",
-            ])
-            .as_deref(),
+            event_folder("Photo Dump/2026/Prague 2026/Day 7 - Last Day/JPEG/4K1A1551.JPG"),
             Some("Prague 2026")
         );
         assert_eq!(
-            event_folder_title(["JPEG/IMG_1.JPG", "2026/IMG_2.JPG"]),
-            None
+            event_folder(r"Camera Roll\Seattle\Day 3\raw\A.cr3"),
+            Some("Seattle")
         );
+        assert_eq!(event_folder("JPEG/2026/IMG_1.JPG"), None);
+        assert_eq!(event_folder("IMG_1.JPG"), None);
+    }
 
-        let hour = 60 * 60 * 1000;
-        let moment = |i: usize, ms: i64| TileMoment {
-            id: format!("m{i}"),
-            capture_at_ms: ms,
-            local_ms: ms,
-            rel_path: None,
-            is_video: false,
-            is_favorite: false,
-            sharpness: None,
-            camera_model: None,
-            geo_city: None,
-            geo_country: None,
-        };
-        let mut moments: Vec<TileMoment> = Vec::new();
-        // 40 photos over two days with an overnight break, then 5 photos a week later.
-        for i in 0..20 {
-            moments.push(moment(i, i as i64 * 60_000));
-        }
-        for i in 20..40 {
-            moments.push(moment(i, 14 * hour + i as i64 * 60_000));
-        }
-        for i in 40..45 {
-            moments.push(moment(i, 24 * 7 * hour + i as i64 * 60_000));
-        }
-        assert_eq!(detect_events(&moments), vec![0..40]);
+    #[test]
+    fn yearly_people_use_local_dates_and_visible_distinct_assets() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch(
+            "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+             VALUES ('one','One','/one',1,1),('two','Two','/two',1,1);
+             INSERT INTO people(id,is_hidden,created_at_ms,updated_at_ms)
+             VALUES('b',0,1,1),('a',0,1,1),('c',1,1,1);
+             INSERT INTO assets(id,folder_id,kind,primary_file_id,capture_at_ms,capture_tz_offset_m,created_at_ms,updated_at_ms)
+             VALUES('early','one','photo','x',-1,0,1,1),
+                   ('late','two','photo','y',0,0,1,1),
+                   ('east','one','photo','z',-1,60,1,1);
+             INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,person_id,created_at_ms,updated_at_ms,ignored)
+             VALUES('f1','early',0,0,1,1,1,1,'a',1,1,0),('f2','early',0,0,1,1,1,1,'a',1,1,0),
+                   ('f3','early',0,0,1,1,1,1,'b',1,1,1),('f4','early',0,0,1,1,1,1,'c',1,1,0),
+                   ('f5','east',0,0,1,1,1,1,'b',1,1,0),('f6','late',0,0,1,1,1,1,'a',1,1,0);",
+        )?;
+        let all = people_by_local_year(&db, &RbacScope::AdminAll, 8)?;
+        assert_eq!(all[&1969], vec![("a".to_string(), 1)]);
+        assert_eq!(all[&1970], vec![("a".to_string(), 1), ("b".to_string(), 1)]);
+        let one = people_by_local_year(&db, &RbacScope::RestrictedFolders(vec!["one".into()]), 8)?;
+        assert_eq!(one[&1970], vec![("b".to_string(), 1)]);
+        assert_eq!(
+            people_by_local_year(&db, &RbacScope::AdminAll, 1)?[&1970],
+            all[&1970][..1]
+        );
+        assert!(
+            people_by_local_year(&db, &RbacScope::RestrictedFolders(Vec::new()), 8)?.is_empty()
+        );
+        Ok(())
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! (On this day, trips, year in review), blurry-photo cleanup and smart albums.
 
 use truongphoto_core::{
-    DuplicatesResponse, PersonMergeSuggestionsResponse, PersonSummary, RbacScope, TripsResponse,
+    DuplicatesResponse, PersonMergeSuggestionsResponse, PersonSummary, RbacScope,
     YearInReviewResponse,
 };
 
@@ -26,13 +26,16 @@ pub(crate) struct InsightCache {
     people_order: Memo<RbacScope, std::sync::Arc<truongphoto_db::repo::people::PeopleOrder>>,
     suggestions: Memo<(), PersonMergeSuggestionsResponse>,
     lookalikes: Memo<String, PersonMergeSuggestionsResponse>,
-    trips: Memo<RbacScope, TripsResponse>,
+    memories: Memo<RbacScope, std::sync::Arc<memories::MemoryOverview>>,
+    year_leaders: Memo<RbacScope, std::sync::Arc<truongphoto_db::repo::insights::YearLeaders>>,
     year: Memo<(RbacScope, Option<i32>), YearInReviewResponse>,
 }
 
 impl InsightCache {
     pub(crate) fn people_changed(&self) {
         self.people_order.expire(true);
+        self.year_leaders.expire(true);
+        self.year.expire(true);
         self.suggestions.expire(true);
         self.lookalikes.expire(true);
     }
@@ -42,7 +45,8 @@ impl InsightCache {
         self.people_order.expire(force);
         self.suggestions.expire(force);
         self.lookalikes.expire(force);
-        self.trips.expire(force);
+        self.memories.expire(force);
+        self.year_leaders.expire(force);
         self.year.expire(force);
     }
 }
@@ -116,6 +120,27 @@ fn keep_first(a: &PersonSummary, b: &PersonSummary) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_to_people_drop_both_yearly_rankings_and_the_selected_review() {
+        let cache = InsightCache::default();
+        let admin = RbacScope::AdminAll;
+        let key = (admin.clone(), None);
+        cache
+            .year
+            .put(key.clone(), 1, &YearInReviewResponse::default());
+        cache
+            .year_leaders
+            .put(admin.clone(), 1, &std::sync::Arc::default());
+        assert!(cache.year_leaders.get(&admin, 1).is_some());
+        assert!(cache
+            .year_leaders
+            .get(&RbacScope::RestrictedFolders(vec![]), 1)
+            .is_none());
+        cache.people_changed();
+        assert!(cache.year.get(&key, 1).is_none());
+        assert!(cache.year_leaders.get(&admin, 1).is_none());
+    }
 
     #[test]
     fn report_cache_is_scoped_to_one_request_one_revision_and_one_server() {

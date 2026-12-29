@@ -918,6 +918,7 @@ async fn thumbnail_repair_walks_past_failures_and_keeps_the_people_order() {
     .unwrap();
     let people = db.people_generation();
     let timeline = db.write_generation();
+    let memories = db.memory_generation();
     let all = db.any_generation();
     db.write_batched_analysis(|tx| {
         fill_sharpness(tx, "a", "replaced.webp", 0.9)?;
@@ -936,6 +937,7 @@ async fn thumbnail_repair_walks_past_failures_and_keeps_the_people_order() {
     assert_eq!(db.write_generation(), timeline);
     assert_eq!(db.any_generation(), all + 1);
     assert_eq!(db.backup_generation(), all + 1);
+    assert_eq!(db.memory_generation(), memories + 1);
     assert_eq!(db.layout_generation(true), timeline);
     assert_eq!(db.layout_generation(false), timeline);
     db.write_thumbnails(|conn| {
@@ -953,6 +955,7 @@ async fn thumbnail_repair_walks_past_failures_and_keeps_the_people_order() {
     assert_eq!(db.people_generation(), people);
     assert_eq!(db.write_generation(), timeline + 1);
     assert_eq!(db.any_generation(), all + 2);
+    assert_eq!(db.memory_generation(), memories + 2);
     db.read(|conn| {
         assert!(conn.query_row(
             "SELECT sharpness=0.5 AND avg_rgb=1 AND thumbhash=X'02' FROM assets WHERE id='a'",
@@ -968,6 +971,7 @@ async fn thumbnail_repair_walks_past_failures_and_keeps_the_people_order() {
     .unwrap();
     db.write_batched_ai(|_| Ok(())).await.unwrap();
     assert_eq!(db.people_generation(), people + 1);
+    assert_eq!(db.memory_generation(), memories + 2);
     assert_eq!(db.layout_generation(true), timeline + 2);
     assert_eq!(db.layout_generation(false), timeline + 1);
     assert_eq!(db.write_generation(), timeline + 1);
@@ -978,5 +982,6 @@ async fn thumbnail_repair_walks_past_failures_and_keeps_the_people_order() {
     .await
     .unwrap();
     assert_eq!(db.people_generation(), people + 2);
+    assert_eq!(db.memory_generation(), memories + 3);
     assert_eq!(db.write_generation(), timeline + 2);
 }
