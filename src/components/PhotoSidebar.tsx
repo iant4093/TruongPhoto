@@ -46,8 +46,15 @@ export const PhotoSidebar: React.FC<{ showStatusBanner?: boolean }> = ({
   const toggleInspector = useAppStore((s) => s.toggleInspector);
   const selectAsset = useAppStore((s) => s.selectAsset);
 
-  const serverState =
-    activeJobCount > 0 ? 'Indexing…' : !wsConnected ? 'Offline' : aiBusy ? 'Analyzing…' : 'Ready';
+  const serverState = !wsConnected
+    ? navigator.onLine === false
+      ? 'Offline'
+      : 'Connecting…'
+    : activeJobCount > 0
+      ? 'Indexing…'
+      : aiBusy
+        ? 'Analyzing…'
+        : 'Ready';
 
   return (
     <Sidebar<NavTab>

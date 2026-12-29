@@ -1424,7 +1424,9 @@ export const useAppStore = create<AppState>((set, get) => {
         },
         onHandshakeFailure: () => checkAccess(true),
         onConnectionChange: (connected) => {
-          if (!connected && get().wsConnected) wsMissedEvents = true;
+          // The library can already be visible when the initial connection fails.
+          // Refresh once on recovery, even if no previous socket reached open.
+          if (!connected && get().authenticated) wsMissedEvents = true;
           set({ wsConnected: connected });
         },
       });

@@ -328,6 +328,51 @@ describe('api.ts', () => {
     await expect(deleteFolder('f-1')).resolves.toBeUndefined();
   });
 
+  it.each(['opening', 'waiting for a pong'])(
+    'retries a stalled socket while %s even when the browser never signals close',
+    (phase) => {
+      vi.useFakeTimers();
+      const onHandshakeFailure = vi.fn();
+      const onConnectionChange = vi.fn();
+      const onEvent = vi.fn();
+      const client = new WsClient({ onHandshakeFailure, onConnectionChange, onEvent });
+      client.connect();
+      const stale = MockWebSocket.instances[0];
+      const lateOpen = stale.onopen;
+      const lateClose = stale.onclose;
+      const lateMessage = stale.onmessage;
+      const close = vi.spyOn(stale, 'close').mockImplementation(() => {
+        stale.readyState = MockWebSocket.CLOSING;
+      });
+      if (phase === 'waiting for a pong') {
+        stale.simulateOpen();
+        client.sendPing();
+      }
+      vi.advanceTimersByTime(9999);
+      expect(close).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+      expect(onHandshakeFailure).toHaveBeenCalledTimes(phase === 'opening' ? 1 : 0);
+      vi.advanceTimersByTime(1000);
+      expect(MockWebSocket.instances).toHaveLength(2);
+      const current = MockWebSocket.instances[1];
+      current.simulateOpen();
+      lateOpen?.({} as Event);
+      lateMessage?.({ data: JSON.stringify({ type: 'heartbeat' }) } as MessageEvent);
+      lateClose?.({} as CloseEvent);
+      expect(onEvent).not.toHaveBeenCalled();
+      expect(onConnectionChange).toHaveBeenLastCalledWith(true);
+      client.sendPing();
+      current.simulateMessage({ type: 'pong' });
+      vi.advanceTimersByTime(11000);
+      expect(current.readyState).toBe(MockWebSocket.OPEN);
+      expect(MockWebSocket.instances).toHaveLength(2);
+      client.disconnect();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it('reconnects WsClient with exponential backoff and sends periodic ping', () => {
     vi.useFakeTimers();
     const events: string[] = [];
@@ -491,6 +536,53 @@ describe('useAppStore.ts', () => {
       expect(MockWebSocket.instances).toHaveLength(1);
     },
   );
+
+  it('catches up once when the very first live connection failed during page load', async () => {
+    vi.useFakeTimers();
+    const paths: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        paths.push(path);
+        if (path === '/api/auth/me')
+          return jsonResponse({ user: sampleAdmin, allowed_folder_ids: null });
+        if (path === '/api/folders') return jsonResponse({ items: [] });
+        return jsonResponse(sampleSystemInfo);
+      }),
+    );
+    useAppStore.setState({
+      authenticated: true,
+      initialized: true,
+      bootstrapping: false,
+      systemInfo: sampleSystemInfo,
+      user: sampleAdmin,
+      allowedFolderIds: null,
+      libraryRevision: 4,
+    });
+    useAppStore.getState().connectWs();
+    MockWebSocket.instances[0].simulateDrop();
+    await vi.advanceTimersByTimeAsync(1000);
+    MockWebSocket.instances[1].simulateDrop();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(useAppStore.getState().libraryRevision).toBe(4);
+    const live = MockWebSocket.instances[2];
+    live.simulateOpen();
+    const greeting = {
+      type: 'connected',
+      server_version: '1.0.0',
+      user_id: sampleAdmin.id,
+      role: sampleAdmin.role,
+    };
+    live.simulateMessage(greeting);
+    live.simulateMessage(greeting);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(useAppStore.getState()).toMatchObject({
+      authenticated: true,
+      wsConnected: true,
+      libraryRevision: 5,
+    });
+    expect(paths.filter((p) => p === '/api/folders')).toHaveLength(1);
+  });
 
   it('keeps the profile through a network outage but checks missed folder changes on reconnect', async () => {
     vi.useFakeTimers();

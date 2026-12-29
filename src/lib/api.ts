@@ -1600,7 +1600,8 @@ export const systemQrUrl = (url: string): string => `/api/system/qr?url=${encode
 
 // WebSocket Client with exponential backoff (1s -> 2s -> 4s -> 8s -> 16s -> 30s) & periodic ping
 const WS_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000] as const;
-const WS_PING_INTERVAL_MS = 25000;
+const WS_PING_INTERVAL_MS = 25_000;
+const WS_RESPONSE_TIMEOUT_MS = 10_000;
 
 export interface WsClientOptions {
   url?: string;
@@ -1619,7 +1620,7 @@ export class WsClient {
   private socket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
-  private pongWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private responseTimer: ReturnType<typeof setTimeout> | null = null;
   private attempt = 0;
   private closedManually = false;
   private lifecycleAttached = false;
@@ -1635,11 +1636,11 @@ export class WsClient {
   private readonly handleWakeOrOnline = (): void => {
     if (this.closedManually) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    if (!this.socket || this.socket.readyState === WebSocket.CLOSED) {
+    if (!this.socket) {
       this.attempt = 0;
       this.clearReconnectTimer();
       this.connect();
-    } else if (this.socket.readyState === WebSocket.OPEN) {
+    } else {
       this.sendPing();
     }
   };
@@ -1676,29 +1677,25 @@ export class WsClient {
     this.clearReconnectTimer();
     this.attachLifecycleListeners();
     if (typeof WebSocket === 'undefined') return;
-    if (
-      this.socket &&
-      (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
+    if (this.socket) return;
 
     const ws = new WebSocket(this.resolveUrl());
     this.socket = ws;
     let opened = false;
+    this.watchResponse(ws, true);
 
     ws.onopen = () => {
       if (this.socket !== ws) return;
       opened = true;
       this.attempt = 0;
-      this.clearPongWatchdog();
-      this.onConnectionChange?.(true);
+      this.clearResponseTimer();
       this.startPing();
+      this.onConnectionChange?.(true);
     };
 
     ws.onmessage = (event) => {
       if (this.socket !== ws || typeof event.data !== 'string') return;
-      this.clearPongWatchdog();
+      this.clearResponseTimer();
       try {
         const parsed = JSON.parse(event.data) as WsServerEvent;
         if (parsed && typeof parsed.type === 'string') {
@@ -1714,10 +1711,7 @@ export class WsClient {
     };
 
     ws.onclose = (event) => {
-      if (this.socket !== ws) {
-        return;
-      }
-      this.socket = null;
+      if (this.socket !== ws) return;
       // Match access_close() in the server. Only an explicit session close
       // should retire a profile. A dropped connection is still retryable.
       if (this.onSessionChange && (event.code === 4001 || event.code === 4003)) {
@@ -1725,22 +1719,28 @@ export class WsClient {
         this.onSessionChange(event.code === 4001 ? 'expired' : 'access');
         return;
       }
-      this.stopPing();
-      this.clearPongWatchdog();
-      this.onConnectionChange?.(false);
-      if (!opened && !this.closedManually) this.onHandshakeFailure?.();
-      if (!this.closedManually) {
-        this.scheduleReconnect();
-      }
+      this.retryConnection(!opened);
     };
+  }
+
+  private retryConnection(failedHandshake: boolean): void {
+    this.releaseSocket();
+    this.onConnectionChange?.(false);
+    if (failedHandshake && !this.closedManually) this.onHandshakeFailure?.();
+    if (!this.closedManually && !this.socket) this.scheduleReconnect();
   }
 
   disconnect(): void {
     this.closedManually = true;
     this.detachLifecycleListeners();
     this.clearReconnectTimer();
+    this.releaseSocket();
+    this.onConnectionChange?.(false);
+  }
+
+  private releaseSocket(): void {
     this.stopPing();
-    this.clearPongWatchdog();
+    this.clearResponseTimer();
     const ws = this.socket;
     this.socket = null;
     if (ws) {
@@ -1748,39 +1748,39 @@ export class WsClient {
       ws.onmessage = null;
       ws.onerror = null;
       ws.onclose = null;
+      if (ws.readyState === WebSocket.CLOSED) return;
       try {
         ws.close();
       } catch {
         // Ignore close errors
       }
     }
-    this.onConnectionChange?.(false);
   }
 
   sendPing(): void {
-    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+    const ws = this.socket;
+    if (!ws || ws.readyState === WebSocket.CONNECTING) return;
+    this.watchResponse(ws, false);
+    if (ws.readyState === WebSocket.OPEN) {
       const msg: WsClientMessage = { type: 'ping' };
-      this.socket.send(JSON.stringify(msg));
-      if (this.pongWatchdogTimer === null) {
-        const ws = this.socket;
-        this.pongWatchdogTimer = setTimeout(() => {
-          this.pongWatchdogTimer = null;
-          if (this.socket === ws && !this.closedManually) {
-            try {
-              ws.close();
-            } catch {
-              // Ignore close errors on half-open socket
-            }
-          }
-        }, 10_000);
-      }
+      ws.send(JSON.stringify(msg));
     }
   }
 
-  private clearPongWatchdog(): void {
-    if (this.pongWatchdogTimer !== null) {
-      clearTimeout(this.pongWatchdogTimer);
-      this.pongWatchdogTimer = null;
+  // A failed handshake can stall before the first heartbeat. A browser can
+  // also take minutes to report close on a dead link. Retire the old socket
+  // immediately at the deadline so neither case blocks the next attempt.
+  private watchResponse(ws: WebSocket, opening: boolean): void {
+    if (this.responseTimer !== null) return;
+    this.responseTimer = setTimeout(() => {
+      if (this.socket === ws && !this.closedManually) this.retryConnection(opening);
+    }, WS_RESPONSE_TIMEOUT_MS);
+  }
+
+  private clearResponseTimer(): void {
+    if (this.responseTimer !== null) {
+      clearTimeout(this.responseTimer);
+      this.responseTimer = null;
     }
   }
 
