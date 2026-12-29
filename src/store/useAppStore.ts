@@ -1458,7 +1458,16 @@ export const useAppStore = create<AppState>((set, get) => {
             retireSession('access');
             return;
           }
-          set({ wsConnected: true });
+          // The server replays running exports immediately after connecting.
+          // Drop stale counts first in case the server restarted during a copy.
+          set((state) => ({
+            wsConnected: true,
+            activeJobs: Object.keys(state.activeJobs).some((id) => Number(id) < 0)
+              ? Object.fromEntries(
+                  Object.entries(state.activeJobs).filter(([id]) => Number(id) >= 0),
+                )
+              : state.activeJobs,
+          }));
           // Back after sleep or a dropped connection: changes made meanwhile (trash, merges,
           // scans) sent no events here, so refresh status and reload the open page.
           if (wsMissedEvents && get().authenticated && get().systemInfo !== null) {

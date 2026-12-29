@@ -75,21 +75,47 @@ impl ExportJobs {
     }
 }
 
-/// Hidden name for a copy in progress; leftovers from an export cut short are removed by the
-/// next export to the same folder.
 const EXPORT_TMP_PREFIX: &str = ".tp-export-";
+const TEMP_RANDOM_CHARS: usize = 16;
 
-/// Removes copies an earlier run of the app left half-done (closed or crashed mid-copy). Temp
-/// names carry the process id, so copies still in progress in this run are never touched.
+fn export_temp_name(name: &str) -> bool {
+    let Some((process, tag)) = name
+        .strip_prefix(EXPORT_TMP_PREFIX)
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .and_then(|s| s.split_once('-'))
+    else {
+        return false;
+    };
+    let Ok(pid) = process.parse::<u32>() else {
+        return false;
+    };
+    // Earlier releases used a decimal sequence after the process id.
+    pid != std::process::id()
+        && (tag.parse::<u64>().is_ok()
+            || (tag.len() == TEMP_RANDOM_CHARS && tag.bytes().all(|b| b.is_ascii_alphanumeric())))
+}
+
+/// Only collect old staging files. A shared drive can also be receiving a
+/// copy from another computer, and unrelated .tmp files belong to the user.
 fn remove_stale_export_temps(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let ours = format!("{EXPORT_TMP_PREFIX}{}-", std::process::id());
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(EXPORT_TMP_PREFIX) && name.ends_with(".tmp") && !name.starts_with(&ours)
+        if !export_temp_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let Ok(info) = entry.metadata() else {
+            continue;
+        };
+        if !info.is_file() {
+            continue;
+        }
+        let time = info.created().or_else(|_| info.modified());
+        if time
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= Duration::from_secs(86_400))
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -100,10 +126,6 @@ fn remove_stale_export_temps(dir: &Path) {
 /// and for library folders on a drive that is offline (`\\?\` prefixes are removed, so both
 /// sides compare alike).
 fn canonical(path: &Path) -> PathBuf {
-    truongphoto_core::process::comparable_path(path)
-}
-
-fn canonical_for_check(path: &Path) -> PathBuf {
     truongphoto_core::process::comparable_path(path)
 }
 
@@ -125,6 +147,7 @@ fn stage(group: &[ExportSource], dir: &Path) -> std::io::Result<Vec<Staged>> {
                 })?;
             let temporary = tempfile::Builder::new()
                 .prefix(&prefix)
+                .rand_bytes(TEMP_RANDOM_CHARS)
                 .suffix(".tmp")
                 .tempfile_in(dir)?
                 .into_temp_path();
@@ -187,9 +210,10 @@ fn publish_group(
         *next += 1;
         let target = dir.join(filename(&first.source, ordinal));
         // The first move is atomic. Check the other names before committing it.
-        if parts
-            .iter()
-            .any(|p| dir.join(filename(&p.source, ordinal)).exists())
+        if target.exists()
+            || parts
+                .iter()
+                .any(|p| dir.join(filename(&p.source, ordinal)).exists())
         {
             continue;
         }
@@ -303,7 +327,7 @@ pub async fn start_export(
                 "Choose a folder outside your photo library, so the library itself is not changed.",
             )
         };
-        if inside_library(&canonical_for_check(&dest)) {
+        if inside_library(&canonical(&dest)) {
             return Err(outside_only());
         }
         std::fs::create_dir_all(&dest)
@@ -356,11 +380,11 @@ mod tests {
         let library = root.path().join("All Photos");
         std::fs::create_dir(&library).unwrap();
         let wanted = library.join("new").join("deeper");
-        let checked = canonical_for_check(&wanted);
+        let checked = canonical(&wanted);
         assert!(checked.starts_with(canonical(&library)), "{checked:?}");
         assert!(!wanted.exists(), "the check must not create anything");
         let outside = root.path().join("Exports").join("Trip");
-        assert!(!canonical_for_check(&outside).starts_with(canonical(&library)));
+        assert!(!canonical(&outside).starts_with(canonical(&library)));
     }
 
     #[test]
@@ -404,6 +428,25 @@ mod tests {
                 unavailable: false,
             })
             .collect()
+    }
+
+    #[test]
+    fn unrelated_and_recent_temporary_files_survive_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id().saturating_add(1);
+        let recent = format!(".tp-export-{pid}-abcdABCD12345678.tmp");
+        assert!(export_temp_name(&recent));
+        assert!(export_temp_name(&format!(".tp-export-{pid}-123.tmp")));
+        assert!(!export_temp_name(".tp-export-personal.tmp"));
+        assert!(!export_temp_name(&format!(".tp-export-{pid}-notes.tmp")));
+        assert!(!export_temp_name(&format!(
+            ".tp-export-{}-12.tmp",
+            std::process::id()
+        )));
+        fs::write(dir.path().join(&recent), b"active").unwrap();
+        fs::write(dir.path().join(".tp-export-personal.tmp"), b"personal").unwrap();
+        remove_stale_export_temps(dir.path());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

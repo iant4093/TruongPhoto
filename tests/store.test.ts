@@ -443,6 +443,25 @@ describe('useAppStore.ts', () => {
     expect(useAppStore.getState().libraryRevision).toBe(revision);
   });
 
+  it('rebuilds export activity on reconnect without losing other queued jobs', () => {
+    useAppStore.setState({ authenticated: true, user: sampleAdmin });
+    const apply = useAppStore.getState().applyWsEvent;
+    const progress = {
+      type: 'job_progress',
+      kind: 'export',
+      status: 'running',
+      processed: 8,
+      total: 20,
+      message: null,
+    } as const;
+    apply({ ...progress, job_id: -1 });
+    apply({ ...progress, kind: 'folder_scan', job_id: 1 });
+    apply({ type: 'connected', server_version: '1.0.0', user_id: sampleAdmin.id, role: 'admin' });
+    expect(Object.keys(useAppStore.getState().activeJobs)).toEqual(['1']);
+    apply({ ...progress, job_id: -2 });
+    expect(useAppStore.getState().activeJobs[-2].processed).toBe(8);
+  });
+
   it('clears a profile immediately and keeps a failed sign-out hidden across reload until retry', async () => {
     onTestFinished(() => sessionStorage.removeItem('tp.signOutPending'));
     let fail!: (err: Error) => void;
