@@ -180,6 +180,7 @@ describe('Installed application', () => {
           '0',
           '--poll-batch',
           '0',
+          ...(tool === 'llama-server.exe' ? ['--load-mode', 'none'] : []),
           '--version',
         ]);
         return { status: 0, stdout: 'version 1', stderr: '' };

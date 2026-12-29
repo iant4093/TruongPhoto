@@ -225,6 +225,7 @@ export function ResourceControls({
             ? ` · ${status.context.toLocaleString()} tokens · ${status.visual ? 'image and text' : 'text only'}`
             : ''}
           {status.direct_load && ' · direct loading'}
+          {status.buffered_load && ' · buffered loading'}
         </small>
       )}
       {status.memory_limited && !status.pressure && !gaming && (
@@ -383,9 +384,9 @@ export function ResourceControls({
                 Reduce chat RAM with direct loading
               </label>
               <small>
-                Balanced can load large models directly from disk on Windows with 8 or more GPU
-                layers. It uses more committed memory and may start more slowly. Standard loading
-                takes over when space is tight.
+                Balanced can load large models directly with 8 or more GPU layers, or use buffered
+                reads for Smarter on CPU. Both need extra Windows commit space. If space is tight,
+                the model uses standard loading.
                 {status.commit_free != null && ` Available to commit · ${size(status.commit_free)}`}
               </small>
             </div>

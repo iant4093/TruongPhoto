@@ -105,6 +105,7 @@ pub struct RuntimeInfo {
     pub visual: bool,
     pub context: Option<u32>,
     pub direct_load: bool,
+    pub buffered_load: bool,
 }
 
 /// Pluggable conversational search router and Tier 3 VLM thumbnail reranker.

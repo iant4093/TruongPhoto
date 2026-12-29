@@ -73,7 +73,11 @@ export function verifyToolVersion(installed, tool, flag, run = spawnSync) {
   // Place the current Balanced arguments before --version so an incompatible
   // bundled CLI can reject unknown options before we ship a new runtime.
   const flags =
-    tool === 'llama-server' || tool === 'llama-server.exe' ? [...balancedFlags, flag] : [flag];
+    tool === 'llama-server.exe'
+      ? [...balancedFlags, '--load-mode', 'none', flag]
+      : tool === 'llama-server'
+        ? [...balancedFlags, flag]
+        : [flag];
   const probe = run(join(cwd, tool), flags, {
     cwd,
     timeout: 30_000,

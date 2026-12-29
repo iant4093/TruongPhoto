@@ -28,7 +28,7 @@ fn direct_load_fits(weights: u64, projector: u64, context: u32, available: Optio
     let required = weights
         .saturating_add(weights / 4)
         .saturating_add(projector)
-        .saturating_add(u64::from(context) * (64 << 10))
+        .saturating_add(u64::from(context) * (96 << 10))
         .saturating_add(4 << 30);
     available.is_some_and(|free| free >= required)
 }
@@ -41,6 +41,33 @@ fn direct_loading_requires_commit_headroom() {
     assert!(!direct_load_fits(14 << 30, 1 << 30, 16384, Some(22 << 30)));
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WeightLoad {
+    Auto,
+    Direct,
+    Buffered,
+}
+
+fn packaged_server(bin: &Path) -> bool {
+    bin.parent()
+        .is_some_and(|dir| dir.join("runtime-info.json").is_file())
+}
+
+// Non-mapped loading on Windows needs commit headroom. For the dense 12B
+// model on CPU, buffered reads let llama.cpp repack as it goes, without
+// keeping the entire original mapping resident alongside the new weights.
+fn weight_load(tier: ChatTier, options: ChatOptions, cpu: bool, packaged: bool) -> WeightLoad {
+    if !options.balanced || !options.prefer_direct_load || !tier.is_large_model() {
+        WeightLoad::Auto
+    } else if !cpu && options.gpu_layers >= 8 {
+        WeightLoad::Direct
+    } else if cpu && packaged && tier == ChatTier::Tier2Plus {
+        WeightLoad::Buffered
+    } else {
+        WeightLoad::Auto
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ServerLaunch<'a> {
     bin_path: &'a Path,
@@ -50,7 +77,7 @@ struct ServerLaunch<'a> {
     options: ChatOptions,
     cpu_only: bool,
     use_reasoning_budget: bool,
-    direct_load: bool,
+    loading: WeightLoad,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,11 +111,17 @@ fn tune_inference(
     cmd: &mut Command,
     tier: ChatTier,
     options: ChatOptions,
-    direct_load: bool,
+    loading: WeightLoad,
     packaged: bool,
 ) {
-    if direct_load {
-        cmd.args(["--load-mode", "dio"]);
+    match loading {
+        WeightLoad::Auto => {}
+        WeightLoad::Direct => {
+            cmd.args(["--load-mode", "dio"]);
+        }
+        WeightLoad::Buffered => {
+            cmd.args(["--load-mode", "none"]);
+        }
     }
     if !options.balanced {
         return;
@@ -108,7 +141,10 @@ fn tune_inference(
     // Repacking Q4_0 can briefly keep a second copy of the CPU weights.
     // On a 16 GiB Windows host the 12B model alone peaked above 12 GiB.
     // Keep user overrides and avoid passing new flags to older servers.
-    if tier.is_large_model() && std::env::var_os("LLAMA_ARG_REPACK").is_none() {
+    if tier.is_large_model()
+        && loading != WeightLoad::Buffered
+        && std::env::var_os("LLAMA_ARG_REPACK").is_none()
+    {
         if packaged {
             cmd.arg("--no-repack");
         } else {
@@ -129,7 +165,7 @@ fn tune_inference(
     // A real prompt is already waiting. Skip the dummy run and sleep
     // between batches instead of spinning on otherwise idle CPU cores.
     // Direct load on external builds can retry without these newer flags.
-    if packaged || direct_load {
+    if packaged || loading == WeightLoad::Direct {
         cmd.args(["--no-warmup", "--poll", "0", "--poll-batch", "0"]);
     }
 }
@@ -185,7 +221,7 @@ fn startup_retry(stderr: &str, launch: ServerLaunch<'_>) -> Option<StartupRetry>
     if !launch.cpu_only && gpu_resource_error(&text) {
         return allow_cpu_retry(launch.tier, launch.options).then_some(StartupRetry::Cpu);
     }
-    if launch.direct_load
+    if launch.loading != WeightLoad::Auto
         && mentions(&[
             "--load-mode",
             "--no-warmup",
@@ -211,7 +247,7 @@ struct SidecarProcess {
     port: u16,
     cpu_only: bool,
     has_mmproj: bool,
-    direct_load: bool,
+    loading: WeightLoad,
     model_path: PathBuf,
     options: ChatOptions,
     child: Child,
@@ -447,7 +483,7 @@ impl SidecarLlamaRouter {
             options,
             cpu_only,
             use_reasoning_budget,
-            direct_load,
+            loading,
         } = launch;
         let port = pick_ephemeral_port().map_err(|e| (e, String::new()))?;
         if self.stopped() {
@@ -459,9 +495,7 @@ impl SidecarLlamaRouter {
             .unwrap_or(usize::from(options.cpu_threads))
             .to_string();
         // Only the packaged runtime has the option set verified in CI.
-        let packaged = bin_path
-            .parent()
-            .is_some_and(|dir| dir.join("runtime-info.json").is_file());
+        let packaged = packaged_server(bin_path);
         let executable = bin_path;
         #[cfg(target_os = "macos")]
         let launcher = bin_path.with_file_name("tp-chat-launcher");
@@ -527,7 +561,7 @@ impl SidecarLlamaRouter {
                 .env("LLAMA_SERVER_CHILD_ROLE", "instance")
                 .stdin(Stdio::piped());
         }
-        tune_inference(&mut cmd, tier, options, direct_load, packaged);
+        tune_inference(&mut cmd, tier, options, loading, packaged);
         // On a Mac the GPU shares the computer's memory, so the attention cache for the long
         // contexts above comes out of RAM: keep it 8-bit (about half the default, with no visible
         // change in answers; needs flash attention, which GPU runs use). On Windows it lives in
@@ -609,7 +643,7 @@ impl SidecarLlamaRouter {
             port,
             cpu_only,
             has_mmproj: mmproj_path.is_some(),
-            direct_load,
+            loading,
             options,
             model_path: gguf_path.to_owned(),
             child,
@@ -694,12 +728,9 @@ impl SidecarLlamaRouter {
         let old = guard.take();
         drop(guard);
         drop(old);
-        let direct_load = cfg!(windows)
-            && options.prefer_direct_load
-            && options.balanced
-            && tier.is_large_model()
-            && !want_cpu
-            && options.gpu_layers >= 8
+        let preferred = weight_load(tier, options, want_cpu, packaged_server(&bin_path));
+        let loading = if cfg!(windows)
+            && preferred != WeightLoad::Auto
             && !self.direct_load_failed.load(Ordering::Acquire)
             && std::env::var_os("LLAMA_ARG_LOAD_MODE").is_none()
             && gguf_path.metadata().is_ok_and(|info| {
@@ -713,7 +744,11 @@ impl SidecarLlamaRouter {
                     options.context,
                     truongphoto_core::process::available_commit_bytes(),
                 )
-            });
+            }) {
+            preferred
+        } else {
+            WeightLoad::Auto
+        };
         let mut launch = ServerLaunch {
             bin_path: &bin_path,
             gguf_path: &gguf_path,
@@ -722,7 +757,7 @@ impl SidecarLlamaRouter {
             options,
             cpu_only: want_cpu,
             use_reasoning_budget: !self.no_reasoning_budget.load(Ordering::Acquire),
-            direct_load,
+            loading,
         };
         let mut attempts = 0;
         loop {
@@ -755,14 +790,14 @@ impl SidecarLlamaRouter {
                 StartupRetry::NewPort => {}
                 StartupRetry::MappedWeights => {
                     self.direct_load_failed.store(true, Ordering::Release);
-                    launch.direct_load = false;
+                    launch.loading = WeightLoad::Auto;
                 }
                 StartupRetry::DisableReasoningBudget => {
                     self.no_reasoning_budget.store(true, Ordering::Release);
                     launch.use_reasoning_budget = false;
                 }
                 StartupRetry::Cpu => {
-                    launch.direct_load = false;
+                    launch.loading = WeightLoad::Auto;
                     launch.cpu_only = true;
                 }
             }
@@ -1224,7 +1259,8 @@ impl ChatRouterBackend for SidecarLlamaRouter {
                     info.pid = Some(proc.child.id());
                     info.cpu_only = proc.cpu_only;
                     info.visual = proc.has_mmproj;
-                    info.direct_load = proc.direct_load;
+                    info.direct_load = proc.loading == WeightLoad::Direct;
+                    info.buffered_load = proc.loading == WeightLoad::Buffered;
                     info.context = Some(proc.options.context);
                     info.model = proc
                         .model_path
@@ -4100,7 +4136,7 @@ mod tests {
                 port,
                 cpu_only: true,
                 has_mmproj: false,
-                direct_load: false,
+                loading: WeightLoad::Auto,
                 model_path: dir.path().join("test.gguf"),
                 options,
                 child,
@@ -4184,7 +4220,12 @@ mod tests {
                 balanced,
                 ..Default::default()
             };
-            tune_inference(&mut cmd, ChatTier::Tier1, options, direct, packaged);
+            let loading = if direct {
+                WeightLoad::Direct
+            } else {
+                WeightLoad::Auto
+            };
+            tune_inference(&mut cmd, ChatTier::Tier1, options, loading, packaged);
             cmd.get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -4268,7 +4309,7 @@ mod tests {
                             gpu_layers: 0,
                             ..Default::default()
                         };
-                        tune_inference(&mut cmd, tier, options, false, packaged);
+                        tune_inference(&mut cmd, tier, options, WeightLoad::Auto, packaged);
                         let args = cmd
                             .get_args()
                             .map(|arg| arg.to_str().unwrap())
@@ -4323,6 +4364,51 @@ mod tests {
     }
 
     #[test]
+    fn only_the_bundled_12b_cpu_path_selects_buffered_loading() {
+        let cpu = ChatOptions {
+            balanced: true,
+            prefer_direct_load: true,
+            gpu_layers: 0,
+            ..Default::default()
+        };
+        let tier = ChatTier::Tier2Plus;
+        let preferred = weight_load(tier, cpu, true, true);
+        assert_eq!(preferred, WeightLoad::Buffered);
+        assert_eq!(weight_load(tier, cpu, true, false), WeightLoad::Auto);
+        for smaller_or_sparse in [ChatTier::Tier1, ChatTier::Tier2, ChatTier::Tier3] {
+            assert_eq!(
+                weight_load(smaller_or_sparse, cpu, true, true),
+                WeightLoad::Auto
+            );
+        }
+        for original in [
+            ChatOptions {
+                balanced: false,
+                ..cpu
+            },
+            ChatOptions {
+                prefer_direct_load: false,
+                ..cpu
+            },
+        ] {
+            assert_eq!(weight_load(tier, original, true, true), WeightLoad::Auto);
+        }
+        let gpu = ChatOptions {
+            gpu_layers: 8,
+            ..cpu
+        };
+        assert_eq!(weight_load(tier, gpu, false, true), WeightLoad::Direct);
+        let mut cmd = Command::new("llama-server");
+        tune_inference(&mut cmd, tier, cpu, preferred, true);
+        let args = cmd
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(args.windows(2).any(|p| p == ["--load-mode", "none"]));
+        assert!(!args.contains(&"--no-repack"));
+    }
+
+    #[test]
     fn startup_retry_targets_the_failing_feature() {
         let launch = ServerLaunch {
             bin_path: Path::new("llama-server"),
@@ -4332,7 +4418,7 @@ mod tests {
             options: ChatOptions::default(),
             cpu_only: false,
             use_reasoning_budget: true,
-            direct_load: true,
+            loading: WeightLoad::Direct,
         };
         for text in [
             "",
@@ -4358,11 +4444,22 @@ mod tests {
             startup_retry(
                 "read error",
                 ServerLaunch {
-                    direct_load: false,
+                    loading: WeightLoad::Auto,
                     ..launch
                 }
             ),
             None
+        );
+        assert_eq!(
+            startup_retry(
+                "paging file is too small",
+                ServerLaunch {
+                    cpu_only: true,
+                    loading: WeightLoad::Buffered,
+                    ..launch
+                }
+            ),
+            Some(StartupRetry::MappedWeights)
         );
         let oom = "vk_error_out_of_device_memory";
         assert_eq!(startup_retry(oom, launch), None);
@@ -4379,7 +4476,7 @@ mod tests {
                 "out of memory",
                 ServerLaunch {
                     cpu_only: true,
-                    direct_load: false,
+                    loading: WeightLoad::Auto,
                     ..launch
                 }
             ),

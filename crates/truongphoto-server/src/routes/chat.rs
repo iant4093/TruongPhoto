@@ -2303,6 +2303,7 @@ pub async fn runtime(
         result["throttle"] = json!(state.throttle_rx.borrow().reason);
         result["auto_supported"] = json!(cfg!(windows));
         result["direct_load"] = json!(runtime.direct_load);
+        result["buffered_load"] = json!(runtime.buffered_load);
         if q.details {
             if let Some(free) = truongphoto_core::process::available_commit_bytes() {
                 result["commit_free"] = json!(free);

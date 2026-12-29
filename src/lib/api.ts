@@ -1852,6 +1852,7 @@ export interface RuntimeStatus {
   pressure?: boolean;
   memory_limited?: boolean;
   direct_load?: boolean;
+  buffered_load?: boolean;
   commit_free?: number;
   lighter_layers?: number;
   gpu_bytes?: number;
