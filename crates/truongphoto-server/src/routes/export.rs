@@ -50,6 +50,7 @@ impl ExportReceipt {
 pub(crate) struct ExportJobs {
     last: i64,
     active: HashMap<i64, ExportReceipt>,
+    /// Expiry deadline and result. No wall-clock changes affect retention.
     recent: VecDeque<(Instant, ExportReceipt)>,
 }
 
@@ -59,9 +60,10 @@ impl ExportJobs {
     }
 
     fn visible(&self) -> impl Iterator<Item = &ExportReceipt> {
+        let now = Instant::now();
         self.recent
             .iter()
-            .filter(|(when, _)| when.elapsed() < Duration::from_secs(1800))
+            .filter(move |(expires, _)| *expires > now)
             .map(|(_, job)| job)
             .chain(self.active.values())
     }
@@ -99,7 +101,8 @@ impl ExportJobs {
             if self.recent.len() == 20 {
                 self.recent.pop_front();
             }
-            self.recent.push_back((Instant::now(), job.clone()));
+            self.recent
+                .push_back((Instant::now() + Duration::from_secs(1800), job.clone()));
         }
         job.event()
     }
@@ -569,7 +572,8 @@ mod tests {
         let replay = serde_json::to_value(jobs.snapshot()).unwrap();
         assert!(replay[0].get("skipped").is_none());
         assert!(replay[0].get("owner").is_none());
-        jobs.recent[0].0 -= Duration::from_secs(1801);
+        // Backdating an Instant by half an hour can predate boot on Windows.
+        jobs.recent[0].0 = Instant::now();
         assert!(jobs.lookup(id, "initiator").is_none());
         assert!(jobs.snapshot().is_empty());
     }
