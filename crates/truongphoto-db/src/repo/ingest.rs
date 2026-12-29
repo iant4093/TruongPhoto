@@ -977,8 +977,14 @@ fn merge_temp_video_into_still_asset(
 /// Idempotently ingests a single physical file and reconciles Live Photo / Motion Photo /
 /// RAW+JPEG stacks in an order-independent atomic savepoint, returning the logical `asset_id`.
 pub fn reconcile_ingested_file(conn: &Connection, data: &IngestedFileData) -> DbResult<String> {
+    Ok(reconcile_with_revision(conn, data)?.0)
+}
+
+/// The second result tracks changes to a previous media revision. Only the
+/// writer knows whether another file has already arrived and formed a pair.
+fn reconcile_with_revision(conn: &Connection, data: &IngestedFileData) -> DbResult<(String, bool)> {
     with_savepoint(conn, "reconcile_ingested_file", || {
-        let asset_id = reconcile_ingested_file_inner(conn, data)?;
+        let (asset_id, replaced) = reconcile_ingested_file_inner(conn, data)?;
         // Keep `assets.capture_at_ms` synchronized with effective metadata/overrides so indexed
         // timeline keyset pagination and bucket queries remain consistent with `v_assets_effective`.
         conn.execute(
@@ -994,7 +1000,7 @@ pub fn reconcile_ingested_file(conn: &Connection, data: &IngestedFileData) -> Db
         )?;
         crate::repo::map::sync_asset_geo(conn, &asset_id)?;
         crate::repo::stacks::reconcile_stacks_for_asset(conn, &asset_id)?;
-        Ok(asset_id)
+        Ok((asset_id, replaced))
     })
 }
 
@@ -1013,7 +1019,6 @@ pub fn reconcile_scanned_file(
     conn: &rusqlite::Transaction<'_>,
     data: &IngestedFileData,
     stats: Option<&crate::repo::assets::ThumbStatsRow>,
-    replaced_id: Option<&str>,
 ) -> DbResult<ScannedFile> {
     let before = thumbs_ingest_may_replace(
         conn,
@@ -1023,7 +1028,7 @@ pub fn reconcile_scanned_file(
         &data.lower_stem,
         data.content_identifier.as_deref(),
     )?;
-    let id = reconcile_ingested_file(conn, data)?;
+    let (id, replaced) = reconcile_with_revision(conn, data)?;
     let own = data.thumb_rel_path.as_deref();
     let adopted = match (stats, own) {
         (Some(stats), Some(rel)) => {
@@ -1056,7 +1061,6 @@ pub fn reconcile_scanned_file(
         }
     }
 
-    let replaced = replaced_id == Some(id.as_str());
     let obsolete_cache = if replaced {
         crate::repo::cache::remove_cache_entries_for_asset(conn, &id)?
     } else {
@@ -1223,8 +1227,7 @@ fn retire_replaced_metadata(
 ) -> DbResult<()> {
     // Upserts deliberately keep existing raw probe/EXIF fields on partial
     // updates. For a different file, those fields are no longer valid.
-    if !data.is_video && role != FileRole::Raw.as_str() {
-        // A paired RAW without readable EXIF uses its JPEG companion.
+    if !data.is_video {
         conn.execute(
             "DELETE FROM deterministic_photo_meta WHERE asset_id=?1",
             [id],
@@ -1242,7 +1245,7 @@ fn retire_replaced_metadata(
             [id],
         )?;
     }
-    if role == FileRole::Primary.as_str() {
+    if matches!(role, "primary" | "jpeg_companion" | "raw") {
         // The new main file can lose an embedded motion clip. A Live Photo
         // with a separate movie retains the movie's duration.
         conn.execute(
@@ -1257,7 +1260,10 @@ fn retire_replaced_metadata(
     Ok(())
 }
 
-fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> DbResult<String> {
+fn reconcile_ingested_file_inner(
+    conn: &Connection,
+    data: &IngestedFileData,
+) -> DbResult<(String, bool)> {
     let ext = data.extension.trim().to_ascii_lowercase();
     let cid = non_empty_cid(data.content_identifier.as_deref());
     let stack_key = stem_stack_key(&data.parent_dir, &data.lower_stem);
@@ -1270,18 +1276,33 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
         // Never bless an uncertain replacement for disk removal. A restore and
         // rescan can refresh older records without a whole-library conversion.
         if existing.purge_claimed {
-            return Ok(existing.asset_id);
+            return Ok((existing.asset_id, false));
         }
         if existing.trashed && comparison == ContentMatch::Unverified {
             require_rescan_after_restore(conn, &existing)?;
-            return Ok(existing.asset_id);
+            return Ok((existing.asset_id, false));
         }
         let existing_file_id = existing.file_id;
         let existing_asset_id = existing.asset_id;
         let existing_role = existing.file_role;
-        if comparison != ContentMatch::Same {
-            retire_replaced_metadata(conn, &existing_asset_id, &existing_role, data)?;
-            if matches!(existing_role.as_str(), "primary" | "raw" | "jpeg_companion") {
+        // Match the preview and AI source. A changed RAW still invalidates
+        // full-resolution conversions, but it does not replace the visible
+        // companion, reset its face assignments or overwrite its dimensions.
+        let raw_behind_companion = existing_role == FileRole::Raw.as_str()
+            && conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM asset_files
+                  WHERE asset_id=?1 AND file_role='jpeg_companion' AND is_missing=0)",
+                )?
+                .query_row([&existing_asset_id], |r| r.get::<_, bool>(0))?;
+        let replaced = comparison != ContentMatch::Same;
+        if replaced {
+            if !raw_behind_companion {
+                retire_replaced_metadata(conn, &existing_asset_id, &existing_role, data)?;
+            }
+            if !raw_behind_companion
+                && matches!(existing_role.as_str(), "primary" | "raw" | "jpeg_companion")
+            {
                 forget_vision_results(conn, &existing_asset_id, now)?;
             } else {
                 conn.execute("UPDATE assets SET media_revision=media_revision+1,updated_at_ms=?1 WHERE id=?2",params![now,existing_asset_id])?;
@@ -1334,12 +1355,16 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             ],
         )?;
 
+        if raw_behind_companion {
+            return Ok((existing_asset_id, replaced));
+        }
         let duration_ms = data
             .duration_ms
             .or_else(|| data.video_meta.as_ref().map(|v| v.duration_ms));
-        if existing_role == FileRole::Primary.as_str() || existing_role == FileRole::Raw.as_str() {
+        if matches!(existing_role.as_str(), "primary" | "raw" | "jpeg_companion") {
             let aspect_ratio = compute_aspect_ratio(data.width, data.height);
-            let upgraded_kind: Option<&str> = if !data.is_video
+            let upgraded_kind: Option<&str> = if existing_role == FileRole::Primary.as_str()
+                && !data.is_video
                 && !data.is_raw
                 && !data.is_livp
                 && data.embedded_video_offset.is_some()
@@ -1378,16 +1403,6 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                         data.dhash64,
                     ],
                 )?;
-        } else if existing_role == FileRole::JpegCompanion.as_str() && data.thumb_ready {
-            conn.execute(
-                "UPDATE assets
-                     SET thumb_rel_path = COALESCE(?1, thumb_rel_path),
-                         thumb_ready = 1,
-                         dhash64 = ?4,
-                         updated_at_ms = ?2
-                     WHERE id = ?3",
-                params![data.thumb_rel_path, now, existing_asset_id, data.dhash64],
-            )?;
         } else if duration_ms.is_some() {
             conn.execute(
                 "UPDATE assets
@@ -1399,7 +1414,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
         }
 
         persist_side_metadata(conn, &existing_asset_id, data)?;
-        return Ok(existing_asset_id);
+        return Ok((existing_asset_id, replaced));
     }
 
     let new_file_id = uuid::Uuid::new_v4().to_string();
@@ -1441,7 +1456,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             },
         )?;
         persist_side_metadata(conn, &new_asset_id, data)?;
-        return Ok(new_asset_id);
+        return Ok((new_asset_id, false));
     }
 
     // 2. Apple .livp Archive (1-file)
@@ -1472,7 +1487,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             },
         )?;
         persist_side_metadata(conn, &new_asset_id, data)?;
-        return Ok(new_asset_id);
+        return Ok((new_asset_id, false));
     }
 
     // 3. Video file (check if pairing onto an already-ingested Live Photo still)
@@ -1506,7 +1521,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             if let Some(vm) = &data.video_meta {
                 upsert_video_meta(conn, &still_asset_id, vm, data.raw_probe_json.as_deref())?;
             }
-            return Ok(still_asset_id);
+            return Ok((still_asset_id, false));
         }
 
         insert_asset_row(
@@ -1535,7 +1550,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             },
         )?;
         persist_side_metadata(conn, &new_asset_id, data)?;
-        return Ok(new_asset_id);
+        return Ok((new_asset_id, false));
     }
 
     // 4. RAW file (check if pairing with an already-ingested JPEG/HEIC companion)
@@ -1564,6 +1579,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             conn.execute(
                     "UPDATE assets
                      SET kind = 'raw_jpg_stack',
+                         media_revision = media_revision + 1,
                          primary_file_id = ?1,
                          thumb_rel_path = CASE WHEN ?2 = 0 AND ?3 = 1 THEN COALESCE(?4, thumb_rel_path) ELSE thumb_rel_path END,
                          thumb_ready = CASE WHEN ?2 = 0 AND ?3 = 1 THEN 1 ELSE thumb_ready END,
@@ -1590,7 +1606,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                     upsert_photo_meta(conn, &comp_asset_id, pm, data.raw_exif_json.as_deref())?;
                 }
             }
-            return Ok(comp_asset_id);
+            return Ok((comp_asset_id, true));
         }
 
         insert_asset_row(
@@ -1619,7 +1635,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             },
         )?;
         persist_side_metadata(conn, &new_asset_id, data)?;
-        return Ok(new_asset_id);
+        return Ok((new_asset_id, false));
     }
 
     // 5. Still photo (check Live Photo video partner first, then RAW+JPG partner)
@@ -1669,7 +1685,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
         )?;
         merge_temp_video_into_still_asset(conn, &new_asset_id, &temp_video.asset_id)?;
         persist_side_metadata(conn, &new_asset_id, data)?;
-        return Ok(new_asset_id);
+        return Ok((new_asset_id, false));
     }
 
     if is_companion_still_ext(&ext) {
@@ -1694,6 +1710,10 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                      WHERE id = ?2",
                 params![now, raw_file_id],
             )?;
+            // The RAW may already be open, cached or indexed. From this
+            // point the companion supplies the preview, geometry and faces.
+            // Reuse matching manual choices on the next pass.
+            forget_vision_results(conn, &raw_asset_id, now)?;
             let aspect_ratio = compute_aspect_ratio(data.width, data.height);
             conn.execute(
                     "UPDATE assets
@@ -1704,6 +1724,9 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                          aspect_ratio = COALESCE(?4, aspect_ratio),
                          thumb_rel_path = CASE WHEN ?5 = 1 THEN COALESCE(?6, thumb_rel_path) ELSE thumb_rel_path END,
                          thumb_ready = CASE WHEN ?5 = 1 THEN 1 ELSE thumb_ready END,
+                         dhash64 = ?9,
+                         capture_at_ms = ?10,
+                         capture_tz_offset_m = ?11,
                          updated_at_ms = ?7
                      WHERE id = ?8",
                     params![
@@ -1715,10 +1738,19 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                         data.thumb_rel_path,
                         now,
                         raw_asset_id,
+                        data.dhash64,
+                        data.capture_at_ms,
+                        data.capture_tz_offset_m,
                     ],
                 )?;
+            if data.photo_meta.is_some() {
+                conn.execute(
+                    "DELETE FROM deterministic_photo_meta WHERE asset_id=?1",
+                    [&raw_asset_id],
+                )?;
+            }
             persist_side_metadata(conn, &raw_asset_id, data)?;
-            return Ok(raw_asset_id);
+            return Ok((raw_asset_id, true));
         }
     }
 
@@ -1749,7 +1781,7 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
         },
     )?;
     persist_side_metadata(conn, &new_asset_id, data)?;
-    Ok(new_asset_id)
+    Ok((new_asset_id, false))
 }
 
 /// Removes missing `asset_files` rows in `folder_id`, downgrading split stacks or deleting

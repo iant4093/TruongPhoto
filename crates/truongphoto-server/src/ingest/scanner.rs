@@ -1410,7 +1410,6 @@ async fn process_candidate_file(
     let partial_blake3 = keys.sample;
     let content_blake3 = keys.full;
 
-    let mut replaced_asset = None;
     let mut vacant = recorded.is_none();
     if let Some(old) = recorded {
         let comparison = old.compare(size, &partial_blake3, content_blake3);
@@ -1455,8 +1454,6 @@ async fn process_candidate_file(
                     changed: reappeared,
                 }));
             }
-        } else {
-            replaced_asset = Some(old.asset_id);
         }
     }
 
@@ -1648,12 +1645,7 @@ async fn process_candidate_file(
                 ));
             }
         }
-        repo::ingest::reconcile_scanned_file(
-            tx,
-            &ingest_data,
-            placeholder.as_ref(),
-            replaced_asset.as_deref(),
-        )
+        repo::ingest::reconcile_scanned_file(tx, &ingest_data, placeholder.as_ref())
     };
     let written = if origin == IngestOrigin::Scan {
         // Batched writes signal success only once the shared transaction

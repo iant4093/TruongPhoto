@@ -979,6 +979,102 @@ async fn same_size_edits_refresh_while_known_copies_and_unverified_trash_stay_sa
 }
 
 #[tokio::test]
+async fn paired_raw_edits_keep_the_visible_companion_and_its_face_choices() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::{media_revision, reconcile_scanned_file};
+        seed_folder(conn, "f1", "Photos", "/tmp/f1", false);
+        for raw_first in [true, false] {
+            let name = if raw_first { "raw_first" } else { "jpeg_first" };
+            let mut raw = make_still_ingest("f1", &format!("{name}.CR3"), "cr3", 100, None, true);
+            raw.thumb_rel_path = Some(format!("th/{name}-raw.webp"));
+            raw.thumb_ready = true;
+            raw.width = Some(720);
+            raw.height = Some(480);
+            raw.dhash64 = Some(41);
+            let mut jpg = make_still_ingest("f1", &format!("{name}.JPG"), "jpg", 200, None, false);
+            jpg.dhash64 = Some(42);
+            let stats = repo::assets::ThumbStatsRow {avg_rgb: 87, thumbhash: vec![5,4], sharpness: 33.0};
+            let (first, second) = if raw_first { (&raw, &jpg) } else { (&jpg, &raw) };
+            let tx = conn.transaction()?;
+            let id = reconcile_scanned_file(&tx, first, Some(&stats))?.asset_id;
+            let cache = LruCacheEntry {
+                cache_key: format!("preview_2048:{id}"), asset_id: Some(id.clone()),
+                kind: CacheEntryKind::Preview2048, rel_path: format!("previews/{id}.webp"),
+                size_bytes: 100, last_accessed_ms: 2, created_at_ms: 1,
+            };
+            repo::cache::upsert_cache_entry(&tx,&cache)?;
+            tx.execute("UPDATE assets SET is_favorite=1 WHERE id=?1",[&id])?;
+            tx.execute("INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,vector_id,assigned_by,ignored,created_at_ms,updated_at_ms)
+               VALUES(?1,?1,0.1,0.1,0.2,0.2,0.95,?2,'manual',1,1,1)",params![id,i64::from(raw_first)])?;
+            tx.commit()?;
+            let ignored = |cx: &Connection|cx.query_row("SELECT count(*) FROM faces WHERE asset_id=?1 AND ignored=1",[&id],|r|r.get::<_,i64>(0));
+            for commit in [false,true] {
+                let tx=conn.transaction()?;
+                let paired = reconcile_scanned_file(&tx,second, Some(&stats))?;
+                assert_eq!(paired.asset_id,id);
+                assert!(paired.replaced);
+                assert_eq!(paired.obsolete_cache.len(),1);
+                assert_eq!(paired.obsolete_thumbnails, [raw.thumb_rel_path.clone().unwrap()]);
+                assert_eq!(media_revision(&tx,&id)?,1);
+                assert_eq!(ignored(&tx)?,i64::from(!raw_first));
+                if commit {
+                    tx.commit()?;
+                }else{
+                    tx.rollback()?;
+                    assert_eq!(ignored(conn)?,1);
+                    assert_eq!(media_revision(conn,&id)?,0);
+                    assert_eq!(repo::cache::total_cache_bytes(conn)?,100);
+                }
+            }
+            let tx=conn.transaction()?;
+            if raw_first {
+                // Simulate a successful rematch of an ignored face after the JPEG arrives.
+                let changes=tx.execute("INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,vector_id,assigned_by,ignored,created_at_ms,updated_at_ms)
+                  SELECT asset_id,asset_id,x,y,w,h,0.95,slot,'manual',ignored,1,1 FROM previous_face_choices WHERE asset_id=?1",[&id])?;
+                assert_eq!(changes,1);
+            }
+            let get = ||repo::assets::get_asset_detail(&tx,&RbacScope::AdminAll,&id).map(|d|d.unwrap().summary);
+            let cover = get()?;
+            assert_eq!(cover.kind,AssetKind::RawJpgStack);
+            assert_eq!(cover.thumb_rel_path,jpg.thumb_rel_path);
+            assert_eq!((cover.width,cover.height,cover.capture_at_ms),(jpg.width,jpg.height,200));
+            assert!(cover.is_favorite);
+            raw.thumb_rel_path=Some(format!("th/{name}-changed-raw.webp"));
+            raw.partial_blake3="raw-edit".into();
+            let change=reconcile_scanned_file(&tx,&raw,Some(&stats))?;
+            assert_eq!(change.obsolete_thumbnails,[raw.thumb_rel_path.unwrap()]);
+            assert_eq!(ignored(&tx)?,1);
+            assert_eq!(media_revision(&tx,&id)?,2);
+            assert_eq!(get()?,cover);
+            let hash=||tx.query_row("SELECT dhash64 FROM assets WHERE id=?1",[&id],|r|r.get::<_,i64>(0));
+            assert_eq!(hash()?,42);
+            jpg.partial_blake3="jpeg-edit".into();
+            jpg.thumb_rel_path=Some(format!("th/{name}-portrait.webp"));
+            jpg.width=Some(600);
+            jpg.height=Some(800);
+            jpg.photo_meta=None;
+            jpg.capture_at_ms=310;
+            jpg.dhash64=Some(43);
+            let replaced=reconcile_scanned_file(&tx,&jpg,Some(&stats))?;
+            assert_eq!(replaced.obsolete_thumbnails,[cover.thumb_rel_path.unwrap()]);
+            assert_eq!(ignored(&tx)?,0);
+            assert_eq!(media_revision(&tx,&id)?,3);
+            let portrait=get()?;
+            assert_eq!(portrait.thumb_rel_path,jpg.thumb_rel_path);
+            assert_eq!((portrait.width,portrait.height,portrait.capture_at_ms),(Some(600),Some(800),310));
+            assert_eq!(portrait.kind,AssetKind::RawJpgStack);
+            assert!(portrait.is_favorite);
+            assert_eq!(hash()?,43);
+            tx.commit()?;
+        }
+        Ok(())
+    }).await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn scan_commits_only_adopted_previews_and_detaches_old_cache_with_the_edit() {
     let tmp = TempDir::new();
     let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
@@ -1001,12 +1097,12 @@ async fn scan_commits_only_adopted_previews_and_detaches_old_cache_with_the_edit
             sharpness: 50.0,
         };
         let tx = conn.transaction()?;
-        let new = reconcile_scanned_file(&tx, &photo, Some(&stats), None)?;
+        let new = reconcile_scanned_file(&tx, &photo, Some(&stats))?;
         assert!(new.obsolete_thumbnails.is_empty());
         assert!(!new.replaced);
         let id = new.asset_id;
         stats.avg_rgb = 11;
-        let paired = reconcile_scanned_file(&tx, &movie, Some(&stats), None)?;
+        let paired = reconcile_scanned_file(&tx, &movie, Some(&stats))?;
         assert_eq!(paired.asset_id, id);
         assert_eq!(paired.obsolete_thumbnails, ["th/a-vid.webp"]);
         assert_eq!(
@@ -1033,7 +1129,7 @@ async fn scan_commits_only_adopted_previews_and_detaches_old_cache_with_the_edit
         photo.photo_meta = None;
         for commit in [false, true] {
             let tx = conn.transaction()?;
-            let change = reconcile_scanned_file(&tx, &photo, Some(&stats), Some(&id))?;
+            let change = reconcile_scanned_file(&tx, &photo, Some(&stats))?;
             assert!(change.replaced);
             assert_eq!(change.obsolete_thumbnails, ["th/a.webp"]);
             assert_eq!(change.obsolete_cache.len(), 1);
