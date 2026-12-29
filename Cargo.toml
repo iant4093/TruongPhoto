@@ -116,6 +116,7 @@ tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-window-state = "2.5.0"
 
 # Platform native hooks (matching TruongPaper power.rs)
+webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Security",

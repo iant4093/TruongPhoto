@@ -7270,6 +7270,7 @@ dependencies = [
  "truongphoto-core",
  "truongphoto-db",
  "truongphoto-server",
+ "webview2-com",
  "windows",
 ]
 

@@ -152,6 +152,45 @@ fn fit_to_screen<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Keep transfers and scripts running in the tray. WebView2 can reclaim
+/// memory without suspending the page, but won't reset its target on show.
+#[cfg(target_os = "windows")]
+fn set_tray_memory_target<R: Runtime>(window: &WebviewWindow<R>, hidden: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows::core::Interface;
+
+    let _ = window.with_webview(move |view| {
+        // SAFETY: with_webview runs on the owning UI thread. Both COM
+        // interfaces stay inside this callback and belong to the live view.
+        let Ok(webview) = (unsafe { view.controller().CoreWebView2() }) else {
+            return;
+        };
+        // Older runtimes lack this hint. Hiding and showing still work.
+        let Ok(memory) = webview.cast::<ICoreWebView2_19>() else {
+            return;
+        };
+        let target = if hidden {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        // SAFETY: Same UI thread and lifetime as the controller above.
+        let _ = unsafe { memory.SetMemoryUsageTargetLevel(target) };
+    });
+}
+
+fn hide_main_window(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    if window.hide().is_ok() {
+        set_tray_memory_target(window, true);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = window.hide();
+}
+
 /// Shows and focuses the main window (and, on Mac, brings the app forward).
 pub fn show<R: Runtime>(app: &AppHandle<R>) {
     #[cfg(target_os = "macos")]
@@ -159,6 +198,8 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
         let _ = app.show();
     }
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(target_os = "windows")]
+        set_tray_memory_target(&window, false);
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }
@@ -221,7 +262,7 @@ pub fn hide_to_tray(window: &WebviewWindow) {
         });
         return;
     }
-    let _ = window.hide();
+    hide_main_window(window);
 }
 
 /// Whether this start should stay in the tray: started at login, or reopened hidden by an
@@ -237,7 +278,7 @@ pub fn starts_hidden(relaunch: Option<Relaunch>) -> bool {
 /// Opens the window the way this start calls for (see [`starts_hidden`]).
 pub fn open_on_start(window: &WebviewWindow, relaunch: Option<Relaunch>) {
     if starts_hidden(relaunch) {
-        let _ = window.hide();
+        hide_main_window(window);
     } else if relaunch == Some(Relaunch::Background) {
         let _ = fit_to_screen(window);
         let _ = window.show();
