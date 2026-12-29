@@ -978,6 +978,93 @@ async fn same_size_edits_refresh_while_known_copies_and_unverified_trash_stay_sa
 }
 
 #[tokio::test]
+async fn scan_commits_only_adopted_previews_and_detaches_old_cache_with_the_edit() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::reconcile_scanned_file;
+        seed_folder(conn, "f1", "Photos", "/tmp/f1", false);
+        let mut photo =
+            make_still_ingest("f1", "a.jpg", "jpg", 1_700_000_000_000, Some("pair"), false);
+        let movie = make_video_ingest(
+            "f1",
+            "a.mov",
+            "mov",
+            photo.capture_at_ms,
+            1800,
+            Some("pair"),
+        );
+        let mut stats = repo::assets::ThumbStatsRow {
+            avg_rgb: 10,
+            thumbhash: vec![3, 4],
+            sharpness: 50.0,
+        };
+        let tx = conn.transaction()?;
+        let new = reconcile_scanned_file(&tx, &photo, Some(&stats), None)?;
+        assert!(new.obsolete_thumbnails.is_empty());
+        assert!(!new.replaced);
+        let id = new.asset_id;
+        stats.avg_rgb = 11;
+        let paired = reconcile_scanned_file(&tx, &movie, Some(&stats), None)?;
+        assert_eq!(paired.asset_id, id);
+        assert_eq!(paired.obsolete_thumbnails, ["th/a-vid.webp"]);
+        assert_eq!(
+            tx.query_row("SELECT avg_rgb FROM assets WHERE id=?1", [&id], |row| row
+                .get::<_, i64>(
+                0
+            ))?,
+            10
+        );
+        let cache = LruCacheEntry {
+            cache_key: format!("preview_2048:{id}"),
+            asset_id: Some(id.clone()),
+            kind: CacheEntryKind::Preview2048,
+            rel_path: "previews/a.webp".into(),
+            size_bytes: 1234,
+            last_accessed_ms: 2,
+            created_at_ms: 1,
+        };
+        repo::cache::upsert_cache_entry(&tx, &cache)?;
+        tx.commit()?;
+
+        photo.thumb_rel_path = Some("th/new.webp".into());
+        photo.partial_blake3 = "edited".into();
+        photo.photo_meta = None;
+        for commit in [false, true] {
+            let tx = conn.transaction()?;
+            let change = reconcile_scanned_file(&tx, &photo, Some(&stats), Some(&id))?;
+            assert!(change.replaced);
+            assert_eq!(change.obsolete_thumbnails, ["th/a.webp"]);
+            assert_eq!(change.obsolete_cache.len(), 1);
+            assert_eq!(change.obsolete_cache[0].cache_key, cache.cache_key);
+            assert_eq!(repo::cache::total_cache_bytes(&tx)?, 0);
+            if commit {
+                tx.commit()?;
+            } else {
+                tx.rollback()?;
+            }
+            let detail = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?.unwrap();
+            assert_eq!(detail.summary.kind, AssetKind::LivePhoto);
+            assert_eq!(detail.summary.duration_ms, Some(1800));
+            assert_eq!(
+                conn.query_row("SELECT avg_rgb FROM assets WHERE id=?1", [&id], |row| row
+                    .get::<_, i64>(
+                    0
+                ))?,
+                if commit { 11 } else { 10 }
+            );
+            assert_eq!(
+                repo::cache::total_cache_bytes(conn)?,
+                if commit { 0 } else { 1234 }
+            );
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn replacement_drops_obsolete_embedded_metadata_but_keeps_user_edits() {
     let tmp = TempDir::new();
     let db = DbHandle::open(tmp.path().join("library.db")).unwrap();

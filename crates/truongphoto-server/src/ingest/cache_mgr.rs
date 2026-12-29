@@ -194,14 +194,12 @@ impl CacheManager {
         }
     }
 
-    /// Deletes all LRU cache entries and on-disk files/directories associated with `asset_id`.
-    pub async fn purge_asset_cache(&self, asset_id: &str, cache_dir: &Path) -> anyhow::Result<u64> {
-        let aid = asset_id.to_string();
-        let entries = self
-            .db
-            .write(move |conn| repo::cache::remove_cache_entries_for_asset(conn, &aid))
-            .await?;
-
+    /// The scanner detaches only the superseded rows before committing the change.
+    pub(crate) async fn discard_entries(
+        &self,
+        entries: Vec<LruCacheEntry>,
+        cache_dir: &Path,
+    ) -> anyhow::Result<u64> {
         if entries.is_empty() {
             return Ok(0);
         }

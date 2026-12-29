@@ -998,6 +998,78 @@ pub fn reconcile_ingested_file(conn: &Connection, data: &IngestedFileData) -> Db
     })
 }
 
+/// Disk work can be scheduled after the enclosing write commits.
+pub struct ScannedFile {
+    pub asset_id: String,
+    pub replaced: bool,
+    pub obsolete_thumbnails: Vec<String>,
+    pub obsolete_cache: Vec<truongphoto_core::LruCacheEntry>,
+}
+
+/// Record the file, its placeholder and the exact outputs it replaces in
+/// the same transaction. A new viewer can start creating its own cache
+/// entries as soon as this transaction commits.
+pub fn reconcile_scanned_file(
+    conn: &rusqlite::Transaction<'_>,
+    data: &IngestedFileData,
+    stats: Option<&crate::repo::assets::ThumbStatsRow>,
+    replaced_id: Option<&str>,
+) -> DbResult<ScannedFile> {
+    let before = thumbs_ingest_may_replace(
+        conn,
+        &data.folder_id,
+        &data.rel_path,
+        &data.parent_dir,
+        &data.lower_stem,
+        data.content_identifier.as_deref(),
+    )?;
+    let id = reconcile_ingested_file(conn, data)?;
+    let own = data.thumb_rel_path.as_deref();
+    let adopted = match (stats, own) {
+        (Some(stats), Some(rel)) => {
+            crate::repo::assets::set_asset_thumb_stats_for_thumb(conn, &id, stats, rel)?
+        }
+        _ => false,
+    };
+
+    // The usual case is a new file whose own preview was accepted. A
+    // companion can instead adopt a previous thumbnail or keep the still.
+    let mut obsolete_thumbnails = Vec::new();
+    if !before.is_empty() || (own.is_some() && !adopted) {
+        let mut ids: Vec<_> = before.iter().map(|(id, _)| id.clone()).collect();
+        if !ids.contains(&id) {
+            ids.push(id.clone());
+        }
+        let current = current_thumbs(conn, &ids)?;
+        for path in before
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .chain(data.thumb_rel_path.iter().cloned())
+        {
+            if !current
+                .iter()
+                .any(|(_, adopted)| adopted.as_ref() == Some(&path))
+                && !obsolete_thumbnails.contains(&path)
+            {
+                obsolete_thumbnails.push(path);
+            }
+        }
+    }
+
+    let replaced = replaced_id == Some(id.as_str());
+    let obsolete_cache = if replaced {
+        crate::repo::cache::remove_cache_entries_for_asset(conn, &id)?
+    } else {
+        Vec::new()
+    };
+    Ok(ScannedFile {
+        asset_id: id,
+        replaced,
+        obsolete_thumbnails,
+        obsolete_cache,
+    })
+}
+
 /// The thumbnails of the photos that ingesting a file could change: the photo already at
 /// `(folder_id, rel_path)`, and the same-name or same-Live-Photo partners in the folder it may
 /// join or merge with. As `(asset_id, thumb_rel_path)`. Read before [`reconcile_ingested_file`]

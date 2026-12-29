@@ -1527,29 +1527,24 @@ async fn process_candidate_file(
         }
     };
 
-    let placeholder = thumb_res.as_ref().ok().map(|t| {
-        (
-            repo::assets::ThumbStatsRow {
-                avg_rgb: t.avg_rgb,
-                thumbhash: t.thumbhash.clone(),
-                sharpness: t.sharpness,
-            },
-            thumb_rel.clone(),
-        )
-    });
-    let (thumb_rel_path, thumb_ready, thumb_w, thumb_h, dhash64) = match thumb_res {
-        Ok(gen_thumb) => (
+    let (thumb_rel_path, thumb_w, thumb_h, dhash64, placeholder) = match thumb_res {
+        Ok(thumbnail) => (
             Some(thumb_rel),
-            true,
-            Some(gen_thumb.width),
-            Some(gen_thumb.height),
-            Some(gen_thumb.dhash64),
+            Some(thumbnail.width),
+            Some(thumbnail.height),
+            Some(thumbnail.dhash64),
+            Some(repo::assets::ThumbStatsRow {
+                avg_rgb: thumbnail.avg_rgb,
+                thumbhash: thumbnail.thumbhash,
+                sharpness: thumbnail.sharpness,
+            }),
         ),
         Err(err) => {
             tracing::debug!(path = %cand.abs_path.display(), error = %err, "thumbnail generation skipped");
-            (None, false, None, None, None)
+            (None, None, None, None, None)
         }
     };
+    let thumb_ready = thumb_rel_path.is_some();
 
     let rel_path_obj = Path::new(&cand.rel_path);
     let parent_dir = rel_path_obj
@@ -1566,18 +1561,6 @@ async fn process_candidate_file(
         None => fallback_capture_time(&cand.rel_path, cand.mtime_ms),
     };
 
-    // Thumbnails this file may take the place of (an edit saved over a photo, a Live Photo video
-    // or RAW joining its still): read in the same write as this file, so a companion written a
-    // moment earlier (a RAW and its JPG scanned side by side) is seen, and compared after it so
-    // unused ones are deleted from disk.
-    let own_thumb = thumb_rel_path.clone();
-    let before_key = (
-        folder.id.clone(),
-        cand.rel_path.clone(),
-        parent_dir.clone(),
-        lower_stem.clone(),
-        meta.content_identifier.clone(),
-    );
     let ingest_data = repo::ingest::IngestedFileData {
         asset_id_hint: Some(cand_id),
         folder_id: folder.id.clone(),
@@ -1610,52 +1593,55 @@ async fn process_candidate_file(
         lower_stem,
     };
 
-    let out_id = Arc::new(Mutex::new(None));
-    let out_id_clone = out_id.clone();
-    let thumbs_before: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
-    let thumbs_before_clone = thumbs_before.clone();
-    let write_file =
-        move |conn: &truongphoto_db::rusqlite::Connection| -> truongphoto_db::DbResult<()> {
-            let (fid, rel, dir, stem, cid) = &before_key;
-            *thumbs_before_clone.lock() =
-                repo::ingest::thumbs_ingest_may_replace(conn, fid, rel, dir, stem, cid.as_deref())?;
-            let id = repo::ingest::reconcile_ingested_file(conn, &ingest_data)?;
-            *out_id_clone.lock() = Some(id);
-            Ok(())
-        };
-
-    let written = if origin == IngestOrigin::Scan {
-        state.db.write_batched(move |tx| write_file(tx)).await
-    } else {
-        state.db.write(move |conn| write_file(conn)).await
+    let write_file = move |tx: &truongphoto_db::rusqlite::Transaction<'_>| {
+        repo::ingest::reconcile_scanned_file(
+            tx,
+            &ingest_data,
+            placeholder.as_ref(),
+            replaced_asset.as_deref(),
+        )
     };
-    let thumbs_before = std::mem::take(&mut *thumbs_before.lock());
-    if let Err(err) = written {
-        if own_thumb.is_some() {
-            let _ = tokio::fs::remove_file(&thumb_abs).await;
-        }
-        return Err(err.into());
-    }
-
-    let final_id = out_id.lock().clone();
-    if let Err(err) =
-        remove_unused_thumbnails(state, thumbs_dir, &final_id, own_thumb, thumbs_before).await
-    {
-        tracing::debug!(error = %err, "could not check for unused thumbnails");
-    }
-    // Only when this file's thumbnail became the asset's thumbnail (a stack companion may be
-    // scanned without replacing it); otherwise the backfill reads the adopted thumbnail.
-    if let (Some(id), Some((stats, rel))) = (final_id.clone(), placeholder) {
-        state
+    let written = if origin == IngestOrigin::Scan {
+        // Batched writes signal success only once the shared transaction
+        // commits. Discard any provisional result on a failed commit.
+        let output = Arc::new(Mutex::new(None));
+        let out = output.clone();
+        let committed = state
             .db
             .write_batched(move |tx| {
-                repo::assets::set_asset_thumb_stats_for_thumb(tx, &id, &stats, &rel)?;
+                *out.lock() = Some(write_file(tx)?);
                 Ok(())
             })
-            .await?;
+            .await;
+        let result = output.lock().take();
+        committed.and_then(|()| {
+            result.ok_or_else(|| truongphoto_db::DbError::Transaction("Missing scan result".into()))
+        })
+    } else {
+        state
+            .db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                let changed = write_file(&tx)?;
+                tx.commit()?;
+                Ok(changed)
+            })
+            .await
+    };
+    let changed = match written {
+        Ok(changed) => changed,
+        Err(err) => {
+            if thumb_ready {
+                let _ = tokio::fs::remove_file(&thumb_abs).await;
+            }
+            return Err(err.into());
+        }
+    };
+    if let Err(err) = remove_unused_thumbnails(thumbs_dir, changed.obsolete_thumbnails).await {
+        tracing::debug!(error=%err,"could not remove unused thumbnails");
     }
-    if let (Some(replaced), Some(id)) = (replaced_asset, final_id.as_ref()) {
-        if replaced == *id {
+    if changed.replaced {
+        if !changed.obsolete_cache.is_empty() {
             let default_paths = state.default_paths.clone();
             if let Ok(settings) = state
                 .db
@@ -1664,52 +1650,17 @@ async fn process_candidate_file(
             {
                 let _ = state
                     .cache_mgr
-                    .purge_asset_cache(id, Path::new(&settings.cache_dir))
+                    .discard_entries(changed.obsolete_cache, Path::new(&settings.cache_dir))
                     .await;
             }
-            state.ai.clear_decode_failure(id);
-            state.ai.notify_work();
         }
+        state.ai.clear_decode_failure(&changed.asset_id);
+        state.ai.notify_work();
     }
-    Ok(final_id.map(Ingested::changed))
+    Ok(Some(Ingested::changed(changed.asset_id)))
 }
 
-/// Deletes the thumbnails that no photo uses after a file was ingested: this file's own new one
-/// when its photo kept another, and the ones the write replaced (`before`, read just before it).
-async fn remove_unused_thumbnails(
-    state: &Arc<AppState>,
-    thumbs_dir: &Path,
-    final_id: &Option<String>,
-    own_thumb: Option<String>,
-    before: Vec<(String, String)>,
-) -> anyhow::Result<()> {
-    if own_thumb.is_none() && before.is_empty() {
-        return Ok(());
-    }
-    let mut ids: Vec<String> = before.iter().map(|(id, _)| id.clone()).collect();
-    ids.extend(final_id.iter().cloned());
-    let now: HashMap<String, Option<String>> = state
-        .db
-        .read(move |conn| repo::ingest::current_thumbs(conn, &ids))
-        .await?
-        .into_iter()
-        .collect();
-    let final_thumb = final_id
-        .as_ref()
-        .and_then(|id| now.get(id).cloned().flatten());
-    let mut unused: Vec<String> = Vec::new();
-    if let Some(own) = own_thumb {
-        if final_thumb.as_ref() != Some(&own) {
-            unused.push(own);
-        }
-    }
-    for (id, old) in before {
-        let still_used = now.get(&id).is_some_and(|t| t.as_ref() == Some(&old))
-            || final_thumb.as_ref() == Some(&old);
-        if !still_used && !unused.contains(&old) {
-            unused.push(old);
-        }
-    }
+async fn remove_unused_thumbnails(thumbs_dir: &Path, unused: Vec<String>) -> anyhow::Result<()> {
     if unused.is_empty() {
         return Ok(());
     }

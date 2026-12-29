@@ -1097,19 +1097,20 @@ pub fn set_asset_thumb_stats_for_thumb(
     asset_id: &str,
     stats: &ThumbStatsRow,
     thumb_rel_path: &str,
-) -> DbResult<()> {
-    conn.execute(
-        "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2, sharpness = ?3
+) -> DbResult<bool> {
+    let count = conn
+        .prepare_cached(
+            "UPDATE assets SET avg_rgb = ?1, thumbhash = ?2, sharpness = ?3
          WHERE id = ?4 AND thumb_rel_path = ?5",
-        params![
+        )?
+        .execute(params![
             i64::from(stats.avg_rgb),
             stats.thumbhash,
             f64::from(stats.sharpness),
             asset_id,
             thumb_rel_path
-        ],
-    )?;
-    Ok(())
+        ])?;
+    Ok(count != 0)
 }
 
 /// Score an existing thumbnail without rewriting its colour or placeholder.
