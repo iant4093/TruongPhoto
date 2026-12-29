@@ -1203,7 +1203,7 @@ pub async fn send_message(
                         *memo = Some(CachedSummary {
                             at: Instant::now(),
                             generation,
-                            scope,
+                            scope: scope.clone(),
                             value: fresh.clone(),
                         });
                     }
