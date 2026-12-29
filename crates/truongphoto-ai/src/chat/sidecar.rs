@@ -53,6 +53,19 @@ fn packaged_server(bin: &Path) -> bool {
         .is_some_and(|dir| dir.join("runtime-info.json").is_file())
 }
 
+// The packaged Vulkan server can silently run on the CPU even with -ngl 99.
+// Only the explicit empty list counts. Preserve the layer request on driver
+// errors, timeouts or new runtime output that we don't recognize.
+fn empty_device_list(stdout: &[u8]) -> bool {
+    std::str::from_utf8(stdout).is_ok_and(|listing| {
+        listing
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .eq(["Available devices:", "(none)"])
+    })
+}
+
 // Non-mapped loading on Windows needs commit headroom. For the dense 12B
 // model on CPU, buffered reads let llama.cpp repack as it goes, without
 // keeping the entire original mapping resident alongside the new weights.
@@ -393,6 +406,9 @@ pub struct SidecarLlamaRouter {
     /// Set if an older `llama-server` binary rejects `--reasoning-budget`.
     no_reasoning_budget: AtomicBool,
     direct_load_failed: AtomicBool,
+    // Separate from an out-of-memory fallback. Remains valid across idle
+    // unloads, and is reset by an explicit unload or configuration change.
+    no_gpu_device: Mutex<Option<bool>>,
     retry_after: Mutex<Option<(ChatTier, ChatOptions, Instant)>>,
     in_flight: AtomicUsize,
     shutting_down: AtomicBool,
@@ -424,6 +440,7 @@ impl SidecarLlamaRouter {
             cpu_fallback_tiers: Mutex::new(HashSet::new()),
             no_reasoning_budget: AtomicBool::new(false),
             direct_load_failed: AtomicBool::new(false),
+            no_gpu_device: Mutex::new(None),
             retry_after: Mutex::new(None),
             in_flight: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -684,6 +701,47 @@ impl SidecarLlamaRouter {
             .is_some_and(|(t, o, until)| t == tier && o == options && Instant::now() < until)
     }
 
+    fn device_options(&self) -> ChatOptions {
+        let mut options = *self.options.lock();
+        if options.balanced && *self.no_gpu_device.lock() == Some(true) {
+            options.gpu_layers = 0;
+        }
+        options
+    }
+
+    // Only called under start_lock with a real model path. Never probe on
+    // opening Ask AI, direct library searches, or status refreshes.
+    fn check_devices(&self, bin: &Path) {
+        let options = *self.options.lock();
+        if !cfg!(windows)
+            || !options.balanced
+            || options.gpu_layers == 0
+            || self.no_gpu_device.lock().is_some()
+            || !packaged_server(bin)
+        {
+            return;
+        }
+        let mut cmd = Command::new(bin);
+        cmd.arg("--list-devices");
+        if let Some(dir) = bin.parent() {
+            cmd.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(truongphoto_core::process::helper_creation_flags());
+        }
+        let missing = truongphoto_core::process::run_command_cancellable(
+            &mut cmd,
+            Duration::from_secs(3),
+            &|| self.stopped(),
+        )
+        .is_ok_and(|output| output.status.success() && empty_device_list(&output.stdout));
+        if !self.stopped() {
+            *self.no_gpu_device.lock() = Some(missing);
+        }
+    }
+
     fn ensure_server_port(&self, tier: ChatTier) -> Result<Option<u16>, AiError> {
         if tier == ChatTier::Tier0 || self.stopped() || self.retry_deferred(tier) {
             return Ok(None);
@@ -695,7 +753,8 @@ impl SidecarLlamaRouter {
             return Ok(None);
         };
         let _start = self.start_lock.lock();
-        let options = *self.options.lock();
+        self.check_devices(&bin_path);
+        let options = self.device_options();
         let mmproj_path = mmproj_path.filter(|_| options.visual && tier.supports_visual_rerank());
         let want_mmproj = mmproj_path.is_some();
         if tier.supports_visual_rerank() && !want_mmproj {
@@ -851,7 +910,7 @@ impl SidecarLlamaRouter {
                 // Retry only a real GPU/driver failure, never a slow reply.
                 let gpu_failure = self.clear_if_dead()
                     || gpu_resource_error(&err.to_string().to_ascii_lowercase());
-                let options = *self.options.lock();
+                let options = self.device_options();
                 if !gpu_failure
                     || !allow_cpu_retry(tier, options)
                     || !self.latch_cpu_fallback_and_restart(tier)
@@ -1016,7 +1075,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
         if self.stopped() || !tier.supports_visual_rerank() {
             return Ok(None);
         }
-        let valid_candidates: Vec<&RerankCandidate> = candidates
+        let mut valid_candidates: Vec<&RerankCandidate> = candidates
             .iter()
             .filter(|c| !c.thumb_bytes.is_empty())
             .collect();
@@ -1049,7 +1108,8 @@ impl ChatRouterBackend for SidecarLlamaRouter {
             }
         };
 
-        let options = *self.options.lock();
+        let options = self.device_options();
+        valid_candidates.truncate(options.visual_limit(valid_candidates.len()));
         let compact = options.balanced && options.gpu_layers == 0;
         let prompt = if compact {
             format!("Request: {}", user_message.trim())
@@ -1311,6 +1371,7 @@ impl ChatRouterBackend for SidecarLlamaRouter {
     fn clear_cpu_fallback(&self) {
         self.cpu_fallback_tiers.lock().clear();
         self.direct_load_failed.store(false, Ordering::Release);
+        self.no_gpu_device.lock().take();
         self.fallback.store(false, Ordering::Release);
         self.retry_after.lock().take();
     }
@@ -4361,6 +4422,60 @@ mod tests {
             ..defaults
         };
         assert_eq!(inference_threads(maximum, 3), 4);
+    }
+
+    #[test]
+    fn only_a_confirmed_empty_device_list_selects_cpu_settings() {
+        assert!(empty_device_list(b"Available devices:\r\n  (none)\r\n"));
+        for listing in [
+            "",
+            "(none)",
+            "Available devices:\n",
+            "Available devices:\n  Vulkan0: GPU\n",
+            "Available devices:\n  (none)\nother output",
+        ] {
+            assert!(!empty_device_list(listing.as_bytes()));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let router = SidecarLlamaRouter::new(dir.path());
+        let request = ChatOptions {
+            visual: true,
+            prefer_direct_load: true,
+            ..Default::default()
+        };
+        router.prepare(request);
+        assert_eq!(router.device_options(), request);
+        assert_eq!(request.visual_limit(10), 10);
+        *router.no_gpu_device.lock() = Some(true);
+        let cpu = router.device_options();
+        assert_eq!(cpu.gpu_layers, 0);
+        assert_eq!(*router.options.lock(), request);
+        assert_eq!(cpu.visual_limit(10), 4);
+        assert_eq!(cpu.visual_limit(2), 2);
+        assert_eq!(
+            ChatOptions {
+                cpu_threads: 1,
+                ..cpu
+            }
+            .visual_limit(10),
+            2
+        );
+        assert_eq!(
+            weight_load(ChatTier::Tier2Plus, cpu, true, true),
+            WeightLoad::Buffered
+        );
+        assert!(!allow_cpu_retry(ChatTier::Tier1, cpu));
+
+        router.prepare(ChatOptions {
+            balanced: false,
+            ..request
+        });
+        assert_eq!(router.device_options().gpu_layers, request.gpu_layers);
+        router.prepare(request);
+        router.clear_cpu_fallback();
+        assert_eq!(router.device_options(), request);
+        assert_eq!(*router.no_gpu_device.lock(), None);
     }
 
     #[test]

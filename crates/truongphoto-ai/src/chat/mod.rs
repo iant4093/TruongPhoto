@@ -79,6 +79,18 @@ pub struct ChatOptions {
     pub prefer_direct_load: bool,
 }
 
+impl ChatOptions {
+    /// Keep CPU comparisons small enough to finish in the review window.
+    /// The router also applies this after resolving the bundled devices.
+    pub fn visual_limit(self, maximum: usize) -> usize {
+        if self.balanced && self.gpu_layers == 0 {
+            maximum.min(4).min(usize::from(self.cpu_threads) + 1)
+        } else {
+            maximum
+        }
+    }
+}
+
 impl Default for ChatOptions {
     fn default() -> Self {
         Self {

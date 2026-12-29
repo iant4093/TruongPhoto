@@ -1705,12 +1705,7 @@ pub async fn send_message(
         let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
         // Pick the first usable images within the same ten search hits.
         // On a CPU the full input can outlast the review timeout.
-        let image_limit =
-            if policy.mode == crate::ai::resources::Mode::Balanced && policy.gpu_layers == 0 {
-                usize::from(policy.cpu_threads).saturating_add(1).min(4)
-            } else {
-                MAX_VLM_RERANK_CANDIDATES
-            };
+        let image_limit = policy.options(true).visual_limit(MAX_VLM_RERANK_CANDIDATES);
         let candidate_meta: Vec<(String, f32, Option<String>, Option<String>)> = search_resp
             .items
             .iter()
