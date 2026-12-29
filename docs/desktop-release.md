@@ -76,6 +76,12 @@ For each library, the new app must accept the same login, keep those records and
 - In a separate browser profile with viewer access, open a photo. Remove that viewer’s folder access from the admin window. Verify the viewer returns to the changed-session screen, and reopening shows only the remaining shared folders.
 - Use a disposable watched folder. Rename a starred photo and verify its entry and favorite stay together. Copy at least 160 files at once. Check that each path appears once when the scan finishes. Start the app with a previously registered drive disconnected and check that the catalog opens.
 
+## Check exporting to a folder
+
+- From the desktop app, export a Live Photo and a RAW pair to a test folder with a previous copy of just the still. Confirm the original remains intact and the new files in each pair share a suffix. Repeat two exports at once and check the file contents.
+- Disconnect one source drive after selecting items. Verify the result reports how many files were copied and warns about incomplete items. A missing companion should leave no new file for that pair. An entirely unavailable selection must never report success.
+- During a large export, check that automatic restart waits for copying to finish. Briefly disconnect the live status connection, let the export finish, then reconnect. Check for one result in the initiating window. Repeat with a profile change and verify the old destination and result stay out of the new session.
+
 ## Check large libraries
 
 Use a dedicated runner with several GB of free disk and memory. After building the web interface, run the following from the repository root.

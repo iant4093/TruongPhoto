@@ -1,7 +1,8 @@
 import { startExport } from './api';
 import { claimExportJob } from './exportJobs';
 import { isTauri, pickFolderDialog } from './tauri';
-import { notifyError, notifySuccess } from '../store/feedback';
+import { notifyError } from '../store/feedback';
+import { profileGeneration } from './profileCache';
 import { useAppStore } from '../store/useAppStore';
 import { plural } from './format';
 
@@ -19,13 +20,14 @@ export async function exportPhotosToFolder(assetIds: string[], label: string): P
     notifyError(new Error('Export to a folder is available in the desktop app.'), 'Cannot export');
     return;
   }
-  const dest = await pickFolderDialog(`Export ${label} to…`);
-  if (!dest) return;
+  const profile = profileGeneration();
   try {
+    const dest = await pickFolderDialog(`Export ${label} to…`);
+    if (!dest || profile !== profileGeneration()) return;
     const res = await startExport(assetIds, dest, true);
-    claimExportJob(res.job_id);
-    notifySuccess(`Exporting ${plural(res.total_files, 'file')} to ${dest}`);
+    if (profile !== profileGeneration()) return;
+    claimExportJob(res.job_id, `Exporting ${plural(res.total_files, 'file')} to ${dest}`);
   } catch (err) {
-    notifyError(err, 'Could not start the export');
+    if (profile === profileGeneration()) notifyError(err, 'Could not start the export');
   }
 }

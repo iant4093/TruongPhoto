@@ -68,6 +68,14 @@ fn row_to_folder_view(row: &Row<'_>) -> rusqlite::Result<FolderView> {
     })
 }
 
+/// The local export destination check needs every root, even offline
+/// ones, without counting the assets in every folder.
+pub fn library_roots(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached("SELECT root_path FROM folders")?;
+    let paths = stmt.query_map([], |r| r.get(0))?;
+    Ok(paths.collect::<Result<_, _>>()?)
+}
+
 /// Lists watched folders visible under `scope` with active non-hidden asset counts.
 pub fn list_folders(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<FolderView>> {
     let mut params: Vec<Value> = Vec::new();

@@ -268,6 +268,20 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
         }
     }
 
+    // Folder exports are not scanner jobs. A completion during a brief
+    // disconnect must still reach the window that started it. Only admins
+    // can receive JobProgress, including this replay. Subscribe first.
+    if current_role == Role::Admin {
+        let updates = state.exports.lock().snapshot();
+        for event in updates {
+            if let Ok(json) = serde_json::to_string(&event) {
+                if sender.send(Message::text(json)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
     let shutdown = state.shutdown_token.clone();
     let mut auth_recheck = tokio::time::interval(Duration::from_secs(15));
     auth_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -3,19 +3,78 @@
 
 use crate::error::{ApiJson, AppError};
 use crate::extractors::RbacContext;
-use crate::routes::media::resolve_asset_file_path;
+use crate::routes::media::resolve_original;
 use crate::state::AppState;
 use axum::{extract::State, Json};
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use truongphoto_core::{
-    ExportRequest, ExportStartedResponse, FileRole, JobStatus, RbacScope, WsServerEvent,
-};
-use truongphoto_db::repo;
+use std::time::{Duration, Instant};
+use truongphoto_core::{ExportRequest, ExportStartedResponse, JobStatus, RbacScope, WsServerEvent};
+use truongphoto_db::repo::{self, assets::ExportSource};
 
 const MAX_EXPORT_ASSETS: usize = 20_000;
+
+/// Exports use negative ids outside the persistent scanner queue. Remember
+/// counts only, never paths, so a reconnect can finish the original toast.
+#[derive(Default)]
+pub(crate) struct ExportJobs {
+    last: i64,
+    active: HashMap<i64, WsServerEvent>,
+    recent: VecDeque<(Instant, WsServerEvent)>,
+}
+
+impl ExportJobs {
+    pub(crate) fn busy(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<WsServerEvent> {
+        self.recent
+            .iter()
+            .filter(|(when, _)| when.elapsed() < Duration::from_secs(1800))
+            .map(|(_, event)| event)
+            .chain(self.active.values())
+            .cloned()
+            .collect()
+    }
+
+    fn start(&mut self, total: u64) -> (i64, WsServerEvent) {
+        self.last = (self.last + 1).max(Utc::now().timestamp_millis());
+        let id = -self.last;
+        (id, self.update(id, JobStatus::Running, 0, total, None))
+    }
+
+    fn update(
+        &mut self,
+        id: i64,
+        status: JobStatus,
+        processed: u64,
+        total: u64,
+        message: Option<String>,
+    ) -> WsServerEvent {
+        let event = WsServerEvent::JobProgress {
+            job_id: id,
+            kind: "export".to_owned(),
+            status,
+            processed,
+            total: Some(total),
+            message,
+        };
+        if status == JobStatus::Running {
+            self.active.insert(id, event.clone());
+        } else {
+            self.active.remove(&id);
+            if self.recent.len() == 20 {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((Instant::now(), event.clone()));
+        }
+        event
+    }
+}
+
 /// Hidden name for a copy in progress; leftovers from an export cut short are removed by the
 /// next export to the same folder.
 const EXPORT_TMP_PREFIX: &str = ".tp-export-";
@@ -48,71 +107,156 @@ fn canonical_for_check(path: &Path) -> PathBuf {
     truongphoto_core::process::comparable_path(path)
 }
 
-/// A file name in `dir` that does not exist yet: `name`, `name (2)`, `name (3)`, ...
-fn unique_destination(dir: &Path, name: &str, taken: &mut HashSet<String>) -> PathBuf {
-    let path = Path::new(name);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
-    let ext = path.extension().and_then(|s| s.to_str());
-    let mut n = 1;
-    loop {
-        let candidate = match (n, ext) {
-            (1, _) => name.to_string(),
-            (_, Some(ext)) => format!("{stem} ({n}).{ext}"),
-            (_, None) => format!("{stem} ({n})"),
-        };
-        let lower = candidate.to_lowercase();
-        if !taken.contains(&lower) && !dir.join(&candidate).exists() {
-            taken.insert(lower);
-            return dir.join(candidate);
-        }
-        n += 1;
+struct Staged {
+    source: PathBuf,
+    temporary: tempfile::TempPath,
+}
+
+/// Finish copying all parts of one photo before publishing the first part.
+/// Dropping a TempPath also tidies up a failed copy or an unavailable pair.
+fn stage(group: &[ExportSource], dir: &Path) -> std::io::Result<Vec<Staged>> {
+    let prefix = format!("{EXPORT_TMP_PREFIX}{}-", std::process::id());
+    group
+        .iter()
+        .map(|file| {
+            let source =
+                resolve_original(&file.root, &file.relative, file.unavailable).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "Original unavailable")
+                })?;
+            let temporary = tempfile::Builder::new()
+                .prefix(&prefix)
+                .suffix(".tmp")
+                .tempfile_in(dir)?
+                .into_temp_path();
+            let bytes = std::fs::copy(&source, &temporary)?;
+            if bytes == 0 || bytes != source.metadata()?.len() {
+                return Err(std::io::Error::other("Original changed during export"));
+            }
+            Ok(Staged { source, temporary })
+        })
+        .collect()
+}
+
+fn filename(source: &Path, ordinal: usize) -> String {
+    if ordinal == 1 {
+        return source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo");
+    let mut stem = stem.to_owned();
+    // Leave room for the same suffix on the photo, clip and RAW.
+    while stem.len() > 235 {
+        stem.pop();
+    }
+    let ext = source.extension().and_then(|s| s.to_str());
+    match ext {
+        Some(ext) => format!("{stem} ({ordinal}).{ext}"),
+        None => format!("{stem} ({ordinal})"),
     }
 }
 
-/// Copies `src` into `dir` under `name` or the next free `name (n)`, never replacing a file that
-/// already exists (another export may be writing to the same folder at the same time).
-fn copy_without_overwriting(
-    src: &Path,
+#[derive(Default)]
+struct ExportNames {
+    // Remember where to continue if many folders contain the same name.
+    next: HashMap<String, usize>,
+}
+
+/// Choose one suffix for all components. An existing IMG.JPG means that
+/// both IMG.JPG and IMG.MOV get " (2)". Publish without replacing files,
+/// including when two exports race after checking the same destination.
+fn publish_group(
+    mut parts: Vec<Staged>,
     dir: &Path,
-    name: &str,
-    taken: &mut HashSet<String>,
-) -> std::io::Result<PathBuf> {
-    // Copy under a hidden temporary name first, so an export cut short (app closed, drive
-    // unplugged) never leaves a truncated photo that looks complete.
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        "{EXPORT_TMP_PREFIX}{}-{seq}.tmp",
-        std::process::id()
-    ));
-    if let Err(err) = std::fs::copy(src, &tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    for _ in 0..1000 {
-        let target = unique_destination(dir, name, taken);
-        // Reserve the name atomically, then move the finished copy onto it.
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
+    names: &mut ExportNames,
+    copied: &mut u64,
+) -> std::io::Result<()> {
+    let Some(first) = parts.first() else {
+        return Err(std::io::Error::other("Selection is no longer available"));
+    };
+    let key = filename(&first.source, 1).to_lowercase();
+    let next = names.next.entry(key).or_insert(1);
+    let mut first = parts.remove(0);
+    loop {
+        let ordinal = *next;
+        *next += 1;
+        let target = dir.join(filename(&first.source, ordinal));
+        // The first move is atomic. Check the other names before committing it.
+        if parts
+            .iter()
+            .any(|p| dir.join(filename(&p.source, ordinal)).exists())
         {
-            Ok(file) => drop(file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err);
+            continue;
+        }
+        match first.temporary.persist_noclobber(&target) {
+            Ok(()) => *copied += 1,
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                first.temporary = err.path;
+                continue;
+            }
+            Err(err) => return Err(err.error),
+        }
+        for part in parts {
+            let target = dir.join(filename(&part.source, ordinal));
+            part.temporary
+                .persist_noclobber(target)
+                .map_err(|err| err.error)?;
+            *copied += 1;
+        }
+        return Ok(());
+    }
+}
+
+fn copy_selection(
+    state: &AppState,
+    job_id: i64,
+    dir: &Path,
+    groups: Vec<Vec<ExportSource>>,
+    total: u64,
+) {
+    let selected = groups.len();
+    let mut names = ExportNames::default();
+    let mut copied = 0;
+    let mut failed = 0;
+    let mut last_report = Instant::now();
+    remove_stale_export_temps(dir);
+    for group in groups {
+        if let Err(err) =
+            stage(&group, dir).and_then(|parts| publish_group(parts, dir, &mut names, &mut copied))
+        {
+            failed += 1;
+            if failed <= 5 {
+                tracing::warn!(error = %err, "Could not export a selected photo");
             }
         }
-        if let Err(err) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::remove_file(&target);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
+        if last_report.elapsed() >= Duration::from_millis(250) {
+            let event =
+                state
+                    .exports
+                    .lock()
+                    .update(job_id, JobStatus::Running, copied, total, None);
+            let _ = state.ws_tx.send(event);
+            last_report = Instant::now();
         }
-        return Ok(target);
     }
-    let _ = std::fs::remove_file(&tmp);
-    Err(std::io::Error::other("no free file name"))
+    let (status, message) = if failed > 0 {
+        let unit = if copied == 1 { "file" } else { "files" };
+        (JobStatus::Failed, Some(format!(
+            "Copied {copied} {unit}. Could not finish {failed} of {selected} selected items. Check the originals and destination drive."
+        )))
+    } else {
+        (JobStatus::Completed, None)
+    };
+    let event = state
+        .exports
+        .lock()
+        .update(job_id, status, copied, total, message);
+    let _ = state.ws_tx.send(event);
 }
 
 /// `POST /api/export` (Administrator, desktop app on this computer only): copies originals
@@ -146,16 +290,13 @@ pub async fn start_export(
     }
     // Never write into a library folder (not even to create the destination): the library
     // stays exactly as the user arranged it. Checked before anything is created on disk.
-    let folders = state
-        .db
-        .read(|conn| repo::folders::list_folders(conn, &RbacScope::AdminAll))
-        .await?;
+    let folders = state.db.read(repo::folders::library_roots).await?;
     // Paths are resolved off the request threads: a sleeping drive can take seconds to answer.
     let dest = tokio::task::spawn_blocking(move || -> Result<PathBuf, AppError> {
         let inside_library = |dir: &Path| {
             folders
                 .iter()
-                .any(|f| dir.starts_with(canonical(Path::new(&f.root_path))))
+                .any(|f| dir.starts_with(canonical(Path::new(f))))
         };
         let outside_only = || {
             AppError::validation(
@@ -176,89 +317,27 @@ pub async fn start_export(
     .await
     .map_err(|e| AppError::internal(format!("Export check failed: {e}")))??;
 
-    // Resolve the files to copy up front so the response can report the total: the records in
-    // the database read, the files on disk after it.
-    let ids = req.asset_ids.clone();
-    let include_raw = req.include_raw;
-    let records = state
+    // Read just the physical file records, once for the whole selection.
+    // Slow drive checks and copies run after the caller gets a job id.
+    let mut ids = req.asset_ids;
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    let groups = state
         .db
         .read(move |conn| {
-            let mut out = Vec::new();
-            for id in &ids {
-                let Some((_, files, folder, _)) =
-                    repo::assets::get_asset_with_files(conn, &RbacScope::AdminAll, id)?
-                else {
-                    continue;
-                };
-                let wanted: Vec<_> = files
-                    .into_iter()
-                    .filter(|file| match file.file_role {
-                        // A Live Photo's clip goes with its photo (same name, `.mov`), so
-                        // Photos and other apps pair them again on import.
-                        FileRole::Primary | FileRole::JpegCompanion | FileRole::LiveVideo => true,
-                        FileRole::Raw => include_raw,
-                        // Inside the primary file itself: nothing separate to copy.
-                        FileRole::MotionEmbedded => false,
-                    })
-                    .collect();
-                out.push((folder, wanted));
-            }
-            Ok(out)
+            repo::assets::export_sources(conn, &RbacScope::AdminAll, &ids, req.include_raw)
         })
         .await?;
-    let sources: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
-        records
-            .iter()
-            .flat_map(|(folder, files)| {
-                files
-                    .iter()
-                    .filter_map(move |file| resolve_asset_file_path(folder, file).ok())
-            })
-            .collect()
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("Export check failed: {e}")))?;
+    let total = groups.iter().map(|files| files.len() as u64).sum();
+    if total == 0 {
+        return Err(AppError::conflict(
+            "No selected originals are available. Refresh the library and check the selection.",
+        ));
+    }
 
-    let job_id = -Utc::now().timestamp_millis();
-    let total = sources.len() as u64;
-    let ws = state.ws_tx.clone();
-    tokio::task::spawn_blocking(move || {
-        let progress = |processed: u64, status: JobStatus, message: Option<String>| {
-            let _ = ws.send(WsServerEvent::JobProgress {
-                job_id,
-                kind: "export".to_string(),
-                status,
-                processed,
-                total: Some(total),
-                message,
-            });
-        };
-        remove_stale_export_temps(&dest);
-        let mut taken = HashSet::new();
-        let mut failed = 0u64;
-        for (i, src) in sources.iter().enumerate() {
-            let name = src
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("photo")
-                .to_string();
-            if let Err(err) = copy_without_overwriting(src, &dest, &name, &mut taken) {
-                failed += 1;
-                tracing::warn!(error = %err, file = %src.display(), "export copy failed");
-            }
-            let done = i as u64 + 1;
-            if done == total || done.is_multiple_of(10) {
-                progress(done, JobStatus::Running, None);
-            }
-        }
-        let message = (failed > 0).then(|| format!("{failed} files could not be copied"));
-        let status = if failed > 0 && failed == total {
-            JobStatus::Failed
-        } else {
-            JobStatus::Completed
-        };
-        progress(total, status, message);
-    });
+    let (job_id, initial) = state.exports.lock().start(total);
+    let _ = state.ws_tx.send(initial);
+    tokio::task::spawn_blocking(move || copy_selection(&state, job_id, &dest, groups, total));
 
     Ok(Json(ExportStartedResponse {
         job_id,
@@ -268,8 +347,8 @@ pub async fn start_export(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical, canonical_for_check, unique_destination};
-    use std::collections::HashSet;
+    use super::*;
+    use std::fs;
 
     #[test]
     fn library_check_resolves_folders_that_do_not_exist_yet() {
@@ -286,12 +365,108 @@ mod tests {
 
     #[test]
     fn export_never_overwrites_files_with_the_same_name() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("IMG_1.JPG"), b"x").unwrap();
-        let mut taken = HashSet::new();
-        let a = unique_destination(dir.path(), "IMG_1.JPG", &mut taken);
-        let b = unique_destination(dir.path(), "IMG_1.JPG", &mut taken);
-        assert_eq!(a.file_name().unwrap(), "IMG_1 (2).JPG");
-        assert_eq!(b.file_name().unwrap(), "IMG_1 (3).JPG");
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let group = pair(src.path());
+        fs::write(dir.path().join("IMG.JPG"), b"previous").unwrap();
+        fs::write(dir.path().join("IMG (2).MOV"), b"keep").unwrap();
+        let mut names = ExportNames::default();
+        let mut copied = 0;
+        for _ in 0..2 {
+            let files = stage(&group, dir.path()).unwrap();
+            publish_group(files, dir.path(), &mut names, &mut copied).unwrap();
+        }
+        assert_eq!(copied, 4);
+        assert_eq!(fs::read(dir.path().join("IMG.JPG")).unwrap(), b"previous");
+        assert_eq!(fs::read(dir.path().join("IMG (2).MOV")).unwrap(), b"keep");
+        assert!(!dir.path().join("IMG.MOV").exists());
+        assert!(!dir.path().join("IMG (2).JPG").exists());
+        for n in [3, 4] {
+            assert_eq!(
+                fs::read(dir.path().join(format!("IMG ({n}).JPG"))).unwrap(),
+                b"still"
+            );
+            assert_eq!(
+                fs::read(dir.path().join(format!("IMG ({n}).MOV"))).unwrap(),
+                b"motion"
+            );
+        }
+    }
+
+    fn pair(source: &Path) -> Vec<ExportSource> {
+        fs::write(source.join("IMG.JPG"), b"still").unwrap();
+        fs::write(source.join("IMG.MOV"), b"motion").unwrap();
+        ["IMG.JPG", "IMG.MOV"]
+            .into_iter()
+            .map(|name| ExportSource {
+                root: source.to_string_lossy().into_owned(),
+                relative: name.to_string(),
+                unavailable: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn missing_companions_do_not_leave_partial_copies_or_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let mut group = pair(src.path());
+        group[1].unavailable = true;
+        assert!(stage(&group, dir.path()).is_err());
+        group[1].unavailable = false;
+        fs::remove_file(src.path().join("IMG.MOV")).unwrap();
+        assert!(stage(&group, dir.path()).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read(src.path().join("IMG.JPG")).unwrap(), b"still");
+    }
+
+    #[test]
+    fn simultaneous_exports_get_separate_paired_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let group = pair(src.path());
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let files = stage(&group, dir.path()).unwrap();
+                    let mut copied = 0;
+                    publish_group(files, dir.path(), &mut ExportNames::default(), &mut copied)
+                        .unwrap();
+                    assert_eq!(copied, 2);
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 8);
+        for ordinal in 1..=4 {
+            for file in &group {
+                assert!(dir
+                    .path()
+                    .join(filename(Path::new(&file.relative), ordinal))
+                    .is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_copies_block_restart_and_replay_recent_receipts_after_reconnection() {
+        let mut jobs = ExportJobs::default();
+        let (active, _) = jobs.start(3);
+        assert!(jobs.busy());
+        let event = jobs.update(active, JobStatus::Running, 1, 3, None);
+        for _ in 0..22 {
+            let (id, _) = jobs.start(5);
+            assert!(id < active);
+            jobs.update(id, JobStatus::Completed, 5, 5, None);
+        }
+        assert!(jobs.busy());
+        assert_eq!(jobs.snapshot().len(), 21);
+        assert!(jobs.snapshot().contains(&event));
+        let failed = jobs.update(active, JobStatus::Failed, 2, 3, Some("One missing".into()));
+        assert!(!jobs.busy());
+        assert_eq!(jobs.snapshot().len(), 20);
+        assert_eq!(jobs.snapshot().last(), Some(&failed));
+        assert!(!jobs.snapshot().contains(&event));
     }
 }

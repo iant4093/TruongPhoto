@@ -75,13 +75,24 @@ pub(crate) fn resolve_asset_file_path(
     folder: &FolderRecord,
     file: &AssetFileView,
 ) -> Result<PathBuf, AppError> {
-    if folder.is_offline || file.is_missing {
+    resolve_original(
+        &folder.root_path,
+        &file.rel_path,
+        folder.is_offline || file.is_missing,
+    )
+}
+
+pub(crate) fn resolve_original(
+    root: &str,
+    relative: &str,
+    unavailable: bool,
+) -> Result<PathBuf, AppError> {
+    if unavailable {
         return Err(AppError::not_found(
             "Media file is currently offline or missing.",
         ));
     }
-    let root = Path::new(&folder.root_path);
-    let full = safe_join_no_symlinks(root, &file.rel_path)
+    let full = safe_join_no_symlinks(Path::new(root), relative)
         .ok_or_else(|| AppError::not_found("Invalid media file path."))?;
     if !full.is_file() {
         return Err(AppError::not_found("Media file does not exist on disk."));

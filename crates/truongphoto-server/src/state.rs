@@ -30,6 +30,7 @@ pub struct ProcessUsage {
 /// Shared application state injected into every Axum route and extractor.
 pub struct AppState {
     pub db: DbHandle,
+    pub(crate) exports: Mutex<crate::routes::export::ExportJobs>,
     /// Upload requests being received right now (an automatic update waits for them).
     pub uploads_in_flight: std::sync::atomic::AtomicUsize,
     /// Shared by user-initiated and scheduled purges. Held through disk
@@ -69,6 +70,9 @@ impl AppState {
             > 0
         {
             return Some("Photos are uploading");
+        }
+        if self.exports.lock().busy() {
+            return Some("Photos are being exported");
         }
         if self.trash_lock.try_lock().is_err() {
             return Some("Trash cleanup is in progress");
@@ -143,6 +147,7 @@ impl AppState {
         Ok(Self {
             db,
             trash_lock: Arc::default(),
+            exports: Mutex::default(),
             uploads_in_flight: std::sync::atomic::AtomicUsize::new(0),
             config,
             default_paths,

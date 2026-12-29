@@ -1433,6 +1433,53 @@ pub type AssetWithFiles = (
     Option<VideoMetaView>,
 );
 
+/// A physical file to copy. No thumbnails, metadata or video probes are
+/// needed when exporting a large selection of originals.
+#[derive(Debug)]
+pub struct ExportSource {
+    pub root: String,
+    pub relative: String,
+    pub unavailable: bool,
+}
+
+/// Keep an entry for every selected item, including selections that went
+/// stale while the folder picker was open. A missing file must still count.
+pub fn export_sources(
+    conn: &Connection,
+    scope: &RbacScope,
+    ids: &[String],
+    include_raw: bool,
+) -> DbResult<Vec<Vec<ExportSource>>> {
+    let mut values = vec![
+        Value::Text(serde_json::to_string(ids)?),
+        Value::Integer(bool_to_int(include_raw)),
+    ];
+    let visible = rbac_sql::folder_clause("a", scope, &mut values);
+    let sql = format!(
+        "SELECT picked.key, folder.root_path, file.rel_path, folder.is_offline OR file.is_missing
+         FROM json_each(?1) AS picked
+         CROSS JOIN assets a ON a.id = picked.value
+         JOIN folders folder ON folder.id = a.folder_id
+         JOIN asset_files file ON file.asset_id = a.id AND file.folder_id = a.folder_id
+         WHERE a.deleted_at_ms IS NULL AND a.is_hidden = 0 AND {visible}
+           AND (file.file_role IN ('primary','jpeg_companion','live_video')
+                OR (?2 AND file.file_role = 'raw'))
+         ORDER BY picked.key, file.file_role, file.rel_path"
+    );
+    let mut groups: Vec<_> = (0..ids.len()).map(|_| Vec::new()).collect();
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params_from_iter(values))?;
+    while let Some(row) = rows.next()? {
+        let index: usize = row.get(0)?;
+        groups[index].push(ExportSource {
+            root: row.get(1)?,
+            relative: row.get(2)?,
+            unavailable: row.get(3)?,
+        });
+    }
+    Ok(groups)
+}
+
 /// Fast projection for media streaming handlers (`/api/media/{id}/*`) scoped by `scope`.
 ///
 /// Excludes soft-deleted (trashed) assets by default.
@@ -2047,6 +2094,41 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn export_groups_keep_order_companions_and_unavailable_selections() -> DbResult<()> {
+        let conn = sample_library()?;
+        conn.execute_batch(
+            "INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+             SELECT id,id,folder_id,id||'.jpg','primary','image/jpeg','jpg',20,2,id,1,2 FROM assets;
+             INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms) VALUES
+             ('raw','b','f','b.dng','raw','image/dng','dng',20,2,'x',1,2),
+             ('clip','a','f','a.mov','live_video','video/quicktime','mov',20,2,'y',1,2),
+             ('motion','d','f','m.mov','motion_embedded','video/mp4','mov',20,2,'z',1,2);
+             UPDATE asset_files SET is_missing=1 WHERE id='clip';
+             UPDATE folders SET is_offline=1 WHERE id='p';",
+        )?;
+        let ids = ["b", "missing", "a", "t", "h", "c", "d"].map(String::from);
+        let all = export_sources(&conn, &RbacScope::AdminAll, &ids, true)?;
+        assert_eq!(
+            all.iter().map(Vec::len).collect::<Vec<_>>(),
+            [2, 0, 2, 0, 0, 1, 1]
+        );
+        assert!(all[0].iter().any(|f| f.relative == "b.dng"));
+        assert!(all[2]
+            .iter()
+            .any(|f| f.relative == "a.mov" && f.unavailable));
+        assert!(all[5][0].unavailable);
+        let family = RbacScope::RestrictedFolders(vec!["f".into()]);
+        let limited = export_sources(&conn, &family, &ids, false)?;
+        assert_eq!(
+            limited.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 0, 2, 0, 0, 0, 1]
+        );
+        assert_eq!(limited[0][0].relative, "b.jpg");
+        assert_eq!(limited[0][0].root, "/f");
+        Ok(())
     }
 
     #[test]
