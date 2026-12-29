@@ -5774,8 +5774,21 @@ input[type="search"]::-webkit-search-decoration {
 }
 .face-review-row img { flex: none; object-fit: cover; }
 .face-review-row span { min-width: 0; overflow-wrap: anywhere; }
-.face-review-row small { margin-left: auto; }
+.face-review-row small {
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
 .face-review .face-review-toggle { min-height: 44px; }
+@media (max-width: 960px), (pointer: coarse) {
+  .face-review .button,
+  .face-review .text-input,
+  .face-review .move-face summary {
+    min-height: 44px;
+  }
+  .face-review .move-face summary { align-content: center; }
+}
 .face-review fieldset {
   min-width: 0;
   border: 0;
