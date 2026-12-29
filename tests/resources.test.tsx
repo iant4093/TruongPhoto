@@ -438,11 +438,25 @@ describe('AI resources and browser memory', () => {
     render(<ChatView />);
     expect(await screen.findByText('Model loads when needed')).toBeTruthy();
     expect(screen.getByText('Newest photos')).toBeTruthy();
+    expect(screen.getByText(/only the waterfall search may load/i)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Camera settings.*ISO 400/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Search text inside photos.*OPEN/ })).toBeTruthy();
     expect(screen.getByText('Explore nature & scenes')).toBeTruthy();
     expect(requests.sort()).toEqual([
       'GET /api/chat/runtime?compact=true',
       'GET /api/chat/sessions',
     ]);
+  });
+
+  it('keeps the Balanced startup hint out of Maximum mode', async () => {
+    vi.stubGlobal('fetch', async (url: string) =>
+      json(
+        url === '/api/chat/runtime?compact=true' ? { ...status, mode: 'maximum' } : { items: [] },
+      ),
+    );
+    render(<ChatView />);
+    expect(await screen.findByText('Explore nature & scenes')).toBeTruthy();
+    expect(screen.queryByText(/only the waterfall search may load/i)).toBeNull();
   });
 
   it('lets the first prompt pick between identical names without opening a second thread', async () => {

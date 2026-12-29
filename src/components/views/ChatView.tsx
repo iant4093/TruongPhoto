@@ -85,18 +85,18 @@ const STARTER_PROMPTS: ReadonlyArray<typeof NEWEST_PHOTOS> = [
   NEWEST_PHOTOS,
   {
     title: 'Explore nature & scenes',
-    subtitle: 'Semantic visual search across your library',
+    subtitle: 'Find photos of waterfalls',
     prompt: 'Show me waterfall photos',
   },
   {
-    title: 'Filter by camera, lens, or EXIF',
-    subtitle: 'Focal length, aperture, ISO & camera lookup',
-    prompt: 'Show me wide-angle photos under 24mm',
+    title: 'Camera settings',
+    subtitle: 'Show photos taken at ISO 400',
+    prompt: 'Show photos at ISO 400',
   },
   {
     title: 'Search text inside photos',
-    subtitle: 'Offline OCR full-text recognition',
-    prompt: 'Find photos with signs or text',
+    subtitle: 'Find “OPEN” in indexed text',
+    prompt: 'Find photos with the text "OPEN"',
   },
 ];
 
@@ -1262,7 +1262,9 @@ export const ChatView: React.FC = () => {
                 <p className="chat-welcome-subtitle">
                   {basicStarters
                     ? 'These searches use saved dates, favorites and media types. You can also search text already indexed in your photos.'
-                    : 'Search locally by scene, people, camera, location or text in images. Refine your search as you go.'}
+                    : runtime?.mode === 'balanced'
+                      ? 'Search by person, date, camera or text. Of these examples, only the waterfall search may load the chat model.'
+                      : 'Search locally by scene, people, camera, location or text in images. Refine your search as you go.'}
                 </p>
 
                 <div className="chat-starter-grid">

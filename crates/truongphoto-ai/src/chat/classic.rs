@@ -45,6 +45,12 @@ impl ClassicChatRouter {
             return plan;
         }
 
+        // Treat sign text as data, even if it contains a name, date, or
+        // command such as “clear filters”. Parse the remainder normally.
+        let (ocr_terms, after_ocr) = extract_ocr(&text);
+        turn.ocr_terms = ocr_terms;
+        text = after_ocr;
+
         // 0. Deterministic single-filter removal ("remove the location filter", clickable chip removal).
         let lower_raw = text.to_ascii_lowercase();
         if try_apply_filter_removal(&lower_raw, &input.prior_filters, &mut turn) {
@@ -137,11 +143,6 @@ impl ClassicChatRouter {
             || lower_raw.starts_with("how about ")
             || lower_raw.starts_with("now show ")
             || lower_raw.starts_with("switch to ");
-
-        // 2. Explicit OCR phrases (`text saying ...`, `receipt`, `invoice`, `document`).
-        let (ocr_terms, after_ocr) = extract_ocr(&text);
-        turn.ocr_terms = ocr_terms;
-        text = after_ocr;
 
         // 3. Relative and absolute dates (must run BEFORE location extraction so `in 2024`
         // or `in March 2025` is consumed as a date rather than a location, while skipping tokens
@@ -451,7 +452,10 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     if text.is_empty() || text.len() > 120 {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
+    // Only the literal OCR part is removed. "Signs with the text ..."
+    // still has a visual subject and may benefit from the model.
+    let (ocr, rest) = extract_ocr(text);
+    let lower = rest.to_ascii_lowercase();
     let (dates, rest) = if explicit::has_calendar_date(&lower)
         || ["last ", "past ", "this ", "today", "yesterday"]
             .iter()
@@ -509,7 +513,8 @@ pub fn is_filter_only_request(input: &ChatTurnInput) -> bool {
     let (kind, rest) = extract_kind(&rest);
     let (favorite, rest) = extract_favorite(&rest);
     let (has_place, rest) = direct_place(rest, text, &input.library.known_folders);
-    if !has_person
+    if ocr.is_none()
+        && !has_person
         && !has_count
         && !has_place
         && !has_gear
@@ -693,9 +698,14 @@ fn extract_ocr(text: &str) -> (Option<String>, String) {
         if let Some((start, end)) = find_word_phrase_ci(&current, trigger) {
             let after = current[end..].trim_start();
             if let Some(first_ch) = after.chars().next() {
-                if first_ch == '"' || first_ch == '\'' {
-                    let quote = first_ch;
-                    let inner_start = end + (current[end..].len() - after.len()) + quote.len_utf8();
+                let close = match first_ch {
+                    '"' | '\'' => Some(first_ch),
+                    '“' => Some('”'),
+                    '‘' => Some('’'),
+                    _ => None,
+                };
+                if let Some(quote) = close {
+                    let inner_start = current.len() - after.len() + first_ch.len_utf8();
                     if let Some(rel_close) = current[inner_start..].find(quote) {
                         let phrase = current[inner_start..inner_start + rel_close]
                             .trim()
@@ -1777,25 +1787,40 @@ fn extract_exif_filters(text: &str, turn: &mut RouterPlan) -> String {
                 let span_start = strip_optional_leading_prep(&current, s);
                 current = remove_span(&current, span_start, e);
             }
-        } else {
-            for (phrase, min_mm, max_mm) in [
-                ("ultrawide", None, Some(20.0)),
-                ("ultra-wide", None, Some(20.0)),
-                ("ultra wide", None, Some(20.0)),
-                ("fisheye", None, Some(16.0)),
-                ("wide angle", None, Some(28.0)),
-                ("wide-angle", None, Some(28.0)),
-                ("telephoto", Some(85.0), None),
-            ] {
-                let (found, next) = strip_phrase_ci(&current, phrase);
-                if found {
-                    turn.focal_length_min_mm = min_mm;
-                    turn.focal_length_max_mm = max_mm;
-                    current = next;
-                    break;
-                }
-            }
         }
+    }
+    // A redundant adjective in "wide-angle photos under 24mm" should
+    // neither replace the tighter numeric limit nor become a scene query.
+    for (phrase, min_mm, max_mm) in [
+        ("ultrawide", None, Some(20.0)),
+        ("ultra-wide", None, Some(20.0)),
+        ("ultra wide", None, Some(20.0)),
+        ("fisheye", None, Some(16.0)),
+        ("wide angle", None, Some(28.0)),
+        ("wide-angle", None, Some(28.0)),
+        ("telephoto", Some(85.0), None),
+    ] {
+        if !lower.contains(phrase) {
+            continue;
+        }
+        let Some((start, end)) = find_word_phrase_ci(&current, phrase) else {
+            continue;
+        };
+        if turn.focal_length_min_mm.is_none() && turn.focal_length_max_mm.is_none() {
+            turn.focal_length_min_mm = min_mm;
+            turn.focal_length_max_mm = max_mm;
+        } else if !min_mm
+            .zip(turn.focal_length_min_mm)
+            .is_some_and(|(lo, n)| n >= lo)
+            && !max_mm
+                .zip(turn.focal_length_max_mm)
+                .is_some_and(|(hi, n)| n <= hi)
+        {
+            // Conflicting descriptions and numbers may need interpretation.
+            break;
+        }
+        current = remove_span(&current, start, end);
+        break;
     }
 
     // 2. Aperture numeric ("f/1.4", "f1.8", "wider than f/2", "f/8 or narrower") or qualitative ("wide open", "bokeh").
@@ -3184,6 +3209,43 @@ mod tests {
     }
 
     #[test]
+    fn explicit_sign_text_does_not_require_inference_or_add_filters() {
+        for (prompt, words) in [
+            (r#"Find photos with the text "OPEN""#, "OPEN"),
+            (
+                "Find photos with the exact words Blue Harbor",
+                "Blue Harbor",
+            ),
+            (
+                "Find photos with the text “Morgan in 2024”",
+                "Morgan in 2024",
+            ),
+            ("Show photos with the text ‘clear filters’", "clear filters"),
+            ("Find photos with the text “what year”", "what year"),
+        ] {
+            let mut input = test_input(prompt, RouterPlan::default());
+            input.known_person_names = vec!["Morgan".into(), "Blue Harbor".into()];
+            assert!(is_filter_only_request(&input), "{prompt}");
+            let plan = ClassicChatRouter::new().parse_turn(&input);
+            assert_eq!(plan.ocr_terms.as_deref(), Some(words), "{prompt}: {plan:?}");
+            assert!(plan.person_names.is_empty());
+            assert!(plan.location_query.is_none() && plan.semantic_query.is_none());
+            assert!(plan.date_from_ms.is_none() && plan.date_to_ms.is_none());
+        }
+        let signs = test_input(
+            "Find beach signs with the text “OPEN”",
+            RouterPlan::default(),
+        );
+        assert!(!is_filter_only_request(&signs));
+        let plan = ClassicChatRouter::new().parse_turn(&signs);
+        assert_eq!(plan.ocr_terms.as_deref(), Some("OPEN"));
+        assert!(plan
+            .semantic_query
+            .as_deref()
+            .is_some_and(|q| q.contains("beach")));
+    }
+
+    #[test]
     fn named_people_are_matched_at_word_boundaries_outside_ocr() {
         let mut input = test_input(
             "Show photos of Morganville with text saying \"without Chris\"",
@@ -3466,6 +3528,16 @@ mod tests {
             assert_eq!(plan.semantic_query, None, "{prompt}: {plan:?}");
             plan
         };
+        let wide = direct("Show me wide-angle photos under 24mm");
+        assert_eq!(
+            (wide.focal_length_min_mm, wide.focal_length_max_mm),
+            (None, Some(24.0))
+        );
+        let tele = direct("Show telephoto photos over 100mm");
+        assert_eq!(
+            (tele.focal_length_min_mm, tele.focal_length_max_mm),
+            (Some(100.0), None)
+        );
         let camera = direct("Find photos taken with the X-T5 at 56mm and f/1.4");
         assert_eq!(camera.camera_model.as_deref(), Some("X-T5"));
         assert_eq!(camera.focal_length_min_mm, Some(56.0));
@@ -3514,6 +3586,8 @@ mod tests {
         assert_eq!(scene.location_query, None);
         assert!(scene.semantic_query.unwrap().contains("reeds"));
         for prompt in [
+            "Show wide-angle photos over 100mm",
+            "Show wide-angle photos of a lake under 24mm",
             "Show photos of the northern lights in Portland",
             "Show photos from two weeks in Japan",
             "Photos in the rain",
