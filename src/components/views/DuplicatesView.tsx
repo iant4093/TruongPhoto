@@ -421,9 +421,9 @@ export const DuplicatesView: React.FC = () => {
         return;
     }
     event.preventDefault();
-    event.currentTarget.parentElement
-      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
-      [target]?.focus();
+    const buttons =
+      event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[target]?.focus();
   };
   return (
     <div>
