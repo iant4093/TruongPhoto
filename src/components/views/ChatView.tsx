@@ -404,16 +404,20 @@ const ThinkingIndicator: React.FC<{
 };
 
 // A photo grid can be several times taller than the offscreen estimate.
-// Cache a real fallback for just the incoming page, before measuring the
-// old row. Keep all other messages skippable, including while typing.
-function measureEarlierMessages(anchor: Element, count: number) {
-  if (!('contentVisibility' in document.documentElement.style)) return;
+// Measure just the incoming page before scrolling to the latest reply or
+// restoring the old row. Other messages can stay offscreen while typing.
+function measureChatPage(scroller: HTMLElement, count: number) {
+  if (!count || !('contentVisibility' in document.documentElement.style)) return;
   const rows: HTMLElement[] = [];
-  let item = anchor.previousElementSibling;
-  while (item instanceof HTMLElement && rows.length < count) {
+  let item = scroller.querySelector('.chat-thread-messages > .chat-bubble-row');
+  while (
+    item instanceof HTMLElement &&
+    rows.length < count &&
+    item.classList.contains('chat-bubble-row')
+  ) {
     rows.push(item);
     item.style.contentVisibility = 'visible';
-    item = item.previousElementSibling;
+    item = item.nextElementSibling;
   }
   // Read together so the whole page needs just one measurement pass.
   const heights = rows.map((row) => row.getBoundingClientRect().height);
@@ -691,8 +695,10 @@ export const ChatView: React.FC = () => {
       pendingPage.current = null;
       stickToBottomRef.current = true;
       const scroller = scrollContainerRef.current;
-      if (scroller)
+      if (scroller) {
+        measureChatPage(scroller, chatMessages.length + Number(chatSending));
         scroller.scrollTop = chatMessages.length || chatSending ? scroller.scrollHeight : 0;
+      }
       return;
     }
     const page = pendingPage.current;
@@ -704,7 +710,7 @@ export const ChatView: React.FC = () => {
         // distance before paint, even if they scrolled while waiting for the page.
         const el = scrollContainerRef.current;
         if (el && page.anchor?.isConnected) {
-          measureEarlierMessages(page.anchor, added);
+          measureChatPage(el, added);
           const delta = page.anchor.getBoundingClientRect().top - page.top;
           if (Math.abs(delta) > 0.5) el.scrollTop += delta;
         }
