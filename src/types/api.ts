@@ -943,6 +943,7 @@ export interface FaceView {
   bbox_w: number;
   bbox_h: number;
   det_score: number;
+  low_quality?: boolean;
   assigned_by: string;
 }
 

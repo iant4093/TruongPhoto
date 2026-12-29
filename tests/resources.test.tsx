@@ -1333,6 +1333,54 @@ describe('AI resources and browser memory', () => {
     expect(ignored).toBe(false);
   });
 
+  it('defers only weak unassigned crops and keeps manual and named detections visible', async () => {
+    const side = {
+      person_id: null,
+      low_quality: true,
+      assigned_by: 'auto',
+      bbox_x: 0.8,
+      bbox_y: 0.1,
+      bbox_w: 0.12,
+      bbox_h: 0.12,
+    };
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/assets/photo/faces')
+        return json([
+          { ...side, id: 'unknown' },
+          { ...side, id: 'corrected', assigned_by: 'manual', bbox_x: 0.05 },
+          { ...side, id: 'identified', person_name: 'Alex', person_id: 'alex' },
+        ]);
+      if (url === '/api/people/history') return json(null);
+      if (url.startsWith('/api/people?')) return json({ items: [] });
+      throw new Error(url);
+    });
+    const { container } = render(<FaceReview assetId="photo" admin />);
+    const toggle = await screen.findByRole('button', { name: 'Show 1 possible face' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByRole('button', { name: /Alex/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Unassigned · top left/ })).toBeTruthy();
+    const crop = () => container.querySelector('img[src*="/faces/unknown/"]');
+    expect(crop()).toBeNull();
+    fireEvent.click(toggle);
+    expect(crop()).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Unassigned · top right/ }));
+    expect(screen.getByRole('button', { name: /Ignore/ })).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(crop()).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.queryByRole('button', { name: /Ignore/ })).toBeNull();
+  });
+
+  it('lets a viewer expand possible faces without exposing correction actions', async () => {
+    vi.stubGlobal('fetch', async () =>
+      json([{ id: 'unknown', person_id: null, low_quality: true }]),
+    );
+    render(<FaceReview assetId="photo" admin={false} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Show 1 possible face' }));
+    expect(screen.getByText('Unassigned')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Edit|Ignore/ })).toBeNull();
+  });
+
   it('offers an existing person before making a duplicate name', async () => {
     const changes: unknown[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {

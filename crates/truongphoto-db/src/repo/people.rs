@@ -1112,7 +1112,8 @@ pub fn list_asset_faces(
             f.bbox_w,
             f.bbox_h,
             f.det_score,
-            f.assigned_by
+            f.assigned_by,
+            f.quality
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          LEFT JOIN people p ON p.id = f.person_id
@@ -1137,6 +1138,9 @@ pub fn list_asset_faces(
             bbox_h: row.get(7)?,
             det_score: row.get(8)?,
             assigned_by: row.get(9)?,
+            low_quality: row
+                .get::<_, Option<f32>>(10)?
+                .is_some_and(|quality| quality < truongphoto_core::models::MIN_SEED_FACE_QUALITY),
         })
     })?;
 
@@ -1372,6 +1376,30 @@ fn repeated_pages_keep_scoped_counts_cursors_and_covers() -> DbResult<()> {
     }
     assert!(!PeopleOrder::supports("people", "Sam"));
     assert!(!PeopleOrder::supports("exact_all", ""));
+    Ok(())
+}
+
+#[test]
+fn weak_faces_remain_available_for_review_but_ignored_faces_stay_out() -> DbResult<()> {
+    let mut db = Connection::open_in_memory()?;
+    crate::migrations::run_migrations(&mut db)?;
+    db.execute_batch(
+        "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+         VALUES('f','First','/f',1,1);
+         INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+         VALUES('a','f','photo',1,1,1);
+         INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,ignored,created_at_ms,updated_at_ms)
+         VALUES('strong','a',0,0,0.3,0.3,0.95,0.30,0,1,1),
+               ('weak','a',0.4,0,0.1,0.1,0.94,0.12,0,1,1),
+               ('ignored','a',0.8,0,0.1,0.1,0.9,0.1,1,1,1);",
+    )?;
+    let visible = list_asset_faces(&db, &RbacScope::AdminAll, "a")?;
+    assert_eq!(visible.len(), 2);
+    assert_eq!(visible[0].id, "strong");
+    assert!(!visible[0].low_quality);
+    assert_eq!(visible[1].id, "weak");
+    assert!(visible[1].low_quality);
+    assert!(list_asset_faces(&db, &RbacScope::RestrictedFolders(vec![]), "a")?.is_empty());
     Ok(())
 }
 

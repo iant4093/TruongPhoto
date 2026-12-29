@@ -20,6 +20,7 @@ import type {
   AlbumLinkResponse,
   TimelinePlaceholdersResponse,
   BlurryPhotosResponse,
+  FaceView,
   ExportStartedResponse,
   SmartAlbumView,
   SmartAlbumsResponse,
@@ -1898,12 +1899,7 @@ export const setResources = (policy: Partial<ResourcePolicy>) =>
 export const resolveChatPlan = (plan: import('../types/api').RouterPlan) =>
   request<SearchRequest>('/api/chat/resolve', { method: 'POST', body: JSON.stringify(plan) });
 
-export interface DetectedFace {
-  id: string;
-  person_id: string | null;
-  person_name: string | null;
-  assigned_by: string;
-}
+export type DetectedFace = FaceView;
 export const getFaces = (asset: string, signal?: AbortSignal) =>
   readPeople<DetectedFace[]>(`/api/assets/${encodeURIComponent(asset)}/faces`, signal);
 export async function getSampleFaces(id: string, signal?: AbortSignal): Promise<string[]> {

@@ -5761,6 +5761,21 @@ input[type="search"]::-webkit-search-decoration {
   padding: 6px;
   border-top: 1px solid var(--border);
 }
+/* Portrait names and correction actions share a narrow inspector on phones. */
+.face-review .button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.face-review .face-review-row {
+  justify-content: flex-start;
+  min-width: 0;
+  text-align: left;
+}
+.face-review-row img { flex: none; object-fit: cover; }
+.face-review-row span { min-width: 0; overflow-wrap: anywhere; }
+.face-review-row small { margin-left: auto; }
+.face-review .face-review-toggle { min-height: 44px; }
 .face-review fieldset {
   min-width: 0;
   border: 0;

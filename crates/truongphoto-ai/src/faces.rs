@@ -28,10 +28,7 @@ pub struct DetectedFace {
     pub embedding: Vec<f32>,
 }
 
-/// Faces scoring below this never start a new person on their own (they can still join an
-/// existing person). Side profiles, tiny and blurry faces produce embeddings that cluster by pose
-/// and lighting rather than identity, which split one person into many small "people".
-pub const MIN_SEED_FACE_QUALITY: f32 = 0.3;
+pub use truongphoto_core::models::MIN_SEED_FACE_QUALITY;
 
 impl DetectedFace {
     /// Clustering quality in `0..=1` from head turn, face size and detection confidence.

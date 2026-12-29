@@ -198,10 +198,25 @@ function MoveFace({ faces, save }: { faces: DetectedFace[]; save: (id: string) =
   );
 }
 
+// A small or turned face can still be real. Keep it available for review
+// without giving a weak automatic detection the prominence of a known face.
+function possibleFace(face: DetectedFace) {
+  return !face.person_id && face.assigned_by !== 'manual' && face.low_quality === true;
+}
+
+function faceLocation(face: DetectedFace): string {
+  const x = face.bbox_x + face.bbox_w / 2;
+  const y = face.bbox_y + face.bbox_h / 2;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return '';
+  const horizontal = x < 1 / 3 ? 'left' : x > 2 / 3 ? 'right' : 'center';
+  return (y < 1 / 3 ? 'top ' : y > 2 / 3 ? 'bottom ' : '') + horizontal;
+}
+
 export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean }) {
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   const [faces, setFaces] = useState<DetectedFace[]>([]);
+  const [showPossible, setShowPossible] = useState(false);
   const [edit, setEdit] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState('');
@@ -276,110 +291,156 @@ export function FaceReview({ assetId, admin }: { assetId: string; admin: boolean
       setBusy(false);
     }
   };
-  return (
-    <section className="stack face-review">
-      <div className="workspace-label">People in this photo</div>
-      {faces.map((f) => (
-        <div key={f.id} className="stack">
+  const possible = faces.filter(possibleFace);
+  const shown = faces.filter((f) => !possibleFace(f));
+  const renderFace = (f: DetectedFace) => {
+    const label = f.person_name || (f.person_id ? 'Unnamed' : 'Unassigned');
+    const location = faces.length > 1 ? faceLocation(f) : '';
+    const summary = (
+      <>
+        <img
+          src={faceThumbUrl(f.id)}
+          width="42"
+          height="42"
+          alt=""
+          loading="lazy"
+          decoding="async"
+        />
+        <span>{label}</span>
+        {admin && <small>Edit</small>}
+      </>
+    );
+    return (
+      <div key={f.id} className="stack">
+        {admin ? (
           <button
             type="button"
-            className="button button-quiet"
-            disabled={!admin || busy}
+            className="button button-quiet face-review-row"
+            disabled={busy}
+            aria-label={[label, location, 'Edit'].filter(Boolean).join(' · ')}
             aria-expanded={edit === f.id}
             onClick={() => {
               setName('');
               setEdit(edit === f.id ? undefined : f.id);
             }}
           >
-            <img src={faceThumbUrl(f.id)} width="42" height="42" alt="" />
-            {f.person_name || (f.person_id ? 'Unnamed' : 'Unassigned')}
-            {admin && <small> · Edit</small>}
+            {summary}
           </button>
-          {admin && edit === f.id && (
-            <fieldset disabled={busy} className="stack">
-              <MoveFace faces={faces} save={(id) => void save(f, 'move', id)} />
-              {peopleError && (
-                <button type="button" className="button" onClick={retryNames}>
-                  Could not check this name · Retry
+        ) : (
+          <div className="row face-review-row">{summary}</div>
+        )}
+        {admin && edit === f.id && (
+          <fieldset disabled={busy} className="stack">
+            <MoveFace faces={faces} save={(id) => void save(f, 'move', id)} />
+            {peopleError && (
+              <button type="button" className="button" onClick={retryNames}>
+                Could not check this name · Retry
+              </button>
+            )}
+            <input
+              className="text-input"
+              placeholder="New person’s name"
+              aria-label="New person’s name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              maxLength={100}
+            />
+            {sameName.length > 0 && (
+              <>
+                <small role="status">
+                  {hiddenMatch
+                    ? 'A hidden profile has this name. To review it, open People and choose Show hidden people.'
+                    : 'That name is already in People. Choose an existing person or create a separate profile.'}
+                </small>
+                {sameName
+                  .filter((p) => !p.is_hidden)
+                  .map((p) => {
+                    const present = faces.some((face) => face.person_id === p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        disabled={present}
+                        className="button"
+                        onClick={() => void save(f, 'move', p.id)}
+                      >
+                        {p.cover_face_id && (
+                          <img width={36} height={36} src={faceThumbUrl(p.cover_face_id)} alt="" />
+                        )}
+                        {present ? 'Already in this photo' : 'Move to'} {p.name} ·{' '}
+                        {plural(p.face_count, 'face')}
+                      </button>
+                    );
+                  })}
+                {moreNames && (
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={loadMoreNames}
+                    disabled={loadingNames}
+                  >
+                    More people with this name
+                  </button>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              className="button"
+              disabled={!nameKey || !people}
+              onClick={() => void save(f, 'name')}
+            >
+              {sameName.length ? 'Create a different person with this name' : 'Create new person'}
+            </button>
+            {f.person_id && (
+              <>
+                <button type="button" className="button" onClick={() => void save(f, 'cover')}>
+                  Set as cover
                 </button>
-              )}
-              <input
-                className="text-input"
-                placeholder="New person’s name"
-                aria-label="New person’s name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                maxLength={100}
-              />
-              {sameName.length > 0 && (
-                <>
-                  <small role="status">
-                    {hiddenMatch
-                      ? 'A hidden profile has this name. To review it, open People and choose Show hidden people.'
-                      : 'That name is already in People. Choose an existing person or create a separate profile.'}
-                  </small>
-                  {sameName
-                    .filter((p) => !p.is_hidden)
-                    .map((p) => {
-                      const present = faces.some((face) => face.person_id === p.id);
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          disabled={present}
-                          className="button"
-                          onClick={() => void save(f, 'move', p.id)}
-                        >
-                          {p.cover_face_id && (
-                            <img
-                              width={36}
-                              height={36}
-                              src={faceThumbUrl(p.cover_face_id)}
-                              alt=""
-                            />
-                          )}
-                          {present ? 'Already in this photo' : 'Move to'} {p.name} ·{' '}
-                          {plural(p.face_count, 'face')}
-                        </button>
-                      );
-                    })}
-                  {moreNames && (
-                    <button
-                      type="button"
-                      className="button"
-                      onClick={loadMoreNames}
-                      disabled={loadingNames}
-                    >
-                      More people with this name
-                    </button>
-                  )}
-                </>
-              )}
-              <button
-                type="button"
-                className="button"
-                disabled={!nameKey || !people}
-                onClick={() => void save(f, 'name')}
-              >
-                {sameName.length ? 'Create a different person with this name' : 'Create new person'}
-              </button>
-              {f.person_id && (
-                <>
-                  <button type="button" className="button" onClick={() => void save(f, 'cover')}>
-                    Set as cover
-                  </button>
-                  <button type="button" className="button" onClick={() => void save(f, 'remove')}>
-                    Not this person
-                  </button>
-                </>
-              )}
-              <button type="button" className="button" onClick={() => void save(f, 'ignore')}>
-                Not a face · Ignore
-              </button>
-            </fieldset>
+                <button type="button" className="button" onClick={() => void save(f, 'remove')}>
+                  Not this person
+                </button>
+              </>
+            )}
+            <button type="button" className="button" onClick={() => void save(f, 'ignore')}>
+              Not a face · Ignore
+            </button>
+          </fieldset>
+        )}
+      </div>
+    );
+  };
+  return (
+    <section className="stack face-review">
+      <div className="workspace-label">People in this photo</div>
+      {shown.map(renderFace)}
+      {possible.length > 0 && (
+        <>
+          <button
+            type="button"
+            className="button face-review-toggle"
+            aria-expanded={showPossible}
+            disabled={busy}
+            onClick={() => {
+              if (showPossible && possible.some((f) => f.id === edit)) {
+                setEdit(undefined);
+                setName('');
+              }
+              setShowPossible(!showPossible);
+            }}
+          >
+            {showPossible ? 'Hide' : 'Show'} {plural(possible.length, 'possible face')}
+          </button>
+          {showPossible && (
+            <>
+              <small className="workspace-label">
+                These may be small, blurry or turned away. They won’t start a profile on their own.
+              </small>
+              {possible.map(renderFace)}
+            </>
           )}
-        </div>
-      ))}
+        </>
+      )}
       {admin && <UndoPeople disabled={busy} />}
     </section>
   );

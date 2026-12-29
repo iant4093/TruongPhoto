@@ -1503,6 +1503,11 @@ pub struct SearchResponse {
     pub elapsed_ms: u64,
 }
 
+/// Faces scoring below this never start a new person on their own (they can still join an
+/// existing person). Side profiles, tiny and blurry faces produce embeddings that cluster by pose
+/// and lighting rather than identity, which split one person into many small "people".
+pub const MIN_SEED_FACE_QUALITY: f32 = 0.3;
+
 /// Detected face bounding box and optional person assignment (`faces` table).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FaceView {
@@ -1515,6 +1520,9 @@ pub struct FaceView {
     pub bbox_w: f64,
     pub bbox_h: f64,
     pub det_score: f64,
+    /// Too little detail for starting a new profile. Kept for manual review.
+    #[serde(default)]
+    pub low_quality: bool,
     pub assigned_by: String,
 }
 
