@@ -27,7 +27,7 @@ use truongphoto_core::{
 use truongphoto_db::{
     repo,
     repo::people::{person_lookup_key, NamedPerson},
-    repo::search::{CalendarPeriod, ChatMedia, PeakPeriod},
+    repo::search::{CalendarPeriod, ChatDetail, ChatMedia, PeakPeriod},
     DbError,
 };
 
@@ -37,10 +37,52 @@ pub(crate) struct CachedSummary {
     at: Instant,
     generation: u64,
     scope: truongphoto_core::RbacScope,
+    detail: ChatDetail,
     value: repo::search::LibraryChatSummary,
 }
 
 impl CachedSummary {
+    fn matches(&self, generation: u64, scope: &truongphoto_core::RbacScope) -> bool {
+        self.generation == generation && &self.scope == scope && !self.expired()
+    }
+
+    fn load(
+        host: &AppState,
+        conn: &truongphoto_db::rusqlite::Connection,
+        generation: u64,
+        scope: &truongphoto_core::RbacScope,
+        detail: ChatDetail,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> truongphoto_db::DbResult<repo::search::LibraryChatSummary> {
+        // Do not hold the cache lock while reading the library.
+        let cached = host
+            .resources
+            .chat_summary
+            .lock()
+            .as_ref()
+            .filter(|m| m.matches(generation, scope))
+            .map(|m| (m.detail, m.value.clone()));
+        let summary = match cached {
+            Some((level, value)) if level >= detail => return Ok(value),
+            prior => repo::search::load_chat_details(conn, scope, detail, prior)?,
+        };
+        let mut memo = host.resources.chat_summary.lock();
+        // A concurrent, more complete answer can finish during this read.
+        let covered = memo
+            .as_ref()
+            .is_some_and(|m| m.matches(generation, scope) && m.detail >= detail);
+        if !covered && !cancel.is_cancelled() && generation == host.db.any_generation() {
+            *memo = Some(Self {
+                at: Instant::now(),
+                generation,
+                scope: scope.clone(),
+                detail,
+                value: summary.clone(),
+            });
+        }
+        Ok(summary)
+    }
+
     pub(crate) fn expired(&self) -> bool {
         self.at.elapsed().as_secs() >= 300
     }
@@ -676,7 +718,7 @@ enum LibraryQuestion {
     Welcome,
     Thanks,
     Gear,
-    Overview,
+    Overview(ChatDetail),
     Totals,
     MediaTotals,
     Peak(CalendarPeriod, ChatMedia),
@@ -707,16 +749,20 @@ fn library_question(lower: &str) -> Option<LibraryQuestion> {
         | "who is in my library"
         | "who are in my pics"
         | "who are the people in my library"
-        | "list people in my library"
-        | "what's in my library"
+        | "list people in my library" => {
+            return Some(LibraryQuestion::Overview(ChatDetail::People))
+        }
+        "what's in my library"
         | "what is in my library"
         | "tell me about my photos"
-        | "summarize my library"
-        | "which folders are in my library"
+        | "summarize my library" => return Some(LibraryQuestion::Overview(ChatDetail::Full)),
+        "which folders are in my library"
         | "what folders are in my library"
         | "list folders in my library"
         | "what trips or folders do i have"
-        | "what folders do i have" => return Some(LibraryQuestion::Overview),
+        | "what folders do i have" => {
+            return Some(LibraryQuestion::Overview(ChatDetail::Collections))
+        }
         _ => {}
     }
     if let Some(what) = request.strip_prefix("how many ") {
@@ -796,10 +842,18 @@ fn peak_reply(media: ChatMedia, peak: Option<PeakPeriod>) -> String {
 /// Photo queries already have scope-aware place and file matching. Loading
 /// the date, tag and GPS breakdown for "striped" or "a beach trip" makes an
 /// ordinary search scan the whole library before it can start matching.
-fn needs_library_overview(lower: &str) -> bool {
+fn library_detail(
+    lower: &str,
+    question: Option<LibraryQuestion>,
+    direct: bool,
+) -> Option<ChatDetail> {
     let request = lower.trim_matches(|c: char| !c.is_alphanumeric());
-    if let Some(question) = library_question(lower) {
-        return question == LibraryQuestion::Overview;
+    if let Some(question) = question {
+        return match question {
+            LibraryQuestion::Overview(detail) if direct => Some(detail),
+            LibraryQuestion::Overview(_) => Some(ChatDetail::Full),
+            _ => None,
+        };
     }
     if request.starts_with("how many ")
         && [" from ", " with ", " of ", " in "]
@@ -807,12 +861,13 @@ fn needs_library_overview(lower: &str) -> bool {
             .any(|prep| request.contains(prep))
         && !request.ends_with("in my library")
     {
-        return false;
+        return None;
     }
-    truongphoto_ai::chat::sidecar::is_meta_library_question(lower)
+    (truongphoto_ai::chat::sidecar::is_meta_library_question(lower)
         || ["my trips", "my folders", "my places", "my albums"]
             .iter()
-            .any(|p| request.ends_with(p))
+            .any(|p| request.ends_with(p)))
+    .then_some(ChatDetail::Full)
 }
 
 fn library_totals(summary: &repo::search::LibraryChatSummary, by_media: bool) -> String {
@@ -1291,7 +1346,7 @@ pub async fn send_message(
     };
     let review_top_picks = top_picks.is_some();
     let clamped_tz_offset_min = req.tz_offset_minutes.map(|m| m.clamp(-14 * 60, 14 * 60));
-    let detailed = needs_library_overview(&lower);
+    let requested = library_detail(&lower, question, direct_answer);
     let host = state.clone();
     let cancel = turn.lease.cancel.clone();
     let default_paths = state.default_paths.clone();
@@ -1321,29 +1376,9 @@ pub async fn send_message(
             let mut control = top_picks.or_else(|| {
                 truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters)
             });
-            let library_summary = if detailed && control.is_none() && !cancel.is_cancelled() {
-                let cached = host
-                    .resources
-                    .chat_summary
-                    .lock()
-                    .as_ref()
-                    .filter(|m| m.generation == generation && m.scope == scope && !m.expired())
-                    .map(|m| m.value.clone());
-                if let Some(info) = cached {
-                    info
-                } else {
-                    let fresh = repo::search::load_library_chat_summary(conn, &scope)?;
-                    let mut memo = host.resources.chat_summary.lock();
-                    if !cancel.is_cancelled() && generation == host.db.any_generation() {
-                        *memo = Some(CachedSummary {
-                            at: Instant::now(),
-                            generation,
-                            scope: scope.clone(),
-                            value: fresh.clone(),
-                        });
-                    }
-                    fresh
-                }
+            let requested = requested.filter(|_| control.is_none() && !cancel.is_cancelled());
+            let library_summary = if let Some(detail) = requested {
+                CachedSummary::load(&host, conn, generation, &scope, detail, &cancel)?
             } else {
                 repo::search::quick_chat_summary(conn, &scope)?
             };
@@ -1366,7 +1401,7 @@ pub async fn send_message(
                     "I can find photos by person, date, place or camera. Try “Show my newest still photos” or ask “Which year had the most photos?”".into(),
                 ),
                 Some(LibraryQuestion::Thanks) if direct_answer => Some("You’re welcome!".into()),
-                Some(LibraryQuestion::Gear | LibraryQuestion::Overview) if direct_answer => {
+                Some(LibraryQuestion::Gear | LibraryQuestion::Overview(_)) if direct_answer => {
                     Some(synthesize_grounded_answer(&lower, &library_summary, &cameras, &lenses))
                 }
                 Some(LibraryQuestion::Totals) => Some(library_totals(&library_summary, false)),
@@ -2499,6 +2534,26 @@ pub async fn resolve_plan(
 }
 
 #[test]
+fn cached_chat_details_require_a_current_snapshot_and_the_same_visibility() {
+    use truongphoto_core::RbacScope;
+    let allowed = RbacScope::RestrictedFolders(vec!["a".to_owned()]);
+    let mut cached = CachedSummary {
+        at: Instant::now(),
+        generation: 42,
+        scope: allowed.clone(),
+        detail: ChatDetail::People,
+        value: Default::default(),
+    };
+    assert!(cached.matches(42, &allowed));
+    assert!(!cached.matches(43, &allowed));
+    assert!(!cached.matches(42, &RbacScope::AdminAll));
+    assert!(!cached.matches(42, &RbacScope::RestrictedFolders(vec!["b".to_owned()])));
+    assert!(!cached.matches(42, &RbacScope::RestrictedFolders(vec![])));
+    cached.scope = RbacScope::AdminAll;
+    assert!(!cached.matches(42, &allowed));
+}
+
+#[test]
 fn only_overview_prompts_scan_the_library() {
     for query in [
         "what trips or folders do i have?",
@@ -2508,7 +2563,10 @@ fn only_overview_prompts_scan_the_library() {
         "show me my trips",
         "where have i been?",
     ] {
-        assert!(needs_library_overview(query), "{query}");
+        assert!(
+            library_detail(query, library_question(query), true).is_some(),
+            "{query}"
+        );
     }
     for query in [
         "show me my favorite photos from our beach trip last summer",
@@ -2520,7 +2578,10 @@ fn only_overview_prompts_scan_the_library() {
         "how many items and favorites are in my library?",
         "hello!",
     ] {
-        assert!(!needs_library_overview(query), "{query}");
+        assert!(
+            library_detail(query, library_question(query), true).is_none(),
+            "{query}"
+        );
     }
 }
 
@@ -2534,17 +2595,31 @@ fn only_unqualified_library_facts_bypass_chat() {
         ("which camera do i use the most?", LibraryQuestion::Gear),
         (
             "which folders are in my library?",
-            LibraryQuestion::Overview,
+            LibraryQuestion::Overview(ChatDetail::Collections),
         ),
-        ("who is in my photos?", LibraryQuestion::Overview),
-        ("what's in my library?", LibraryQuestion::Overview),
+        (
+            "who is in my photos?",
+            LibraryQuestion::Overview(ChatDetail::People),
+        ),
+        (
+            "list people in my library",
+            LibraryQuestion::Overview(ChatDetail::People),
+        ),
+        (
+            "what's in my library?",
+            LibraryQuestion::Overview(ChatDetail::Full),
+        ),
     ] {
         assert_eq!(library_question(request), Some(topic), "{request}");
-        assert_eq!(
-            needs_library_overview(request),
-            topic == LibraryQuestion::Overview,
-            "{request}"
-        );
+        let direct = library_detail(request, Some(topic), true);
+        let model = library_detail(request, Some(topic), false);
+        if let LibraryQuestion::Overview(detail) = topic {
+            assert_eq!(direct, Some(detail), "{request}");
+            assert_eq!(model, Some(ChatDetail::Full), "{request}");
+        } else {
+            assert_eq!(direct, None, "{request}");
+            assert_eq!(model, None, "{request}");
+        }
     }
     for request in [
         "who is in my photos from portland?",

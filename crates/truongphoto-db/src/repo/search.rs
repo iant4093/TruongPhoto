@@ -1103,7 +1103,7 @@ pub fn list_distinct_gear(
 }
 
 /// RBAC-scoped overview of visible library contents for conversational AI grounding.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LibraryChatSummary {
     pub total_assets: i64,
     pub favorite_count: i64,
@@ -1213,6 +1213,92 @@ pub fn peak_chat_period(
     Ok(Some(PeakPeriod { label, count, tied }))
 }
 
+/// Select the first event beneath a year, or the only folder for a
+/// shallower path. Imported paths can have either style of separator.
+fn chat_collection<'a>(path: &'a str, root: &'a str) -> &'a str {
+    let mut parts = path.split(['/', '\\']);
+    let first = parts.next().unwrap_or_default();
+    let Some(second) = parts.next().filter(|_| !first.is_empty()) else {
+        return root;
+    };
+    if !second.is_empty() && parts.next().is_some() {
+        second
+    } else {
+        first
+    }
+}
+
+fn chat_collections(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<(String, i64)>> {
+    // Keep a single count per distinct label. Adjacent rows for a Live
+    // Photo or a RAW pair must count once for each collection it appears in.
+    let mut args = Vec::new();
+    let visible = rbac_sql::folder_clause("a", scope, &mut args);
+    // Both orders keep each asset's files adjacent. Use the folder/capture
+    // index for restricted profiles so SQLite needn't sort their entire list.
+    let order = match scope {
+        RbacScope::AdminAll => "a.rowid",
+        RbacScope::RestrictedFolders(_) => "a.folder_id, a.capture_at_ms DESC, a.id DESC",
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT a.rowid, af.rel_path, COALESCE(NULLIF(TRIM(f.name), ''), 'Library')
+         FROM assets a JOIN asset_files af ON af.asset_id=a.id
+         LEFT JOIN folders f ON f.id=a.folder_id
+         WHERE a.deleted_at_ms IS NULL AND a.is_hidden=0 AND {visible}
+         ORDER BY {order}"
+    ))?;
+    let mut rows = stmt.query(params_from_iter(args))?;
+    let mut groups = HashMap::<String, (i64, i64)>::new();
+    while let Some(row) = rows.next()? {
+        let asset: i64 = row.get(0)?;
+        let text = |column| {
+            row.get_ref(column)?.as_str().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        };
+        let label = chat_collection(text(1)?, text(2)?);
+        if let Some((last, n)) = groups.get_mut(label) {
+            if *last != asset {
+                *last = asset;
+                *n += 1;
+            }
+        } else {
+            groups.insert(label.to_owned(), (asset, 1));
+        }
+    }
+
+    // A library can have a different subdirectory for every import.
+    // Retain only the best twenty while draining the map.
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let mut top = BinaryHeap::with_capacity(20);
+    for (name, (_, count)) in groups {
+        let entry = (Reverse(count), name);
+        if top.len() == 20 {
+            if top.peek().is_some_and(|worst| entry >= *worst) {
+                continue;
+            }
+            top.pop();
+        }
+        top.push(entry);
+    }
+    Ok(top
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(Reverse(count), name)| (name, count))
+        .collect())
+}
+
+/// Each level includes everything needed by the preceding levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChatDetail {
+    People,
+    Collections,
+    Full,
+}
+
 /// Computes an RBAC-scoped summary of the visible library (total count, favorites, media kinds,
 /// capture date span, busiest months/years, top subfolder/event groups, GPS places, cameras/lenses,
 /// active tags, and named people with photo counts).
@@ -1220,50 +1306,44 @@ pub fn load_library_chat_summary(
     conn: &Connection,
     scope: &RbacScope,
 ) -> DbResult<LibraryChatSummary> {
+    load_chat_details(conn, scope, ChatDetail::Full, None)
+}
+
+/// Requests answered directly need only the visible people and collections
+/// used in the reply and its follow-up suggestions. Preserve the complete
+/// context for prompts sent to a model. Callers may pass a smaller overview
+/// only for the same folder scope and library generation.
+pub fn load_chat_details(
+    conn: &Connection,
+    scope: &RbacScope,
+    detail: ChatDetail,
+    prior: Option<(ChatDetail, LibraryChatSummary)>,
+) -> DbResult<LibraryChatSummary> {
     // Counts by type, lens and camera already follow visibility, metadata
     // edits and favorite changes in chat_facets. Only gather the additional
     // information needed for a library overview here.
-    let basic = quick_chat_summary(conn, scope)?;
-    if basic.total_assets == 0 {
+    let (ready, mut basic) = if let Some((loaded, summary)) = prior {
+        (Some(loaded), summary)
+    } else {
+        (None, quick_chat_summary(conn, scope)?)
+    };
+    if basic.total_assets == 0 || ready >= Some(detail) {
         return Ok(basic);
     }
 
-    // Event folders may be nested below a watched folder.
-    let mut params_f: Vec<Value> = Vec::new();
-    let folder_f = rbac_sql::folder_clause("a", scope, &mut params_f);
-    let folders_sql = format!(
-        "SELECT
-             CASE
-                 WHEN instr(replace(af.rel_path, '\\', '/'), '/') > 1 THEN
-                     CASE
-                         WHEN instr(substr(replace(af.rel_path, '\\', '/'), instr(replace(af.rel_path, '\\', '/'), '/') + 1), '/') > 1 THEN
-                             substr(
-                                 substr(replace(af.rel_path, '\\', '/'), instr(replace(af.rel_path, '\\', '/'), '/') + 1),
-                                 1,
-                                 instr(substr(replace(af.rel_path, '\\', '/'), instr(replace(af.rel_path, '\\', '/'), '/') + 1), '/') - 1
-                             )
-                         ELSE
-                             substr(replace(af.rel_path, '\\', '/'), 1, instr(replace(af.rel_path, '\\', '/'), '/') - 1)
-                     END
-                 ELSE COALESCE(NULLIF(TRIM(f.name), ''), 'Library')
-             END AS grp,
-             COUNT(DISTINCT a.id) AS cnt
-         FROM assets a
-         JOIN asset_files af ON af.asset_id = a.id
-         LEFT JOIN folders f ON f.id = a.folder_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND {folder_f}
-         GROUP BY grp
-         ORDER BY cnt DESC, grp ASC
-         LIMIT 20"
-    );
-    let mut folders_stmt = conn.prepare(&folders_sql)?;
-    let folders = folders_stmt
-        .query_map(params_from_iter(params_f), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    if ready.is_none() {
+        basic.person_counts = chat_person_counts(conn, scope)?;
+        basic.folders = chat_collections(conn, scope)?;
+    }
+    if detail == ChatDetail::People {
+        return Ok(basic);
+    }
+    if ready < Some(ChatDetail::Collections) {
+        basic.top_places = chat_top_places(conn, scope)?;
+    }
+    if detail == ChatDetail::Collections {
+        return Ok(basic);
+    }
 
     // Top active tags.
     let mut params_tag: Vec<Value> = Vec::new();
@@ -1284,62 +1364,6 @@ pub fn load_library_chat_summary(
     let mut tags_stmt = conn.prepare(&tags_sql)?;
     let top_tags = tags_stmt
         .query_map(params_from_iter(params_tag), |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // Visible named people with distinct asset counts (always exclude hidden people).
-    let mut params_p: Vec<Value> = Vec::new();
-    let folder_p = rbac_sql::folder_clause("a", scope, &mut params_p);
-    let people_sql = format!(
-        "SELECT TRIM(p.name) AS pname, COUNT(DISTINCT a.id) AS cnt
-         FROM people p
-         JOIN faces fc ON fc.person_id = p.id
-         JOIN assets a ON a.id = fc.asset_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND p.is_hidden = 0
-           AND {folder_p}
-           AND p.name IS NOT NULL
-           AND TRIM(p.name) != ''
-         GROUP BY p.id
-         ORDER BY cnt DESC, pname ASC
-         LIMIT 25"
-    );
-    let mut people_stmt = conn.prepare(&people_sql)?;
-    let person_counts = people_stmt
-        .query_map(params_from_iter(params_p), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // Top GPS reverse-geocoded places.
-    let mut params_geo: Vec<Value> = Vec::new();
-    let folder_geo = rbac_sql::folder_clause("v", scope, &mut params_geo);
-    let places_sql = format!(
-        "SELECT
-             CASE
-                 WHEN NULLIF(TRIM(v.effective_geo_city), '') IS NOT NULL
-                      AND NULLIF(TRIM(v.effective_geo_country), '') IS NOT NULL
-                     THEN TRIM(v.effective_geo_city) || ', ' || TRIM(v.effective_geo_country)
-                 WHEN NULLIF(TRIM(v.effective_geo_city), '') IS NOT NULL
-                     THEN TRIM(v.effective_geo_city)
-                 ELSE TRIM(v.effective_geo_country)
-             END AS place,
-             COUNT(*) AS cnt
-         FROM v_assets_effective v
-         WHERE v.deleted_at_ms IS NULL
-           AND v.is_hidden = 0
-           AND {folder_geo}
-           AND (NULLIF(TRIM(v.effective_geo_city), '') IS NOT NULL
-                OR NULLIF(TRIM(v.effective_geo_country), '') IS NOT NULL)
-         GROUP BY place
-         ORDER BY cnt DESC, place ASC
-         LIMIT 15"
-    );
-    let mut places_stmt = conn.prepare(&places_sql)?;
-    let top_places = places_stmt
-        .query_map(params_from_iter(params_geo), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?
         .collect::<Result<Vec<_>, _>>()?;
 
     // One pass over capture dates supplies the range, the twelve most
@@ -1380,14 +1404,75 @@ pub fn load_library_chat_summary(
     top_months.truncate(12);
     Ok(LibraryChatSummary {
         date_range,
-        folders,
         top_tags,
-        person_counts,
-        top_places,
         year_counts,
         top_months,
         ..basic
     })
+}
+
+fn chat_person_counts(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<(String, i64)>> {
+    // Visible named people with distinct asset counts (always exclude hidden people).
+    let mut params_p: Vec<Value> = Vec::new();
+    let folder_p = rbac_sql::folder_clause("a", scope, &mut params_p);
+    let people_sql = format!(
+        "SELECT TRIM(p.name) AS pname, COUNT(DISTINCT a.id) AS cnt
+         FROM people p
+         JOIN faces fc ON fc.person_id = p.id
+         JOIN assets a ON a.id = fc.asset_id
+         WHERE a.deleted_at_ms IS NULL
+           AND a.is_hidden = 0
+           AND p.is_hidden = 0
+           AND {folder_p}
+           AND p.name IS NOT NULL
+           AND TRIM(p.name) != ''
+         GROUP BY p.id
+         ORDER BY cnt DESC, pname ASC
+         LIMIT 25"
+    );
+    let mut people_stmt = conn.prepare(&people_sql)?;
+    let person_counts = people_stmt
+        .query_map(params_from_iter(params_p), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(person_counts)
+}
+
+fn chat_top_places(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<(String, i64)>> {
+    // Top GPS reverse-geocoded places.
+    let mut params_geo: Vec<Value> = Vec::new();
+    let folder_geo = rbac_sql::folder_clause("v", scope, &mut params_geo);
+    let places_sql = format!(
+        "SELECT
+             CASE
+                 WHEN NULLIF(TRIM(v.effective_geo_city), '') IS NOT NULL
+                      AND NULLIF(TRIM(v.effective_geo_country), '') IS NOT NULL
+                     THEN TRIM(v.effective_geo_city) || ', ' || TRIM(v.effective_geo_country)
+                 WHEN NULLIF(TRIM(v.effective_geo_city), '') IS NOT NULL
+                     THEN TRIM(v.effective_geo_city)
+                 ELSE TRIM(v.effective_geo_country)
+             END AS place,
+             COUNT(*) AS cnt
+         FROM v_assets_effective v
+         WHERE v.deleted_at_ms IS NULL
+           AND v.is_hidden = 0
+           AND {folder_geo}
+           AND (NULLIF(TRIM(v.effective_geo_city), '') IS NOT NULL
+                OR NULLIF(TRIM(v.effective_geo_country), '') IS NOT NULL)
+         GROUP BY place
+         ORDER BY cnt DESC, place ASC
+         LIMIT 15"
+    );
+    let mut places_stmt = conn.prepare(&places_sql)?;
+    let top_places = places_stmt
+        .query_map(params_from_iter(params_geo), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(top_places)
 }
 
 /// Lists active, RBAC-scoped assets matching deterministic metadata filters (`sql_only` / `filters` mode).
@@ -2094,6 +2179,105 @@ mod facet_tests {
         let none = load_library_chat_summary(&db, &RbacScope::RestrictedFolders(vec![]))?;
         assert_eq!(none.date_range, None);
         assert!(none.year_counts.is_empty() && none.top_months.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn collection_labels_preserve_nested_and_windows_paths() {
+        for (path, label) in [
+            ("photo.jpg", "Root"),
+            ("a/b.jpg", "a"),
+            (r"2025\山と海\file.raw", "山と海"),
+            (r"Album/Trip\lake\x.heic", "Trip"),
+            ("album//x.jpg", "album"),
+            ("/outside.jpg", "Root"),
+            ("Year/Events/", "Events"),
+        ] {
+            assert_eq!(chat_collection(path, "Root"), label, "{path}");
+        }
+    }
+
+    #[test]
+    fn direct_overviews_expand_without_losing_scope_or_counting_pairs_twice() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch(r"INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+            VALUES('f','  Camera  ','/f',1,1),('p','Private','/p',1,1);
+            INSERT INTO assets(id,folder_id,kind,capture_at_ms,is_hidden,deleted_at_ms,created_at_ms,updated_at_ms)
+            VALUES('a','f','photo',1,0,NULL,1,1),('b','f','photo',1,0,NULL,1,1),('c','f','photo',2,0,NULL,1,1),
+                  ('t','f','photo',2,0,2,1,1),('h','f','photo',2,1,NULL,1,1),('p','p','photo',2,0,NULL,1,1);
+            INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+            SELECT id,id,folder_id,CASE id WHEN 'a' THEN '2025/Beach/a.jpg' WHEN 'b' THEN 'Beach\b.jpg' WHEN 'c' THEN 'c.jpg' ELSE 'Other/'||id||'.jpg' END,
+            'primary','image/jpeg','jpg',10,1,id,1,1 FROM assets;
+            INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+            VALUES('motion','a','f','2025\Beach\a.mov','live_video','video/quicktime','mov',12,1,'motion',1,1),
+                  ('raw','b','f','Camera/b.raw','raw','image/raw','raw',23,1,'raw',1,1);
+            INSERT INTO user_overrides(asset_id,geo_city,updated_at_ms)
+            SELECT id,CASE id WHEN 'b' THEN 'Honolulu' WHEN 'c' THEN NULL WHEN 'a' THEN 'Honolulu' ELSE 'Elsewhere' END,1 FROM assets;
+            INSERT INTO people(id,name,is_hidden,created_at_ms,updated_at_ms) VALUES('x','Alex',0,1,1),('y','Hidden',1,1,1);
+            INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,created_at_ms,updated_at_ms)
+            SELECT id,id,CASE WHEN id='c' THEN 'y' ELSE 'x' END,0,0,0.25,0.25,0.99,1,1 FROM assets;
+            INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,created_at_ms,updated_at_ms)
+            VALUES('extra','a','x',0.5,0.5,0.25,0.25,0.99,1,1);")?;
+        let scope = RbacScope::RestrictedFolders(vec!["f".into()]);
+        let people = load_chat_details(&db, &scope, ChatDetail::People, None)?;
+        assert_eq!(people.total_assets, 3);
+        assert_eq!(people.person_counts, vec![("Alex".into(), 2)]);
+        assert_eq!(
+            people.folders,
+            vec![("Beach".into(), 2), ("Camera".into(), 2)]
+        );
+        assert!(people.top_places.is_empty() && people.date_range.is_none());
+        let trips = load_chat_details(
+            &db,
+            &scope,
+            ChatDetail::Collections,
+            Some((ChatDetail::People, people)),
+        )?;
+        assert_eq!(trips.top_places, vec![("Honolulu".into(), 2)]);
+        assert!(trips.date_range.is_none());
+        let expected = load_library_chat_summary(&db, &scope)?;
+        let full = load_chat_details(
+            &db,
+            &scope,
+            ChatDetail::Full,
+            Some((ChatDetail::Collections, trips)),
+        )?;
+        assert_eq!(full, expected);
+        assert_eq!(full.year_counts, vec![("1970".into(), 3)]);
+        let again = load_chat_details(
+            &db,
+            &scope,
+            ChatDetail::People,
+            Some((ChatDetail::Full, full)),
+        )?;
+        assert_eq!(again, expected);
+        let all = load_library_chat_summary(&db, &RbacScope::AdminAll)?;
+        assert_eq!(all.person_counts, vec![("Alex".into(), 3)]);
+        assert_eq!(all.folders.last(), Some(&("Other".into(), 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn most_common_collections_keep_alphabetic_ties_at_the_limit() -> DbResult<()> {
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+            VALUES('f','Camera','/f',1,1);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<102)
+            INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+            SELECT printf('%03d',i),'f','photo',i,1,1 FROM n;
+            INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+            SELECT id,id,'f',(CASE WHEN id>'099' THEN 'Zoo' ELSE id END)||'/'||id||'.jpg',
+              'primary','image/jpeg','jpg',10,1,id,1,1 FROM assets;")?;
+        let names = chat_collections(&db, &RbacScope::AdminAll)?;
+        assert_eq!(names.len(), 20);
+        assert_eq!(names[0], ("Zoo".into(), 3));
+        for (i, (label, n)) in names.iter().enumerate().skip(1) {
+            assert_eq!(label, &format!("{i:03}"));
+            assert_eq!(*n, 1);
+        }
         Ok(())
     }
 
