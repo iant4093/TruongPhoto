@@ -4481,7 +4481,14 @@ mod tests {
         ] {
             let mut plan = order.clone();
             sanitize_sidecar_plan(request, &prior, &[], &[], fixed_now(), &mut plan);
-            assert_eq!(plan.sort_by.as_deref(), expected, "{request}");
+            // A favorites refinement returns just the new condition. The
+            // router merges it with the active filters before searching.
+            let merged = merge_router_plan(&prior, &plan);
+            assert_eq!(merged.sort_by.as_deref(), expected, "{request}");
+            if request == "Only show favorites" {
+                assert!(!plan.clear_prior_filters);
+                assert_eq!(merged.favorite, Some(true));
+            }
         }
     }
 
