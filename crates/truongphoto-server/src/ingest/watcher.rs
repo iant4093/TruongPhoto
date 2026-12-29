@@ -1,4 +1,4 @@
-use crate::ingest::scanner::ingest_single_file;
+use crate::ingest::scanner::{ingest_single_file, IngestOrigin};
 use crate::state::AppState;
 use notify::{
     event::{EventKind, ModifyKind},
@@ -374,15 +374,18 @@ async fn process_debounced_paths(
         let mut gone = Vec::new();
         let mut rescan = false;
         for path in paths {
-            if path.is_dir() {
-                rescan = true;
-            } else if !path.exists() {
-                match rel_path_of_removed(&root, &path) {
-                    Some(rel) => gone.push(rel),
-                    None => rescan = true,
+            // A busy or inaccessible file is not evidence of removal.
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => rescan = true,
+                Ok(meta) if meta.is_file() && classify_path(&path).is_some() => files.push(path),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match rel_path_of_removed(&root, &path) {
+                        Some(rel) => gone.push(rel),
+                        None => rescan = true,
+                    }
                 }
-            } else if classify_path(&path).is_some() {
-                files.push(path);
+                Err(_) => rescan = true,
             }
         }
         (files, gone, rescan)
@@ -405,6 +408,7 @@ async fn process_debounced_paths(
     {
         return;
     }
+    let mut changed = false;
     if !gone.is_empty() && !trigger_rescan {
         let fid = folder.id.clone();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -431,10 +435,7 @@ async fn process_debounced_paths(
         {
             Ok((true, _)) => trigger_rescan = true,
             Ok((false, true)) => {
-                let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
-                    folder_id: folder.id.clone(),
-                    action: "scanned".to_string(),
-                });
+                changed = true;
                 // Unless the file comes back (or is moved into another library folder) within
                 // the grace period, its photo is removed then.
                 crate::ingest::scanner::schedule_missing_purge(state, folder.id.clone());
@@ -451,16 +452,28 @@ async fn process_debounced_paths(
         if cancel.is_cancelled() {
             return;
         }
-        if let Err(err) = ingest_single_file(state, &folder, &path).await {
-            tracing::warn!(
-                folder_id = %folder.id,
-                path = %path.display(),
-                error = %err,
-                "targeted watcher ingest failed"
-            );
+        match ingest_single_file(state, &folder, &path, IngestOrigin::Watcher).await {
+            Ok(Some(item)) => changed |= item.changed,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    folder_id = %folder.id,
+                    path = %path.display(),
+                    error = %err,
+                    "targeted watcher ingest failed"
+                );
+                trigger_rescan = true;
+            }
         }
     }
 
+    // Announce once after all writes, including both halves of a rename.
+    if changed && !cancel.is_cancelled() {
+        let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+            folder_id: folder.id.clone(),
+            action: "scanned".into(),
+        });
+    }
     if trigger_rescan && !cancel.is_cancelled() {
         let _ = state.scanner.enqueue_folder_scan(state, folder.id).await;
     }

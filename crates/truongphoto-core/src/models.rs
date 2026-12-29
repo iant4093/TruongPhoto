@@ -822,6 +822,8 @@ pub struct AssetFileView {
     /// Local change detection only. Never include this in the API.
     #[serde(skip)]
     pub content_blake3: Option<[u8; 32]>,
+    #[serde(skip)]
+    pub rescan_required: bool,
     pub content_identifier: Option<String>,
     pub embedded_video_offset: Option<u64>,
     pub embedded_video_length: Option<u64>,
@@ -2339,6 +2341,7 @@ mod tests {
                 mtime_ms: 1_700_000_000_000,
                 partial_blake3: "deadbeef".to_string(),
                 content_blake3: None,
+                rescan_required: false,
                 content_identifier: Some("CID-123".to_string()),
                 embedded_video_offset: None,
                 embedded_video_length: None,

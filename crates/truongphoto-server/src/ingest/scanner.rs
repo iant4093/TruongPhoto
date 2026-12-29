@@ -511,7 +511,7 @@ async fn run_folder_scan(
 
     // Whether this scan changed anything; an unchanged rescan stays quiet so open apps and phones
     // don't reload the whole library for nothing.
-    let mut library_changed = !candidates.is_empty();
+    let mut library_changed = false;
     // When this scan marked files missing: its own purge at the end keeps those (a file moved
     // into a folder whose scan is still queued is relinked there), and the guarded purge
     // scheduled at the end removes them once no scan is running or queued.
@@ -558,7 +558,7 @@ async fn run_folder_scan(
     let mut processed = 0u64;
     let mut last_progress_at = Instant::now();
     let mut iter = candidates.into_iter().peekable();
-    let mut active: JoinSet<anyhow::Result<()>> = JoinSet::new();
+    let mut active: JoinSet<anyhow::Result<bool>> = JoinSet::new();
     // Failures are summed up in one line (a drive unplugged mid-scan fails every file).
     let mut failed_files = 0u64;
     let mut first_failure: Option<String> = None;
@@ -583,8 +583,9 @@ async fn run_folder_scan(
                 let fld = folder.clone();
                 let tdir = thumbs_dir.clone();
                 active.spawn(async move {
-                    let _ = process_candidate_file(&st, &fld, &tdir, cand, true).await?;
-                    Ok(())
+                    let item =
+                        process_candidate_file(&st, &fld, &tdir, cand, IngestOrigin::Scan).await?;
+                    Ok(item.is_some_and(|file| file.changed))
                 });
             }
         }
@@ -607,7 +608,7 @@ async fn run_folder_scan(
             res = active.join_next() => {
                 if let Some(join_res) = res {
                     match join_res {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(updated)) => library_changed |= updated,
                         Ok(Err(err)) => {
                             failed_files += 1;
                             if first_failure.is_none() {
@@ -615,6 +616,8 @@ async fn run_folder_scan(
                             }
                         }
                         Err(join_err) => {
+                            failed_files += 1;
+                            first_failure.get_or_insert_with(||join_err.to_string());
                             tracing::warn!(folder_id = %folder.id, error = %join_err, "ingest worker panicked");
                         }
                     }
@@ -1076,7 +1079,11 @@ fn walk_folder_candidates(
         let mtime_ms = system_time_to_ms(meta.modified().ok());
 
         if let Some(ex) = known {
-            if !ex.is_missing && ex.file_size == file_size && ex.mtime_ms == mtime_ms {
+            if !ex.is_missing
+                && !ex.rescan_required
+                && ex.file_size == file_size
+                && ex.mtime_ms == mtime_ms
+            {
                 continue;
             }
         }
@@ -1116,12 +1123,40 @@ fn walk_folder_candidates(
     }
 }
 
-/// Reusable single-file ingest entry point used by folder scanner, FS watcher, and streaming uploads.
-pub async fn ingest_single_file(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IngestOrigin {
+    Scan,
+    Upload,
+    Watcher,
+}
+
+pub(crate) struct Ingested {
+    pub asset_id: String,
+    pub changed: bool,
+}
+
+impl Ingested {
+    fn unchanged(asset_id: String) -> Self {
+        Self {
+            asset_id,
+            changed: false,
+        }
+    }
+    fn changed(asset_id: String) -> Self {
+        Self {
+            asset_id,
+            changed: true,
+        }
+    }
+}
+
+/// Imports a single upload or an explicit change reported by the filesystem.
+pub(crate) async fn ingest_single_file(
     state: &Arc<AppState>,
     folder: &FolderRecord,
     abs_path: &Path,
-) -> Result<Option<String>, anyhow::Error> {
+    origin: IngestOrigin,
+) -> anyhow::Result<Option<Ingested>> {
     let sym_meta = match tokio::fs::symlink_metadata(abs_path).await {
         Ok(m) => m,
         Err(_) => return Ok(None),
@@ -1163,19 +1198,6 @@ pub async fn ingest_single_file(
         );
     };
 
-    let fid = folder.id.clone();
-    let rpath = rel_path.clone();
-    let existing = state
-        .db
-        .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rpath))
-        .await?;
-
-    if let Some(ex) = existing {
-        if !ex.is_missing && ex.file_size == file_size && ex.mtime_ms == mtime_ms {
-            return Ok(Some(ex.asset_id));
-        }
-    }
-
     let default_paths = state.default_paths.clone();
     let settings = state
         .db
@@ -1190,8 +1212,8 @@ pub async fn ingest_single_file(
         mtime_ms,
     };
 
-    let final_id = process_candidate_file(state, folder, &thumbs_dir, cand, false).await?;
-    if final_id.is_some() {
+    let final_id = process_candidate_file(state, folder, &thumbs_dir, cand, origin).await?;
+    if final_id.as_ref().is_some_and(|result| result.changed) {
         state.ai.notify_work();
     }
     Ok(final_id)
@@ -1254,8 +1276,8 @@ async fn process_candidate_file(
     folder: &FolderRecord,
     thumbs_dir: &Path,
     cand: CandidateFile,
-    use_batched_write: bool,
-) -> Result<Option<String>, anyhow::Error> {
+    origin: IngestOrigin,
+) -> anyhow::Result<Option<Ingested>> {
     // One import per file at a time: an upload and the watcher's event for the same new file
     // would otherwise both decode it. The second one finds it recorded and stops here.
     let _same_file = state
@@ -1269,8 +1291,20 @@ async fn process_candidate_file(
         .await?;
     let (size, mtime) = (cand.file_size, cand.mtime_ms);
     if let Some(ex) = &recorded {
-        if ex.purge_claimed || (!ex.is_missing && ex.file_size == size && ex.mtime_ms == mtime) {
-            return Ok(Some(ex.asset_id.clone()));
+        // Explicit writes can preserve the old timestamp and length. Routine
+        // walks still skip unchanged files without opening the originals.
+        let metadata_matches =
+            !ex.is_missing && !ex.rescan_required && ex.file_size == size && ex.mtime_ms == mtime;
+        if ex.purge_claimed || (origin != IngestOrigin::Watcher && metadata_matches) {
+            return Ok(Some(Ingested::unchanged(ex.asset_id.clone())));
+        }
+        if ex.trashed
+            && ex.rescan_required
+            && origin == IngestOrigin::Scan
+            && ex.file_size == size
+            && ex.mtime_ms == mtime
+        {
+            return Ok(Some(Ingested::unchanged(ex.asset_id.clone())));
         }
     }
 
@@ -1303,7 +1337,18 @@ async fn process_candidate_file(
         if old.trashed && comparison == ContentMatch::Unverified {
             // The old date is part of the guard against emptying Trash over
             // a different file. Do not advance it until the item is restored.
-            return Ok(Some(old.asset_id));
+            let asset_id = old.asset_id.clone();
+            if old.rescan_required
+                || state
+                    .db
+                    .write_bookkeeping(move |conn| {
+                        repo::ingest::require_rescan_after_restore(conn, &old)
+                    })
+                    .await?
+            {
+                return Ok(Some(Ingested::unchanged(asset_id)));
+            }
+            anyhow::bail!("Trash entry changed during import");
         }
         if old.is_missing && comparison == ContentMatch::Different {
             // A new photo saved at a recently removed path should not inherit
@@ -1313,6 +1358,9 @@ async fn process_candidate_file(
         } else if comparison == ContentMatch::Same {
             // Only a date change or a reappearing file. Skip the image decoder.
             let reappeared = old.is_missing;
+            if !reappeared && !old.rescan_required && old.mtime_ms == mtime {
+                return Ok(Some(Ingested::unchanged(old.asset_id)));
+            }
             let touch = move |conn: &mut truongphoto_db::rusqlite::Connection| {
                 repo::ingest::touch_unchanged_file(conn, &old, mtime)
             };
@@ -1322,7 +1370,10 @@ async fn process_candidate_file(
                 state.db.write_bookkeeping(touch).await?
             };
             if let Some(asset_id) = touched {
-                return Ok(Some(asset_id));
+                return Ok(Some(Ingested {
+                    asset_id,
+                    changed: reappeared,
+                }));
             }
         } else {
             replaced_asset = Some(old.asset_id);
@@ -1380,7 +1431,7 @@ async fn process_candidate_file(
             })
             .await
         {
-            Ok(relinked_asset_id) => return Ok(Some(relinked_asset_id)),
+            Ok(relinked_asset_id) => return Ok(Some(Ingested::changed(relinked_asset_id))),
             // Another concurrent ingest/scan worker already relinked this missing row;
             // fall through to normal ingestion rather than dropping or deleting the file.
             Err(truongphoto_db::DbError::NotFound(_)) => {}
@@ -1516,7 +1567,7 @@ async fn process_candidate_file(
             Ok(())
         };
 
-    let written = if use_batched_write {
+    let written = if origin == IngestOrigin::Scan {
         state.db.write_batched(move |tx| write_file(tx)).await
     } else {
         state.db.write(move |conn| write_file(conn)).await
@@ -1563,7 +1614,7 @@ async fn process_candidate_file(
             state.ai.notify_work();
         }
     }
-    Ok(final_id)
+    Ok(final_id.map(Ingested::changed))
 }
 
 /// Deletes the thumbnails that no photo uses after a file was ingested: this file's own new one
@@ -1835,6 +1886,7 @@ mod scan_turn_tests {
                             file_size: 3,
                             mtime_ms: mtime,
                             is_missing: matches!(id, "old" | "returned"),
+                            rescan_required: false,
                         },
                     )
                 })

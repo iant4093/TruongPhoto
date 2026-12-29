@@ -435,6 +435,14 @@ async fn purge_batch(
             continue;
         }
 
+        if let Some(file) = candidate.files.iter().find(|f| f.rescan_required) {
+            report.partial_errors.push(format!(
+                "Kept {} in Trash because the original may have changed. Restore it and rescan its folder.",
+                file.rel_path
+            ));
+            continue;
+        }
+
         if !candidate.allow_disk_delete {
             let selected = candidate.clone();
             let aid = candidate.asset_id.clone();
@@ -811,7 +819,10 @@ fn verified_file(root: &Path, file: &AssetFileView) -> std::io::Result<Option<Pa
         "the file changed after it was moved to Trash. Restore it and rescan its folder before trying again",
     )
     };
-    if !file_matches_record(&metadata, file) || file.partial_blake3.is_empty() {
+    if file.rescan_required
+        || !file_matches_record(&metadata, file)
+        || file.partial_blake3.is_empty()
+    {
         return Err(changed());
     }
     if let Some(expected) = file.content_blake3 {
@@ -1034,6 +1045,7 @@ mod purge_tests {
             file_size: 5,
             mtime_ms: modified,
             content_blake3: None,
+            rescan_required: false,
             partial_blake3: truongphoto_core::fingerprint::partial_blake3_path(&original).unwrap(),
             content_identifier: None,
             embedded_video_offset: None,
@@ -1089,6 +1101,9 @@ mod purge_tests {
         larger.mtime_ms = disk_time();
         assert!(verified_file(root, &larger).is_err());
         larger.content_blake3 = None;
+        larger.rescan_required = true;
+        assert!(verified_file(root, &larger).is_err());
+        larger.rescan_required = false;
         larger.mtime_ms -= 1;
         assert!(verified_file(root, &larger).is_err());
         larger.mtime_ms = disk_time() - 3_600_000;

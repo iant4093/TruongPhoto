@@ -16,6 +16,7 @@ pub struct ExistingFileEntry {
     pub partial_blake3: String,
     pub content_blake3: Option<[u8; 32]>,
     pub is_missing: bool,
+    pub rescan_required: bool,
     pub file_role: String,
     pub trashed: bool,
     pub purge_claimed: bool,
@@ -58,6 +59,7 @@ fn existing_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExistingFileEntry>
         file_role: row.get(8)?,
         trashed: row.get(9)?,
         purge_claimed: row.get(10)?,
+        rescan_required: row.get(11)?,
     })
 }
 
@@ -155,6 +157,7 @@ pub struct IndexedFile {
     pub file_size: u64,
     pub mtime_ms: i64,
     pub is_missing: bool,
+    pub rescan_required: bool,
 }
 
 pub fn list_folder_file_index(
@@ -162,7 +165,7 @@ pub fn list_folder_file_index(
     folder_id: &str,
 ) -> DbResult<HashMap<String, IndexedFile>> {
     let mut stmt = conn.prepare(
-        "SELECT rel_path, id, file_size, mtime_ms, is_missing
+        "SELECT rel_path, id, file_size, mtime_ms, is_missing, rescan_required
          FROM asset_files WHERE folder_id = ?1",
     )?;
     let rows = stmt.query_map(params![folder_id], |row| {
@@ -173,6 +176,7 @@ pub fn list_folder_file_index(
                 file_size: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
                 mtime_ms: row.get(3)?,
                 is_missing: row.get(4)?,
+                rescan_required: row.get(5)?,
             },
         ))
     })?;
@@ -188,7 +192,7 @@ pub fn get_folder_file_by_rel_path(
     let entry = conn
         .query_row(
             "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
-                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0
+                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required
              FROM asset_files af JOIN assets a ON a.id=af.asset_id
              WHERE af.folder_id=?1 AND af.rel_path=?2",
             params![folder_id, rel_path],
@@ -241,14 +245,14 @@ pub fn find_missing_by_fingerprint(
     let entry = conn
         .query_row(
             "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
-                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0
+                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required
              FROM asset_files af
              JOIN assets a ON a.id = af.asset_id
              JOIN folders f ON f.id = af.folder_id
              WHERE af.partial_blake3 = ?2
                AND af.file_size = ?3
                AND (af.content_blake3 = ?4 OR
-                    (af.content_blake3 IS NULL AND (af.file_size <= ?5 OR af.mtime_ms = ?6)))
+                    (af.content_blake3 IS NULL AND af.rescan_required=0 AND (af.file_size <= ?5 OR af.mtime_ms = ?6)))
                AND af.is_missing = 1
                AND (af.folder_id = ?1 OR f.is_offline = 0)
                AND a.deleted_at_ms IS NULL
@@ -290,7 +294,7 @@ pub fn list_present_by_fingerprint(
          WHERE af.partial_blake3 = ?1
            AND af.file_size = ?2
            AND (af.content_blake3 = ?3 OR
-                (af.content_blake3 IS NULL AND (af.file_size <= ?4 OR af.mtime_ms = ?5)))
+                (af.content_blake3 IS NULL AND af.rescan_required=0 AND (af.file_size <= ?4 OR af.mtime_ms = ?5)))
            AND af.is_missing = 0
            AND f.is_offline = 0
            AND a.deleted_at_ms IS NULL
@@ -1043,6 +1047,19 @@ pub fn current_thumbs(
     Ok(out)
 }
 
+/// Keep an ambiguous external write out of disk cleanup even if the
+/// editor restored the timestamp. The next scan after Restore reads it.
+pub fn require_rescan_after_restore(conn: &Connection, old: &ExistingFileEntry) -> DbResult<bool> {
+    Ok(conn.execute(
+        "UPDATE asset_files SET rescan_required=1
+         WHERE id=?1 AND asset_id=?2 AND mtime_ms=?3 AND partial_blake3=?4
+           AND content_blake3 IS NULL AND EXISTS (
+              SELECT 1 FROM assets a WHERE a.id=?2 AND a.deleted_at_ms IS NOT NULL AND a.purge_claim=0
+           )",
+        params![old.file_id, old.asset_id, old.mtime_ms, old.partial_blake3],
+    )? != 0)
+}
+
 /// Update the clock only after comparing all bytes. If a concurrent change
 /// won the race, let the normal reconciliation path re-check the current row.
 pub fn touch_unchanged_file(
@@ -1053,7 +1070,7 @@ pub fn touch_unchanged_file(
     let size = i64::try_from(old.file_size).unwrap_or(i64::MAX);
     Ok(conn
         .query_row(
-            "UPDATE asset_files SET mtime_ms = ?1, is_missing = 0
+            "UPDATE asset_files SET mtime_ms = ?1, is_missing = 0, rescan_required=0
              WHERE id = ?2 AND asset_id = ?3 AND file_size = ?4 AND mtime_ms = ?5
                AND partial_blake3 = ?6 AND content_blake3 IS ?7 AND is_missing = ?9 AND rel_path=?10
                AND (file_size <= ?8 OR content_blake3 IS NOT NULL)
@@ -1133,7 +1150,11 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
             existing.compare(data.file_size, &data.partial_blake3, data.content_blake3);
         // Never bless an uncertain replacement for disk removal. A restore and
         // rescan can refresh older records without a whole-library conversion.
-        if existing.purge_claimed || (existing.trashed && comparison == ContentMatch::Unverified) {
+        if existing.purge_claimed {
+            return Ok(existing.asset_id);
+        }
+        if existing.trashed && comparison == ContentMatch::Unverified {
+            require_rescan_after_restore(conn, &existing)?;
             return Ok(existing.asset_id);
         }
         let existing_file_id = existing.file_id;
@@ -1175,7 +1196,8 @@ fn reconcile_ingested_file_inner(conn: &Connection, data: &IngestedFileData) -> 
                      embedded_video_length = ?8,
                      is_missing = 0,
                      updated_at_ms = ?9,
-                     content_blake3 = ?11
+                     content_blake3 = ?11,
+                     rescan_required = 0
                  WHERE id = ?10",
             params![
                 data.mime_type,

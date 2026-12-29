@@ -246,6 +246,39 @@ mod tests {
         Ok(db)
     }
 
+    #[test]
+    fn desktop_21_preserves_file_dates_and_does_not_assume_a_full_comparison() -> DbResult<()> {
+        let mut db = legacy_schema(21)?;
+        db.execute_batch(
+            "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+             VALUES ('f','Photos','/photos',1,1);
+             INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms,thumb_rel_path)
+             VALUES ('a','f','photo',1,1,1,'first.webp');
+             INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,
+                                     file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+             VALUES ('x','a','f','first.jpg','primary','image/jpeg','jpg',246812,1234,'legacy',1,1);",
+        )?;
+        for _ in 0..2 {
+            run_migrations(&mut db)?;
+            let entry =
+                crate::repo::ingest::get_folder_file_by_rel_path(&db, "f", "first.jpg")?.unwrap();
+            assert_eq!(entry.mtime_ms, 1234);
+            assert!(!entry.rescan_required);
+            assert_eq!(entry.content_blake3, None);
+            assert_eq!(
+                entry.compare(246812, "legacy", Some([0; 32])),
+                crate::repo::ingest::ContentMatch::Unverified
+            );
+            assert_eq!(
+                db.query_row("SELECT thumb_rel_path FROM assets WHERE id='a'", [], |r| {
+                    r.get::<_, String>(0)
+                })?,
+                "first.webp"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn desktop_upgrade_and_paired_restore_preserve_people_and_search() -> DbResult<()> {
         use crate::{backup, DbHandle};

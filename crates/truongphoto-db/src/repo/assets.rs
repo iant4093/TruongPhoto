@@ -143,6 +143,7 @@ fn row_to_asset_file(row: &Row<'_>) -> rusqlite::Result<AssetFileView> {
         mtime_ms: row.get(8)?,
         partial_blake3: row.get(9)?,
         content_blake3: row.get(14)?,
+        rescan_required: row.get(15)?,
         content_identifier: row.get(10)?,
         embedded_video_offset: emb_off.and_then(|v| u64::try_from(v).ok()),
         embedded_video_length: emb_len.and_then(|v| u64::try_from(v).ok()),
@@ -155,7 +156,7 @@ fn load_asset_files(conn: &Connection, asset_id: &str) -> DbResult<Vec<AssetFile
         "SELECT
             id, asset_id, folder_id, rel_path, file_role, mime_type, extension,
             file_size, mtime_ms, partial_blake3, content_identifier,
-            embedded_video_offset, embedded_video_length, is_missing, content_blake3
+            embedded_video_offset, embedded_video_length, is_missing, content_blake3, rescan_required
          FROM asset_files
          WHERE asset_id = ?1
          ORDER BY CASE file_role
@@ -2066,7 +2067,7 @@ pub fn load_purge_files(conn: &Connection, candidates: &mut [PurgeCandidate]) ->
             "SELECT
                 id, asset_id, folder_id, rel_path, file_role, mime_type, extension,
                 file_size, mtime_ms, partial_blake3, content_identifier,
-                embedded_video_offset, embedded_video_length, is_missing, content_blake3
+                embedded_video_offset, embedded_video_length, is_missing, content_blake3, rescan_required
              FROM asset_files
              WHERE asset_id IN ({})
              ORDER BY rel_path ASC, id ASC",

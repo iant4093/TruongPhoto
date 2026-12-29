@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::extractors::RequireContributor;
-use crate::ingest::scanner::ingest_single_file;
+use crate::ingest::scanner::{ingest_single_file, IngestOrigin};
 use crate::state::AppState;
 use axum::{
     extract::{Multipart, State},
@@ -8,6 +8,7 @@ use axum::{
     Json,
 };
 use chrono::{Datelike, Utc};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -25,7 +26,7 @@ pub async fn upload_files(
     State(state): State<Arc<AppState>>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<UploadResponse>), AppError> {
-    let _in_flight = UploadInFlight::new(&state);
+    let mut in_flight = UploadInFlight::new(&state);
     let default_paths = state.default_paths.clone();
     let settings = state
         .db
@@ -187,11 +188,20 @@ pub async fn upload_files(
                     break dest;
                 }
                 Ok(Finalized::SameAsExisting { path, next }) => {
-                    if let Some(summary) =
-                        live_asset_for_file(&state, &target_folder, &path).await?
-                    {
-                        uploaded.push(summary);
-                        continue 'files;
+                    match live_asset_for_file(&state, &target_folder, &path, &mut in_flight).await {
+                        Ok(Some(summary)) => {
+                            uploaded.push(summary);
+                            continue 'files;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(error=?err,"Could not index an existing upload");
+                            errors.push(UploadItemError {
+                                filename: raw_filename,
+                                message: INDEX_RETRY_MESSAGE.into(),
+                            });
+                            continue 'files;
+                        }
                     }
                     // Do not resurrect a trashed upload. A live copy may already
                     // exist under the next name if the phone missed its receipt.
@@ -207,32 +217,20 @@ pub async fn upload_files(
             }
         };
 
-        match ingest_single_file(&state, &target_folder, &dest_path).await {
-            Ok(Some(asset_id)) => {
-                let aid = asset_id.clone();
-                let summary_opt = state
-                    .db
-                    .read(move |conn| {
-                        repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &aid)
-                    })
-                    .await?
-                    .map(|d| d.summary);
-                if let Some(summary) = summary_opt {
-                    uploaded.push(summary);
-                }
-            }
-            Ok(None) => {
-                let _ = tokio::fs::remove_file(&dest_path).await;
+        // Once the file has its final name the watcher or an editor can
+        // already see it. A failed database write must not unlink that path.
+        // An identical retry will pick up the saved bytes and finish indexing.
+        match live_asset_for_file(&state, &target_folder, &dest_path, &mut in_flight).await {
+            Ok(Some(summary)) => uploaded.push(summary),
+            Ok(None) => errors.push(UploadItemError {
+                filename: raw_filename,
+                message: "File saved but not visible. Check its folder and Trash.".into(),
+            }),
+            Err(err) => {
+                tracing::warn!(error = ?err, "Uploaded file saved but indexing failed");
                 errors.push(UploadItemError {
                     filename: raw_filename,
-                    message: "Uploaded file was skipped by media classifier.".to_string(),
-                });
-            }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&dest_path).await;
-                errors.push(UploadItemError {
-                    filename: raw_filename,
-                    message: format!("Failed to ingest uploaded file: {e}"),
+                    message: INDEX_RETRY_MESSAGE.into(),
                 });
             }
         }
@@ -443,22 +441,39 @@ fn sanitize_upload_filename(raw: &str) -> String {
 }
 
 /// Counts this request in `AppState::uploads_in_flight` until it ends, however it ends.
-struct UploadInFlight(Arc<AppState>);
+struct UploadInFlight {
+    state: Arc<AppState>,
+    changed: HashSet<String>,
+}
 
 impl UploadInFlight {
     fn new(state: &Arc<AppState>) -> Self {
         state
             .uploads_in_flight
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(Arc::clone(state))
+        Self {
+            state: Arc::clone(state),
+            changed: HashSet::new(),
+        }
     }
 }
 
 impl Drop for UploadInFlight {
     fn drop(&mut self) {
-        self.0
+        self.state
             .uploads_in_flight
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        // A phone can disconnect between files. Still let the desktop and
+        // other open tabs reload the portion that made it into the library.
+        for folder_id in self.changed.drain() {
+            let _ = self
+                .state
+                .ws_tx
+                .send(truongphoto_core::WsServerEvent::FolderChanged {
+                    folder_id,
+                    action: "scanned".into(),
+                });
+        }
     }
 }
 
@@ -515,15 +530,26 @@ async fn finalize_upload(
     }
 }
 
+const INDEX_RETRY_MESSAGE: &str =
+    "The file was saved, but indexing failed. Retry this upload or rescan the destination folder.";
+
 /// The visible, not-trashed photo recorded for `path` (indexing it first if needed).
 async fn live_asset_for_file(
     state: &Arc<AppState>,
     folder: &FolderRecord,
     path: &Path,
+    in_flight: &mut UploadInFlight,
 ) -> Result<Option<truongphoto_core::AssetSummary>, AppError> {
-    let Ok(Some(asset_id)) = ingest_single_file(state, folder, path).await else {
+    let Some(item) = ingest_single_file(state, folder, path, IngestOrigin::Upload)
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))?
+    else {
         return Ok(None);
     };
+    if item.changed {
+        in_flight.changed.insert(folder.id.clone());
+    }
+    let asset_id = item.asset_id;
     let summary = state
         .db
         .read(move |conn| repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &asset_id))
@@ -540,7 +566,7 @@ struct UploadContent {
 }
 
 impl UploadContent {
-    /// A scanner fingerprint only samples the beginning and end of a file.
+    /// A stored fingerprint can cover only the beginning and end of a file.
     /// Before discarding a staged upload, verify the entire existing file.
     /// Keep the upload as a separate file on any read error or size change.
     fn matches(self, path: &Path) -> std::io::Result<bool> {

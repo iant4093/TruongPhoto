@@ -951,11 +951,13 @@ async fn same_size_edits_refresh_while_known_copies_and_unverified_trash_stay_sa
         data.mtime_ms = 5000;
         assert_eq!(reconcile_ingested_file(conn, &data)?, id);
         assert!(get()?.trashed);
+        assert!(get()?.rescan_required);
         assert_eq!(get()?.mtime_ms, 4000);
         assert!(touch_unchanged_file(conn, &get()?, 5000)?.is_none());
         conn.execute("UPDATE assets SET deleted_at_ms=NULL WHERE id=?1", [&id])?;
         assert_eq!(reconcile_ingested_file(conn, &data)?, id);
         assert_eq!(get()?.mtime_ms, 5000);
+        assert!(!get()?.rescan_required);
         assert_eq!(rev()?, before + 2);
         repo::ingest::mark_files_missing(conn, &[old.file_id], 6000)?;
         let find =
