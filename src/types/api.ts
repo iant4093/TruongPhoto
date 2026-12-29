@@ -576,6 +576,7 @@ export type TrashPreview = Pick<AssetSummary, 'id' | 'folder_id' | 'title' | 'ca
   deleted_at_ms: number;
   allow_disk_delete?: boolean;
   purge_pending?: boolean;
+  rescan_required?: boolean;
 };
 
 export interface TrashListResponse {

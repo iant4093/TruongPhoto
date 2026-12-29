@@ -521,6 +521,71 @@ describe('Trash cleanup', () => {
     expect(screen.getByRole('button', { name: 'Restore (2)' })).toBeTruthy();
   });
 
+  it('keeps protected originals out of cleanup and offers a separate review selection', async () => {
+    const items = [
+      {
+        ...rawLiveAssetSummary,
+        id: 'kept',
+        deleted_at_ms: 100,
+        allow_disk_delete: true,
+        rescan_required: true,
+      },
+      { ...rawLiveAssetSummary, id: 'other', deleted_at_ms: 101, allow_disk_delete: true },
+    ];
+    let posted: unknown;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/api/trash/purge') {
+          posted = JSON.parse(String(init?.body));
+          return jsonResponse({
+            purged_count: 1,
+            disk_deleted_files: 1,
+            db_only_assets: 0,
+            partial_errors: [],
+          });
+        }
+        const current = posted ? items.slice(0, 1) : items;
+        return jsonResponse({ items: current, total_count: current.length });
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      folders: [sampleFolder],
+    });
+    render(<TrashView />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Select protected' }));
+    expect(screen.getByText('Protected')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Restore (1)' }).hasAttribute('disabled')).toBe(
+      false,
+    );
+    expect(screen.getByRole('button', { name: 'Remove from Trash' }).hasAttribute('disabled')).toBe(
+      true,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Select All' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Empty Trash' }));
+    const confirmation = useFeedback.getState().confirm;
+    expect(confirmation?.title).toBe('Remove 1 item and keep 1 protected?');
+    expect(confirmation?.message).toContain('1 protected item will stay in Trash.');
+    act(() => useFeedback.getState().answer(true));
+    await waitFor(() =>
+      expect(posted).toEqual({
+        asset_ids: ['other'],
+        expected: {
+          other: { folder_id: sampleFolder.id, deleted_at_ms: 101, allow_disk_delete: true },
+        },
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Restore (1)' }).hasAttribute('disabled')).toBe(
+        false,
+      ),
+    );
+    expect(screen.getByRole('button', { name: 'Empty Trash' }).hasAttribute('disabled')).toBe(true);
+  });
+
   it('uses the reviewed disk policy, warns about skipped items and keeps the warning on refresh', async () => {
     const items = [
       { ...rawLiveAssetSummary, id: 'a', deleted_at_ms: 100, allow_disk_delete: true },

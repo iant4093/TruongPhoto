@@ -582,7 +582,7 @@ pub async fn restore_trash(
     }
     let scope = rbac.scope;
     let now_ms = Utc::now().timestamp_millis();
-    let restored_count = state
+    let (restored_count,rescans) = state
         .db
         .write(move |conn| {
             let ids = if let Some(stamp) = req.undo_deleted_at_ms {
@@ -609,11 +609,16 @@ pub async fn restore_trash(
             } else {
                 req.asset_ids
             };
-            repo::assets::restore_assets(conn, &scope, &ids, now_ms)
+            repo::assets::restore_with_rescans(conn, &scope, &ids, now_ms)
         })
         .await?;
     if restored_count > 0 {
         notify_trash_change(&state, "restored");
+        if !rescans.is_empty() {
+            tokio::spawn(crate::ingest::scanner::refresh_restored_files(
+                state, rescans,
+            ));
+        }
     }
 
     Ok(Json(RestoredCountResponse { restored_count }))

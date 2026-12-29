@@ -1289,6 +1289,7 @@ pub struct TrashPreview {
     pub deleted_at_ms: i64,
     pub allow_disk_delete: bool,
     pub purge_pending: bool,
+    pub rescan_required: bool,
 }
 
 pub fn trash_previews(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<TrashPreview>> {
@@ -1296,7 +1297,8 @@ pub fn trash_previews(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<Tras
     let rbac_clause = rbac_sql::folder_clause("v", scope, &mut params);
     let mut stmt = conn.prepare(&format!(
         "SELECT v.id, v.folder_id, v.effective_title, v.effective_capture_at_ms,
-                v.deleted_at_ms, f.allow_disk_delete, a.purge_claim
+                v.deleted_at_ms, f.allow_disk_delete, a.purge_claim,
+                EXISTS(SELECT 1 FROM asset_files af WHERE af.asset_id=a.id AND af.rescan_required=1)
          FROM v_assets_effective v
          JOIN assets a ON a.id=v.id
          JOIN folders f ON f.id=v.folder_id
@@ -1312,6 +1314,7 @@ pub fn trash_previews(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<Tras
             deleted_at_ms: row.get(4)?,
             allow_disk_delete: row.get(5)?,
             purge_pending: row.get::<_, i64>(6)? != 0,
+            rescan_required: row.get(7)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1950,6 +1953,37 @@ pub fn clear_stale_purge_claims(conn: &Connection) -> DbResult<usize> {
     )?)
 }
 
+/// Collect only ambiguous external edits from the exact restoration set.
+/// The scanner checks these files again after the write transaction ends.
+pub fn restore_with_rescans(
+    conn: &Connection,
+    scope: &RbacScope,
+    asset_ids: &[String],
+    now_ms: i64,
+) -> DbResult<(usize, HashMap<String, Vec<String>>)> {
+    with_savepoint(conn, "restore_with_rescans", || {
+        let mut values = vec![Value::Text(serde_json::to_string(asset_ids)?)];
+        let allowed = rbac_sql::folder_clause("a", scope, &mut values);
+        let sql = format!(
+            "SELECT af.folder_id,af.rel_path
+             FROM assets a JOIN asset_files af ON af.asset_id=a.id
+             WHERE a.id IN (SELECT value FROM json_each(?1))
+               AND a.deleted_at_ms IS NOT NULL AND a.purge_claim=0
+               AND af.rescan_required=1 AND {allowed}"
+        );
+        let mut paths: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(values))?;
+            while let Some(row) = rows.next()? {
+                paths.entry(row.get(0)?).or_default().push(row.get(1)?);
+            }
+        }
+        let count = restore_assets(conn, scope, asset_ids, now_ms)?;
+        Ok((count, paths))
+    })
+}
+
 /// Restores soft-deleted assets in `asset_ids` back to the library, scoped by `scope`.
 pub fn restore_assets(
     conn: &Connection,
@@ -2155,6 +2189,37 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn restore_only_refreshes_flagged_files_in_the_allowed_folders() -> DbResult<()> {
+        let db = sample_library()?;
+        db.execute_batch(
+            "UPDATE assets SET deleted_at_ms=100 WHERE id IN ('a','b','c','e');
+             UPDATE assets SET purge_claim=2 WHERE id='b';
+             INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,
+             file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms,rescan_required)
+             SELECT id,id,folder_id,id||'.jpg','primary','image/jpeg','jpg',200000,1,id,1,2,id!='e' FROM assets;"
+        )?;
+        let f = RbacScope::RestrictedFolders(vec!["f".into()]);
+        let items = trash_previews(&db, &f)?;
+        assert!(items
+            .iter()
+            .any(|x| x.id == "a" && x.rescan_required && !x.purge_pending));
+        assert!(items.iter().all(|x| x.folder_id == "f"));
+        let ids = ["a", "a", "b", "c", "d", "e"].map(String::from);
+        let (count, files) = restore_with_rescans(&db, &f, &ids, 200)?;
+        assert_eq!(count, 1);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files["f"], ["a.jpg"]);
+        let (count, files) = restore_with_rescans(&db, &RbacScope::AdminAll, &ids, 201)?;
+        assert_eq!(count, 2);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files["p"], ["c.jpg"]);
+        assert!(restore_with_rescans(&db, &RbacScope::AdminAll, &ids, 202)?
+            .1
+            .is_empty());
+        Ok(())
     }
 
     #[test]

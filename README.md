@@ -37,7 +37,7 @@ TruongPhoto indexes the folders you already have, leaves the files where they ar
 
 ## Features
 
-- **Library:** watches your folders (`notify`), stacks RAW+JPEG, bursts and Live Photos, finds duplicates (`BLAKE3`, dHash), and draws the visible portion of the timeline as you scroll.
+- **Library:** watches your folders (`notify`), stacks RAW+JPEG, bursts and Live Photos, checks incoming files with BLAKE3 and finds lookalikes with dHash and optional AI comparisons, and draws the visible portion of the timeline as you scroll.
 - **RAW and video:** embedded previews, ImageIO / WIC and `LibRaw` for camera RAW, JPEG XL, color management, and HLS video with hardware encoding (`ffmpeg`).
 - **Offline AI:** search by what's in a photo (`SigLIP2`), people (`YuNet` + `AuraFace`), text in photos (`PP-OCRv6`), all through ONNX Runtime on CoreML or DirectML. Models download only when you turn them on.
 - **Ask AI:** ask in your own words and refine the results, with a local `Gemma 4` / `Qwen` model through `llama.cpp`, or a built-in rule parser with no download.

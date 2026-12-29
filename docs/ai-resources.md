@@ -100,6 +100,8 @@ Month totals include photos and videos, using the recorded time zone when availa
 
 After an interrupted upload, **Continue** sends only files that have not been submitted. Choose **Show files to check** to see or copy the affected filenames before closing the window. Check the Timeline for unconfirmed items before retrying them. When the same filename arrives again in the same upload folder and month, TruongPhoto checks the full contents before reusing a photo. An edited copy gets a different filename. If a previous copy is in Trash, uploading again keeps the new copy separate.
 
+If a file finishes copying but the library cannot index it, the completed file stays in its destination. Retry with the same filename or rescan the folder. Keep the original until you can open the saved copy.
+
 **Earlier uploads** could miss edits when the new file had the same name, size, beginning and end as the existing copy. Compare those uploads with your originals before deleting a source copy. Upload any missing version again after updating.
 
 ## Exporting originals to a folder
@@ -110,19 +112,28 @@ Export keeps the source files intact. If a companion is missing, the app skips t
 
 Results disappear when you sign out or reload. If the server restarts before confirming an export, check the destination contents. TruongPhoto never repeats the copy automatically.
 
+## Edits in watched folders
+
+Saving changes to a photo refreshes its preview and queues fresh analysis. An open timeline can pick up individual saves without a reload. If the photo has moved, the app tries to keep its favorites, albums and face assignments.
+
+A routine scan skips files whose size and modification time match the library. When your computer reports an individual write, TruongPhoto checks it even if those values stayed the same. It compares all bytes of newly indexed files up to 32 MiB. For larger files it checks the size, time and the first and last 64 KiB. Older entries gain the full comparison as files change. The upgrade does not reread every photo.
+
+If an editor preserves both size and time and the app missed the write, a scan can still miss the edit. To keep two versions, save the edit under a new name. Before emptying Trash, check the original folder for files saved over old names, especially ones edited before this update.
+
 ## Emptying Trash
 
 Recently deleted items normally stay in Trash for 30 days. Restore an item there before cleanup to bring it back into the library. If you choose **Remove from Trash** or **Empty Trash**, read the confirmation first. It groups items by what will happen to the originals.
 
 - In folders where disk deletion is off, cleanup leaves the originals on disk and hides the items from the library.
 - With disk deletion enabled, cleanup moves originals to the system Trash or Recycle Bin. It can skip changed files and offline folders. Check the result before retrying.
+- **Protected** means a file may have changed and the app can’t confirm it matches the old copy. Cleanup skips it. In **Clean up → Recently deleted**, choose **Select protected**, review the selection and choose **Restore**. The app checks those files again. If the drive was offline, reconnect it and rescan its folder.
 - **Cleanup pending** means some files may already have moved. Check the system Trash or Recycle Bin and the original folder. TruongPhoto can’t restore these items from its own Trash.
 
 ## Backups and updates
 
 Automatic update restarts wait while Gaming is on or the server is busy with work such as an active answer, a model download, a backup or Trash cleanup.
 
-Keep a backup of your current library before upgrading. Pending database migrations commit together. If a step fails, the app rolls back the upgrade. If the database came from an unfamiliar version, use the version that last updated it or a compatible newer release. Database migrations 19–21 handle existing installations, including the earlier version 18 schema, then add review history, analysis tracking and fast library counts. The application leaves original media in its watched folders.
+Keep a backup of your current library before upgrading. Pending database migrations commit together. If a step fails, the app rolls back the upgrade. If the database came from an unfamiliar version, use the version that last updated it or a compatible newer release. Database migrations 19–21 handle existing installations, including the earlier version 18 schema, then add review history, analysis tracking and fast library counts. Migration 22 adds file comparisons and a flag for protected originals. The application leaves original media in its watched folders.
 
 Under **Settings → Show Advanced Storage, Backups & Performance Settings → Storage & Backups**, enable **Include face and image-search data** to include analysis in manual and scheduled snapshots. It defaults to off. A paired backup waits for analysis and vector cleanup so the database and analysis files can be copied together. Each paired snapshot can require several extra GB. Protect the database and the analysis files as private data, and keep a separate backup of original photos and videos.
 

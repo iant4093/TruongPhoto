@@ -111,6 +111,9 @@ export const TrashView: React.FC = () => {
   const pending = useMemo(() => items.filter((item) => item.purge_pending), [items]);
   const restorableCount =
     selectedIds.size - pending.filter((item) => selectedIds.has(item.id)).length;
+  const protectedItems = useMemo(() => items.filter((item) => item.rescan_required), [items]);
+  const removableCount =
+    selectedIds.size - protectedItems.filter((item) => selectedIds.has(item.id)).length;
   const selection = () => items.filter((a) => selectedIds.get(a.id) === a.deleted_at_ms);
 
   const runAction = async (action: () => Promise<{ summary: string; warnings: string[] }>) => {
@@ -144,7 +147,10 @@ export const TrashView: React.FC = () => {
         new Map(selected.map((item) => [item.id, item.deleted_at_ms])),
       );
       return restored_count === selected.length && !failure
-        ? { summary: `Restored ${plural(restored_count, 'item')}`, warnings: [] }
+        ? {
+            summary: `Restored ${plural(restored_count, 'item')}${selected.some((item) => item.rescan_required) ? '. Checking the original files…' : ''}`,
+            warnings: [],
+          }
         : {
             summary: `Restored ${restored_count} of ${plural(selected.length, 'item')}.`,
             warnings: [failure ?? 'Some items changed or are already being removed.'],
@@ -155,7 +161,10 @@ export const TrashView: React.FC = () => {
   const handlePurge = async (target: TrashPreview[], empty = false) => {
     if (!isAdmin || !target.length || actionRef.current) return;
     const generation = profileGeneration();
-    const reviewed = target.map(({ id, deleted_at_ms, folder_id, allow_disk_delete }) => ({
+    const removable = target.filter((item) => !item.rescan_required);
+    if (!removable.length) return;
+    const kept = target.length - removable.length;
+    const reviewed = removable.map(({ id, deleted_at_ms, folder_id, allow_disk_delete }) => ({
       id,
       deleted_at_ms,
       folder_id,
@@ -184,12 +193,15 @@ export const TrashView: React.FC = () => {
       scope.push(
         `Original files for ${plural(reviewed.length - diskItems, 'item')} in ${names(libraryOnly)} will stay on disk and be hidden from the library.`,
       );
+    if (kept) scope.push(`${plural(kept, 'protected item')} will stay in Trash.`);
     scope.push('You can’t restore removed items from TruongPhoto.');
     const ok = await confirmAction(
       empty
-        ? `Empty Trash (${plural(reviewed.length, 'item')})?`
+        ? kept
+          ? `Remove ${plural(reviewed.length, 'item')} and keep ${kept} protected?`
+          : `Empty Trash (${plural(reviewed.length, 'item')})?`
         : `Remove ${plural(reviewed.length, 'item')} from Trash?`,
-      empty ? 'Empty Trash' : 'Remove from Trash',
+      empty && !kept ? 'Empty Trash' : 'Remove from Trash',
       scope.join(' '),
     );
     if (!ok || generation !== profileGeneration()) return;
@@ -221,7 +233,7 @@ export const TrashView: React.FC = () => {
         subtitle={
           loading && items.length === 0
             ? '\u00A0'
-            : `${plural(totalCount, 'trashed item')} in your allowed folders · Automatic cleanup after 30 days`
+            : `${plural(totalCount, 'trashed item')} in your allowed folders · ${protectedItems.length ? 'Automatic cleanup skips protected items' : 'Automatic cleanup after 30 days'}`
         }
         actions={
           items.length > 0 ? (
@@ -252,7 +264,7 @@ export const TrashView: React.FC = () => {
                   <button
                     type="button"
                     className="button button-danger"
-                    disabled={busy || selectedIds.size === 0}
+                    disabled={busy || removableCount === 0}
                     onClick={() => void handlePurge(selection())}
                   >
                     <Trash2 size={14} />
@@ -261,7 +273,7 @@ export const TrashView: React.FC = () => {
                   <button
                     type="button"
                     className="button button-danger-quiet"
-                    disabled={busy}
+                    disabled={busy || protectedItems.length === items.length}
                     onClick={() => void handlePurge(items, true)}
                   >
                     <span>Empty Trash</span>
@@ -289,6 +301,32 @@ export const TrashView: React.FC = () => {
           <button type="button" className="button" onClick={() => setNotice(null)}>
             Dismiss
           </button>
+        </div>
+      )}
+      {protectedItems.length > 0 && (
+        <div className="trash-protected" role="status">
+          <div>
+            <strong>{plural(protectedItems.length, 'item')} protected from cleanup</strong>
+            <p>
+              The originals may have changed since they were moved to Trash. The previews may be out
+              of date.{' '}
+              {canRestore
+                ? 'Restore these items to check the files again. If the drive is offline, reconnect it and rescan the folder.'
+                : 'Ask the library owner to check the originals.'}
+            </p>
+          </div>
+          {canRestore && (
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              onClick={() =>
+                setSelectedIds(new Map(protectedItems.map((item) => [item.id, item.deleted_at_ms])))
+              }
+            >
+              Select protected
+            </button>
+          )}
         </div>
       )}
       {pending.length > 0 && (
@@ -325,7 +363,7 @@ export const TrashView: React.FC = () => {
                   className="card"
                   style={{
                     position: 'relative',
-                    outline: isSelected ? '2px solid #e5e5e5' : undefined,
+                    outline: isSelected ? '2px solid var(--accent-blue)' : undefined,
                     outlineOffset: isSelected ? -2 : undefined,
                   }}
                   onContextMenu={(e) => {
@@ -339,7 +377,7 @@ export const TrashView: React.FC = () => {
                         onSelect: () => handleRestore([asset]),
                       });
                     }
-                    if (isAdmin) {
+                    if (isAdmin && !asset.rescan_required) {
                       if (entries.length > 0) {
                         entries.push({ type: 'separator' as const, id: 'trash-sep' });
                       }
@@ -372,6 +410,11 @@ export const TrashView: React.FC = () => {
                         style={{ opacity: 1 }}
                         aria-label={`${isSelected ? 'Deselect' : 'Select'} ${asset.title || formatDateTime(asset.capture_at_ms)} from ${folder?.name || 'Trash'}`}
                         aria-pressed={isSelected}
+                        aria-description={
+                          asset.rescan_required
+                            ? 'Protected from cleanup. Restore to check this file.'
+                            : undefined
+                        }
                         disabled={busy}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -386,7 +429,11 @@ export const TrashView: React.FC = () => {
                       className="trash-countdown-badge"
                       style={{ position: 'absolute', left: 8, bottom: 8 }}
                     >
-                      {asset.purge_pending ? 'Cleanup pending' : `${plural(daysLeft, 'day')} left`}
+                      {asset.purge_pending
+                        ? 'Cleanup pending'
+                        : asset.rescan_required
+                          ? 'Protected'
+                          : `${plural(daysLeft, 'day')} left`}
                     </span>
                   </div>
 

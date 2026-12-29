@@ -1128,6 +1128,7 @@ pub(crate) enum IngestOrigin {
     Scan,
     Upload,
     Watcher,
+    Restore,
 }
 
 pub(crate) struct Ingested {
@@ -1146,6 +1147,54 @@ impl Ingested {
         Self {
             asset_id,
             changed: true,
+        }
+    }
+}
+
+/// Recheck just the originals that could not be identified while in Trash.
+/// Keep the pending flag on a read failure so a later walk can finish the job.
+pub(crate) async fn refresh_restored_files(
+    state: Arc<AppState>,
+    folders: HashMap<String, Vec<String>>,
+) {
+    for (id, paths) in folders {
+        let lock = state.scanner.folder_lock(&id);
+        let _guard = tokio::select! {
+            _=state.shutdown_token.cancelled()=>return,
+            guard=lock.lock()=>guard,
+        };
+        let Ok(Some(folder)) = state
+            .db
+            .read(move |conn| repo::folders::get_folder_by_id(conn, &id))
+            .await
+        else {
+            continue;
+        };
+        if !matches!(verify_volume_online(&state, &folder).await, Ok(true)) {
+            continue;
+        }
+        let root = Path::new(&folder.root_path);
+        let mut changed = false;
+        for rel in paths {
+            if !wait_while_sleeping_or_cancelled(&state).await {
+                return;
+            }
+            let Some(path) = crate::ingest::cache_mgr::safe_join_relative(root, &rel) else {
+                continue;
+            };
+            match ingest_single_file(&state, &folder, &path, IngestOrigin::Restore).await {
+                Ok(Some(item)) => changed |= item.changed,
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(folder_id=%folder.id,error=%err,"restored photo refresh deferred")
+                }
+            }
+        }
+        if changed {
+            let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
+                folder_id: folder.id,
+                action: "scanned".into(),
+            });
         }
     }
 }
@@ -1289,6 +1338,14 @@ async fn process_candidate_file(
         .db
         .read(move |conn| repo::ingest::get_folder_file_by_rel_path(conn, &fid, &rel))
         .await?;
+    if origin == IngestOrigin::Restore
+        && !recorded
+            .as_ref()
+            .is_some_and(|file| file.rescan_required && !file.trashed && !file.purge_claimed)
+    {
+        // A second operation may have already scanned or trashed this file.
+        return Ok(None);
+    }
     let (size, mtime) = (cand.file_size, cand.mtime_ms);
     if let Some(ex) = &recorded {
         // Explicit writes can preserve the old timestamp and length. Routine
@@ -1338,15 +1395,15 @@ async fn process_candidate_file(
             // The old date is part of the guard against emptying Trash over
             // a different file. Do not advance it until the item is restored.
             let asset_id = old.asset_id.clone();
-            if old.rescan_required
-                || state
-                    .db
-                    .write_bookkeeping(move |conn| {
-                        repo::ingest::require_rescan_after_restore(conn, &old)
-                    })
-                    .await?
-            {
+            if old.rescan_required {
                 return Ok(Some(Ingested::unchanged(asset_id)));
+            }
+            if state
+                .db
+                .write(move |conn| repo::ingest::require_rescan_after_restore(conn, &old))
+                .await?
+            {
+                return Ok(Some(Ingested::changed(asset_id)));
             }
             anyhow::bail!("Trash entry changed during import");
         }
