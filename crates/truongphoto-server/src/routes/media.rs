@@ -388,7 +388,7 @@ pub(crate) async fn generate_missing_thumb(
     files: &[AssetFileView],
     folder: &FolderRecord,
     thumbs_dir: &Path,
-) -> Result<PathBuf, AppError> {
+) -> Result<(PathBuf, i64), AppError> {
     if state.cache_mgr.thumb_failed_recently(asset_id) {
         return Err(AppError::not_found(
             "Thumbnail is not available for this item.",
@@ -431,6 +431,7 @@ pub(crate) async fn generate_missing_thumb(
         }
     };
 
+    let version = repo::assets::thumb_version(&rel_path);
     let source = src_file.clone();
     let previous_thumb = summary.thumb_rel_path.clone();
     let stats = repo::assets::ThumbStatsRow {
@@ -458,7 +459,7 @@ pub(crate) async fn generate_missing_thumb(
     }
     result?;
 
-    Ok(dest_path)
+    Ok((dest_path, version))
 }
 
 /// `GET /api/media/{id}/thumb` (Authenticated + RbacContext).
@@ -475,10 +476,22 @@ pub async fn get_thumb(
         rbac.scope,
         include_trashed,
         asset_id,
-        thumb_query.v.is_some(),
+        thumb_query.v.and_then(|s| s.parse().ok()),
         req_headers,
     )
     .await
+}
+
+async fn existing_thumbnail(
+    dir: &Path,
+    relative: Option<&str>,
+) -> Option<(PathBuf, std::fs::Metadata, i64)> {
+    let relative = relative?;
+    let path = safe_join_relative(dir, relative)?;
+    let metadata = tokio::fs::metadata(&path).await.ok()?;
+    metadata
+        .is_file()
+        .then(|| (path, metadata, repo::assets::thumb_version(relative)))
 }
 
 /// Serves (generating if needed) the 400 px thumbnail of `asset_id` visible within `scope`.
@@ -487,92 +500,79 @@ pub(crate) async fn thumb_response(
     scope: RbacScope,
     include_trashed: bool,
     asset_id: String,
-    versioned: bool,
+    requested_version: Option<i64>,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    // Versioned URLs (`?v=<asset version>`) never change content, so the browser may keep them;
-    // unversioned URLs still revalidate so regenerated thumbnails show up.
-    let thumb_cache_control = if versioned {
+    let scope_refresh = scope.clone();
+    let aid_lookup = asset_id.clone();
+    let location = state
+        .db
+        .read(move |conn| {
+            repo::assets::thumbnail_location(conn, &scope, &aid_lookup, include_trashed)
+        })
+        .await?
+        .ok_or_else(|| AppError::not_found("Asset not found."))?;
+    let thumbs_dir = location
+        .directory
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.default_paths.thumbnails_dir.clone());
+    let (thumb_path, meta, version) = if let Some(existing) =
+        existing_thumbnail(&thumbs_dir, location.rel_path.as_deref()).await
+    {
+        existing
+    } else {
+        let _guard = state
+            .cache_mgr
+            .singleflight_lock(&format!("thumb:{asset_id}"))
+            .await;
+        let aid2 = asset_id.clone();
+        let default_paths = state.default_paths.clone();
+        let (refreshed, settings) = state
+            .db
+            .read(move |conn| {
+                let asset = repo::assets::get_asset_with_files_filtered(
+                    conn,
+                    &scope_refresh,
+                    &aid2,
+                    include_trashed,
+                )?;
+                Ok((
+                    asset,
+                    repo::settings::load_app_settings(conn, &default_paths)?,
+                ))
+            })
+            .await?;
+        let (summary, files, folder, _) =
+            refreshed.ok_or_else(|| AppError::not_found("Asset not found."))?;
+        let dir = Path::new(&settings.thumbnails_dir);
+        // Recheck the source and the active storage directory after waiting.
+        match existing_thumbnail(dir, summary.thumb_rel_path.as_deref()).await {
+            Some(ready) => ready,
+            None => {
+                let (path, version) =
+                    generate_missing_thumb(&state, &asset_id, &summary, &files, &folder, dir)
+                        .await?;
+                let meta = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|e| AppError::internal(format!("Failed to stat thumb: {e}")))?;
+                (path, meta, version)
+            }
+        }
+    };
+    // A stale layout may request the version that preceded an edit. Do not
+    // pin today's pixels to yesterday's URL in the browser cache.
+    let thumb_cache_control = if requested_version == Some(version) {
         "private, max-age=31536000, immutable"
     } else {
         "private, no-cache"
     };
-    let scope_refresh = scope.clone();
-    let aid_lookup = asset_id.clone();
-    let default_paths = state.default_paths.clone();
-
-    let (asset_opt, settings) = state
-        .db
-        .read(move |conn| {
-            let asset = repo::assets::get_asset_with_files_filtered(
-                conn,
-                &scope,
-                &aid_lookup,
-                include_trashed,
-            )?;
-            let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((asset, settings))
-        })
-        .await?;
-
-    let (summary, _, _, _) = asset_opt.ok_or_else(|| AppError::not_found("Asset not found."))?;
-    let thumbs_dir = PathBuf::from(&settings.thumbnails_dir);
-
-    let existing_thumb = summary
-        .thumb_rel_path
-        .as_deref()
-        .and_then(|rel| safe_join_relative(&thumbs_dir, rel))
-        .filter(|p| p.is_file());
-
-    let thumb_path = if let Some(path) = existing_thumb {
-        path
-    } else {
-        let lock_key = format!("thumb:{asset_id}");
-        let _guard = state.cache_mgr.singleflight_lock(&lock_key).await;
-
-        let scope2 = scope_refresh;
-        let aid2 = asset_id.clone();
-        let refreshed = state
-            .db
-            .read(move |conn| {
-                repo::assets::get_asset_with_files_filtered(conn, &scope2, &aid2, include_trashed)
-            })
-            .await?
-            .ok_or_else(|| AppError::not_found("Asset not found."))?;
-
-        // Another request may have generated it while we waited for the lock.
-        let generated_meanwhile = refreshed
-            .0
-            .thumb_rel_path
-            .as_deref()
-            .and_then(|rel| safe_join_relative(&thumbs_dir, rel))
-            .filter(|p| p.is_file());
-        match generated_meanwhile {
-            Some(p) => p,
-            None => {
-                generate_missing_thumb(
-                    &state,
-                    &asset_id,
-                    &refreshed.0,
-                    &refreshed.1,
-                    &refreshed.2,
-                    &thumbs_dir,
-                )
-                .await?
-            }
-        }
-    };
-
-    let meta = tokio::fs::metadata(&thumb_path)
-        .await
-        .map_err(|e| AppError::internal(format!("Failed to stat thumb: {e}")))?;
     let mtime_ms = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let etag = format!("\"{asset_id}-thumb-{}-{mtime_ms}\"", meta.len());
+    let etag = format!("\"{asset_id}-thumb-{version}-{}-{mtime_ms}\"", meta.len());
     serve_file_slice_with_range(
         ServeSliceOptions {
             path: &thumb_path,

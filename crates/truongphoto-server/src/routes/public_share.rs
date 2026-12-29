@@ -210,7 +210,7 @@ pub async fn get_public_thumb(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     public_item(&state, &token, &asset_id).await?;
-    thumb_response(state, RbacScope::AdminAll, false, asset_id, false, headers).await
+    thumb_response(state, RbacScope::AdminAll, false, asset_id, None, headers).await
 }
 
 /// `GET /api/public/albums/{token}/preview/{asset_id}` (no account).

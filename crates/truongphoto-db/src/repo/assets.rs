@@ -971,7 +971,7 @@ fn collect_layout(
 
 /// A short number identifying a thumbnail file (FNV-1a of its path, kept below 2^53 so it
 /// survives JavaScript numbers).
-fn thumb_version(rel_path: &str) -> i64 {
+pub fn thumb_version(rel_path: &str) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in rel_path.bytes() {
         hash ^= u64::from(b);
@@ -1500,6 +1500,44 @@ pub fn export_sources(
         });
     }
     Ok(groups)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ThumbnailLocation {
+    pub rel_path: Option<String>,
+    pub directory: Option<String>,
+}
+
+/// The scrolling path does not need the folder record, source files, video
+/// metadata, EXIF overrides or full app configuration. Keep the visibility
+/// checks identical to `get_asset_with_files_filtered`, including Trash.
+pub fn thumbnail_location(
+    conn: &Connection,
+    scope: &RbacScope,
+    asset_id: &str,
+    include_trashed: bool,
+) -> DbResult<Option<ThumbnailLocation>> {
+    let mut values = vec![
+        Value::Text(asset_id.to_owned()),
+        Value::Integer(bool_to_int(include_trashed)),
+    ];
+    let allowed = rbac_sql::folder_clause("a", scope, &mut values);
+    let sql = format!(
+        "SELECT a.thumb_rel_path, json_extract(s.value_json, '$.thumbnails_dir')
+         FROM assets a
+         JOIN folders f ON f.id = a.folder_id
+         LEFT JOIN settings s ON s.key = 'app_settings'
+         WHERE a.id=?1 AND a.is_hidden=0 AND (?2 OR a.deleted_at_ms IS NULL) AND {allowed}"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt
+        .query_row(params_from_iter(values), |row| {
+            Ok(ThumbnailLocation {
+                rel_path: row.get(0)?,
+                directory: row.get(1)?,
+            })
+        })
+        .optional()?)
 }
 
 /// Fast projection for media streaming handlers (`/api/media/{id}/*`) scoped by `scope`.
@@ -2116,6 +2154,45 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn scrolling_and_decoding_apply_the_same_photo_visibility() -> DbResult<()> {
+        let conn = sample_library()?;
+        conn.execute("UPDATE assets SET thumb_rel_path='a.webp' WHERE id='a'", [])?;
+        assert_eq!(
+            thumbnail_location(&conn, &RbacScope::AdminAll, "a", false)?
+                .unwrap()
+                .directory,
+            None
+        );
+        crate::repo::settings::set_setting_json(
+            &conn,
+            crate::repo::settings::KEY_APP_SETTINGS,
+            r#"{"thumbnails_dir":"/example/thumbs"}"#,
+        )?;
+        for scope in [
+            RbacScope::AdminAll,
+            RbacScope::RestrictedFolders(vec!["f".into()]),
+            RbacScope::RestrictedFolders(vec!["p".into()]),
+            RbacScope::RestrictedFolders(vec![]),
+        ] {
+            for trash in [false, true] {
+                for id in ["a", "b", "c", "e", "h", "t", "missing"] {
+                    let brief = thumbnail_location(&conn, &scope, id, trash)?;
+                    let full = get_asset_with_files_filtered(&conn, &scope, id, trash)?;
+                    assert_eq!(
+                        brief,
+                        full.map(|row| ThumbnailLocation {
+                            rel_path: row.0.thumb_rel_path,
+                            directory: Some("/example/thumbs".into())
+                        }),
+                        "{scope:?} {id} trash={trash}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
