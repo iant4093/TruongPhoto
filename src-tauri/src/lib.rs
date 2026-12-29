@@ -471,6 +471,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
+            if let Some(state) = main_win
+                .try_state::<ShutdownCoordinator>()
+                .and_then(|coord| coord.server_state())
+            {
+                state.resources.defer_hidden_release();
+            }
             main_window::hide_to_tray(&main_win);
         }
     });

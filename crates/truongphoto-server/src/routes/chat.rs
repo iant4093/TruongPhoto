@@ -2152,6 +2152,7 @@ pub(crate) async fn release(state: &Arc<AppState>, idle_only: bool) -> Result<()
         state.resources.defer_hidden_release();
         return Ok(());
     }
+    state.resources.clear_hidden_release();
     if !idle_only {
         state
             .resources

@@ -468,7 +468,7 @@ impl Resources {
             cancel: CancellationToken::new(),
         });
         self.left_chat.store(false, Ordering::Release);
-        self.hidden_release.store(false, Ordering::Release);
+        self.clear_hidden_release();
         *active = Arc::downgrade(&lease);
         Ok(Turn {
             lease,
@@ -519,10 +519,18 @@ impl Resources {
         }
     }
 
-    /// Called under the configuration lock. Hiding the desktop should
-    /// never interrupt an in-flight answer, including another user's.
-    pub(crate) fn defer_hidden_release(&self) {
-        self.hidden_release.store(true, Ordering::Release);
+    /// The desktop can hide before a web view is signed in or able to send
+    /// its idle hint. Queue the same work for the next idle sweep. Never
+    /// interrupt a reply, including one running on another device.
+    pub fn defer_hidden_release(&self) {
+        if self.policy.read().release_on_hide {
+            self.hidden_release.store(true, Ordering::Release);
+        }
+    }
+
+    /// An immediate release or a newer turn supersedes the queued hint.
+    pub(crate) fn clear_hidden_release(&self) {
+        self.hidden_release.store(false, Ordering::Release);
     }
 
     /// Consume at most once, on the ordinary idle sweep. Retain the lock
@@ -775,7 +783,18 @@ mod tests {
         host.defer_hidden_release();
         host.policy.write().release_on_hide = false;
         assert!(host.take_hidden_release().is_none());
+        host.defer_hidden_release();
         host.policy.write().release_on_hide = true;
+        assert!(host.take_hidden_release().is_none());
+
+        // Native close and the web view can both observe the same hide.
+        host.defer_hidden_release();
+        host.defer_hidden_release();
+        host.clear_hidden_release();
+        assert!(host.take_hidden_release().is_none());
+        host.defer_hidden_release();
+        host.defer_hidden_release();
+        assert!(host.take_hidden_release().is_some());
         assert!(host.take_hidden_release().is_none());
     }
 
