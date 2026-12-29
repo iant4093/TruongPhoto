@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { moveRadioSelection } from '../lib/radioKeys';
 import { THEMES, type ThemeId, onThemeChange, savedThemeId, setTheme, tintedGray } from './themes';
 
 /**
@@ -20,6 +21,8 @@ export const ThemePicker: React.FC = () => {
             type="button"
             role="radio"
             aria-checked={current === theme.id}
+            tabIndex={current === theme.id ? 0 : -1}
+            onKeyDown={moveRadioSelection}
             className={`theme-swatch${current === theme.id ? ' is-selected' : ''}`}
             onClick={() => setTheme(theme.id)}
           >

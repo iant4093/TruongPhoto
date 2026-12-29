@@ -6,6 +6,8 @@ import { MobileTabBar } from '../src/components/MobileTabBar';
 import { PinGateView } from '../src/components/views/PinGateView';
 import { SettingsView } from '../src/components/views/SettingsView';
 import { SetupWizardView } from '../src/components/views/SetupWizardView';
+import { ThemePicker } from '../src/theme/ThemePicker';
+import { THEMES, setTheme } from '../src/theme/themes';
 import { GB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
@@ -185,7 +187,45 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('ThemePicker', () => {
+  it('keeps keyboard focus, the checked swatch and the saved theme in sync', () => {
+    setTheme('default');
+    render(<ThemePicker />);
+    const choices = screen.getAllByRole('radio');
+    expect(choices.filter((c) => c.tabIndex === 0)).toEqual([choices[0]]);
+    fireEvent.keyDown(choices[0], { key: 'ArrowLeft' });
+    const last = choices[choices.length - 1];
+    expect(document.activeElement).toBe(last);
+    expect(last.getAttribute('aria-checked')).toBe('true');
+    expect(localStorage.getItem('truong.theme')).toBe(THEMES[choices.length - 1].id);
+    fireEvent.keyDown(last, { key: 'Home' });
+    expect(document.activeElement).toBe(choices[0]);
+    expect(localStorage.getItem('truong.theme')).toBe('default');
+  });
+});
+
 describe('PinGateView', () => {
+  it('uses one tab stop and clears a partial PIN on keyboard profile changes', () => {
+    useAppStore.setState({ serverGatePassed: true, profiles: sampleProfiles });
+    render(<PinGateView />);
+    const first = screen.getByRole('radio', { name: /Ian/i });
+    const guest = screen.getByRole('radio', { name: /Guest/i });
+    const pin = screen.getByLabelText<HTMLInputElement>('Profile PIN');
+    expect([first.tabIndex, guest.tabIndex]).toEqual([0, -1]);
+    fireEvent.change(pin, { target: { value: '123' } });
+    fireEvent.keyDown(first, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(guest);
+    expect(pin.value).toBe('');
+    expect(guest.getAttribute('aria-checked')).toBe('true');
+    expect([first.tabIndex, guest.tabIndex]).toEqual([-1, 0]);
+    fireEvent.keyDown(guest, { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(first);
+    fireEvent.keyDown(first, { key: 'End' });
+    expect(document.activeElement).toBe(guest);
+    fireEvent.keyDown(guest, { key: 'Home' });
+    expect(document.activeElement).toBe(first);
+  });
+
   it('validates numeric PINs and completes the 2-step Server PIN -> Profile PIN flow', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);

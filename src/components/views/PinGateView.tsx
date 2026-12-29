@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { moveRadioSelection } from '../../lib/radioKeys';
 import { ApiClientError } from '../../lib/api';
 import { isTauri } from '../../lib/tauri';
 import { errorMessage, useAppStore } from '../../store/useAppStore';
@@ -192,6 +193,8 @@ export const PinGateView: React.FC = () => {
                     role="radio"
                     disabled={submitting}
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
+                    onKeyDown={moveRadioSelection}
                     className={`profile-card ${selected ? 'is-selected' : ''}`}
                     onClick={() => {
                       if (!selected) setProfilePin('');
@@ -200,6 +203,7 @@ export const PinGateView: React.FC = () => {
                     }}
                   >
                     <div
+                      aria-hidden="true"
                       className="profile-avatar"
                       style={{ background: profile.avatar_color || '#4a4a4a' }}
                     >
