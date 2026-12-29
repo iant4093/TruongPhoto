@@ -19,6 +19,8 @@ describe('color themes', () => {
     for (const theme of THEMES) {
       expect(contrast(tintedGray(theme, 0xed), tintedGray(theme, 0x20))).toBeGreaterThan(12);
       expect(contrast(tintedGray(theme, 0x9a), tintedGray(theme, 0x24))).toBeGreaterThan(4.5);
+      // Conversation timestamps on the lightened selected row in the history rail.
+      expect(contrast(tintedGray(theme, 0xac), tintedGray(theme, 0x38))).toBeGreaterThan(4.5);
       const vars = themeVariables(theme);
       if (vars['--accent-text'])
         expect(contrast(theme.accent, vars['--accent-text'])).toBeGreaterThan(4.5);
