@@ -300,7 +300,7 @@ afterEach(() => {
 });
 
 describe('ChatDrawer & App Ask AI shell integration', () => {
-  it('sends multi-turn messages, renders filter chips, VLM Reranked badge, inline hits with video timestamp, and follow-up suggestions', async () => {
+  it('sends multi-turn messages, renders filter chips, Photos checked badge, inline hits with video timestamp, and follow-up suggestions', async () => {
     const sessionSummary: ChatSessionSummary = {
       id: 'chat-s1',
       title: 'Tokyo memories',
@@ -469,9 +469,9 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
       fireEvent.submit(input.closest('form')!);
     });
 
-    // Assistant reply, VLM Reranked badge, and all transparent filter chips
+    // Assistant reply, Photos checked badge, and all transparent filter chips
     expect(await screen.findByText('Found 1 video in Tokyo matching Mom and RAMEN.')).toBeTruthy();
-    expect(screen.getByText('VLM Reranked')).toBeTruthy();
+    expect(screen.getByText('Photos checked')).toBeTruthy();
     expect(screen.getByText('Kind: Video')).toBeTruthy();
     expect(screen.getByText('Location: Tokyo')).toBeTruthy();
     expect(screen.getByText('Person: Mom')).toBeTruthy();

@@ -15,8 +15,8 @@ import {
 } from '../lib/api';
 
 const eventName = 'tp-runtime-change';
-export function useRuntime(working = false, details = false) {
-  const [status, setStatus] = useState<RuntimeStatus>();
+export function useRuntime(working = false, details = false, activeRequest?: () => string | null) {
+  const [status, setStatus] = useState<RuntimeStatus & { reviewId?: string }>();
   useEffect(() => {
     let timer = 0;
     let pending: AbortController | undefined;
@@ -26,12 +26,14 @@ export function useRuntime(working = false, details = false) {
       if (pageHidden()) return;
       const controller = new AbortController();
       pending = controller;
-      const data = await getRuntime(details, controller.signal).catch(() => undefined);
+      const requestId = working ? activeRequest?.() : null;
+      const data = await getRuntime(details, controller.signal, requestId).catch(() => undefined);
       if (controller.signal.aborted) return;
       pending = undefined;
       if (data?.phase) {
+        const next = requestId && data.reviewing ? { ...data, reviewId: requestId } : data;
         setStatus((prev) =>
-          !details && JSON.stringify(prev) === JSON.stringify(data) ? prev : data,
+          !details && JSON.stringify(prev) === JSON.stringify(next) ? prev : next,
         );
       }
       timer = window.setTimeout(refresh, working || data?.busy ? 1500 : 10000);
@@ -45,7 +47,7 @@ export function useRuntime(working = false, details = false) {
       stopObserving();
       window.removeEventListener(eventName, refresh);
     };
-  }, [working, details]);
+  }, [working, details, activeRequest]);
   return status;
 }
 
@@ -61,6 +63,7 @@ export function runtimeLabel(status: RuntimeStatus) {
   if (status.pressure && !status.busy) return 'Low memory · Basic search';
   if (status.memory_limited && !status.busy)
     return 'Basic search · Too little free memory for this model';
+  if (status.reviewing) return 'Checking top matches…';
   if (status.phase === 'ready') return status.cpu_only ? 'Ready · CPU' : 'Ready · GPU requested';
   if (status.phase === 'fallback' && status.retry_after_secs)
     return `Basic · model paused for ${status.retry_after_secs}s`;

@@ -618,6 +618,71 @@ describe('AI resources and browser memory', () => {
     expect(store().searchError).toBeNull();
   });
 
+  it('can skip a photo check without cancelling or resending the search', async () => {
+    useAppStore.setState({ activeChatSessionId: 's' });
+    let finish!: (res: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    let requestId: string | null = null;
+    const posts: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const id = new Headers(init?.headers).get('X-Chat-Request');
+      if (init?.method === 'POST') posts.push(url);
+      if (url === '/api/chat/sessions/s/messages') {
+        requestId = id;
+        return pending;
+      }
+      if (url === '/api/chat/runtime?compact=true') {
+        return json(
+          id && id === requestId
+            ? { ...status, phase: 'working', busy: true, reviewing: true }
+            : status,
+        );
+      }
+      if (url === `/api/chat/skip-review/${requestId}`) {
+        if (posts.length === 2) throw new Error('Connection lost');
+        return new Response(null, { status: 204 });
+      }
+      return json({ items: [] });
+    });
+    const sent = store().sendChatPrompt('Show me my best photos');
+    expect(requestId).toBeTruthy();
+    render(<ChatView />);
+    const skip = await screen.findByRole('button', { name: 'Show results now' });
+    expect(screen.getByText('Checking photos…')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+    fireEvent.click(skip);
+    await waitFor(() => expect((skip as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(skip);
+    expect(await screen.findByText('Opening results…')).toBeTruthy();
+    expect(store().chatSending).toBe(true);
+    await act(async () => {
+      finish(
+        json({
+          user_message: message('u'),
+          assistant_message: {
+            ...message('a'),
+            role: 'assistant',
+            content: 'Here are the original matches.',
+          },
+          active_filters: null,
+          reranked: false,
+        }),
+      );
+      await sent;
+    });
+    expect(screen.getByText('Here are the original matches.')).toBeTruthy();
+    expect(screen.queryByText('Photos checked')).toBeNull();
+    expect(store().chatSending).toBe(false);
+    expect(posts).toEqual([
+      '/api/chat/sessions/s/messages',
+      `/api/chat/skip-review/${requestId}`,
+      `/api/chat/skip-review/${requestId}`,
+    ]);
+    useFeedback.getState().clearAll();
+  });
+
   it('targets Stop to the active request and discards a response racing with cancellation', async () => {
     useAppStore.setState({ activeChatSessionId: 's' });
     let finish!: (res: Response) => void;

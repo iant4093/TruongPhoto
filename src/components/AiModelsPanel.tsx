@@ -1058,7 +1058,7 @@ export const AiModelsPanel: React.FC<{ runtime?: import('../lib/api').RuntimeSta
             <div className="ai-tier-bar">
               <ToggleRow
                 label="Double-check Ask AI results by looking at photos"
-                description="Looks at the top photos before answering. Slower."
+                description="Checks the top matches before answering. This can take minutes on a CPU. Choose “Show results now” in chat to skip a check."
                 checked={vlmRerankEnabled}
                 disabled={!askAiCanDoubleCheck(activeChatTier) || busyControl === 'chat-tier'}
                 onChange={(next) => void handleSetChatTier(activeChatTier, next)}

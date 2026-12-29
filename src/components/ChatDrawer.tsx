@@ -358,7 +358,7 @@ export const ChatDrawer: React.FC = () => {
                   {msg.reranked && (
                     <span className="chat-rerank-badge">
                       <Sparkles size={11} aria-hidden="true" />
-                      <span>VLM Reranked</span>
+                      <span>Photos checked</span>
                     </span>
                   )}
 

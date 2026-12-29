@@ -1832,6 +1832,7 @@ export interface RuntimeStatus {
   system_cpu_percent?: number;
   context?: number;
   visual?: boolean;
+  reviewing?: boolean;
   analysis_available?: boolean;
   activity?: Record<
     'recognition' | 'text' | 'indexing' | 'thumbs' | 'search',
@@ -1862,10 +1863,13 @@ export interface RuntimeStatus {
   paused?: boolean;
   throttle?: string;
 }
-export const getRuntime = (details = false, signal?: AbortSignal) =>
+export const getRuntime = (details = false, signal?: AbortSignal, requestId?: string | null) =>
   request<RuntimeStatus>('/api/chat/runtime' + (details ? '?details=true' : '?compact=true'), {
+    headers: requestId ? { 'X-Chat-Request': requestId } : undefined,
     signal,
   });
+export const skipChatReview = (id: string) =>
+  request<void>(`/api/chat/skip-review/${encodeURIComponent(id)}`, { method: 'POST' });
 export const stopChat = (id: string) =>
   request<void>(`/api/chat/stop/${encodeURIComponent(id)}`, { method: 'POST' });
 export const unloadAi = (hidden = false) =>

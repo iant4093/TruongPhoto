@@ -25,6 +25,7 @@ import { ResourceControls, useRuntime, runtimeLabel } from '../ResourceControls'
 import {
   faceThumbUrl,
   releaseChat,
+  skipChatReview,
   getMessageHits,
   resolveChatPlan,
   mediaThumbUrl,
@@ -41,7 +42,7 @@ import {
 } from '../../store/chatDrafts';
 import { isTauri } from '../../lib/tauri';
 import { confirmAction, notifyError, notifySuccess } from '../../store/feedback';
-import { useAppStore } from '../../store/useAppStore';
+import { currentChatRequest, useAppStore } from '../../store/useAppStore';
 import type { AssetKind, ChatTier, RouterPlan, ChatMessageView, SearchHit } from '../../types/api';
 import { openContextMenu } from '../PhotoMenu';
 import { WindowsCaptionButtons, isWindowsPlatform } from '../WindowControls';
@@ -320,7 +321,21 @@ function renderFormattedReply(content: string): React.ReactNode {
 const ThinkingIndicator: React.FC<{
   activeTier: ChatTier;
   startedAt: number | null;
-}> = ({ activeTier, startedAt }) => {
+  reviewId?: string;
+}> = ({ activeTier, startedAt, reviewId }) => {
+  const [skipping, setSkipping] = useState(false);
+  const showResults = async () => {
+    if (skipping || !reviewId || reviewId !== currentChatRequest()) return;
+    setSkipping(true);
+    try {
+      await skipChatReview(reviewId);
+    } catch {
+      if (reviewId === currentChatRequest()) {
+        setSkipping(false);
+        notifyError('Could not skip the photo check. Try again or wait for it to finish.');
+      }
+    }
+  };
   const [thinkingSecs, setThinkingSecs] = useState(() =>
     startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0,
   );
@@ -334,15 +349,18 @@ const ThinkingIndicator: React.FC<{
     return () => window.clearInterval(id);
   }, [startedAt]);
 
-  const thinkingLabel =
-    activeTier === 'tier0'
-      ? 'Searching library…'
-      : thinkingSecs >= 5
-        ? 'Searching the library…'
-        : 'Processing request…';
+  const thinkingLabel = skipping
+    ? 'Opening results…'
+    : reviewId
+      ? 'Checking photos…'
+      : activeTier === 'tier0'
+        ? 'Searching library…'
+        : thinkingSecs >= 5
+          ? 'Searching the library…'
+          : 'Processing request…';
 
   return (
-    <div className="chat-bubble-row is-assistant" role="status" aria-live="polite">
+    <div className="chat-bubble-row is-assistant">
       <div className="chat-assistant-avatar is-pulsing" aria-hidden="true">
         <Sparkles size={13} />
       </div>
@@ -353,8 +371,11 @@ const ThinkingIndicator: React.FC<{
             <span />
             <span />
           </span>
-          <span className="chat-thinking-label">{thinkingLabel}</span>
+          <span className="chat-thinking-label" role="status">
+            {thinkingLabel}
+          </span>
           <span
+            aria-hidden="true"
             className="chat-elapsed-pill"
             style={{
               fontVariantNumeric: 'tabular-nums',
@@ -367,6 +388,16 @@ const ThinkingIndicator: React.FC<{
             {thinkingSecs > 0 ? `${thinkingSecs}s` : '0s'}
           </span>
         </div>
+        {reviewId && (
+          <button
+            type="button"
+            className="button chat-review-skip"
+            disabled={skipping}
+            onClick={() => void showResults()}
+          >
+            Show results now
+          </button>
+        )}
       </div>
     </div>
   );
@@ -456,7 +487,7 @@ export const ChatView: React.FC = () => {
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 960 : false,
   );
-  const runtime = useRuntime(chatSending);
+  const runtime = useRuntime(chatSending, false, currentChatRequest);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -763,7 +794,7 @@ export const ChatView: React.FC = () => {
               <Sparkles size={13} />
             </div>
             <div className="chat-bubble is-assistant">
-              <div className="row" style={{ gap: 8, marginBottom: 4 }}>
+              <div className="row" style={{ gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
                 <span className="chat-assistant-name">TruongPhoto AI</span>
                 {msg.elapsed_ms != null && (
                   <span className="chat-elapsed-pill">{(msg.elapsed_ms / 1000).toFixed(1)}s</span>
@@ -771,7 +802,7 @@ export const ChatView: React.FC = () => {
                 {msg.reranked && (
                   <span className="chat-rerank-badge">
                     <Sparkles size={10} aria-hidden="true" />
-                    <span>VLM Reranked</span>
+                    <span>Photos checked</span>
                   </span>
                 )}
               </div>
@@ -1287,7 +1318,14 @@ export const ChatView: React.FC = () => {
                 {messageRows}
 
                 {chatSending && (
-                  <ThinkingIndicator activeTier={activeTier} startedAt={chatPendingStartedAt} />
+                  <ThinkingIndicator
+                    key={chatPendingStartedAt}
+                    activeTier={activeTier}
+                    startedAt={chatPendingStartedAt}
+                    reviewId={
+                      runtime?.reviewId === currentChatRequest() ? runtime?.reviewId : undefined
+                    }
+                  />
                 )}
 
                 {chatChoice && chatFailedPrompt && !chatSending && (

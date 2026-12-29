@@ -2893,8 +2893,16 @@ input[type='number'].text-input { width: 90px; }
   gap: 8px;
 }
 
+.chat-bubble .chat-review-skip {
+  display: flex;
+  margin-top: 8px;
+  min-height: 44px;
+}
+
 .chat-thinking-line {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: 10px;
   padding: 10px 14px;

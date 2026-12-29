@@ -306,6 +306,9 @@ let chatListRequest: AbortController | null = null;
 let chatPageRequest: AbortController | null = null;
 let previewPendingReply = false;
 let chatRequestId: string | null = null;
+// A new conversation may still be waiting for its session ID on the
+// first status poll. Read the request ID again on each active poll.
+export const currentChatRequest = () => chatRequestId;
 let chatAbortController: AbortController | null = null;
 let desktopReloginInFlight = false;
 
