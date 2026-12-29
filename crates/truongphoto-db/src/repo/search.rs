@@ -1155,6 +1155,64 @@ pub fn quick_chat_summary(conn: &Connection, scope: &RbacScope) -> DbResult<Libr
     Ok(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarPeriod {
+    Year,
+    Month,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatMedia {
+    All,
+    Photos,
+    Videos,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PeakPeriod {
+    pub label: String,
+    pub count: i64,
+    pub tied: bool,
+}
+
+/// Rank the full visible calendar, including years outside the recent overview.
+/// Use the same effective dates and client offset as a date-filtered chat search.
+pub fn peak_chat_period(
+    conn: &Connection,
+    scope: &RbacScope,
+    period: CalendarPeriod,
+    media: ChatMedia,
+    offset_minutes: i32,
+) -> DbResult<Option<PeakPeriod>> {
+    let format = match period {
+        CalendarPeriod::Year => "%Y",
+        CalendarPeriod::Month => "%Y-%m",
+    };
+    let kind = match media {
+        ChatMedia::All => "1",
+        ChatMedia::Photos => "v.kind <> 'video'",
+        ChatMedia::Videos => "v.kind = 'video'",
+    };
+    let mut params = vec![Value::Integer(i64::from(offset_minutes) * 60_000)];
+    let allowed = rbac_sql::folder_clause("v", scope, &mut params);
+    // Keep milliseconds for captures immediately before midnight and before 1970.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT strftime('{format}', (v.effective_capture_at_ms + ?1) / 1000.0, 'unixepoch') AS bucket, COUNT(*) AS n
+         FROM v_assets_effective v
+         WHERE v.deleted_at_ms IS NULL AND v.is_hidden=0 AND {allowed} AND {kind}
+         GROUP BY bucket HAVING bucket IS NOT NULL
+         ORDER BY n DESC, bucket DESC LIMIT 2"
+    ))?;
+    let mut rows = stmt.query(params_from_iter(params))?;
+    let Some(first) = rows.next()? else {
+        return Ok(None);
+    };
+    let label = first.get(0)?;
+    let count: i64 = first.get(1)?;
+    let tied = rows.next()?.map(|r| r.get::<_, i64>(1)).transpose()? == Some(count);
+    Ok(Some(PeakPeriod { label, count, tied }))
+}
+
 /// Computes an RBAC-scoped summary of the visible library (total count, favorites, media kinds,
 /// capture date span, busiest months/years, top subfolder/event groups, GPS places, cameras/lenses,
 /// active tags, and named people with photo counts).
@@ -1931,6 +1989,58 @@ mod facet_tests {
     }
 
     #[test]
+    fn peak_calendar_respects_media_dates_scope_and_ties() -> DbResult<()> {
+        use CalendarPeriod::{Month, Year};
+        use ChatMedia::{All, Photos, Videos};
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        db.execute_batch("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+           VALUES ('f','Family','/f',1,1),('p','Personal','/p',1,1);
+           INSERT INTO assets(id,folder_id,kind,capture_at_ms,is_hidden,deleted_at_ms,created_at_ms,updated_at_ms)
+           VALUES ('1','f','photo',-1,0,NULL,1,1),
+                  ('2','f','live_photo',0,0,NULL,1,1),
+                  ('3','f','video',unixepoch('2025-11-01')*1000,0,NULL,1,1),
+                  ('4','f','video',unixepoch('2025-12-01')*1000,0,NULL,1,1),
+                  ('5','f','photo',0,1,NULL,1,1),
+                  ('6','f','photo',0,0,42,1,1),
+                  ('7','p','photo',0,0,NULL,1,1),
+                  ('8','f','photo',9223372036854775807,0,NULL,1,1);")?;
+        let scope = RbacScope::RestrictedFolders(vec!["f".into()]);
+        let peak = |label: &str, count, tied| {
+            Some(PeakPeriod {
+                label: label.into(),
+                count,
+                tied,
+            })
+        };
+        assert_eq!(
+            peak_chat_period(&db, &scope, Year, Photos, 0)?,
+            peak("1970", 1, true)
+        );
+        assert_eq!(
+            peak_chat_period(&db, &scope, Month, Photos, -60)?,
+            peak("1969-12", 2, false)
+        );
+        assert_eq!(
+            peak_chat_period(&db, &scope, Year, Videos, 0)?,
+            peak("2025", 2, false)
+        );
+        assert_eq!(
+            peak_chat_period(&db, &scope, Year, All, 60)?,
+            peak("2025", 2, true)
+        );
+        assert_eq!(
+            peak_chat_period(&db, &RbacScope::AdminAll, Year, Photos, 0)?,
+            peak("1970", 2, false)
+        );
+        assert_eq!(
+            peak_chat_period(&db, &RbacScope::RestrictedFolders(vec![]), Year, All, 0)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn chat_calendar_keeps_recent_years_and_busiest_months_scoped() -> DbResult<()> {
         let mut db = Connection::open_in_memory()?;
         crate::migrations::run_migrations(&mut db)?;
@@ -1954,6 +2064,18 @@ mod facet_tests {
         assert_eq!(
             scoped.date_range,
             Some(("2010-01-01".into(), "2025-01-29".into()))
+        );
+        let peak = peak_chat_period(
+            &db,
+            &RbacScope::RestrictedFolders(vec!["f".into()]),
+            CalendarPeriod::Year,
+            ChatMedia::Photos,
+            0,
+        )?
+        .unwrap();
+        assert_eq!(
+            (peak.label.as_str(), peak.count, peak.tied),
+            ("2010", 3, false)
         );
         assert_eq!(scoped.year_counts.len(), 12);
         assert_eq!(scoped.year_counts[0], ("2025".into(), 2));

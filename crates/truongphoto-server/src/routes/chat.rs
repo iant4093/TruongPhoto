@@ -27,6 +27,7 @@ use truongphoto_core::{
 use truongphoto_db::{
     repo,
     repo::people::{person_lookup_key, NamedPerson},
+    repo::search::{CalendarPeriod, ChatMedia, PeakPeriod},
     DbError,
 };
 
@@ -670,39 +671,89 @@ pub async fn delete_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Whole-library counts have an exact answer in the caller's scoped facets.
-/// Keep qualified counts ("of Morgan", "in April", "of these") on the search path.
-fn asks_for_library_totals(lower: &str) -> bool {
-    let Some(what) = lower
-        .trim()
-        .trim_end_matches(['?', '.', '!'])
-        .trim_end()
-        .strip_prefix("how many ")
-    else {
-        return false;
-    };
-    let what = what.strip_suffix(" in total").unwrap_or(what);
-    let Some(subject) = [
-        " do i have",
-        " are in my library",
-        " are in the library",
-        " in my library",
-        " are in my photo library",
-        " are in my collection",
-    ]
-    .iter()
-    .find_map(|suffix| what.strip_suffix(suffix)) else {
-        return false;
-    };
-    matches!(
-        subject,
-        "items"
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LibraryQuestion {
+    Totals,
+    MediaTotals,
+    Peak(CalendarPeriod, ChatMedia),
+}
+
+/// Only unqualified questions have an exact whole-library answer. Leave
+/// "photos of Morgan", "in April" and "of these" on the filtered path.
+fn library_question(lower: &str) -> Option<LibraryQuestion> {
+    let request = lower.trim().trim_end_matches(['?', '.', '!']).trim_end();
+    if let Some(what) = request.strip_prefix("how many ") {
+        let what = what.strip_suffix(" in total").unwrap_or(what);
+        let subject = [
+            " do i have",
+            " are in my library",
+            " are in the library",
+            " in my library",
+            " are in my photo library",
+            " are in my collection",
+        ]
+        .iter()
+        .find_map(|suffix| what.strip_suffix(suffix))?;
+        return match subject {
+            "items"
             | "files"
+            | "favorites"
+            | "favourites"
             | "items and favorites"
             | "items and favourites"
             | "files and favorites"
-            | "files and favourites"
-    )
+            | "files and favourites" => Some(LibraryQuestion::Totals),
+            "photos"
+            | "pictures"
+            | "images"
+            | "videos"
+            | "photos and videos"
+            | "pictures and videos" => Some(LibraryQuestion::MediaTotals),
+            _ => None,
+        };
+    }
+    let question = request
+        .strip_prefix("what ")
+        .or_else(|| request.strip_prefix("which "))?;
+    let (unit, rest) = question.split_once(' ')?;
+    let period = match unit {
+        "year" => CalendarPeriod::Year,
+        "month" => CalendarPeriod::Month,
+        _ => return None,
+    };
+    let subject = [
+        "has the most ",
+        "had the most ",
+        "did i take the most ",
+        "did i shoot the most ",
+    ]
+    .iter()
+    .find_map(|p| rest.strip_prefix(p))?;
+    let media = match subject.strip_suffix(" in my library").unwrap_or(subject) {
+        "photos" | "pictures" | "images" => ChatMedia::Photos,
+        "videos" => ChatMedia::Videos,
+        "items" | "files" | "photos and videos" => ChatMedia::All,
+        _ => return None,
+    };
+    Some(LibraryQuestion::Peak(period, media))
+}
+
+fn counted(count: i64, name: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {name}{plural}")
+}
+
+fn peak_reply(media: ChatMedia, peak: Option<PeakPeriod>) -> String {
+    let noun = match media {
+        ChatMedia::All => "item",
+        ChatMedia::Photos => "photo",
+        ChatMedia::Videos => "video",
+    };
+    let Some(PeakPeriod { label, count, tied }) = peak else {
+        return format!("I found no {noun}s with a capture date in your library.");
+    };
+    let verb = if tied { "tied for" } else { "had" };
+    format!("{label} {verb} the most {noun}s ({count}).")
 }
 
 /// Photo queries already have scope-aware place and file matching. Loading
@@ -713,7 +764,7 @@ fn needs_library_overview(lower: &str) -> bool {
     if matches!(
         request,
         "hi" | "hello" | "hey" | "yo" | "sup" | "thanks" | "thank you" | "help"
-    ) || asks_for_library_totals(lower)
+    ) || library_question(lower).is_some()
     {
         return false;
     }
@@ -731,24 +782,33 @@ fn needs_library_overview(lower: &str) -> bool {
             .any(|p| request.ends_with(p))
 }
 
-fn library_totals(summary: &repo::search::LibraryChatSummary) -> RouterPlan {
-    let item = if summary.total_assets == 1 {
-        "item"
+fn library_totals(summary: &repo::search::LibraryChatSummary, by_media: bool) -> String {
+    let (first, second) = if by_media {
+        // Live and motion photos and paired raw files are one photo each,
+        // in line with the Memories view.
+        let videos = summary
+            .kind_counts
+            .iter()
+            .find(|(kind, _)| kind == "video")
+            .map_or(0, |(_, n)| *n);
+        (
+            counted(summary.total_assets - videos, "photo"),
+            counted(videos, "video"),
+        )
     } else {
-        "items"
+        (
+            counted(summary.total_assets, "item"),
+            counted(summary.favorite_count, "favorite"),
+        )
     };
-    let star = if summary.favorite_count == 1 {
-        "favorite"
-    } else {
-        "favorites"
-    };
+    format!("Your library has {first} and {second}.")
+}
+
+fn count_plan(assistant_reply: String) -> RouterPlan {
     RouterPlan {
         intent: Some("answer".into()),
         clear_prior_filters: true,
-        assistant_reply: format!(
-            "Your library has {} {item} and {} {star}.",
-            summary.total_assets, summary.favorite_count
-        ),
+        assistant_reply,
         ..Default::default()
     }
 }
@@ -1155,9 +1215,9 @@ pub async fn send_message(
     let scope = rbac.scope.clone();
     let sid_read = session_id.clone();
     let lower = content.to_lowercase();
-    let totals = asks_for_library_totals(&lower);
-    let direct_totals =
-        totals && state.resources.policy.read().mode != crate::ai::resources::Mode::Maximum;
+    let question = library_question(&lower);
+    let direct_answer = state.resources.policy.read().mode != crate::ai::resources::Mode::Maximum;
+    let clamped_tz_offset_min = req.tz_offset_minutes.map(|m| m.clamp(-14 * 60, 14 * 60));
     let detailed = needs_library_overview(&lower);
     let host = state.clone();
     let cancel = turn.lease.cancel.clone();
@@ -1166,6 +1226,7 @@ pub async fn send_message(
     let (
         session,
         control,
+        answer_override,
         recent_turns,
         visible_people,
         known_cameras,
@@ -1212,8 +1273,23 @@ pub async fn send_message(
             } else {
                 repo::search::quick_chat_summary(conn, &scope)?
             };
-            if direct_totals {
-                control = Some(library_totals(&library_summary));
+            let mut answer_override = match question {
+                Some(LibraryQuestion::Peak(period, media)) if !cancel.is_cancelled() => {
+                    let peak = repo::search::peak_chat_period(
+                        conn,
+                        &scope,
+                        period,
+                        media,
+                        clamped_tz_offset_min.unwrap_or_default(),
+                    )?;
+                    Some(peak_reply(media, peak))
+                }
+                Some(LibraryQuestion::Totals) => Some(library_totals(&library_summary, false)),
+                Some(LibraryQuestion::MediaTotals) => Some(library_totals(&library_summary, true)),
+                _ => None,
+            };
+            if direct_answer {
+                control = answer_override.take().map(count_plan).or(control);
             }
             let recent = if control.is_some() {
                 Vec::new()
@@ -1237,6 +1313,7 @@ pub async fn send_message(
             Ok((
                 session,
                 control,
+                answer_override,
                 recent,
                 people,
                 cameras,
@@ -1276,7 +1353,6 @@ pub async fn send_message(
 
     // Apply client's timezone offset (minutes east of UTC, clamped to valid ±14h) so relative date
     // cues like "today", "yesterday", and "last weekend" match the user's local calendar date.
-    let clamped_tz_offset_min = req.tz_offset_minutes.map(|m| m.clamp(-14 * 60, 14 * 60));
     let local_now = match clamped_tz_offset_min {
         Some(offset_min) => Utc::now() + chrono::Duration::minutes(i64::from(offset_min)),
         None => Utc::now(),
@@ -1375,8 +1451,8 @@ pub async fn send_message(
     }
     // Maximum still exercises the selected model. The counters always come
     // from this user's library, even if a model returned a search instead.
-    if totals && !direct_totals {
-        plan = library_totals(&library_summary);
+    if let Some(answer) = answer_override {
+        plan = count_plan(answer);
     }
     let is_answer_only = plan.intent.as_deref() == Some("answer");
     // Removing a single chip replaces the filter snapshot but preserves
@@ -2311,7 +2387,7 @@ fn only_overview_prompts_scan_the_library() {
         "what trips or folders do i have?",
         "which folders are in my library?",
         "list folders in my library",
-        "what year has the most photos?",
+        "what years are in my library?",
         "show me my trips",
         "where have i been?",
     ] {
@@ -2320,6 +2396,7 @@ fn only_overview_prompts_scan_the_library() {
     for query in [
         "show me my favorite photos from our beach trip last summer",
         "find photos in the hawaii trip folder",
+        "what year has the most photos?",
         "find striped shirts",
         "show pictures of fireplaces",
         "how many photos from portland zoo?",
@@ -2337,7 +2414,7 @@ fn exact_library_totals_leave_filtered_questions_for_search() {
         "how many files do i have in total?",
         "how many items are in the library?",
     ] {
-        assert!(asks_for_library_totals(q), "{q}");
+        assert_eq!(library_question(q), Some(LibraryQuestion::Totals), "{q}");
     }
     for q in [
         "how many items in portland do i have?",
@@ -2345,21 +2422,79 @@ fn exact_library_totals_leave_filtered_questions_for_search() {
         "how many of these items are in my library?",
         "how many favorite videos do i have?",
         "how many items?",
+        "what year has the most photos of morgan?",
+        "which month had the most videos in 2024?",
     ] {
-        assert!(!asks_for_library_totals(q), "{q}");
+        assert_eq!(library_question(q), None, "{q}");
     }
     let mut summary = repo::search::LibraryChatSummary {
         total_assets: 1,
         ..Default::default()
     };
     assert_eq!(
-        library_totals(&summary).assistant_reply,
+        library_totals(&summary, false),
         "Your library has 1 item and 0 favorites."
     );
     summary.favorite_count = 1;
     assert_eq!(
-        library_totals(&summary).assistant_reply,
+        library_totals(&summary, false),
         "Your library has 1 item and 1 favorite."
+    );
+}
+
+#[test]
+fn exact_calendar_and_media_answers() {
+    for question in [
+        "how many photos do i have?",
+        "how many videos are in my library?",
+        "how many photos and videos do i have in total?",
+    ] {
+        assert_eq!(
+            library_question(question),
+            Some(LibraryQuestion::MediaTotals)
+        );
+    }
+    let summary = repo::search::LibraryChatSummary {
+        total_assets: 4,
+        kind_counts: vec![
+            ("live_photo".into(), 1),
+            ("photo".into(), 2),
+            ("video".into(), 1),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        library_totals(&summary, true),
+        "Your library has 3 photos and 1 video."
+    );
+    assert_eq!(
+        library_question("what year has the most photos?"),
+        Some(LibraryQuestion::Peak(
+            CalendarPeriod::Year,
+            ChatMedia::Photos
+        ))
+    );
+    assert_eq!(
+        library_question("which month did i take the most videos?"),
+        Some(LibraryQuestion::Peak(
+            CalendarPeriod::Month,
+            ChatMedia::Videos
+        ))
+    );
+    assert_eq!(
+        peak_reply(ChatMedia::Videos, None),
+        "I found no videos with a capture date in your library."
+    );
+    assert_eq!(
+        peak_reply(
+            ChatMedia::Photos,
+            Some(PeakPeriod {
+                label: "2008".into(),
+                count: 21,
+                tied: true
+            })
+        ),
+        "2008 tied for the most photos (21)."
     );
 }
 
