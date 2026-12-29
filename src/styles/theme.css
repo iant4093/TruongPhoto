@@ -1090,6 +1090,16 @@ input[type='number'].text-input { width: 90px; }
   line-height: 1.5;
 }
 
+@media (max-width: 767px) {
+  .trash-view .view-header { gap: 10px; margin-bottom: 14px; }
+  .trash-view .view-actions { justify-content: flex-start; }
+  .trash-view .button { min-height: 44px; }
+  .trash-view .trash-protected { gap: 8px; padding: 10px 12px; margin-bottom: 12px; }
+  /* Leave room for the preview when there is nothing eligible for removal. */
+  .trash-view.all-protected .view-actions .button-danger,
+  .trash-view.all-protected .view-actions .button-danger-quiet { display: none; }
+}
+
 .trash-countdown-badge {
   display: inline-flex;
   align-items: center;

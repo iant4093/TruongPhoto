@@ -584,6 +584,14 @@ describe('Trash cleanup', () => {
       ),
     );
     expect(screen.getByRole('button', { name: 'Empty Trash' }).hasAttribute('disabled')).toBe(true);
+    expect(
+      screen.getByText(/The file may have changed\. Restore to refresh the preview\./),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Deselect All' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Select protected' }));
+    expect(screen.getByRole('button', { name: 'Restore (1)' }).hasAttribute('disabled')).toBe(
+      false,
+    );
   });
 
   it('uses the reviewed disk policy, warns about skipped items and keeps the warning on refresh', async () => {

@@ -112,6 +112,10 @@ export const TrashView: React.FC = () => {
   const restorableCount =
     selectedIds.size - pending.filter((item) => selectedIds.has(item.id)).length;
   const protectedItems = useMemo(() => items.filter((item) => item.rescan_required), [items]);
+  const allProtected = items.length > 0 && protectedItems.length === items.length;
+  const offlineProtected = protectedItems.some(
+    (item) => folderById.get(item.folder_id)?.is_offline,
+  );
   const removableCount =
     selectedIds.size - protectedItems.filter((item) => selectedIds.has(item.id)).length;
   const selection = () => items.filter((a) => selectedIds.get(a.id) === a.deleted_at_ms);
@@ -227,13 +231,15 @@ export const TrashView: React.FC = () => {
   };
 
   return (
-    <div>
+    <div className={allProtected ? 'trash-view all-protected' : 'trash-view'}>
       <ViewHeader
         title="Recently deleted"
         subtitle={
           loading && items.length === 0
             ? '\u00A0'
-            : `${plural(totalCount, 'trashed item')} in your allowed folders · ${protectedItems.length ? 'Automatic cleanup skips protected items' : 'Automatic cleanup after 30 days'}`
+            : allProtected
+              ? plural(totalCount, 'trashed item')
+              : `${plural(totalCount, 'trashed item')} · ${protectedItems.length ? 'Only unprotected items expire after 30 days' : 'Automatic cleanup after 30 days'}`
         }
         actions={
           items.length > 0 ? (
@@ -246,7 +252,11 @@ export const TrashView: React.FC = () => {
                     disabled={busy}
                     onClick={toggleSelectAll}
                   >
-                    {selectedIds.size === items.length ? 'Deselect All' : 'Select All'}
+                    {selectedIds.size === items.length
+                      ? 'Deselect All'
+                      : allProtected
+                        ? 'Select protected'
+                        : 'Select All'}
                   </button>
                   <button
                     type="button"
@@ -308,14 +318,19 @@ export const TrashView: React.FC = () => {
           <div>
             <strong>{plural(protectedItems.length, 'item')} protected from cleanup</strong>
             <p>
-              The originals may have changed since they were moved to Trash. The previews may be out
-              of date.{' '}
+              {protectedItems.length === 1
+                ? 'The file may have changed.'
+                : 'The files may have changed.'}{' '}
               {canRestore
-                ? 'Restore these items to check the files again. If the drive is offline, reconnect it and rescan the folder.'
+                ? offlineProtected
+                  ? 'Reconnect the drive and restore to refresh the previews.'
+                  : protectedItems.length === 1
+                    ? 'Restore to refresh the preview.'
+                    : 'Restore to refresh the previews.'
                 : 'Ask the library owner to check the originals.'}
             </p>
           </div>
-          {canRestore && (
+          {canRestore && !allProtected && (
             <button
               type="button"
               className="button"
