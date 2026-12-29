@@ -607,7 +607,8 @@ fn finalize_staging_file_no_overwrite(
             };
             let space = 255usize
                 .saturating_sub(1 + short_id.len() + ext.len() + usize::from(!ext.is_empty()));
-            let stem = &stem[..stem.floor_char_boundary(stem.len().min(space))];
+            // sanitize_upload_filename has already reduced the name to ASCII.
+            let stem = stem.get(..space).unwrap_or(stem);
             let unique_name = if ext.is_empty() {
                 format!("{stem}_{short_id}")
             } else {
@@ -685,6 +686,27 @@ mod tests {
         assert!(
             matches!(finalize_staging_file_no_overwrite(&part, dir, name, received, 2).unwrap(),
             Finalized::New(p) if p != first && p != second)
+        );
+    }
+
+    #[test]
+    fn upload_name_leaves_room_for_the_retry_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let name = format!("{}.jpg", "f".repeat(251));
+        std::fs::write(dir.join(&name), b"old").unwrap();
+        let (part, received) = stage(dir, b"new");
+        let Finalized::New(saved) =
+            finalize_staging_file_no_overwrite(&part, dir, &name, received, 0).unwrap()
+        else {
+            panic!("expected a new file");
+        };
+        assert_eq!(saved.file_name().unwrap().len(), 255);
+        assert_eq!(saved.extension().unwrap(), "jpg");
+        let (part, received) = stage(dir, b"new");
+        assert!(
+            matches!(finalize_staging_file_no_overwrite(&part, dir, &name, received, 0).unwrap(),
+            Finalized::SameAsExisting { path, .. } if path == saved)
         );
     }
 
