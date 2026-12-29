@@ -70,20 +70,19 @@ pub(crate) fn is_same_origin_request(
     // Evaluate loopback-restricted Tauri desktop WebView origins BEFORE `Sec-Fetch-Site: cross-site`,
     // because Windows WebView2 sends `Origin: http://tauri.localhost` + `Sec-Fetch-Site: cross-site`
     // when talking to the embedded `http://127.0.0.1:<port>` server.
-    if is_loopback_peer {
-        if (scheme.eq_ignore_ascii_case("tauri") && origin_host == "localhost")
-            || ((scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-                && origin_host == "tauri.localhost")
-        {
-            return true;
-        }
-        #[cfg(debug_assertions)]
-        if scheme.eq_ignore_ascii_case("http")
-            && (origin_host == "localhost" || origin_host == "127.0.0.1")
-            && origin_port == Some(1420)
-        {
-            return true;
-        }
+    let desktop_origin = (scheme.eq_ignore_ascii_case("tauri") && origin_host == "localhost")
+        || ((scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && origin_host == "tauri.localhost");
+    if is_loopback_peer && desktop_origin {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if is_loopback_peer
+        && scheme.eq_ignore_ascii_case("http")
+        && (origin_host == "localhost" || origin_host == "127.0.0.1")
+        && origin_port == Some(1420)
+    {
+        return true;
     }
 
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
