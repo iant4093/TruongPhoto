@@ -577,16 +577,32 @@ pub async fn update_settings(
         })
         .await?;
 
-    if mdns_changed {
+    let mdns = if mdns_changed {
         let state_mdns = Arc::clone(&state);
         let hostname = updated.mdns_hostname.clone();
         let enabled = updated.mdns_enabled;
-        let _ = tokio::task::spawn_blocking(move || {
+        // Publish the actual advertised address. Registration can fail even
+        // when discovery is enabled, so clients cannot infer it from settings.
+        let status = tokio::task::spawn_blocking(move || {
             let mut mdns = state_mdns.mdns.lock();
             mdns.reconfigure(hostname, enabled);
+            truongphoto_core::ws::MdnsStatus {
+                active: mdns.is_active(),
+                url: mdns.mdns_url(),
+            }
         })
-        .await;
-    }
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Could not update local discovery");
+            truongphoto_core::ws::MdnsStatus {
+                active: false,
+                url: None,
+            }
+        });
+        Some(status)
+    } else {
+        None
+    };
 
     // Set up the new uploads folder now, so uploads go there straight away.
     if uploads_changed {
@@ -602,6 +618,7 @@ pub async fn update_settings(
 
     let _ = state.ws_tx.send(WsServerEvent::SettingsChanged {
         settings: updated.clone(),
+        mdns,
     });
 
     Ok(Json(updated))

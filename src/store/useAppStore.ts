@@ -30,6 +30,7 @@ import {
   getSimilarAssets,
 } from '../lib/api';
 import { exportJobFinished } from '../lib/exportJobs';
+import { applySettingsChange } from '../lib/systemInfo';
 import { clearProfileMemory, profileGeneration } from '../lib/profileCache';
 import { assignNewChatDraft, clearSentChatDraft, setChatDraft } from './chatDrafts';
 import { clearCachedLayouts } from '../lib/layoutCache';
@@ -1399,12 +1400,24 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshSystemInfo: async () => {
-      const previousStatus = get().tailscaleStatus;
+      const { tailscaleStatus: previousStatus, systemInfo: before } = get();
       const sysInfo = await getSystemInfo();
       const current = get();
       // A status event or completed toggle can arrive while this snapshot is in flight.
       if (current.tailscaleStatus !== previousStatus) {
         sysInfo.tailscale_url = current.systemInfo?.tailscale_url ?? null;
+      }
+      const live = current.systemInfo;
+      if (
+        live &&
+        before &&
+        (live.mdns_enabled !== before.mdns_enabled ||
+          live.mdns_active !== before.mdns_active ||
+          live.mdns_url !== before.mdns_url)
+      ) {
+        sysInfo.mdns_enabled = live.mdns_enabled;
+        sysInfo.mdns_active = live.mdns_active;
+        sysInfo.mdns_url = live.mdns_url;
       }
       set({
         systemInfo: sysInfo,
@@ -1582,13 +1595,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set((state) => ({
             adminSettings: event.settings,
             desktopPinLock: event.settings.desktop_pin_lock,
-            systemInfo: state.systemInfo
-              ? {
-                  ...state.systemInfo,
-                  mdns_enabled: event.settings.mdns_enabled,
-                  desktop_pin_lock: event.settings.desktop_pin_lock,
-                }
-              : null,
+            systemInfo: applySettingsChange(state.systemInfo, event),
           }));
           break;
         case 'ai_state_changed':

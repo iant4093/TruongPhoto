@@ -14,6 +14,7 @@ import {
   resumeAiIndexing,
   systemQrUrl,
 } from '../lib/api';
+import { applySettingsChange } from '../lib/systemInfo';
 import { withConnectionDeadline } from '../lib/connection';
 import { formatBytes, formatUptime } from '../lib/format';
 import { copyToClipboard, isTauri, openExternalUrl, quitApp, showMainWindow } from '../lib/tauri';
@@ -142,6 +143,8 @@ export const TrayApp: React.FC = () => {
         } else if (event.type === 'tailscale_status_changed') {
           const tailscale_url = event.status.serve_active ? event.status.https_url : null;
           setSystemInfo((info) => (info ? { ...info, tailscale_url } : info));
+        } else if (event.type === 'settings_changed') {
+          setSystemInfo((info) => applySettingsChange(info, event));
         } else if (event.type === 'ai_state_changed') {
           setAiDashboard((prev) =>
             prev

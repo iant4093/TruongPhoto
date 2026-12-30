@@ -637,6 +637,7 @@ export type WsServerEvent =
   | {
       type: 'settings_changed';
       settings: AppSettings;
+      mdns?: { active: boolean; url: string | null };
     }
   | {
       type: 'ai_state_changed';

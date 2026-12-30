@@ -793,9 +793,10 @@ pub async fn update_ai_settings(
         .await?;
 
     if let Some(settings) = updated_settings {
-        let _ = state
-            .ws_tx
-            .send(WsServerEvent::SettingsChanged { settings });
+        let _ = state.ws_tx.send(WsServerEvent::SettingsChanged {
+            settings,
+            mdns: None,
+        });
     }
     if ocr_quality_changed {
         state.ai.pipeline().ocr.set_quality(ai_state.ocr_quality);

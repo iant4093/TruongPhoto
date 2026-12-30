@@ -426,6 +426,26 @@ describe('TrayApp Phase 4 polish', () => {
     expect(screen.getByAltText('QR code').getAttribute('src')).toBe(
       `/api/system/qr?url=${encodeURIComponent(sampleSystemInfo.mdns_url!)}`,
     );
+    act(() => {
+      ws.simulateMessage({
+        type: 'settings_changed',
+        settings: { ...sampleSettings, mdns_enabled: false },
+      });
+    });
+    expect(screen.queryByRole('button', { name: `Copy ${sampleSystemInfo.mdns_url}` })).toBeNull();
+    expect(screen.getByAltText('QR code').getAttribute('src')).toBe(
+      `/api/system/qr?url=${encodeURIComponent(sampleSystemInfo.lan_urls[0])}`,
+    );
+    act(() => {
+      ws.simulateMessage({
+        type: 'settings_changed',
+        settings: sampleSettings,
+        mdns: { active: true, url: 'http://new-name.local:38420' },
+      });
+    });
+    expect(screen.getByAltText('QR code').getAttribute('src')).toBe(
+      `/api/system/qr?url=${encodeURIComponent('http://new-name.local:38420')}`,
+    );
     const last = 'http://192.168.2.31:38420';
     fireEvent.click(screen.getByRole('button', { name: `Select QR for ${last}` }));
     act(() => {
@@ -723,13 +743,21 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
       expect(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' })).toBeTruthy();
     });
 
+    act(() => {
+      useAppStore.getState().applyWsEvent({
+        type: 'settings_changed',
+        settings: { ...currentSettings, mdns_enabled: false },
+        mdns: { active: false, url: null },
+      });
+    });
     await act(async () => {
       finishInfo();
       await pending;
     });
     expect(useAppStore.getState().systemInfo?.tailscale_url).toBeNull();
+    expect(useAppStore.getState().systemInfo?.mdns_url).toBeNull();
     expect(screen.getByAltText('Remote access QR code').getAttribute('src')).toBe(
-      `/api/system/qr?url=${encodeURIComponent(sampleSystemInfo.mdns_url!)}`,
+      `/api/system/qr?url=${encodeURIComponent(sampleSystemInfo.lan_urls[0])}`,
     );
 
     // A disconnected backup drive must not be touched by opening Settings.

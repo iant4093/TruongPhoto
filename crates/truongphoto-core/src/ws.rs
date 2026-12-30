@@ -3,6 +3,13 @@ use crate::models::{AiTier, JobStatus, PowerState, TailscaleStatus, ThrottleStat
 use crate::rbac::Role;
 use serde::{Deserialize, Serialize};
 
+/// The outcome of a discovery change, which can differ from the requested setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdnsStatus {
+    pub active: bool,
+    pub url: Option<String>,
+}
+
 /// Events pushed from the Axum server to authenticated `/api/ws` clients.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -59,6 +66,8 @@ pub enum WsServerEvent {
     },
     SettingsChanged {
         settings: AppSettings,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mdns: Option<MdnsStatus>,
     },
     AiStateChanged {
         active_vision_tier: AiTier,

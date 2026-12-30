@@ -719,6 +719,41 @@ async fn qr_svg_endpoint_and_security_headers() {
 }
 
 #[tokio::test]
+async fn local_discovery_changes_send_actual_status_without_replaying_it_on_other_edits() {
+    let runner = Arc::new(MockTailscaleRunner::new(MockScenario::NotInstalled, 38420));
+    let app = TestHarness::with_tailscale(runner);
+    let (_, admin_cookie) = app.initialize_admin().await;
+    let mut events = app.state.ws_tx.subscribe();
+    for (patch, discovery) in [
+        (json!({ "mdns_enabled": false }), true),
+        (json!({ "backup_interval_hours": 0 }), false),
+    ] {
+        let (status, _, _) = app
+            .send(TestHarness::req_json(
+                Method::PATCH,
+                "/api/admin/settings",
+                &[&admin_cookie],
+                Some(patch),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let event = events.try_recv().expect("settings update");
+        let payload = serde_json::to_value(&event).unwrap();
+        assert_eq!(payload["type"], "settings_changed");
+        if discovery {
+            assert_eq!(payload["mdns"], json!({"active":false, "url":null}));
+        } else {
+            assert!(payload.get("mdns").is_none());
+        }
+        assert_eq!(
+            serde_json::from_value::<WsServerEvent>(payload).unwrap(),
+            event
+        );
+    }
+    app.db.shutdown().await.expect("db shutdown");
+}
+
+#[tokio::test]
 async fn backup_history_system_info_and_scheduler_check() {
     let runner = Arc::new(MockTailscaleRunner::new(MockScenario::NotInstalled, 38420));
     let app = TestHarness::with_tailscale(runner);

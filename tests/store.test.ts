@@ -1203,6 +1203,24 @@ describe('useAppStore.ts', () => {
     expect(useAppStore.getState().desktopPinLock).toBe(true);
     expect(useAppStore.getState().systemInfo?.mdns_enabled).toBe(false);
 
+    expect(useAppStore.getState().systemInfo?.mdns_url).toBeNull();
+    expect(useAppStore.getState().systemInfo?.mdns_active).toBe(false);
+    ws.simulateMessage({
+      type: 'settings_changed',
+      settings: sampleSettings,
+      mdns: { active: true, url: 'http://photos.local:38420' },
+    });
+    expect(useAppStore.getState().systemInfo?.mdns_url).toBe('http://photos.local:38420');
+    ws.simulateMessage({ type: 'settings_changed', settings: sampleSettings });
+    expect(useAppStore.getState().systemInfo?.mdns_url).toBe('http://photos.local:38420');
+    ws.simulateMessage({
+      type: 'settings_changed',
+      settings: sampleSettings,
+      mdns: { active: false, url: null },
+    });
+    expect(useAppStore.getState().systemInfo?.mdns_url).toBeNull();
+    expect(useAppStore.getState().systemInfo?.mdns_active).toBe(false);
+
     // Simulate session expiration on an authenticated refresh
     expireSession = true;
     await expect(useAppStore.getState().refreshFolders()).rejects.toBeInstanceOf(ApiClientError);
