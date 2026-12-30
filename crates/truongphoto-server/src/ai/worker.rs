@@ -1576,6 +1576,124 @@ fn small_face_batch_finds_prior_neighbors_without_building_a_graph() {
     assert!(!index.graph_loaded());
 }
 
+// The representative lookup already scores each candidate. Reuse that
+// pass for small imports, keeping at most 4096 * 64 indices (2 MiB on a
+// 64-bit desktop). None means to run the original comparison in full.
+const MAX_CACHED_FACES: usize = 4096;
+const MAX_CACHED_PROFILES: usize = 64;
+
+fn profiles_for_face(
+    query: &[f32],
+    centroids: &[(String, Vec<f32>)],
+    candidates: Option<Vec<usize>>,
+    relevant: &mut std::collections::HashSet<String>,
+    cache: bool,
+) -> Option<Vec<usize>> {
+    use truongphoto_ai::vector::flat_store::dot_f32;
+    // Centroids were normalized above. Old stores can have non-unit
+    // vectors, in which case the inner product isn't a cosine bound.
+    let unit = cache && query.len() == 512 && (0.99..=1.01).contains(&dot_f32(query, query));
+    let mut shortlist = unit.then(Vec::new);
+    let mut inspect = |i: usize| {
+        let (id, center) = &centroids[i];
+        let score = dot_f32(center, query);
+        if (0.395..0.625).contains(&score) {
+            relevant.insert(id.clone());
+        }
+        // A representative cannot vote below 0.40. The weakest
+        // independently supported match is 0.42 and the largest margin
+        // is 0.06, so even a runner-up must reach 0.36 to affect it.
+        // Keep a wide allowance for half precision and recompute the
+        // exact cosine for every retained candidate, in the same order.
+        if score >= 0.30 {
+            if let Some(ids) = shortlist.as_mut() {
+                if ids.len() < MAX_CACHED_PROFILES {
+                    ids.push(i);
+                } else {
+                    shortlist = None;
+                }
+            }
+        }
+    };
+    if let Some(ids) = candidates {
+        ids.into_iter().for_each(&mut inspect);
+    } else {
+        (0..centroids.len()).for_each(&mut inspect);
+    }
+    shortlist
+}
+
+#[test]
+fn reusing_face_candidates_keeps_runner_ups_and_manual_review_decisions() {
+    use std::collections::HashSet;
+    let make = |similarity: f32| {
+        let mut row = vec![0.0; 512];
+        row[0] = similarity;
+        row[1] = (1.0 - similarity * similarity).sqrt();
+        row
+    };
+    let query = make(1.0);
+    let reps: Arc<[Vec<f32>]> = Arc::from([make(0.54), make(0.52)]);
+    for score in [
+        0.18, 0.299, 0.3999, 0.40, 0.42, 0.44, 0.46, 0.49, 0.50, 0.52, 0.55, 0.62, 0.635, 0.75,
+    ] {
+        for runner in [
+            -0.3, 0.2999, 0.30, 0.3599, 0.36, 0.38, 0.399, 0.45, 0.51, 0.59, 0.70,
+        ] {
+            let known = vec![
+                ("candidate".to_owned(), make(score)),
+                ("other".to_owned(), make(runner)),
+                ("distant".to_owned(), make(0.1)),
+            ];
+            let order = vec![2, 1, 0];
+            let kept = profiles_for_face(
+                &query,
+                &known,
+                Some(order.clone()),
+                &mut HashSet::new(),
+                true,
+            )
+            .unwrap();
+            assert!(!kept.contains(&2));
+            for (minimum, margin) in [(0.50, 0.04), (0.52, 0.04), (0.55, 0.06)] {
+                for quality in [0.11, 0.99] {
+                    let classify = |ids: &[usize]| {
+                        let decision = match_with_limits(
+                            &query,
+                            ids.iter()
+                                .map(|&i| (known[i].0.as_str(), known[i].1.as_slice())),
+                            |id| (id == "candidate").then(|| reps.clone()),
+                            quality,
+                            minimum,
+                            margin,
+                        );
+                        match decision {
+                            FaceMatch::Existing(id) => id,
+                            FaceMatch::Ambiguous => "review".to_owned(),
+                            FaceMatch::Unknown => "unknown".to_owned(),
+                        }
+                    };
+                    assert_eq!(
+                        classify(&order),
+                        classify(&kept),
+                        "scores {score} and {runner}"
+                    );
+                }
+            }
+        }
+    }
+    let many = (0..=MAX_CACHED_PROFILES)
+        .map(|i| (i.to_string(), make(0.54)))
+        .collect::<Vec<_>>();
+    let mut read = HashSet::new();
+    assert!(profiles_for_face(&query, &many, None, &mut read, true).is_none());
+    assert_eq!(read.len(), many.len());
+    let mut scaled = query;
+    scaled[0] = 0.3;
+    assert!(profiles_for_face(&scaled, &many[..1], None, &mut read, true).is_none());
+    assert!(profiles_for_face(&make(1.0), &many[..1], None, &mut read, false).is_none());
+}
+
 async fn group_faces(
     state: &Arc<AppState>,
     incremental: bool,
@@ -1664,7 +1782,7 @@ async fn group_faces(
     // query must only sort faces for people whose samples we might consult.
     let monitor = state.clone();
     let idx = faces_idx.clone();
-    let (known, unassigned, existing_centroids, relevant) =
+    let (known, unassigned, existing_centroids, relevant, mut cached_profiles) =
         tokio::task::spawn_blocking(move || {
             // Keep profile decoding off the async executor. Use the same
             // normalized vectors to pick samples and to make the final match.
@@ -1686,26 +1804,24 @@ async fn group_faces(
             )
             .ok_or_else(|| AppError::conflict("Face grouping paused."))?;
             let mut relevant = std::collections::HashSet::new();
+            let mut cached = Vec::new();
+            let reuse = unassigned.len() <= MAX_CACHED_FACES && min_score >= 0.50 && margin <= 0.06;
             if incremental {
                 for face in &unassigned {
                     if analysis_interrupted(&monitor, epoch) {
                         return Err(AppError::conflict("Face grouping paused."));
                     }
-                    let Some(v) = idx.flat().get_f32(face.vid) else {
-                        continue;
-                    };
-                    let mut inspect = |i: usize| {
-                        let (id, centroid) = &existing_centroids[i];
-                        // Half precision may perturb the unit norm slightly.
-                        let score = truongphoto_ai::vector::flat_store::dot_f32(centroid, &v);
-                        if (0.395..0.625).contains(&score) {
-                            relevant.insert(id.clone());
-                        }
-                    };
-                    if let Some(candidates) = known.candidates(&v) {
-                        candidates.into_iter().for_each(&mut inspect);
-                    } else {
-                        (0..existing_centroids.len()).for_each(&mut inspect);
+                    let selected = idx.flat().get_f32(face.vid).and_then(|v| {
+                        profiles_for_face(
+                            &v,
+                            &existing_centroids,
+                            known.candidates(&v),
+                            &mut relevant,
+                            reuse,
+                        )
+                    });
+                    if reuse {
+                        cached.push(selected);
                     }
                     if relevant.len() == existing_centroids.len() {
                         break;
@@ -1717,6 +1833,7 @@ async fn group_faces(
                 unassigned,
                 existing_centroids,
                 incremental.then(|| relevant.into_iter().collect::<Vec<_>>()),
+                cached.into_iter(),
             ))
         })
         .await
@@ -1753,13 +1870,14 @@ async fn group_faces(
             Some(rows)
         };
         for face in unassigned {
+            let cached = cached_profiles.next().flatten();
             if grouping_interrupted(&host, epoch, incremental) {
                 return None;
             }
             let Some(vec) = faces_idx.flat().get_f32(face.vid) else {
                 continue;
             };
-            let selected = known.candidates(&vec);
+            let selected = cached.or_else(|| known.candidates(&vec));
             let candidates: Box<dyn Iterator<Item = &(String, Vec<f32>)> + '_> = match selected {
                 Some(ids) => Box::new(ids.into_iter().map(|i| &existing_centroids[i])),
                 None => Box::new(existing_centroids.iter()),
@@ -1789,7 +1907,14 @@ async fn group_faces(
         }
         // Release the known-person index and its decoded samples before building
         // the graph of unmatched faces. The two indexes can both be large.
-        drop((known, existing_centroids, occupied, loaded, samples));
+        drop((
+            known,
+            existing_centroids,
+            occupied,
+            loaded,
+            samples,
+            cached_profiles,
+        ));
         let mut prepared = Vec::new();
         if nodes.len() >= minimum {
             let photos: Vec<_> = nodes
