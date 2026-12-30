@@ -11,4 +11,5 @@
 - People counts stacks, copies and continuous bursts once. Preview repairs before merging. In photo details, expand possible faces to review weak detections.
 - Folder exports keep pairs together and delay automatic restarts while copying. Retry skipped items in Server Status.
 - Browse large albums with less memory. Favorites sync across open windows. Switch years in Memories without reloading every trip.
+- Mini view lists all local addresses. Turning off Tailscale HTTPS updates the open QR panel.
 - Video conversion starts on Play. Idle models release more reliably when you close to the tray. On Mac, the model also stops if the app quits unexpectedly.
