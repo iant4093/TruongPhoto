@@ -382,6 +382,9 @@ fn decode_heic_or_avif_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {
 }
 
 fn decode_raw_preview_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {
+    if let Some((rgb, _)) = raw::canon::hdr(path, 0) {
+        return Ok(rgb);
+    }
     let outer_orient = exif_orientation_from_file(path);
     if let Some(jpeg_bytes) = raw::extract_embedded_raw_jpeg(path) {
         if let Ok(rgb) = decode_jpeg_bytes_with_exif_and_icc(&jpeg_bytes, outer_orient) {
@@ -570,6 +573,9 @@ pub fn decode_image_max_edge(
     max_edge: u32,
 ) -> Result<(RgbImage, (u32, u32)), MediaError> {
     if classify::classify_path(src) == Some(MediaCategory::Raw) {
+        if let Some((rgb, dims)) = raw::canon::hdr(src, max_edge) {
+            return Ok((reduce_to_max_edge(rgb, max_edge), dims));
+        }
         if let Some(preview) = raw::extract_raw_preview_for_size(src, max_edge) {
             let outer_orient = exif_orientation_from_file(src);
             if let Ok(rgb) = decode_jpeg_bytes_with_exif_and_icc(&preview.jpeg, outer_orient) {
@@ -750,6 +756,9 @@ pub fn generate_thumb_and_histogram(
 /// `max_edge` (the WebP encoder resizes it).
 fn decode_image_for_preview(src: &Path, max_edge: u32) -> Result<RgbImage, MediaError> {
     if max_edge > 0 && classify::classify_path(src) == Some(MediaCategory::Raw) {
+        if let Some((rgb, _)) = raw::canon::hdr(src, max_edge) {
+            return Ok(rgb);
+        }
         if let Some(preview) = raw::extract_raw_preview_for_size(src, max_edge) {
             let outer_orient = exif_orientation_from_file(src);
             if let Ok(rgb) = decode_jpeg_bytes_with_exif_and_icc(&preview.jpeg, outer_orient) {

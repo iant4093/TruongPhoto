@@ -1,3 +1,5 @@
+pub(crate) mod canon;
+
 use crate::MediaError;
 use image::codecs::jpeg::JpegEncoder;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
@@ -584,6 +586,11 @@ pub fn extract_embedded_raw_jpeg_bytes(data: &[u8]) -> Option<Vec<u8>> {
 
 /// Extracts the largest embedded JPEG preview from a RAW file on disk.
 pub fn extract_embedded_raw_jpeg(path: &Path) -> Option<Vec<u8>> {
+    // Canon's first display sample has an explicit byte range. Avoid
+    // reading the sensor tracks to return the same embedded JPEG.
+    if let Some(jpeg) = canon::primary_jpeg(path) {
+        return Some(jpeg);
+    }
     let file = File::open(path).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_RAW_SCAN_BYTES).read_to_end(&mut buf).ok()?;
@@ -685,6 +692,19 @@ pub fn demosaic_raw_to_jpeg(path: &Path) -> Result<(Vec<u8>, &'static str), Medi
         if let Ok(bytes) = sips_convert_to_jpeg(path, 95) {
             return Ok((bytes, "imageio"));
         }
+    }
+
+    if let Some((rgb, _)) = canon::hdr(path, 0) {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| MediaError::Decode(format!("Could not encode Canon preview: {e}")))?;
+        return Ok((jpeg, "embedded_preview"));
     }
 
     if let Some(bytes) = extract_embedded_raw_jpeg(path) {
