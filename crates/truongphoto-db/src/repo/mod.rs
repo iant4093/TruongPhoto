@@ -3,6 +3,7 @@ pub mod albums;
 pub mod assets;
 pub mod cache;
 pub mod chat;
+pub mod file_moves;
 pub mod folders;
 pub mod ingest;
 pub mod insights;

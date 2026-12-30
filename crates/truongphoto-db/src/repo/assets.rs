@@ -151,7 +151,7 @@ fn row_to_asset_file(row: &Row<'_>) -> rusqlite::Result<AssetFileView> {
     })
 }
 
-fn load_asset_files(conn: &Connection, asset_id: &str) -> DbResult<Vec<AssetFileView>> {
+pub(super) fn load_asset_files(conn: &Connection, asset_id: &str) -> DbResult<Vec<AssetFileView>> {
     let mut stmt = conn.prepare_cached(
         "SELECT
             id, asset_id, folder_id, rel_path, file_role, mime_type, extension,

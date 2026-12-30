@@ -221,6 +221,7 @@ async fn migration_0002_histograms_and_lru_cache_eviction() {
             (21, "0021_library_facets".to_string()),
             (22, "0022_scanned_content".to_string()),
             (23, "0023_cache_usage".to_string()),
+            (24, "0024_paired_folders".to_string()),
         ]
     );
     db1.shutdown().await.expect("shutdown db1");
@@ -1395,6 +1396,126 @@ async fn replacement_drops_obsolete_embedded_metadata_but_keeps_user_edits() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn moving_pairs_across_watched_roots_never_repoints_an_unmoved_original() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::{
+            file_moves::{move_file, PartnerMove},
+            ingest::{get_folder_file_by_rel_path, mark_files_missing, reconcile_ingested_file},
+        };
+        seed_folder(conn, "f1", "Photos", "/one", false);
+        seed_folder(conn, "f2", "Other", "/two", false);
+        for live in [false, true] {
+            for (n, move_still, move_both) in [
+                (0, false, false),
+                (1, true, false),
+                (2, false, true),
+                (3, true, true),
+            ] {
+                let name = format!("m{live}{n}");
+                let still =
+                    make_still_ingest("f1", &format!("{name}.JPG"), "jpg", 200, None, false);
+                let other = if live {
+                    make_video_ingest("f1", &format!("{name}.MOV"), "mov", 220, 2100, None)
+                } else {
+                    make_still_ingest("f1", &format!("{name}.CR3"), "cr3", 220, None, true)
+                };
+                let id = reconcile_ingested_file(conn, &still)?;
+                assert_eq!(id, reconcile_ingested_file(conn, &other)?);
+                repo::assets::set_asset_favorite(conn, &RbacScope::AdminAll, &id, true)?;
+                let (moved, peer) = if move_still {
+                    (&still, &other)
+                } else {
+                    (&other, &still)
+                };
+                let entry = get_folder_file_by_rel_path(conn, "f1", &moved.rel_path)?.unwrap();
+                mark_files_missing(conn, std::slice::from_ref(&entry.file_id), 1000)?;
+                let detail =
+                    repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?.unwrap();
+                let file = detail
+                    .files
+                    .into_iter()
+                    .find(|f| f.id != entry.file_id)
+                    .unwrap();
+                let partner = move_both.then(|| PartnerMove {
+                    file,
+                    path: peer.rel_path.clone(),
+                    mtime_ms: 220,
+                });
+                let result = move_file(
+                    conn,
+                    &entry.file_id,
+                    "f2",
+                    &moved.rel_path,
+                    200,
+                    1010,
+                    partner.as_ref(),
+                )?;
+                let after =
+                    repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?.unwrap();
+                assert!(after.summary.is_favorite);
+                assert_eq!(
+                    after.summary.folder_id,
+                    if move_both || move_still { "f2" } else { "f1" }
+                );
+                assert_eq!(after.files.len(), if move_both { 2 } else { 1 });
+                assert_eq!(after.summary.thumb_rel_path, still.thumb_rel_path);
+                assert!(after
+                    .files
+                    .iter()
+                    .all(|f| f.folder_id == after.summary.folder_id && !f.is_missing));
+                let file = get_folder_file_by_rel_path(conn, "f2", &moved.rel_path)?.unwrap();
+                assert_eq!(file.asset_id, result.asset_id);
+                if move_both {
+                    assert_eq!(result.asset_id, id);
+                    assert!(result.refresh.is_empty());
+                    assert_eq!(
+                        after.summary.kind,
+                        if live {
+                            AssetKind::LivePhoto
+                        } else {
+                            AssetKind::RawJpgStack
+                        }
+                    );
+                } else {
+                    let root = if move_still { "f1" } else { "f2" };
+                    let extra = get_folder_file_by_rel_path(conn, root, &other.rel_path)?.unwrap();
+                    assert_ne!(extra.asset_id, id);
+                    assert_eq!(extra.file_role, "primary");
+                    assert!(extra.rescan_required);
+                    assert_eq!(
+                        result.refresh[root].as_slice(),
+                        std::slice::from_ref(&other.rel_path)
+                    );
+                    let separate = repo::assets::get_asset_detail(
+                        conn,
+                        &RbacScope::AdminAll,
+                        &extra.asset_id,
+                    )?
+                    .unwrap();
+                    assert_eq!(
+                        separate.summary.kind,
+                        if live {
+                            AssetKind::Video
+                        } else {
+                            AssetKind::Photo
+                        }
+                    );
+                    assert_eq!(separate.summary.duration_ms, other.duration_ms);
+                    assert!(after.summary.duration_ms.is_none());
+                    assert_eq!(after.summary.kind, AssetKind::Photo);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    db.shutdown().await.unwrap();
 }
 
 #[tokio::test]

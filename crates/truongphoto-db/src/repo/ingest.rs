@@ -8,6 +8,7 @@ use truongphoto_core::models::{AssetKind, FileRole, PhotoMetaView, VideoMetaView
 /// Detailed record for one file when reconciling a change or move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingFileEntry {
+    pub folder_id: String,
     pub file_id: String,
     pub asset_id: String,
     pub rel_path: String,
@@ -60,6 +61,7 @@ fn existing_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExistingFileEntry>
         trashed: row.get(9)?,
         purge_claimed: row.get(10)?,
         rescan_required: row.get(11)?,
+        folder_id: row.get(12)?,
     })
 }
 
@@ -128,7 +130,7 @@ fn non_empty_cid(cid: Option<&str>) -> Option<&str> {
     cid.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn stem_stack_key(parent_dir: &str, lower_stem: &str) -> String {
+pub(super) fn stem_stack_key(parent_dir: &str, lower_stem: &str) -> String {
     let norm_dir = parent_dir
         .trim()
         .replace('\\', "/")
@@ -192,7 +194,7 @@ pub fn get_folder_file_by_rel_path(
     let entry = conn
         .prepare_cached(
             "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
-                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required
+                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required, af.folder_id
              FROM asset_files af JOIN assets a ON a.id=af.asset_id
              WHERE af.folder_id=?1 AND af.rel_path=?2")?
         .query_row(
@@ -246,7 +248,7 @@ pub fn find_missing_by_fingerprint(
     let entry = conn
         .prepare_cached(
             "SELECT af.id, af.asset_id, af.rel_path, af.file_size, af.mtime_ms, af.partial_blake3, af.is_missing,
-                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required
+                    af.content_blake3, af.file_role, a.deleted_at_ms IS NOT NULL, a.purge_claim <> 0, af.rescan_required, af.folder_id
              FROM asset_files af
              JOIN assets a ON a.id = af.asset_id
              JOIN folders f ON f.id = af.folder_id
@@ -348,58 +350,16 @@ pub fn relink_moved_file(
     new_mtime_ms: i64,
     now_ms: i64,
 ) -> DbResult<String> {
-    let existing: Option<(String, String)> = conn
-        .query_row(
-            "SELECT asset_id, folder_id FROM asset_files WHERE id = ?1",
-            params![file_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((asset_id, old_folder_id)) = existing else {
-        return Err(DbError::NotFound(format!(
-            "asset_file not found for relink: {file_id}"
-        )));
-    };
-
-    with_savepoint(conn, "relink_moved_file", || {
-        let updated = conn.execute(
-            "UPDATE asset_files
-             SET folder_id = ?1,
-                 rel_path = ?2,
-                 mtime_ms = ?3,
-                 is_missing = 0,
-                 updated_at_ms = ?4
-             WHERE id = ?5 AND is_missing = 1
-               AND EXISTS (SELECT 1 FROM assets a WHERE a.id=asset_files.asset_id
-                           AND a.deleted_at_ms IS NULL AND a.purge_claim=0 AND a.is_hidden=0)",
-            params![new_folder_id, new_rel_path, new_mtime_ms, now_ms, file_id],
-        )?;
-        if updated == 0 {
-            return Err(DbError::NotFound(format!(
-                "asset_file already relinked: {file_id}"
-            )));
-        }
-
-        if old_folder_id != new_folder_id {
-            conn.execute(
-                "UPDATE assets
-                 SET folder_id = ?1, updated_at_ms = ?2
-                 WHERE id = ?3",
-                params![new_folder_id, now_ms, asset_id],
-            )?;
-            crate::repo::map::sync_asset_geo(conn, &asset_id)?;
-        } else {
-            conn.execute(
-                "UPDATE assets
-                 SET updated_at_ms = ?1
-                 WHERE id = ?2",
-                params![now_ms, asset_id],
-            )?;
-        }
-        Ok(())
-    })?;
-
-    Ok(asset_id)
+    Ok(super::file_moves::move_file(
+        conn,
+        file_id,
+        new_folder_id,
+        new_rel_path,
+        new_mtime_ms,
+        now_ms,
+        None,
+    )?
+    .asset_id)
 }
 
 fn upsert_photo_meta(

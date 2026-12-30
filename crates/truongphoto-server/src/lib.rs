@@ -352,6 +352,19 @@ pub async fn start_server(
         .db
         .write_bookkeeping(|conn| repo::assets::clear_stale_purge_claims(conn))
         .await;
+    // Resume only pending source changes. Keep drive checks and media decoding
+    // off the startup path, including when upgrading a split pair on a share.
+    let pending_state = state.clone();
+    bg_tasks.push(tokio::spawn(async move {
+        match pending_state
+            .db
+            .read(repo::file_moves::pending_refreshes)
+            .await
+        {
+            Ok(files) => ingest::scanner::refresh_restored_files(pending_state, files).await,
+            Err(error) => tracing::warn!(%error,"could not load pending file refreshes"),
+        }
+    }));
     // Registering recursive watchers can involve disconnected shares or
     // slow disks. The server can serve the existing catalog in the meantime.
     let watchers_state = state.clone();

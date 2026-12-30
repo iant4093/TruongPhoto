@@ -137,6 +137,7 @@ async fn migration_0003_idempotency_and_ai_index_state_defaults() {
             (21, "0021_library_facets".to_string()),
             (22, "0022_scanned_content".to_string()),
             (23, "0023_cache_usage".to_string()),
+            (24, "0024_paired_folders".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);

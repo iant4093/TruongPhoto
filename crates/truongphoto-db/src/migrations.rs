@@ -126,6 +126,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0023_cache_usage",
         sql: include_str!("../migrations/0023_cache_usage.sql"),
     },
+    Migration {
+        version: 24,
+        name: "0024_paired_folders",
+        sql: include_str!("../migrations/0024_paired_folders.sql"),
+    },
 ];
 
 /// Creates `schema_migrations` if missing and applies all pending migrations atomically.
@@ -174,6 +179,9 @@ pub fn run_migrations(conn: &mut Connection) -> DbResult<()> {
         });
         if !in_preview {
             tx.execute_batch(migration.sql)?;
+            if migration.version == 24 {
+                crate::repo::file_moves::repair_folder_links(&tx, Utc::now().timestamp_millis())?;
+            }
         }
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)
@@ -477,12 +485,73 @@ mod tests {
     }
 
     #[test]
+    fn old_split_pairs_keep_the_still_and_recover_the_other_file_without_opening_drives(
+    ) -> DbResult<()> {
+        use crate::repo::{file_moves, ingest};
+        let mut db = legacy_schema(21)?;
+        db.execute_batch(
+            "INSERT INTO folders(id,name,root_path,is_offline,created_at_ms,updated_at_ms)
+             VALUES ('one','Photos','/one',0,1,1),('two','Other','/two',1,1,1);
+             INSERT INTO assets(id,folder_id,kind,primary_file_id,capture_at_ms,created_at_ms,updated_at_ms,is_favorite,thumb_rel_path,deleted_at_ms)
+             VALUES ('a','two','raw_jpg_stack','r',700,1,1,1,'a.webp',NULL),
+                    ('b','one','live_photo','p',750,1,1,1,'b.webp',90);
+             INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,
+                  file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+             VALUES ('j','a','one','a.jpg','jpeg_companion','image/jpeg','jpg',1234,701,'j',1,1),
+                    ('r','a','two','a.cr3','raw','image/x-canon-cr3','cr3',4321,702,'r',1,1),
+                    ('p','b','one','b.jpg','primary','image/jpeg','jpg',2345,751,'p',1,1),
+                    ('v','b','two','b.mov','live_video','video/quicktime','mov',6543,752,'v',1,1);
+             INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,vector_id,assigned_by,ignored,created_at_ms,updated_at_ms)
+             VALUES('face','a',0.1,0.1,0.2,0.2,0.95,1,'manual',1,1,1);
+             CREATE TRIGGER rollback_split BEFORE INSERT ON schema_migrations WHEN NEW.version=24
+                BEGIN SELECT RAISE(ABORT,'test rollback'); END;"
+        )?;
+        let count = |db: &Connection, sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+        assert!(run_migrations(&mut db)
+            .unwrap_err()
+            .to_string()
+            .contains("test rollback"));
+        assert_eq!(count(&db, "SELECT count(*) FROM assets")?, 2);
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM asset_files WHERE asset_id='a'")?,
+            2
+        );
+        db.execute_batch("DROP TRIGGER rollback_split")?;
+        for _ in 0..2 {
+            run_migrations(&mut db)?;
+            assert_eq!(count(&db, "SELECT count(*) FROM assets")?, 4);
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM assets WHERE deleted_at_ms=90")?,
+                2
+            );
+            assert_eq!(count(&db,"SELECT count(*) FROM assets WHERE folder_id='one' AND kind='photo' AND is_favorite=1 AND thumb_rel_path IS NOT NULL")?,2);
+            assert_eq!(count(&db,"SELECT count(*) FROM asset_files af JOIN assets a ON af.asset_id=a.id AND af.folder_id=a.folder_id AND a.primary_file_id=af.id WHERE af.file_role='primary'")?,4);
+            assert_eq!(count(&db,"SELECT count(*) FROM assets WHERE folder_id='two' AND kind='video' AND primary_file_id='v'")?,1);
+            assert_eq!(count(&db,"SELECT count(*) FROM faces WHERE id='face' AND asset_id='a' AND assigned_by='manual' AND ignored=1")?,1);
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM pragma_foreign_key_check")?,
+                0
+            );
+            let raw = ingest::get_folder_file_by_rel_path(&db, "two", "a.cr3")?.unwrap();
+            assert!(raw.rescan_required);
+            assert_eq!(
+                (raw.file_size, raw.mtime_ms, raw.partial_blake3.as_str()),
+                (4321, 702, "r")
+            );
+            assert!(file_moves::pending_refreshes(&db)?.is_empty());
+        }
+        db.execute("UPDATE folders SET is_offline=0", [])?;
+        assert_eq!(file_moves::pending_refreshes(&db)?["two"], ["a.cr3"]);
+        Ok(())
+    }
+
+    #[test]
     fn a_late_upgrade_failure_leaves_the_entire_old_schema_intact() -> DbResult<()> {
         let mut db = legacy_schema(18)?;
         // Fail while recording the final step, after all of its SQL has run.
         db.execute_batch(
             "CREATE TRIGGER fail_upgrade BEFORE INSERT ON schema_migrations
-            WHEN NEW.version=23 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+            WHEN NEW.version=24 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
         )?;
         let err = run_migrations(&mut db).unwrap_err();
         assert!(err.to_string().contains("synthetic failure"), "{err}");

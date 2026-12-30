@@ -1348,6 +1348,100 @@ async fn claim_moved_away_file(
         .await?)
 }
 
+/// A cross-folder move of both files should preserve the original pair
+/// regardless of watcher order. Probe just the expected partner, never a
+/// whole directory. A matching filename alone is not evidence of a move.
+async fn moved_partner(
+    state: &Arc<AppState>,
+    dest: &FolderRecord,
+    rel: &str,
+    missing: &repo::ingest::ExistingFileEntry,
+) -> anyhow::Result<Option<repo::file_moves::PartnerMove>> {
+    if missing.folder_id == dest.id {
+        return Ok(None);
+    }
+    let source_id = missing.asset_id.clone();
+    let Some((_, files, old, _)) = state
+        .db
+        .read(move |db| {
+            repo::assets::get_asset_with_files(
+                db,
+                &truongphoto_core::RbacScope::AdminAll,
+                &source_id,
+            )
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    if files.len() != 2 || old.is_offline || old.id != missing.folder_id {
+        return Ok(None);
+    }
+    let Some(peer) = files
+        .into_iter()
+        .find(|f| f.id != missing.file_id && !f.rescan_required)
+    else {
+        return Ok(None);
+    };
+    if !verify_volume_online(state, &old).await? {
+        return Ok(None);
+    }
+    let target_root = dest.root_path.clone();
+    let old_rel = missing.rel_path.clone();
+    let moved_rel = rel.to_owned();
+    let partner = tokio::task::spawn_blocking(move || {
+        let _background = truongphoto_core::process::background_priority();
+        use crate::ingest::cache_mgr::safe_join_no_symlinks;
+        let old_root = Path::new(&old.root_path);
+        for source in [&peer.rel_path, &old_rel] {
+            if safe_join_no_symlinks(old_root, source)?.try_exists().ok()? {
+                return None;
+            }
+        }
+        let sibling = Path::new(&peer.rel_path);
+        let moved = Path::new(&moved_rel);
+        let original_stem = Path::new(&old_rel).file_stem()?.to_str()?;
+        let adjacent = if original_stem.eq_ignore_ascii_case(sibling.file_stem()?.to_str()?)
+            && original_stem != moved.file_stem()?.to_str()?
+        {
+            moved.with_extension(sibling.extension()?)
+        } else {
+            moved.with_file_name(sibling.file_name()?)
+        };
+        let path = adjacent.to_str()?.replace('\\', "/");
+        let file = safe_join_no_symlinks(Path::new(&target_root), &path)?;
+        let before = std::fs::symlink_metadata(&file).ok()?;
+        if !before.is_file() || before.len() != peer.file_size || path == moved_rel {
+            return None;
+        }
+        let mtime_ms = system_time_to_ms(before.modified().ok());
+        let content = scan_content(&file, peer.file_size).ok()?;
+        let verified = if let Some(key) = peer.content_blake3 {
+            content.full == Some(key)
+        } else {
+            peer.file_size <= truongphoto_core::fingerprint::COMPLETE_SAMPLE_BYTES
+                || peer.mtime_ms == mtime_ms
+        };
+        if !verified || peer.partial_blake3 != content.sample {
+            return None;
+        }
+        let after = std::fs::symlink_metadata(&file).ok()?;
+        if !after.is_file()
+            || after.len() != before.len()
+            || after.modified().ok() != before.modified().ok()
+        {
+            return None;
+        }
+        Some(repo::file_moves::PartnerMove {
+            file: peer,
+            path,
+            mtime_ms,
+        })
+    })
+    .await?;
+    Ok(partner)
+}
+
 async fn process_candidate_file(
     state: &Arc<AppState>,
     folder: &FolderRecord,
@@ -1515,6 +1609,7 @@ async fn process_candidate_file(
     }
 
     if let Some(missing) = missing_match {
+        let partner = moved_partner(state, folder, &cand.rel_path, &missing).await?;
         let file_id = missing.file_id.clone();
         let new_folder_id = folder.id.clone();
         let new_rel = cand.rel_path.clone();
@@ -1523,18 +1618,24 @@ async fn process_candidate_file(
         match state
             .db
             .write(move |conn| {
-                repo::ingest::relink_moved_file(
+                repo::file_moves::move_file(
                     conn,
                     &file_id,
                     &new_folder_id,
                     &new_rel,
                     new_mtime,
                     now_ms,
+                    partner.as_ref(),
                 )
             })
             .await
         {
-            Ok(relinked_asset_id) => return Ok(Some(Ingested::changed(relinked_asset_id))),
+            Ok(result) => {
+                if !result.refresh.is_empty() {
+                    schedule_pending_refresh(state, result.refresh);
+                }
+                return Ok(Some(Ingested::changed(result.asset_id)));
+            }
             // Another concurrent ingest/scan worker already relinked this missing row;
             // fall through to normal ingestion rather than dropping or deleting the file.
             Err(truongphoto_db::DbError::NotFound(_)) => {}

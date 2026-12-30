@@ -264,6 +264,7 @@ async fn migration_0004_idempotency_backfill_and_chat_tier_state() {
             (21, "0021_library_facets".to_string()),
             (22, "0022_scanned_content".to_string()),
             (23, "0023_cache_usage".to_string()),
+            (24, "0024_paired_folders".to_string()),
         ]
     );
     assert_eq!(state.active_vision_tier, AiTier::Tier2);
