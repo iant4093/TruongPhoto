@@ -64,7 +64,6 @@ export const TrayApp: React.FC = () => {
   const [liveStats, setLiveStats] = useState<LiveTrayStats | null>(null);
   const [powerState, setPowerState] = useState<PowerState | null>(null);
   const [throttleState, setThrottleState] = useState<ThrottleStatus | null>(null);
-  const [tailscaleUrl, setTailscaleUrl] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [statusLabel, setStatusLabel] = useState<
     'Online' | 'Starting' | 'PIN Locked' | 'Signed out' | 'Session changed' | 'Offline'
@@ -76,6 +75,7 @@ export const TrayApp: React.FC = () => {
   const [togglingAi, setTogglingAi] = useState(false);
   const wsRef = useRef<WsClient | null>(null);
   const qrBoxRef = useRef<HTMLDivElement | null>(null);
+  const errorRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
   const activeLoad = useRef<AbortController | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
@@ -100,7 +100,6 @@ export const TrayApp: React.FC = () => {
     setLiveStats(null);
     setPowerState(null);
     setThrottleState(null);
-    setTailscaleUrl(null);
     setQrOpen(false);
     setSelectedQrUrl(null);
     setCopiedUrl(null);
@@ -140,7 +139,8 @@ export const TrayApp: React.FC = () => {
             on_battery: event.throttle.on_battery,
           }));
         } else if (event.type === 'tailscale_status_changed') {
-          setTailscaleUrl(event.status.serve_active ? event.status.https_url : null);
+          const tailscale_url = event.status.serve_active ? event.status.https_url : null;
+          setSystemInfo((info) => (info ? { ...info, tailscale_url } : info));
         } else if (event.type === 'ai_state_changed') {
           setAiDashboard((prev) =>
             prev
@@ -199,7 +199,6 @@ export const TrayApp: React.FC = () => {
       setSystemInfo(sys);
       setPowerState(sys.power);
       setThrottleState(sys.throttle ?? null);
-      setTailscaleUrl(sys.tailscale_url ?? null);
       setAiDashboard(ai);
       if (!ai && result.status.user?.role === 'admin') setError('Indexing status is unavailable.');
       setStatusLabel('Online');
@@ -264,12 +263,6 @@ export const TrayApp: React.FC = () => {
     };
   }, [loadTrayState, clearTray]);
 
-  // The QR code doesn't fit beside everything else, so the body only scrolls while it (or an
-  // error) is shown, and opening it scrolls it into view.
-  useEffect(() => {
-    if (qrOpen) qrBoxRef.current?.scrollIntoView?.({ block: 'nearest' });
-  }, [qrOpen, selectedQrUrl]);
-
   const handleCopy = async (url: string) => {
     const seq = loadSeqRef.current;
     const copied = await copyToClipboard(url);
@@ -327,16 +320,24 @@ export const TrayApp: React.FC = () => {
     }
   };
 
-  const effectiveTailscaleUrl = tailscaleUrl ?? systemInfo?.tailscale_url ?? null;
+  const tailscaleUrl = systemInfo?.tailscale_url;
   const mdnsUrl = systemInfo?.mdns_url ?? null;
   const rawUrls = [
-    ...(effectiveTailscaleUrl ? [effectiveTailscaleUrl] : []),
+    ...(tailscaleUrl ? [tailscaleUrl] : []),
     ...(mdnsUrl ? [mdnsUrl] : []),
     ...(systemInfo?.lan_urls ?? []),
   ];
   const uniqueUrls = Array.from(new Set(rawUrls));
   const activeQrUrl =
     selectedQrUrl && uniqueUrls.includes(selectedQrUrl) ? selectedQrUrl : (uniqueUrls[0] ?? null);
+  // Keep the current code in view if a live update removes the selected address.
+  useEffect(() => {
+    if (qrOpen) qrBoxRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [qrOpen, activeQrUrl]);
+  useEffect(() => {
+    if (error) errorRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [error]);
+
   // The numbers below stopped updating.
   const reconnecting = statusLabel === 'Online' && liveStats !== null && !wsConnected;
   const powerBadge = resolvePowerBadge(throttleState, powerState ?? systemInfo?.power ?? null);
@@ -365,7 +366,7 @@ export const TrayApp: React.FC = () => {
       </div>
 
       <div className="card tray-card" style={{ overflow: 'hidden', minHeight: 0 }}>
-        <div className={`tray-card-scroll${qrOpen || error ? ' is-scrollable' : ''}`}>
+        <div className="tray-card-scroll">
           {systemInfo ? (
             <div className="property-field" style={{ marginBottom: 0 }}>
               <div className="property-row">
@@ -427,7 +428,7 @@ export const TrayApp: React.FC = () => {
                 </button>
               </div>
               <div className="stack" style={{ gap: 4 }}>
-                {uniqueUrls.slice(0, 3).map((url) => {
+                {uniqueUrls.map((url) => {
                   return (
                     <div key={url} className="tray-url-row">
                       <button
@@ -473,7 +474,12 @@ export const TrayApp: React.FC = () => {
 
               {qrOpen && activeQrUrl && (
                 <div className="tray-qr-box" ref={qrBoxRef}>
-                  <img className="qr-image" src={systemQrUrl(activeQrUrl)} alt="QR code" />
+                  <img
+                    key={activeQrUrl}
+                    className="qr-image"
+                    src={systemQrUrl(activeQrUrl)}
+                    alt="QR code"
+                  />
                   <div
                     className="view-subtitle"
                     style={{
@@ -494,6 +500,7 @@ export const TrayApp: React.FC = () => {
           {error && (
             <div
               className={`error-banner tray-message${!systemInfo && statusLabel !== 'Offline' ? ' is-quiet' : ''}`}
+              ref={errorRef}
               role="alert"
             >
               <span>{error}</span>

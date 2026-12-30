@@ -1399,7 +1399,13 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     refreshSystemInfo: async () => {
+      const previousStatus = get().tailscaleStatus;
       const sysInfo = await getSystemInfo();
+      const current = get();
+      // A status event or completed toggle can arrive while this snapshot is in flight.
+      if (current.tailscaleStatus !== previousStatus) {
+        sysInfo.tailscale_url = current.systemInfo?.tailscale_url ?? null;
+      }
       set({
         systemInfo: sysInfo,
         desktopPinLock: sysInfo.desktop_pin_lock,

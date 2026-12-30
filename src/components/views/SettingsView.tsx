@@ -55,7 +55,6 @@ import type {
   MapConfigResponse,
   MapTileMode,
   Role,
-  TailscaleStatus,
   UpdateCheckResponse,
 } from '../../types/api';
 import { AiModelsPanel } from '../AiModelsPanel';
@@ -103,7 +102,7 @@ export const SettingsView: React.FC = () => {
   const adminUsers = useAppStore((s) => s.adminUsers);
   const adminSettings = useAppStore((s) => s.adminSettings);
   const activeJobs = useAppStore((s) => s.activeJobs);
-  const storeTailscaleStatus = useAppStore((s) => s.tailscaleStatus);
+  const tailscaleStatus = useAppStore((s) => s.tailscaleStatus);
   const logout = useAppStore((s) => s.logout);
   const refreshFolders = useAppStore((s) => s.refreshFolders);
   const refreshAdminData = useAppStore((s) => s.refreshAdminData);
@@ -184,9 +183,6 @@ export const SettingsView: React.FC = () => {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResponse | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
-  const [tailscaleStatus, setTailscaleStatus] = useState<TailscaleStatus | null>(
-    storeTailscaleStatus,
-  );
   const [tailscaleBusy, setTailscaleBusy] = useState(false);
 
   // Storage & Backup state
@@ -262,12 +258,6 @@ export const SettingsView: React.FC = () => {
   }, [srvCpuThrottlePercent]);
 
   useEffect(() => {
-    if (storeTailscaleStatus) {
-      setTailscaleStatus(storeTailscaleStatus);
-    }
-  }, [storeTailscaleStatus]);
-
-  useEffect(() => {
     if (!isAdmin || !isTauri()) return;
     let alive = true;
     void getAutostartEnabled()
@@ -288,9 +278,14 @@ export const SettingsView: React.FC = () => {
         if (alive) setMapConfig(cfg);
       })
       .catch(() => {});
+    const previous = useAppStore.getState().tailscaleStatus;
     void getTailscaleStatus()
       .then((status) => {
-        if (alive) setTailscaleStatus(status);
+        // A live change during this request supersedes the initial snapshot.
+        const store = useAppStore.getState();
+        if (alive && store.tailscaleStatus === previous) {
+          store.applyWsEvent({ type: 'tailscale_status_changed', status });
+        }
       })
       .catch(() => {});
     return () => {
@@ -575,9 +570,7 @@ export const SettingsView: React.FC = () => {
       const next = tailscaleStatus?.serve_active
         ? await disableTailscaleServe()
         : await enableTailscaleServe();
-      setTailscaleStatus(next);
-      useAppStore.setState({ tailscaleStatus: next });
-      void refreshSystemInfo().catch(() => {});
+      useAppStore.getState().applyWsEvent({ type: 'tailscale_status_changed', status: next });
       notifySuccess(
         next.serve_active ? 'Enabled Tailscale Remote HTTPS' : 'Disabled Tailscale Remote HTTPS',
       );
@@ -714,12 +707,12 @@ export const SettingsView: React.FC = () => {
     }
   };
 
-  const qrTargetUrl =
-    (tailscaleStatus?.serve_active ? tailscaleStatus.https_url : null) ??
-    systemInfo?.tailscale_url ??
-    systemInfo?.mdns_url ??
-    systemInfo?.lan_urls[0] ??
-    null;
+  const remoteUrl = tailscaleStatus
+    ? tailscaleStatus.serve_active
+      ? tailscaleStatus.https_url
+      : null
+    : systemInfo?.tailscale_url;
+  const qrTargetUrl = remoteUrl ?? systemInfo?.mdns_url ?? systemInfo?.lan_urls[0] ?? null;
 
   const effectiveMapTileMode: MapTileMode =
     adminSettings?.map_tile_mode ?? mapConfig?.tile_mode ?? 'offline_pmtiles';
@@ -1452,6 +1445,7 @@ export const SettingsView: React.FC = () => {
                 <div className="qr-panel">
                   <img
                     className="qr-image"
+                    key={qrTargetUrl}
                     src={systemQrUrl(qrTargetUrl)}
                     alt="Remote access QR code"
                   />
@@ -1459,9 +1453,7 @@ export const SettingsView: React.FC = () => {
                     <strong style={{ fontSize: 12 }}>Mobile QR Access</strong>
                     <span className="view-subtitle" style={{ marginTop: 0 }}>
                       Scan with your phone camera to open TruongPhoto
-                      {tailscaleStatus?.serve_active
-                        ? ' over Tailscale HTTPS.'
-                        : ' on your local network.'}
+                      {remoteUrl ? ' over Tailscale HTTPS.' : ' on your local network.'}
                     </span>
                     <code
                       style={{

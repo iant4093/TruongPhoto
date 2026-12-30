@@ -2031,13 +2031,12 @@ input[type='number'].text-input { width: 90px; }
   border-radius: 10px;
 }
 
-/* Everything fits without scrolling; only the QR code or an error makes the body scroll. The
-   scroll bar then sits in the card's padding, never over text or on the card's edge
-   (template desktop-shell/mini-view). */
+/* Extra adapters, zoom or a QR code can overflow the body. Keep actions in place
+   and let the scroll bar use the card padding when needed. */
 .tray-card-scroll {
   flex: 1;
   min-height: 0;
-  overflow-y: hidden;
+  overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
   margin-right: -8px;
@@ -2047,18 +2046,25 @@ input[type='number'].text-input { width: 90px; }
   gap: 10px;
 }
 
-.tray-card-scroll.is-scrollable {
-  overflow-y: auto;
-}
-
 .tray-actions-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
 .tray-actions-row > .button {
   flex: 1;
+}
+
+.tray-actions-row > [role='alert'] {
+  flex: 0 0 100%;
+  min-width: 0;
+  max-height: 4lh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--danger-text);
+  font-size: 12px;
 }
 
 /* UI Simplification, Overlap Fixes & Consumer AI Cards */

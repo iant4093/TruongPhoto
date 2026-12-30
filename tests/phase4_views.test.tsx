@@ -344,7 +344,15 @@ describe('TrayApp Phase 4 polish', () => {
 
         if (url === '/api/auth/status')
           return jsonResponse({ authenticated: true, user: sampleAdmin });
-        if (url === '/api/system/info?compact=true') return jsonResponse(sampleSystemInfo);
+        if (url === '/api/system/info?compact=true')
+          return jsonResponse({
+            ...sampleSystemInfo,
+            lan_urls: [
+              ...sampleSystemInfo.lan_urls,
+              'http://192.168.2.31:38420',
+              'http://192.168.2.31:38420',
+            ],
+          });
         if (url === '/api/admin/ai/models') {
           return jsonResponse({
             ...sampleAiDashboard,
@@ -405,6 +413,32 @@ describe('TrayApp Phase 4 polish', () => {
       ws.simulateOpen();
       ws.simulateMessage({ type: 'throttle_state_changed', throttle: highCpuThrottle });
     });
+    // A disabled address must disappear from both actions and the already-open QR code.
+    act(() => {
+      ws.simulateMessage({
+        type: 'tailscale_status_changed',
+        status: { serve_active: false, https_url: null },
+      });
+    });
+    expect(
+      screen.queryByRole('button', { name: `Copy ${sampleSystemInfo.tailscale_url}` }),
+    ).toBeNull();
+    expect(screen.getByAltText('QR code').getAttribute('src')).toBe(
+      `/api/system/qr?url=${encodeURIComponent(sampleSystemInfo.mdns_url!)}`,
+    );
+    const last = 'http://192.168.2.31:38420';
+    fireEvent.click(screen.getByRole('button', { name: `Select QR for ${last}` }));
+    act(() => {
+      ws.simulateMessage({
+        type: 'tailscale_status_changed',
+        status: { serve_active: true, https_url: 'https://other.ts.net' },
+      });
+    });
+    expect(screen.getByRole('button', { name: 'Copy https://other.ts.net' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: `Copy ${last}` })).toBeTruthy();
+    expect(screen.getByAltText('QR code').getAttribute('src')).toBe(
+      `/api/system/qr?url=${encodeURIComponent(last)}`,
+    );
     expect(screen.getByText('Throttled (High CPU)')).toBeTruthy();
   });
 });
@@ -545,6 +579,8 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
   });
 
   it('renders Tailscale Remote HTTPS card, remediation, QR code, Backup Schedule + history table, and Throttling controls for admin', async () => {
+    let delayInfo = false;
+    let finishInfo!: () => void;
     let tailscaleState: TailscaleStatus = {
       installed: true,
       running: true,
@@ -613,10 +649,15 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
           return jsonResponse({ items: [] });
         }
         if (url === '/api/system/info?compact=true' && method === 'GET') {
-          return jsonResponse({
+          const snapshot = jsonResponse({
             ...sampleSystemInfo,
             tailscale_url: tailscaleState.serve_active ? tailscaleState.https_url : null,
           });
+          if (delayInfo)
+            await new Promise<void>((resolve) => {
+              finishInfo = resolve;
+            });
+          return snapshot;
         }
         throw new Error(`Unexpected fetch: ${method} ${url}`);
       }),
@@ -628,7 +669,7 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
       user: sampleAdmin,
       allowedFolderIds: null,
       folders: [sampleFolder],
-      systemInfo: { ...sampleSystemInfo, tailscale_url: null },
+      systemInfo: sampleSystemInfo, // The fresh status can disagree with the startup snapshot.
       adminUsers: [],
       adminSettings: currentSettings,
     });
@@ -668,6 +709,10 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
     ).toBe(`/api/system/qr?url=${encodeURIComponent('https://truongphoto.tailnet.ts.net')}`);
 
     // Disable Tailscale HTTPS
+    // A refresh which started before disabling HTTPS must not restore the old link.
+    delayInfo = true;
+    const pending = useAppStore.getState().refreshSystemInfo();
+    delayInfo = false;
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Disable Tailscale HTTPS' }));
     });
@@ -677,6 +722,15 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Enable Tailscale HTTPS' })).toBeTruthy();
     });
+
+    await act(async () => {
+      finishInfo();
+      await pending;
+    });
+    expect(useAppStore.getState().systemInfo?.tailscale_url).toBeNull();
+    expect(screen.getByAltText('Remote access QR code').getAttribute('src')).toBe(
+      `/api/system/qr?url=${encodeURIComponent(sampleSystemInfo.mdns_url!)}`,
+    );
 
     // A disconnected backup drive must not be touched by opening Settings.
     expect(calls.some((call) => call.url === '/api/admin/backups')).toBe(false);
