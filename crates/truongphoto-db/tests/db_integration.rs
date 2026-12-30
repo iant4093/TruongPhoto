@@ -87,7 +87,7 @@ async fn idempotent_migrations_on_reopen() {
         )
         .await
         .expect("query schema_migrations");
-    assert_eq!(count1, 23);
+    assert_eq!(count1, 24);
     assert!(db1.db_size_bytes() > 0);
     db1.shutdown().await.expect("shutdown db1");
 

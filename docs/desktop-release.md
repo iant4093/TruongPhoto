@@ -90,6 +90,8 @@ For each library, the new app must accept the same login, keep those records and
 
 ## Check exporting to a folder
 
+- Use a JPEG and a RAW with distinct visible contents. Replace the RAW, rotate the JPEG, and check the cover, preview and zoom after each change. Compare both Stacked Files downloads byte for byte. Move the JPEG out briefly, open the RAW, then return the JPEG. Its preview and face choices should return too.
+- With two online watched folders, move a whole pair, then just one member of another pair. Check that each original opens and that moving a whole pair preserves the favorite. Upgrade a copy of a library where the two files were already in different watched folders. Both entries should open after the upgrade. Repeat with one drive offline, then reconnect it.
 - From the desktop app, export a Live Photo and a RAW pair to a test folder with a previous copy of just the still. Confirm the original remains intact and the new files in each pair share a suffix. Repeat two exports at once and check the file contents.
 - Disconnect one source drive after selecting items. Verify the result reports how many files were copied and warns about incomplete items. A missing companion should leave no new file for that pair. An entirely unavailable selection must never report success.
 - After the toast disappears, open **Server Status → Recent exports**. Check the count. Cancel the picker once, then retry to a separate destination. Only fully skipped items should be copied. Confirm that retry does not duplicate a successful or partially copied pair.

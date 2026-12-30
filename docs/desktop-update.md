@@ -2,6 +2,7 @@
 - Check earlier uploads and exports against your originals. Older versions could skip a same-size edit or leave a folder export incomplete.
 - Before emptying Trash, check any files saved under reused names. Older entries may still show the previous photo, date or location. Review these before sharing.
 - Open photos refresh when a watched file changes. In Recently deleted, use Select protected and Restore to recheck uncertain edits. Cleanup skips them.
+- If an old RAW or Live Photo pair spans two watched folders, the update separates the entries and keeps your edits on the still photo.
 - Zoom keeps the selected photo in RAW pairs. In Stacked Files, download the RAW or its JPEG or HEIC separately.
 - For an edit missed while the app was closed, an administrator can choose Refresh from disk in photo details.
 - Uploads now compare the entire file. After an interruption, check affected filenames and continue with unsent files.
