@@ -1233,3 +1233,33 @@ async fn backfill_skips_photos_whose_thumbnail_failed() {
     .await
     .expect("backfill candidates");
 }
+
+#[tokio::test]
+async fn separating_two_capture_times_does_not_rejoin_them_through_an_old_group_id() {
+    let (_dir, db) = setup_db();
+    db.write(|conn| {
+        add_folder(conn, "f", "Photos", "/photos");
+        for frame in 1..=2 {
+            let ts = 1_793_577_596_090 + frame * 10_000;
+            for (name, ext) in [("camera","cr3"), ("export","jpg")] {
+                ingest_photo(conn, "f", &format!("{name}-{frame}.{ext}"), ext, ts, true, Some(0),
+                    Some("R8"), Some(50.), Some(2.8), Some(0.01), Some(200),
+                    None, None, 6000, 4000, ts, Some(frame));
+            }
+        }
+        conn.execute("UPDATE assets SET stack_group_id='old',stack_manual=0", [])?;
+        for _ in 0..2 {
+            let report = reconcile_all_stacks(conn)?;
+            assert_eq!(report.stacked_assets,4);
+            assert_eq!(report.stack_groups,2);
+            let original: i64 = conn.query_row("SELECT COUNT(*) FROM assets WHERE stack_group_id='old'",[],|row|row.get(0))?;
+            assert_eq!(original,2);
+            let mixed: i64 = conn.query_row("SELECT COUNT(*) FROM (
+                SELECT stack_group_id FROM assets GROUP BY stack_group_id HAVING COUNT(DISTINCT capture_at_ms)>1
+            )", [],|row|row.get(0))?;
+            assert_eq!(mixed,0);
+        }
+        Ok(())
+    }).await.unwrap();
+    assert_stack_covers_consistent(&db).await;
+}

@@ -277,7 +277,10 @@ fn match_score(derivative: &StackCandidate, anchor: &StackCandidate) -> Option<i
 /// - Never auto-stacks two unedited in-camera JPEGs together without a shared RAW.
 /// - Pairs Edited exports and JPEGs to their best-matching RAW anchor (or unedited JPEG anchor),
 ///   supporting multiple edits of the same shot and burst disambiguation via SubSec + dHash.
-fn cluster_bucket(candidates: &[StackCandidate]) -> Vec<Vec<usize>> {
+fn cluster_bucket(candidates: &[&StackCandidate]) -> Vec<Vec<usize>> {
+    if candidates.len() < 2 {
+        return Vec::new();
+    }
     let active_indices: Vec<usize> = candidates
         .iter()
         .enumerate()
@@ -309,10 +312,10 @@ fn cluster_bucket(candidates: &[StackCandidate]) -> Vec<Vec<usize>> {
             if assigned[idx] {
                 continue;
             }
-            let cand = &candidates[idx];
+            let cand = candidates[idx];
             let best_raw = raw_anchors
                 .iter()
-                .filter_map(|&r| match_score(cand, &candidates[r]).map(|s| (r, s)))
+                .filter_map(|&r| match_score(cand, candidates[r]).map(|s| (r, s)))
                 .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
 
             if let Some((winner_raw, _)) = best_raw {
@@ -354,10 +357,10 @@ fn cluster_bucket(candidates: &[StackCandidate]) -> Vec<Vec<usize>> {
                 if assigned[idx] {
                     continue;
                 }
-                let cand = &candidates[idx];
+                let cand = candidates[idx];
                 let best_jpeg = jpeg_anchors
                     .iter()
-                    .filter_map(|&j| match_score(cand, &candidates[j]).map(|s| (j, s)))
+                    .filter_map(|&j| match_score(cand, candidates[j]).map(|s| (j, s)))
                     .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
                 if let Some((winner_j, _)) = best_jpeg {
                     jpeg_groups.entry(winner_j).or_default().push(idx);
@@ -389,7 +392,7 @@ fn cluster_bucket(candidates: &[StackCandidate]) -> Vec<Vec<usize>> {
                 if ed_visited.contains(&other) {
                     continue;
                 }
-                if match_score(&candidates[other], &candidates[seed]).is_some() {
+                if match_score(candidates[other], candidates[seed]).is_some() {
                     ed_visited.insert(other);
                     group.push(other);
                 }
@@ -418,7 +421,7 @@ fn has_in_camera_exif_dates(c: &StackCandidate) -> bool {
 /// later. JPEGs with in-camera EXIF dates are never promoted on size alone, because cameras save
 /// smaller JPEG sizes (e.g. Canon JPEG M/S1) next to full-resolution RAWs.
 fn compute_group_roles_and_ranks(
-    candidates: &[StackCandidate],
+    candidates: &[&StackCandidate],
     member_indices: &[usize],
 ) -> Vec<(usize, &'static str, i64)> {
     let raw_member = member_indices
@@ -432,7 +435,7 @@ fn compute_group_roles_and_ranks(
         .iter()
         .copied()
         .map(|idx| {
-            let c = &candidates[idx];
+            let c = candidates[idx];
             let (mut role, mut rank) = c.base_role_and_rank();
             if role == "jpeg" && !c.is_raw_asset() && !has_in_camera_exif_dates(c) {
                 let dims_differ = match (c.width.zip(c.height), raw_dims) {
@@ -521,11 +524,11 @@ const CANDIDATE_SELECT_PREFIX: &str = "
 
 fn apply_reconciliation_for_bucket(
     conn: &Connection,
-    candidates: &[StackCandidate],
+    candidates: &[&StackCandidate],
+    used_group_ids: &mut HashSet<String>,
 ) -> DbResult<usize> {
     let clusters = cluster_bucket(candidates);
     let mut clustered_indices = HashSet::new();
-    let mut used_group_ids = HashSet::new();
     let mut stacked_assets = 0usize;
 
     for cluster in &clusters {
@@ -542,17 +545,17 @@ fn apply_reconciliation_for_bucket(
         for (idx, role, rank) in roles {
             clustered_indices.insert(idx);
             stacked_assets += 1;
-            let c = &candidates[idx];
+            let c = candidates[idx];
             if c.existing_group_id.as_deref() != Some(group_id.as_str()) || c.existing_rank != rank
             {
-                conn.execute(
+                conn.prepare_cached(
                     "UPDATE assets
                      SET stack_group_id = ?1,
                          stack_role = ?2,
                          stack_rank = ?3
                      WHERE id = ?4 AND stack_manual = 0",
-                    params![group_id, role, rank, c.asset_id],
-                )?;
+                )?
+                .execute(params![group_id, role, rank, c.asset_id])?;
             }
         }
     }
@@ -564,14 +567,14 @@ fn apply_reconciliation_for_bucket(
         }
         let (role, rank) = c.base_role_and_rank();
         if c.existing_group_id.is_some() || c.existing_rank != rank {
-            conn.execute(
+            conn.prepare_cached(
                 "UPDATE assets
                  SET stack_group_id = NULL,
                      stack_role = ?1,
                      stack_rank = ?2
                  WHERE id = ?3 AND stack_manual = 0",
-                params![role, rank, c.asset_id],
-            )?;
+            )?
+            .execute(params![role, rank, c.asset_id])?;
         }
     }
 
@@ -597,6 +600,37 @@ pub struct StackReconcileReport {
     pub stack_groups: usize,
 }
 
+/// Link each camera time to just its first photo. An export may join two
+/// otherwise separate groups through its wall clock and UTC time, so
+/// compress the paths once more after all unions.
+fn capture_components(candidates: &[StackCandidate]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = (0..candidates.len()).collect();
+    let mut first = HashMap::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        let utc = c.taken_at_ms.div_euclid(1000);
+        let wall = c.wall_clock_ms().div_euclid(1000);
+        for second in std::iter::once(utc).chain((wall != utc).then_some(wall)) {
+            let previous = *first.entry(second).or_insert(idx);
+            if previous != idx {
+                let left = root(&mut parent, previous);
+                let right = root(&mut parent, idx);
+                parent[right] = left;
+            }
+        }
+    }
+    for idx in 0..parent.len() {
+        parent[idx] = root(&mut parent, idx);
+    }
+    parent
+}
+
 /// Reconciles automatic EXIF-first cross-folder stacks across the entire active photo library.
 ///
 /// Preserves all manually edited stacks (`stack_manual = 1`).
@@ -607,52 +641,27 @@ pub fn reconcile_all_stacks(conn: &Connection) -> DbResult<StackReconcileReport>
             .query_map([], load_candidates_sql_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Group candidates by normalized capture second using union-find over both UTC second
-        // and local wall-clock second so timezone-naive exports still meet timezone-aware RAWs.
-        let mut buckets: HashMap<i64, Vec<usize>> = HashMap::new();
-        for (idx, c) in all_candidates.iter().enumerate() {
-            let utc_sec = c.taken_at_ms.div_euclid(1000);
-            buckets.entry(utc_sec).or_default().push(idx);
-            if c.tz_offset_m.is_some() {
-                let wall_sec = c.wall_clock_ms().div_euclid(1000);
-                if wall_sec != utc_sec {
-                    buckets.entry(wall_sec).or_default().push(idx);
-                }
-            }
-        }
-
-        // Deduplicate connected components of candidates sharing any bucket key.
-        let mut parent: Vec<usize> = (0..all_candidates.len()).collect();
-        fn find(parent: &mut [usize], mut x: usize) -> usize {
-            while parent[x] != x {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            x
-        }
-        for indices in buckets.values() {
-            if indices.len() < 2 {
-                continue;
-            }
-            let root = find(&mut parent, indices[0]);
-            for &other in &indices[1..] {
-                let r2 = find(&mut parent, other);
-                if r2 != root {
-                    parent[r2] = root;
-                }
-            }
-        }
-
-        let mut components: HashMap<usize, Vec<StackCandidate>> = HashMap::new();
-        for (idx, c) in all_candidates.iter().cloned().enumerate() {
-            let root = find(&mut parent, idx);
-            components.entry(root).or_default().push(c);
-        }
-
+        // Sort references only. Never clone a library's worth of paths,
+        // metadata or per-second vectors. Maintain the original order within
+        // a component for the tie-breaks used in cluster_bucket.
+        let mut grouped: Vec<_> = capture_components(&all_candidates)
+            .into_iter()
+            .zip(&all_candidates)
+            .collect();
+        grouped.sort_by_key(|&(root, _)| root);
         let mut total_stacked = 0usize;
-        for comp in components.values() {
-            total_stacked += apply_reconciliation_for_bucket(conn, comp)?;
+        let mut current = Vec::new();
+        // An edit may split a previous group across two capture times.
+        // Only one resulting group can keep that ID.
+        let mut used_group_ids = HashSet::new();
+        for group in grouped.chunk_by(|a, b| a.0 == b.0) {
+            current.clear();
+            current.extend(group.iter().map(|&(_, candidate)| candidate));
+            total_stacked += apply_reconciliation_for_bucket(conn, &current, &mut used_group_ids)?;
         }
+        let scanned_photos = all_candidates.len();
+        drop(grouped);
+        drop(all_candidates);
 
         // Ensure standalone photos without EXIF taken_at_ms still get baseline stack_role/stack_rank.
         conn.execute(
@@ -696,7 +705,7 @@ pub fn reconcile_all_stacks(conn: &Connection) -> DbResult<StackReconcileReport>
         )?;
 
         Ok(StackReconcileReport {
-            scanned_photos: all_candidates.len(),
+            scanned_photos,
             stacked_assets: total_stacked,
             stack_groups: usize::try_from(stack_groups).unwrap_or(0),
         })
@@ -766,12 +775,12 @@ pub fn reconcile_stacks_for_asset(conn: &Connection, asset_id: &str) -> DbResult
         }
     }
 
-    let bucket: Vec<StackCandidate> = bucket_map.into_values().collect();
+    let bucket: Vec<_> = bucket_map.values().collect();
     if bucket.is_empty() {
         return Ok(());
     }
     with_savepoint(conn, "reconcile_asset_stack", || {
-        let _ = apply_reconciliation_for_bucket(conn, &bucket)?;
+        let _ = apply_reconciliation_for_bucket(conn, &bucket, &mut HashSet::new())?;
         Ok(())
     })
 }
