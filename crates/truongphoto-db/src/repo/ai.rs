@@ -31,6 +31,8 @@ pub struct AiModelRow {
 pub struct FaceThumbSource {
     pub face_id: String,
     pub asset_id: String,
+    /// Read with the face to avoid cropping a preview from before an edit.
+    pub media_revision: i64,
     pub folder_root_path: String,
     pub primary_rel_path: String,
     pub bbox_x: f64,
@@ -981,7 +983,8 @@ pub fn get_face_with_asset_for_thumb(
             f.bbox_x,
             f.bbox_y,
             f.bbox_w,
-            f.bbox_h
+            f.bbox_h,
+            a.media_revision
          FROM faces f
          JOIN assets a ON a.id = f.asset_id
          JOIN folders fl ON fl.id = a.folder_id
@@ -996,16 +999,19 @@ pub fn get_face_with_asset_for_thumb(
 
     let row = conn
         .query_row(&sql, params_from_iter(params), |row| {
-            let primary_rel_path: Option<String> = row.get(3)?;
-            Ok(primary_rel_path.map(|rel| FaceThumbSource {
-                face_id: row.get::<_, String>(0).unwrap_or_default(),
-                asset_id: row.get::<_, String>(1).unwrap_or_default(),
-                folder_root_path: row.get::<_, String>(2).unwrap_or_default(),
+            let Some(rel) = row.get::<_, Option<String>>(3)? else {
+                return Ok(None);
+            };
+            Ok(Some(FaceThumbSource {
+                face_id: row.get(0)?,
+                asset_id: row.get(1)?,
+                folder_root_path: row.get(2)?,
                 primary_rel_path: rel,
-                bbox_x: row.get::<_, f64>(4).unwrap_or(0.0),
-                bbox_y: row.get::<_, f64>(5).unwrap_or(0.0),
-                bbox_w: row.get::<_, f64>(6).unwrap_or(0.0),
-                bbox_h: row.get::<_, f64>(7).unwrap_or(0.0),
+                bbox_x: row.get(4)?,
+                bbox_y: row.get(5)?,
+                bbox_w: row.get(6)?,
+                bbox_h: row.get(7)?,
+                media_revision: row.get(8)?,
             }))
         })
         .optional()?

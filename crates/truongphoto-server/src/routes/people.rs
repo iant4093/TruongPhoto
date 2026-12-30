@@ -357,52 +357,33 @@ pub(crate) async fn face_thumb_bytes(
         .join(p0)
         .join(format!("{face_id}.webp"));
 
-    if cache_path.is_file() {
+    if tokio::fs::metadata(&cache_path)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
         return tokio::fs::read(&cache_path)
             .await
             .map_err(|e| AppError::internal(format!("Failed to read cached face thumb: {e}")));
     }
     let lock_key = format!("face_thumb:{face_id}");
-    let _guard = state.cache_mgr.singleflight_lock(&lock_key).await;
-    if cache_path.is_file() {
+    let guard = state.cache_mgr.singleflight_lock(&lock_key).await;
+    if tokio::fs::metadata(&cache_path)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
         return tokio::fs::read(&cache_path)
             .await
             .map_err(|e| AppError::internal(format!("Failed to read cached face thumb: {e}")));
     }
 
-    let preview_path = cache_dir
-        .join("previews")
-        .join(crate::routes::media::asset_prefix(&src.asset_id))
-        .join(format!("{}.webp", src.asset_id));
-    let img_path = crate::ingest::cache_mgr::safe_join_no_symlinks(
-        Path::new(&src.folder_root_path),
-        &src.primary_rel_path,
-    )
-    .ok_or_else(|| AppError::not_found("Invalid media file path."))?;
-
     let bbox = (src.bbox_x, src.bbox_y, src.bbox_w, src.bbox_h);
-    let dest_clone = cache_path.clone();
-    let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
+    let dest_clone = cache_path;
+    let permit = state.cache_mgr.acquire_image_decode_permit().await;
     tokio::task::spawn_blocking(move || {
-        let from_preview = preview_path
-            .is_file()
-            .then(|| decode_image_to_srgb(&preview_path).ok())
-            .flatten()
-            .filter(|rgb| {
-                let side = bbox.2.max(0.0) * f64::from(rgb.width());
-                let side = side.max(bbox.3.max(0.0) * f64::from(rgb.height())) * 1.7;
-                side >= FACE_CROP_MIN_SOURCE_PX
-            });
-        let rgb = match from_preview {
-            Some(rgb) => rgb,
-            None => {
-                if !img_path.is_file() {
-                    return Err(AppError::not_found("Media file does not exist on disk."));
-                }
-                decode_image_to_srgb(&img_path)
-                    .map_err(|e| AppError::internal(format!("Failed to decode face source: {e}")))?
-            }
-        };
+        // Dropping a pending HTTP response cannot stop a running image decoder.
+        // Keep its slot and the per-face lock through the atomic cache write.
+        let _held = (guard, permit);
+        let rgb = face_crop_source(&src, &cache_dir)?;
         let webp = crop_face_thumbnail_webp(&rgb, bbox)
             .map_err(|e| AppError::internal(format!("Failed to crop face thumb: {e}")))?;
         atomic_write_bytes_sync(&dest_clone, &webp)
@@ -411,6 +392,44 @@ pub(crate) async fn face_thumb_bytes(
     })
     .await
     .map_err(|e| AppError::internal(format!("Face thumbnail worker panicked: {e}")))?
+}
+
+/// Try the same revision of the viewer preview that the face detector used.
+/// A tiny face needs the full original even at the maximum preview size.
+fn face_crop_source(
+    src: &repo::ai::FaceThumbSource,
+    cache_dir: &Path,
+) -> Result<image::RgbImage, AppError> {
+    let padded_side = |width: u32, height: u32| {
+        (src.bbox_w * f64::from(width)).max(src.bbox_h * f64::from(height)) * 1.7
+    };
+    let max_edge = crate::routes::media::PREVIEW_EDGE;
+    if padded_side(max_edge, max_edge) >= FACE_CROP_MIN_SOURCE_PX {
+        let preview = cache_dir
+            .join("previews")
+            .join(crate::routes::media::asset_prefix(&src.asset_id))
+            .join(crate::routes::media::preview_name(
+                &src.asset_id,
+                src.media_revision,
+            ));
+        if let Ok(rgb) = decode_image_to_srgb(&preview) {
+            if padded_side(rgb.width(), rgb.height()) >= FACE_CROP_MIN_SOURCE_PX {
+                return Ok(rgb);
+            }
+        }
+    }
+    // Resolving an original can block on a network folder. Only do this on
+    // the decode thread, and only if the current preview could not be used.
+    let img_path = crate::ingest::cache_mgr::safe_join_no_symlinks(
+        Path::new(&src.folder_root_path),
+        &src.primary_rel_path,
+    )
+    .ok_or_else(|| AppError::not_found("Invalid media file path."))?;
+    if !img_path.is_file() {
+        return Err(AppError::not_found("Media file does not exist on disk."));
+    }
+    decode_image_to_srgb(&img_path)
+        .map_err(|e| AppError::internal(format!("Failed to decode face source: {e}")))
 }
 
 /// `PATCH /api/people/{id}` (RequireAdmin).
@@ -627,6 +646,51 @@ pub async fn cluster_people(
     // Asked for by hand: merge waiting groups now rather than on the background schedule.
     res.people_merged += crate::ai::worker::maybe_auto_merge_people(&state, false, true).await;
     Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+#[cfg(test)]
+mod face_crop_tests {
+    use super::face_crop_source;
+    use image::{Rgb, RgbImage};
+
+    #[test]
+    fn a_new_face_never_uses_the_preview_from_before_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = dir.path().join("previews/ab");
+        std::fs::create_dir_all(&previews).unwrap();
+        let original = dir.path().join("photo.png");
+        let legacy = previews.join("abcdef.webp");
+        let current = previews.join("abcdef-r2.webp");
+        let mut src = truongphoto_db::repo::ai::FaceThumbSource {
+            asset_id: "abcdef".into(),
+            media_revision: 2,
+            face_id: "face".into(),
+            folder_root_path: dir.path().to_string_lossy().into_owned(),
+            primary_rel_path: "photo.png".into(),
+            bbox_x: 0.1,
+            bbox_y: 0.1,
+            bbox_w: 0.30,
+            bbox_h: 0.25,
+        };
+        let pixels = |src| face_crop_source(src, dir.path()).unwrap().get_pixel(0, 0).0;
+        RgbImage::from_pixel(320, 240, Rgb([0, 255, 0]))
+            .save(&legacy)
+            .unwrap();
+        RgbImage::from_pixel(640, 480, Rgb([255, 255, 0]))
+            .save(&original)
+            .unwrap();
+        assert_eq!(pixels(&src), [255, 255, 0]);
+        RgbImage::from_pixel(320, 240, Rgb([0, 0, 255]))
+            .save(&current)
+            .unwrap();
+        assert_eq!(pixels(&src), [0, 0, 255]);
+        src.bbox_w = 0.15;
+        src.bbox_h = 0.15;
+        assert_eq!(pixels(&src), [255, 255, 0]);
+        src.bbox_w = 0.3;
+        src.media_revision = 0;
+        assert_eq!(pixels(&src), [0, 255, 0]);
+    }
 }
 
 #[cfg(test)]

@@ -1112,7 +1112,10 @@ async fn a_raw_fallback_cannot_change_the_companions_faces_or_browser_preview() 
         assert!(touch_unchanged_file(conn,&get_folder_file_by_rel_path(conn,"f1",&still.rel_path)?.unwrap(),200)?.is_some());
         assert_eq!(detail()?.summary.thumb_rel_path,still.thumb_rel_path);
         assert_eq!(page()?.len(),1);
-        assert!(crop()?.is_some());
+        let source = crop()?.unwrap();
+        assert_eq!(source.primary_rel_path, still.rel_path);
+        assert!(source.media_revision > 0);
+        assert_eq!(source.media_revision, repo::ingest::media_revision(conn, &id)?);
         Ok(())
     }).await.unwrap();
     db.shutdown().await.unwrap();
