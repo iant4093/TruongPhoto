@@ -184,6 +184,30 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
+    /// Source of the saved cover, face geometry and photo analysis. A
+    /// missing still can return during move detection. In the meantime a
+    /// different file may be viewed, but must not replace its results.
+    pub fn display_file(self, files: &[AssetFileView]) -> Option<&AssetFileView> {
+        let role = if self == Self::RawJpgStack {
+            FileRole::JpegCompanion
+        } else {
+            FileRole::Primary
+        };
+        files
+            .iter()
+            .find(|file| file.file_role == role && !file.is_missing)
+    }
+
+    pub fn temporary_raw(self, files: &[AssetFileView]) -> Option<&AssetFileView> {
+        if self == Self::RawJpgStack && self.display_file(files).is_none() {
+            files
+                .iter()
+                .find(|file| file.file_role == FileRole::Raw && !file.is_missing)
+        } else {
+            None
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Photo => "photo",

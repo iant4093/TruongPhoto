@@ -564,7 +564,8 @@ pub fn analysis_page(
          WHERE a.deleted_at_ms IS NULL AND a.is_hidden=0 AND f.is_offline=0
            AND NOT EXISTS (SELECT 1 FROM ai_skipped_assets sk WHERE sk.asset_id=a.id)
            {seek} AND {condition}
-           AND EXISTS (SELECT 1 FROM asset_files af WHERE af.asset_id=a.id AND af.is_missing=0)
+           AND EXISTS (SELECT 1 FROM asset_files af WHERE af.asset_id=a.id AND af.is_missing=0
+               AND af.file_role=CASE WHEN a.kind='raw_jpg_stack' THEN 'jpeg_companion' ELSE 'primary' END)
          ORDER BY a.capture_at_ms DESC,a.id DESC LIMIT ?1"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -973,11 +974,8 @@ pub fn get_face_with_asset_for_thumb(
                 FROM asset_files af
                 WHERE af.asset_id = a.id
                   AND af.is_missing = 0
-                ORDER BY CASE WHEN a.kind = 'raw_jpg_stack' AND af.file_role = 'jpeg_companion' THEN 0
-                              WHEN af.id = a.primary_file_id THEN 1
-                              WHEN af.file_role = 'primary' THEN 2
-                              ELSE 3 END,
-                         af.rel_path ASC
+                  AND af.file_role = CASE WHEN a.kind='raw_jpg_stack' THEN 'jpeg_companion' ELSE 'primary' END
+                ORDER BY af.rel_path ASC
                 LIMIT 1
             ) AS primary_rel_path,
             f.bbox_x,

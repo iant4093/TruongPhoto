@@ -1444,11 +1444,15 @@ pub fn get_asset_detail_for_user(
 
     let mut playback = build_playback_info(asset_id, summary.kind, &files, video_meta.as_ref());
     let revision = crate::repo::ingest::media_revision(conn, asset_id)?;
-    if revision > 0 {
+    let temporary_raw = summary.kind.temporary_raw(&files).is_some();
+    if revision > 0 || temporary_raw {
         // Browsers also reuse decoded images already held by a viewer.
         // Change the URL on edits even when the original name is unchanged.
         let suffix = format!("?rev={revision}");
         playback.preview_url.push_str(&suffix);
+        if temporary_raw {
+            playback.preview_url.push_str("&source=temporary-raw");
+        }
         playback.original_url.push_str(&suffix);
         for url in [
             &mut playback.direct_url,

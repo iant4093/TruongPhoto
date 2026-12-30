@@ -1075,6 +1075,49 @@ async fn paired_raw_edits_keep_the_visible_companion_and_its_face_choices() {
 }
 
 #[tokio::test]
+async fn a_raw_fallback_cannot_change_the_companions_faces_or_browser_preview() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::{get_folder_file_by_rel_path, mark_files_missing, reconcile_ingested_file, touch_unchanged_file};
+        seed_folder(conn, "f1", "Photos", "/tmp/f1", false);
+        let still=make_still_ingest("f1","camera.JPG","jpg",200,None,false);
+        let mut raw=make_still_ingest("f1","camera.CR3","cr3",200,None,true);
+        let id=reconcile_ingested_file(conn,&still)?;
+        assert_eq!(reconcile_ingested_file(conn,&raw)?,id);
+        conn.execute("INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,vector_id,assigned_by,ignored,created_at_ms,updated_at_ms)
+           VALUES(?1,?1,0.1,0.1,0.2,0.2,0.95,1,'manual',0,1,1)",[&id])?;
+        let detail=|| repo::assets::get_asset_detail(conn,&RbacScope::AdminAll,&id).map(Option::unwrap);
+        let crop=||repo::ai::get_face_with_asset_for_thumb(conn,&RbacScope::AdminAll,&id);
+        let page=||repo::ai::analysis_page(conn,repo::ai::AnalysisQueue::Active,None,10);
+        let before=detail()?;
+        assert_eq!(before.summary.kind.display_file(&before.files).unwrap().rel_path,still.rel_path);
+        assert_eq!(page()?.len(),1);
+        assert!(crop()?.is_some());
+        let recorded=get_folder_file_by_rel_path(conn,"f1",&still.rel_path)?.unwrap();
+        mark_files_missing(conn,&[recorded.file_id],1000)?;
+        let away=detail()?;
+        assert!(away.summary.kind.display_file(&away.files).is_none());
+        assert_eq!(away.summary.kind.temporary_raw(&away.files).unwrap().rel_path,raw.rel_path);
+        assert_ne!(away.playback.preview_url,before.playback.preview_url);
+        assert!(crop()?.is_none());
+        assert!(page()?.is_empty());
+        let missing=get_folder_file_by_rel_path(conn,"f1",&still.rel_path)?.unwrap();
+        assert!(touch_unchanged_file(conn,&missing,200)?.is_some());
+        assert_eq!(detail()?.playback.preview_url,before.playback.preview_url);
+        mark_files_missing(conn,&[missing.file_id],1200)?;
+        raw.partial_blake3="edit".into();
+        assert_eq!(reconcile_ingested_file(conn,&raw)?,id);
+        assert!(touch_unchanged_file(conn,&get_folder_file_by_rel_path(conn,"f1",&still.rel_path)?.unwrap(),200)?.is_some());
+        assert_eq!(detail()?.summary.thumb_rel_path,still.thumb_rel_path);
+        assert_eq!(page()?.len(),1);
+        assert!(crop()?.is_some());
+        Ok(())
+    }).await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn expiring_one_half_of_a_pair_refreshes_only_a_new_display_source() {
     let tmp = TempDir::new();
     let db = DbHandle::open(tmp.path().join("library.db")).unwrap();

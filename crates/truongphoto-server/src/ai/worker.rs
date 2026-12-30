@@ -16,8 +16,8 @@ use truongphoto_ai::{
     DEFAULT_CW_SIM_THRESHOLD, MAX_AUTO_TAGS, MIN_SEED_FACE_QUALITY,
 };
 use truongphoto_core::{
-    AiTier, AssetFileView, AssetKind, AssetSummary, ClusterFacesResponse, FileRole, FolderRecord,
-    JobStatus, OcrQuality, RbacScope, WsServerEvent,
+    AiTier, AssetFileView, AssetKind, ClusterFacesResponse, FolderRecord, JobStatus, OcrQuality,
+    RbacScope, WsServerEvent,
 };
 use truongphoto_db::repo::{
     self,
@@ -128,28 +128,6 @@ pub(crate) fn is_analysing() -> bool {
 const STARTUP_PEOPLE_MERGE_DELAY: Duration = Duration::from_secs(20);
 const STAGE2_FALLBACK_POLL: Duration = Duration::from_secs(15);
 const ORT_EVICT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-
-fn select_ai_source_file<'a>(
-    summary: &AssetSummary,
-    files: &'a [AssetFileView],
-) -> Option<&'a AssetFileView> {
-    if summary.kind == AssetKind::RawJpgStack {
-        files
-            .iter()
-            .find(|f| f.file_role == FileRole::JpegCompanion && !f.is_missing)
-            .or_else(|| {
-                files
-                    .iter()
-                    .find(|f| f.file_role == FileRole::Raw && !f.is_missing)
-            })
-            .or_else(|| files.iter().find(|f| !f.is_missing))
-    } else {
-        files
-            .iter()
-            .find(|f| f.file_role == FileRole::Primary && !f.is_missing)
-            .or_else(|| files.iter().find(|f| !f.is_missing))
-    }
-}
 
 async fn resolve_source_path_async(folder: &FolderRecord, file: &AssetFileView) -> Option<PathBuf> {
     let (folder, file) = (folder.clone(), file.clone());
@@ -693,7 +671,7 @@ async fn process_staging_tier_batch(
             let Some((summary, files, folder, _)) = asset_opt else {
                 continue;
             };
-            let Some(src_file) = select_ai_source_file(&summary, &files) else {
+            let Some(src_file) = summary.kind.display_file(&files) else {
                 continue;
             };
             let Some(src_path) = resolve_source_path_async(&folder, src_file).await else {
@@ -1122,7 +1100,7 @@ async fn process_active_stage2_batch(
         let Some((summary, files, folder, _)) = asset_opt else {
             continue;
         };
-        let Some(src_file) = select_ai_source_file(&summary, &files) else {
+        let Some(src_file) = summary.kind.display_file(&files) else {
             continue;
         };
         let Some(src_path) = resolve_source_path_async(&folder, src_file).await else {

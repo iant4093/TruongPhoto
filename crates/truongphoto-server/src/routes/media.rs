@@ -112,28 +112,6 @@ pub(crate) async fn resolve_asset_file_path_async(
         .map_err(|e| AppError::internal(format!("File lookup failed: {e}")))?
 }
 
-fn select_preview_source_file<'a>(
-    summary: &AssetSummary,
-    files: &'a [AssetFileView],
-) -> Option<&'a AssetFileView> {
-    if summary.kind == AssetKind::RawJpgStack {
-        files
-            .iter()
-            .find(|f| f.file_role == FileRole::JpegCompanion && !f.is_missing)
-            .or_else(|| {
-                files
-                    .iter()
-                    .find(|f| f.file_role == FileRole::Raw && !f.is_missing)
-            })
-            .or_else(|| files.iter().find(|f| !f.is_missing))
-    } else {
-        files
-            .iter()
-            .find(|f| f.file_role == FileRole::Primary && !f.is_missing)
-            .or_else(|| files.iter().find(|f| !f.is_missing))
-    }
-}
-
 fn build_content_disposition_attachment(raw_rel_path: &str) -> String {
     let base = Path::new(raw_rel_path)
         .file_name()
@@ -401,7 +379,9 @@ pub(crate) async fn generate_missing_thumb(
         ));
     }
 
-    let src_file = select_preview_source_file(summary, files)
+    let src_file = summary
+        .kind
+        .display_file(files)
         .ok_or_else(|| AppError::not_found("No physical media file available."))?;
     let src_path = resolve_asset_file_path_async(folder, src_file).await?;
 
@@ -711,14 +691,23 @@ pub(crate) async fn ensure_preview(
     let asset_id = asset_id.to_string();
     let cache_dir = PathBuf::from(&settings.cache_dir);
     let p0 = asset_prefix(&asset_id);
-    let file_name = preview_name(&asset_id, revision);
+    // Never write the RAW fallback to the companion's preview. The
+    // JPEG can return unchanged and still use the same media revision.
+    let fallback = summary.kind.temporary_raw(&files);
+    let file_name = if fallback.is_some() {
+        format!("{}-temporary-raw.webp", cache_stem(&asset_id, revision))
+    } else {
+        preview_name(&asset_id, revision)
+    };
     let rel_path = if edge == PREVIEW_EDGE {
         format!("previews/{p0}/{file_name}")
     } else {
         format!("previews_{edge}/{p0}/{file_name}")
     };
     let dest_path = cache_dir.join(&rel_path);
-    let cache_key = if revision == 0 {
+    let cache_key = if fallback.is_some() {
+        format!("preview_{edge}:{asset_id}:r{revision}:temporary-raw")
+    } else if revision == 0 {
         format!("preview_{edge}:{asset_id}")
     } else {
         format!("preview_{edge}:{asset_id}:r{revision}")
@@ -738,7 +727,8 @@ pub(crate) async fn ensure_preview(
     // A smaller (phone) preview is cut from the full viewer preview when that is already
     // cached on the app drive: ~50 ms instead of decoding the original from a slow disk.
     let full_preview = cache_dir.join("previews").join(p0).join(&file_name);
-    let src_file = select_preview_source_file(&summary, &files)
+    let src_file = fallback
+        .or_else(|| summary.kind.display_file(&files))
         .ok_or_else(|| AppError::not_found("No physical media file available."))?;
     let original = resolve_asset_file_path_async(&folder, src_file).await?;
 
