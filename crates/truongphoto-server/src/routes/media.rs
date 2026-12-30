@@ -68,6 +68,7 @@ where
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct OriginalQuery {
+    pub retry: u32,
     pub file_role: Option<String>,
     pub mode: Option<String>,
     pub download: Option<String>,
@@ -621,6 +622,7 @@ pub async fn get_preview(
         include_trashed,
         asset_id,
         edge,
+        query.retry > 0,
         req_headers,
     )
     .await
@@ -636,6 +638,7 @@ pub(crate) const PHONE_PREVIEW_EDGE: u32 = 1280;
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct PreviewQuery {
+    pub retry: u32,
     pub size: Option<u32>,
 }
 
@@ -713,6 +716,7 @@ pub(crate) async fn ensure_preview(
     include_trashed: bool,
     asset_id: &str,
     edge: u32,
+    retry: bool,
 ) -> Result<(PathBuf, i64), AppError> {
     let MediaSource {
         asset: (summary, files, folder, _),
@@ -750,7 +754,7 @@ pub(crate) async fn ensure_preview(
     }
     // A file that couldn't be turned into a preview isn't decoded again on every open.
     let failure_key = cache_key.clone();
-    if state.cache_mgr.thumb_failed_recently(&failure_key) {
+    if !retry && state.cache_mgr.thumb_failed_recently(&failure_key) {
         return Err(AppError::not_found(
             "A preview of this photo couldn't be made. Try again in a few minutes.",
         ));
@@ -769,7 +773,7 @@ pub(crate) async fn ensure_preview(
         return Ok((dest_path, revision));
     }
     // The first request may have failed while others were waiting.
-    if state.cache_mgr.thumb_failed_recently(&failure_key) {
+    if state.cache_mgr.decode_blocked(&failure_key, retry) {
         return Err(AppError::not_found(
             "A preview of this photo couldn't be made. Try again in a few minutes.",
         ));
@@ -795,7 +799,7 @@ pub(crate) async fn ensure_preview(
             {
                 Ok(Ok(n)) => n,
                 Ok(Err(e)) => {
-                    st.cache_mgr.record_thumb_failure(&failure_key);
+                    st.cache_mgr.record_decode_failure(&failure_key, retry);
                     return Err(AppError::internal(format!(
                         "Failed to generate preview: {e}"
                     )));
@@ -835,10 +839,11 @@ pub(crate) async fn preview_response(
     include_trashed: bool,
     asset_id: String,
     edge: u32,
+    retry: bool,
     req_headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let (dest_path, revision) =
-        ensure_preview(&state, scope, include_trashed, &asset_id, edge).await?;
+        ensure_preview(&state, scope, include_trashed, &asset_id, edge, retry).await?;
     let meta = tokio::fs::metadata(&dest_path)
         .await
         .map_err(|e| AppError::internal(format!("Failed to stat preview: {e}")))?;
@@ -905,6 +910,7 @@ pub(crate) async fn original_response(
     );
 
     if query.mode.as_deref() == Some("raw_demosaic") {
+        let retry = query.retry > 0;
         // Zoom keeps the selected JPEG/HEIC companion. Only an explicit
         // RAW selection should switch from the still to its camera negative.
         let companion = query.file_role.as_deref() == Some(FileRole::JpegCompanion.as_str());
@@ -969,7 +975,7 @@ pub(crate) async fn original_response(
                 tokio::fs::read_to_string(&decoder_path)
                     .await
                     .unwrap_or_else(|_| "embedded_preview".to_string())
-            } else if state.cache_mgr.thumb_failed_recently(&cache_key) {
+            } else if state.cache_mgr.decode_blocked(&cache_key, retry) {
                 // A photo that couldn't be converted isn't decoded again on every zoom.
                 return Err(AppError::not_found(
                     "This photo couldn't be shown at full size. Try again in a few minutes.",
@@ -998,7 +1004,7 @@ pub(crate) async fn original_response(
                     .await
                     .map_err(|e| AppError::internal(format!("RAW demosaic worker panicked: {e}")))?
                     .map_err(|e| {
-                        state.cache_mgr.record_thumb_failure(&cache_key);
+                        state.cache_mgr.record_decode_failure(&cache_key, retry);
                         AppError::internal(format!("RAW demosaic failed: {e}"))
                     })?;
 

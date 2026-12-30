@@ -14,6 +14,26 @@ const TOUCH_THROTTLE_MS: i64 = 60_000;
 const THUMB_FAILURE_TTL: Duration = Duration::from_secs(10 * 60);
 const THUMB_FAILURE_MAX_ENTRIES: usize = 50_000;
 
+// An explicit retry can follow an automatic failure immediately. Limit
+// repeated clicks on the same broken photo, including simultaneous requests.
+const RETRY_COOLDOWN: Duration = Duration::from_secs(3);
+
+struct DecodeFailure {
+    at: Instant,
+    manual: bool,
+}
+
+impl DecodeFailure {
+    fn blocks(&self, manual: bool, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at);
+        if manual {
+            self.manual && elapsed < RETRY_COOLDOWN
+        } else {
+            elapsed < THUMB_FAILURE_TTL
+        }
+    }
+}
+
 /// Manages singleflight generation locks, bounded transcode/decode concurrency, and LRU disk cache eviction for `cache_dir`.
 pub struct CacheManager {
     db: DbHandle,
@@ -22,7 +42,7 @@ pub struct CacheManager {
     image_decode_sem: Arc<tokio::sync::Semaphore>,
     raw_demosaic_sem: Arc<tokio::sync::Semaphore>,
     hls_transcode_sem: Arc<tokio::sync::Semaphore>,
-    thumb_failures: Mutex<HashMap<String, Instant>>,
+    thumb_failures: Mutex<HashMap<String, DecodeFailure>>,
 }
 
 impl CacheManager {
@@ -38,29 +58,44 @@ impl CacheManager {
         }
     }
 
-    /// Returns `true` if generating a thumbnail for `asset_id` failed within `THUMB_FAILURE_TTL`.
-    pub fn thumb_failed_recently(&self, asset_id: &str) -> bool {
+    pub fn thumb_failed_recently(&self, key: &str) -> bool {
+        self.decode_blocked(key, false)
+    }
+
+    /// Only check manual retries under the singleflight lock. A concurrent
+    /// waiter will see the new cached file or the latest failed attempt.
+    pub fn decode_blocked(&self, key: &str, manual: bool) -> bool {
         let mut map = self.thumb_failures.lock();
-        match map.get(asset_id) {
-            Some(at) if at.elapsed() < THUMB_FAILURE_TTL => true,
+        match map.get(key) {
+            Some(failure) if failure.blocks(manual, Instant::now()) => true,
             Some(_) => {
-                map.remove(asset_id);
+                map.remove(key);
                 false
             }
             None => false,
         }
     }
 
-    /// Records a failed on-demand thumbnail generation for `asset_id`.
-    pub fn record_thumb_failure(&self, asset_id: &str) {
+    pub fn record_thumb_failure(&self, key: &str) {
+        self.record_decode_failure(key, false);
+    }
+
+    pub fn record_decode_failure(&self, key: &str, manual: bool) {
         let mut map = self.thumb_failures.lock();
         if map.len() >= THUMB_FAILURE_MAX_ENTRIES {
-            map.retain(|_, at| at.elapsed() < THUMB_FAILURE_TTL);
+            let now = Instant::now();
+            map.retain(|_, failure| failure.blocks(false, now));
             if map.len() >= THUMB_FAILURE_MAX_ENTRIES {
                 map.clear();
             }
         }
-        map.insert(asset_id.to_string(), Instant::now());
+        map.insert(
+            key.to_string(),
+            DecodeFailure {
+                at: Instant::now(),
+                manual,
+            },
+        );
     }
 
     pub async fn acquire_image_decode_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -290,5 +325,24 @@ fn remove_cache_target(path: &Path) -> bool {
             }
         }
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_retry_only_waits_after_another_failed_retry() {
+        let at = Instant::now();
+        let failure = DecodeFailure { at, manual: false };
+        assert!(failure.blocks(false, at));
+        assert!(!failure.blocks(true, at));
+        let retried = DecodeFailure { at, manual: true };
+        assert!(retried.blocks(false, at));
+        assert!(retried.blocks(true, at));
+        assert!(!retried.blocks(true, at + RETRY_COOLDOWN));
+        assert!(retried.blocks(false, at + RETRY_COOLDOWN));
+        assert!(!retried.blocks(false, at + THUMB_FAILURE_TTL));
     }
 }

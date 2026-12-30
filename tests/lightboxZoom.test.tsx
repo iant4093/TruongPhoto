@@ -161,6 +161,7 @@ describe('Lightbox open', () => {
 
   it('retries failed previews and ignores a previous decode that finishes after retry', async () => {
     const data = photoDetail('retry', 'retry.jpg', 'jpeg');
+    data.playback.preview_url += '?v=8';
     const { img, container } = await openViewer(data);
     layOutPortraitPreview(img);
     let finish!: () => void;
@@ -175,6 +176,7 @@ describe('Lightbox open', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry preview' }));
     const next = screen.getByAltText('Zoom Photo') as HTMLImageElement;
     expect(next).not.toBe(img);
+    expect(next.getAttribute('src')).toBe('/api/media/retry/preview?v=8&retry=1');
     await act(async () => finish());
     expect(next.style.opacity).toBe('0');
     expect(container.querySelector('.lightbox-media-underlay')).toBeTruthy();
@@ -182,6 +184,30 @@ describe('Lightbox open', () => {
     fireEvent.load(next);
     expect(next.style.opacity).toBe('1');
     expect(screen.queryByText('Retry preview')).toBeNull();
+  });
+
+  it('paces repeated attempts and keeps the size query on a retry', async () => {
+    const data = photoDetail('phone', 'phone.jpg', 'jpeg');
+    data.playback.preview_url += '?size=1280';
+    const { img } = await openViewer(data);
+    fireEvent.error(img);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry preview' }));
+    vi.useFakeTimers();
+    try {
+      const retry = screen.getByAltText('Zoom Photo');
+      expect(retry.getAttribute('src')).toBe('/api/media/phone/preview?size=1280&retry=1');
+      fireEvent.error(retry);
+      const button = screen.getByRole('button', { name: 'Retry preview' }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      act(() => vi.advanceTimersByTime(3000));
+      expect(button.disabled).toBe(false);
+      fireEvent.click(button);
+      expect(screen.getByAltText('Zoom Photo').getAttribute('src')).toBe(
+        '/api/media/phone/preview?size=1280&retry=2',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('starts from the thumbnail the grid already shows', async () => {
@@ -269,6 +295,7 @@ describe('Lightbox zoom', () => {
     fireEvent.click(screen.getByText('Retry full resolution'));
     const full = screen.getByTestId('lightbox-hires-layer');
     expect(full).not.toBe(first);
+    expect(full.getAttribute('src')).toBe('/api/media/drop-original/original?retry=1');
     fireEvent.load(full);
     vi.useFakeTimers();
     try {
@@ -278,7 +305,9 @@ describe('Lightbox zoom', () => {
       act(() => vi.advanceTimersByTime(8000));
       expect(screen.queryByTestId('lightbox-hires-layer')).toBeNull();
       zoom();
-      expect(screen.queryByTestId('lightbox-hires-layer')).toBeTruthy();
+      expect(screen.getByTestId('lightbox-hires-layer').getAttribute('src')).toBe(
+        '/api/media/drop-original/original',
+      );
       vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
       fireEvent(document, new Event('visibilitychange'));
       expect(screen.queryByTestId('lightbox-hires-layer')).toBeNull();

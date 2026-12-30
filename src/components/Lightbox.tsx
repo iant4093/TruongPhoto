@@ -99,6 +99,32 @@ function isOverFittedImage(img: HTMLImageElement, clientX: number, clientY: numb
   );
 }
 
+// Browsers can reuse a failed request. Give each explicit retry its own
+// request URL but keep the canonical URL as the preview and cache identity.
+function useMediaRetry(url: string | null, failure: string | null) {
+  const [retry, setRetry] = useState<{ url: string; count: number; ready: boolean } | null>(null);
+  const active = retry?.url === url ? retry : null;
+  const waiting = Boolean(active && !active.ready && failure === url);
+  useEffect(() => {
+    if (retry && !active) {
+      setRetry(null);
+      return;
+    }
+    if (!active || !waiting) return;
+    // Match the server's cooldown after a failed manual attempt.
+    const timer = window.setTimeout(() => setRetry({ ...active, ready: true }), 3000);
+    return () => window.clearTimeout(timer);
+  }, [active, retry, waiting]);
+  return {
+    src: active ? `${active.url}${active.url.includes('?') ? '&' : '?'}retry=${active.count}` : url,
+    attempt: active?.count ?? 0,
+    waiting,
+    request: () => {
+      if (url && !waiting) setRetry({ url, count: (active?.count ?? 0) + 1, ready: false });
+    },
+  };
+}
+
 export { clearLightboxCaches };
 
 interface ExitingSlide {
@@ -167,8 +193,6 @@ export const Lightbox: React.FC = () => {
   } | null>(null);
   const [viewerHidden, setViewerHidden] = useState(pageHidden);
   const [detailAttempt, setDetailAttempt] = useState(0);
-  const [previewAttempt, setPreviewAttempt] = useState(0);
-  const [overlayAttempt, setOverlayAttempt] = useState(0);
   const [previewFailure, setPreviewFailure] = useState<string | null>(null);
   const [overlayFailure, setOverlayFailure] = useState<string | null>(null);
   const retryDetails = useCallback(() => setDetailAttempt((n) => n + 1), []);
@@ -1022,6 +1046,8 @@ export const Lightbox: React.FC = () => {
   const activePreviewUrl = displayedAssetId
     ? previewUrlFor(activeDetail?.playback.preview_url, displayedAssetId)
     : null;
+  const previewRetry = useMediaRetry(activePreviewUrl, previewFailure);
+  const overlayRetry = useMediaRetry(activeOverlayUrl, overlayFailure);
   const activePreviewReady = Boolean(
     activePreviewUrl &&
     (previewLoadedUrl === activePreviewUrl || decodedUrlSet.has(activePreviewUrl)),
@@ -1070,7 +1096,7 @@ export const Lightbox: React.FC = () => {
     if (!activePreviewUrl || activePreviewReady || error || isVideo || viewerHidden) return;
     const timer = window.setTimeout(() => setPreviewFailure(activePreviewUrl), 25_000);
     return () => window.clearTimeout(timer);
-  }, [activePreviewReady, activePreviewUrl, error, isVideo, viewerHidden, previewAttempt]);
+  }, [activePreviewReady, activePreviewUrl, error, isVideo, viewerHidden, previewRetry.attempt]);
 
   useEffect(() => {
     if (!activeOverlayUrl || !hiResLoading) return;
@@ -1078,7 +1104,7 @@ export const Lightbox: React.FC = () => {
       setOverlayFailure(activeOverlayUrl);
     }, 45_000);
     return () => window.clearTimeout(timer);
-  }, [activeOverlayUrl, hiResLoading, overlayAttempt]);
+  }, [activeOverlayUrl, hiResLoading, overlayRetry.attempt]);
 
   // Native non-passive wheel zoom listener with pointer focal-point anchoring & zero CSS transition jitter.
   useEffect(() => {
@@ -1992,10 +2018,10 @@ export const Lightbox: React.FC = () => {
 
                 {/* Stable base preview image: NEVER swaps src during zoom-in/out or RAW toggles */}
                 <img
-                  key={`preview-${previewAttempt}`}
+                  key={`preview-${previewRetry.attempt}`}
                   ref={imgRef}
                   className="lightbox-media"
-                  src={previewUrl}
+                  src={previewRetry.src ?? previewUrl}
                   alt={titleText}
                   draggable={false}
                   decoding="async"
@@ -2004,7 +2030,8 @@ export const Lightbox: React.FC = () => {
                     const el = e.currentTarget;
                     if (el.naturalWidth <= 0) return;
                     const reveal = () => {
-                      if (imgRef.current !== el || el.getAttribute('src') !== previewUrl) return;
+                      if (imgRef.current !== el || el.getAttribute('src') !== previewRetry.src)
+                        return;
                       decodedUrlSet.add(previewUrl);
                       setPreviewFailure(null);
                       setPreviewLoadedUrl(previewUrl);
@@ -2035,11 +2062,11 @@ export const Lightbox: React.FC = () => {
                 {/* Use the decoded layer alone so another crop cannot show through the bars. */}
                 {activeOverlayUrl && (
                   <img
-                    key={`original-${activeOverlayUrl}-${overlayAttempt}`}
+                    key={`original-${activeOverlayUrl}-${overlayRetry.attempt}`}
                     ref={showOverlay ? visibleOverlayRef : undefined}
                     data-testid="lightbox-hires-layer"
                     className="lightbox-media lightbox-media-overlay"
-                    src={activeOverlayUrl}
+                    src={overlayRetry.src ?? activeOverlayUrl}
                     alt=""
                     aria-hidden="true"
                     draggable={false}
@@ -2098,14 +2125,19 @@ export const Lightbox: React.FC = () => {
             !livePlaying &&
             (previewFailure === previewUrl && !usingHiRes ? (
               <div className="lightbox-recovery">
-                <span role="status">Preview unavailable.</span>
+                <span role="status">
+                  {previewRetry.waiting
+                    ? 'Check the original and try again in a moment.'
+                    : 'Preview unavailable.'}
+                </span>
                 <button
+                  disabled={previewRetry.waiting}
                   type="button"
                   className="button"
                   onClick={() => {
                     overlayRef.current?.focus({ preventScroll: true });
                     setPreviewFailure(null);
-                    setPreviewAttempt((n) => n + 1);
+                    previewRetry.request();
                   }}
                 >
                   Retry preview
@@ -2113,14 +2145,19 @@ export const Lightbox: React.FC = () => {
               </div>
             ) : wantsOverlay && overlayFailure && overlayFailure === activeOverlayUrl ? (
               <div className="lightbox-recovery">
-                <span role="status">Full resolution unavailable.</span>
+                <span role="status">
+                  {overlayRetry.waiting
+                    ? 'Check the original and try again in a moment.'
+                    : 'Full resolution unavailable.'}
+                </span>
                 <button
+                  disabled={overlayRetry.waiting}
                   type="button"
                   className="button"
                   onClick={() => {
                     overlayRef.current?.focus({ preventScroll: true });
                     setOverlayFailure(null);
-                    setOverlayAttempt((n) => n + 1);
+                    overlayRetry.request();
                   }}
                 >
                   Retry full resolution

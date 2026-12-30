@@ -226,6 +226,7 @@ pub async fn get_public_preview(
         false,
         asset_id,
         crate::routes::media::PREVIEW_EDGE,
+        false,
         headers,
     )
     .await
@@ -254,6 +255,7 @@ pub async fn get_public_original(
         ));
     }
     let query = OriginalQuery {
+        retry: 0,
         file_role: None,
         mode: None,
         download: wants_download.then(|| "1".to_string()),

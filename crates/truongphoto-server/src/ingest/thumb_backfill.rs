@@ -346,6 +346,7 @@ async fn preview_prewarm_pass(
             false,
             &id,
             crate::routes::media::PREVIEW_EDGE,
+            false,
         )
         .await
         {
