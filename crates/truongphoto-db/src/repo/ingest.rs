@@ -1,4 +1,4 @@
-use crate::error::{DbError, DbResult};
+use crate::error::DbResult;
 use crate::repo::{bool_to_int, now_ms, with_savepoint};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::HashMap;

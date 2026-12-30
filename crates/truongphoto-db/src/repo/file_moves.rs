@@ -172,6 +172,8 @@ pub fn move_file(
             .filter(|m| m.file.asset_id == id && m.file.id != file_id && old_folder != folder)
         {
             let f = &moved.file;
+            let size = i64::try_from(f.file_size)
+                .map_err(|_| DbError::Transaction("File size out of range during move".into()))?;
             conn.execute(
                 "UPDATE asset_files SET folder_id=?1,rel_path=?2,mtime_ms=?3,is_missing=0,updated_at_ms=?4
                  WHERE id=?5 AND asset_id=?6 AND folder_id=?7 AND rel_path=?8
@@ -179,7 +181,7 @@ pub fn move_file(
                    AND rescan_required=0 AND NOT EXISTS (
                        SELECT 1 FROM asset_files dst WHERE dst.folder_id=?1 AND dst.rel_path=?2
                    )",
-                params![folder,moved.path,moved.mtime_ms,now_ms,f.id,id,old_folder,f.rel_path,f.file_size,f.partial_blake3,f.content_blake3],
+                params![folder,moved.path,moved.mtime_ms,now_ms,f.id,id,old_folder,f.rel_path,size,f.partial_blake3,f.content_blake3],
             )?;
         }
         let files = assets::load_asset_files(conn, &id)?;
