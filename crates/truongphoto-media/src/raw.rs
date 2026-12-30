@@ -4,7 +4,7 @@ use crate::MediaError;
 use image::codecs::jpeg::JpegEncoder;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_RAW_SCAN_BYTES: u64 = 64 * 1024 * 1024;
@@ -251,16 +251,41 @@ fn read_u32_endian(bytes: &[u8], offset: usize, little: bool) -> Option<u32> {
     })
 }
 
-fn collect_tiff_ifd_jpegs<'a>(
-    data: &'a [u8],
+/// All byte ranges referenced by the initial TIFF directories. Some files
+/// (notably Nikon NRW and Ricoh DNG) place the full-size preview *after* the
+/// sensor data. Offsets are relative to the file, not this prefix.
+fn tiff_jpeg_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let little = match data.get(..4) {
+        Some(b"II*\0") => true,
+        Some(b"MM\0*") => false,
+        _ => return ranges,
+    };
+    if let Some(start) = read_u32_endian(data, 4, little) {
+        collect_tiff_ifd_jpegs(
+            data,
+            start as usize,
+            little,
+            0,
+            &mut Vec::new(),
+            &mut ranges,
+        );
+    }
+    ranges
+}
+
+fn collect_tiff_ifd_jpegs(
+    data: &[u8],
     ifd_offset: usize,
     little: bool,
     depth: u8,
-    best: &mut Option<&'a [u8]>,
+    seen: &mut Vec<usize>,
+    ranges: &mut Vec<(usize, usize)>,
 ) {
-    if depth > 4 || ifd_offset + 2 > data.len() {
+    if depth > 4 || ifd_offset == 0 || seen.len() >= 32 || seen.contains(&ifd_offset) {
         return;
     }
+    seen.push(ifd_offset);
     let Some(count) = read_u16_endian(data, ifd_offset, little) else {
         return;
     };
@@ -296,12 +321,26 @@ fn collect_tiff_ifd_jpegs<'a>(
             // SubIFDs (0x014A) or ExifIFD (0x8769)
             0x014A | 0x8769 => {
                 if val_count == 1 {
-                    collect_tiff_ifd_jpegs(data, val_or_off as usize, little, depth + 1, best);
-                } else if field_type == 4 && val_count <= 16 {
+                    collect_tiff_ifd_jpegs(
+                        data,
+                        val_or_off as usize,
+                        little,
+                        depth + 1,
+                        seen,
+                        ranges,
+                    );
+                } else if matches!(field_type, 4 | 13) && val_count <= 16 {
                     let table_off = val_or_off as usize;
                     for i in 0..val_count as usize {
                         if let Some(sub_off) = read_u32_endian(data, table_off + i * 4, little) {
-                            collect_tiff_ifd_jpegs(data, sub_off as usize, little, depth + 1, best);
+                            collect_tiff_ifd_jpegs(
+                                data,
+                                sub_off as usize,
+                                little,
+                                depth + 1,
+                                seen,
+                                ranges,
+                            );
                         }
                     }
                 }
@@ -312,14 +351,8 @@ fn collect_tiff_ifd_jpegs<'a>(
 
     for (off_opt, len_opt) in [(jpg_offset, jpg_len), (strip_offset, strip_len)] {
         if let (Some(off), Some(len)) = (off_opt, len_opt) {
-            if len >= 128 && off.saturating_add(len) <= data.len() {
-                let candidate = &data[off..off + len];
-                if candidate.starts_with(&[0xFF, 0xD8, 0xFF])
-                    && is_dct_jpeg(candidate)
-                    && best.is_none_or(|cur| candidate.len() > cur.len())
-                {
-                    *best = Some(candidate);
-                }
+            if len >= 128 && (len as u64) <= MAX_RAW_SCAN_BYTES && !ranges.contains(&(off, len)) {
+                ranges.push((off, len));
             }
         }
     }
@@ -328,7 +361,7 @@ fn collect_tiff_ifd_jpegs<'a>(
     let next_ptr_off = ifd_offset + 2 + (count as usize) * 12;
     if let Some(next_off) = read_u32_endian(data, next_ptr_off, little) {
         if next_off != 0 && (next_off as usize) != ifd_offset {
-            collect_tiff_ifd_jpegs(data, next_off as usize, little, depth + 1, best);
+            collect_tiff_ifd_jpegs(data, next_off as usize, little, depth + 1, seen, ranges);
         }
     }
 }
@@ -388,6 +421,60 @@ fn is_dct_jpeg(stream: &[u8]) -> bool {
     dct_jpeg_dims(stream).is_some()
 }
 
+#[derive(Clone, Copy)]
+struct IndexedPreview {
+    offset: usize,
+    len: usize,
+    dims: (u32, u32),
+}
+
+impl IndexedPreview {
+    fn read(self, file: &mut File, prefix: &[u8]) -> Option<Vec<u8>> {
+        let existing = prefix.get(self.offset..).unwrap_or_default();
+        let copied = existing.len().min(self.len);
+        let mut jpeg = vec![0; self.len];
+        jpeg[..copied].copy_from_slice(&existing[..copied]);
+        if copied < self.len {
+            file.seek(SeekFrom::Start((self.offset + copied) as u64))
+                .ok()?;
+            file.read_exact(&mut jpeg[copied..]).ok()?;
+        }
+        let end = find_jpeg_end_offset(&jpeg, 0)?;
+        jpeg.truncate(end);
+        Some(jpeg)
+    }
+}
+
+/// Probe only JPEG headers, reusing the prefix wherever possible. Reject
+/// sensor strips (including lossless SOF3), auxiliary masks and short reads.
+fn indexed_previews(file: &mut File, file_len: u64, prefix: &[u8]) -> Vec<IndexedPreview> {
+    let mut result = Vec::new();
+    let mut scratch = Vec::new();
+    for (offset, len) in tiff_jpeg_ranges(prefix) {
+        if offset as u64 + len as u64 > file_len {
+            continue;
+        }
+        let header_len = len.min(64 << 10);
+        let header = match prefix.get(offset..offset + header_len) {
+            Some(bytes) => bytes,
+            None => {
+                scratch.resize(header_len, 0);
+                if file.seek(SeekFrom::Start(offset as u64)).is_err()
+                    || file.read_exact(&mut scratch).is_err()
+                {
+                    continue;
+                }
+                &scratch
+            }
+        };
+        if let Some((dims, 3)) = dct_jpeg_header(header) {
+            result.push(IndexedPreview { offset, len, dims });
+        }
+    }
+    result.sort_unstable_by_key(|p| p.dims.0 * p.dims.1);
+    result
+}
+
 /// Embedded RAW preview picked for a target size, plus the dimensions of the largest preview in
 /// the file header (close to the sensor's output size, useful when EXIF lacks dimensions).
 #[derive(Debug, Clone)]
@@ -439,29 +526,53 @@ fn pick_sized_preview(data: &[u8], min_long_edge: u32) -> Option<SizedRawPreview
     })
 }
 
-/// Reads only the head of a RAW file (where CR3 `PRVW`, CR2 IFD0 and most vendors' previews
-/// live) and returns the smallest embedded preview with a long edge of at least `min_long_edge`.
-///
-/// Avoids reading whole 20-60 MB RAWs from spinning disks just to build a 400 px thumbnail.
-/// Returns `None` when no suitable preview is found in the first few megabytes.
+/// Prefer a small preview near the start of the file. Read a distant
+/// full-size JPEG only when the requested edge requires it. Its header
+/// alone can supply missing photo dimensions for the grid.
 pub fn extract_raw_preview_for_size(path: &Path, min_long_edge: u32) -> Option<SizedRawPreview> {
     let mut file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
-    let mut buf = Vec::new();
-    for head_len in [2u64 << 20, 8u64 << 20] {
-        let want = head_len.min(file_len);
-        let have = buf.len() as u64;
-        if want > have {
-            (&mut file).take(want - have).read_to_end(&mut buf).ok()?;
+    let mut buf = vec![0; file_len.min(2 << 20) as usize];
+    file.read_exact(&mut buf).ok()?;
+    let found = pick_sized_preview(&buf, min_long_edge);
+    if found
+        .as_ref()
+        .is_some_and(|p| p.largest_dims.0.max(p.largest_dims.1) >= 2048)
+    {
+        return found;
+    }
+    let indexed = indexed_previews(&mut file, file_len, &buf);
+    let largest = indexed.last().map(|p| p.dims);
+    if let Some(mut preview) = found {
+        if let Some((w, h)) = largest {
+            let (pw, ph) = preview.largest_dims;
+            if w * h > pw * ph {
+                preview.largest_dims = (w, h);
+            }
         }
-        if let Some(found) = pick_sized_preview(&buf, min_long_edge) {
-            return Some(found);
-        }
-        if want >= file_len {
-            break;
+        return Some(preview);
+    }
+    if let Some(p) = indexed
+        .iter()
+        .find(|p| p.dims.0.max(p.dims.1) >= min_long_edge)
+    {
+        if let Some(jpeg) = p.read(&mut file, &buf) {
+            return Some(SizedRawPreview {
+                jpeg,
+                width: p.dims.0,
+                height: p.dims.1,
+                largest_dims: largest.unwrap_or(p.dims),
+            });
         }
     }
-    None
+    let have = buf.len();
+    if file_len <= have as u64 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(have as u64)).ok()?;
+    buf.resize(file_len.min(8 << 20) as usize, 0);
+    file.read_exact(&mut buf[have..]).ok()?;
+    pick_sized_preview(&buf, min_long_edge)
 }
 
 /// Walks a JPEG bitstream starting at `start` (`FF D8 FF`) by skipping segment lengths
@@ -563,19 +674,15 @@ fn scan_largest_jpeg_stream(data: &[u8]) -> Option<&[u8]> {
 
 /// Extracts the largest embedded JPEG preview from RAW bytes (TIFF IFD `JpgFromRaw`/`PreviewImage` or embedded stream).
 pub fn extract_embedded_raw_jpeg_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    let mut best: Option<&[u8]> = None;
-    if data.len() >= 8 {
-        let little = match &data[0..4] {
-            [b'I', b'I', 0x2A, 0x00] => Some(true),
-            [b'M', b'M', 0x00, 0x2A] => Some(false),
-            _ => None,
-        };
-        if let Some(little) = little {
-            if let Some(ifd0) = read_u32_endian(data, 4, little) {
-                collect_tiff_ifd_jpegs(data, ifd0 as usize, little, 0, &mut best);
-            }
-        }
-    }
+    let best = tiff_jpeg_ranges(data)
+        .into_iter()
+        .filter_map(|(off, len)| data.get(off..off.checked_add(len)?))
+        .filter_map(|bytes| {
+            let ((w, h), channels) = dct_jpeg_header(bytes)?;
+            Some(((channels == 3, w * h, bytes.len()), bytes))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, data)| data);
 
     if let Some(found) = best {
         if found.len() >= 1024 {
@@ -599,9 +706,24 @@ pub fn extract_embedded_raw_jpeg(path: &Path) -> Option<Vec<u8>> {
     if let Some(jpeg) = canon::primary_jpeg(path) {
         return Some(jpeg);
     }
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(MAX_RAW_SCAN_BYTES).read_to_end(&mut buf).ok()?;
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut buf = vec![0; file_len.min(512 << 10) as usize];
+    file.read_exact(&mut buf).ok()?;
+    if let Some(preview) = indexed_previews(&mut file, file_len, &buf).last() {
+        // An EXIF thumbnail alone is not proof that the full image is absent.
+        if preview.dims.0.max(preview.dims.1) >= 640 {
+            if let Some(jpeg) = preview.read(&mut file, &buf) {
+                return Some(jpeg);
+            }
+        }
+    }
+    let have = buf.len();
+    if file_len > have as u64 {
+        file.seek(SeekFrom::Start(have as u64)).ok()?;
+        buf.resize(file_len.min(MAX_RAW_SCAN_BYTES) as usize, 0);
+        file.read_exact(&mut buf[have..]).ok()?;
+    }
     extract_embedded_raw_jpeg_bytes(&buf)
 }
 
@@ -767,6 +889,50 @@ mod tests {
         out.extend_from_slice(&4u16.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn distant_preview_supplies_dimensions_without_replacing_a_small_grid_jpeg() {
+        use std::io::Write;
+        let encode = |w: u32, h: u32| {
+            let mut data = Vec::new();
+            JpegEncoder::new(&mut data)
+                .encode(
+                    &vec![127; (w * h * 3) as usize],
+                    w,
+                    h,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .unwrap();
+            data
+        };
+        let small = encode(320, 240);
+        let large = encode(800, 600);
+        let offset = 9 << 20;
+        let mut header = b"II*\0\x08\0\0\0".to_vec();
+        header.extend(2u16.to_le_bytes());
+        tiff_long_entry(&mut header, 0x0201, 68);
+        tiff_long_entry(&mut header, 0x0202, small.len() as u32);
+        header.extend(38u32.to_le_bytes());
+        header.extend(2u16.to_le_bytes());
+        tiff_long_entry(&mut header, 0x0111, offset);
+        tiff_long_entry(&mut header, 0x0117, large.len() as u32);
+        // A repeated directory must not duplicate either range.
+        header.extend(8u32.to_le_bytes());
+        assert_eq!(tiff_jpeg_ranges(&header).len(), 2);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(&small).unwrap();
+        let embedded = extract_raw_preview_for_size(file.path(), 300).unwrap();
+        assert_eq!(embedded.largest_dims, (320, 240));
+        file.seek(SeekFrom::Start(u64::from(offset))).unwrap();
+        file.write_all(&large).unwrap();
+        let thumbnail = extract_raw_preview_for_size(file.path(), 300).unwrap();
+        assert_eq!(thumbnail.jpeg, small);
+        assert_eq!(thumbnail.largest_dims, (800, 600));
+        let web = extract_raw_preview_for_size(file.path(), 600).unwrap();
+        assert_eq!(web.jpeg, large);
+        assert_eq!(extract_embedded_raw_jpeg(file.path()).unwrap(), large);
     }
 
     #[test]
