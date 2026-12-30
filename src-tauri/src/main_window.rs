@@ -152,10 +152,10 @@ fn fit_to_screen<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Keep transfers and scripts running in the tray. WebView2 can reclaim
+/// Keep transfers and scripts running when minimized or in the tray. WebView2 can reclaim
 /// memory without suspending the page, but won't reset its target on show.
 #[cfg(target_os = "windows")]
-fn set_tray_memory_target<R: Runtime>(window: &WebviewWindow<R>, hidden: bool) {
+fn set_memory_target<R: Runtime>(window: &WebviewWindow<R>, hidden: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -182,10 +182,39 @@ fn set_tray_memory_target<R: Runtime>(window: &WebviewWindow<R>, hidden: bool) {
     });
 }
 
+/// Windows can minimize via the taskbar or Win+D without the caption
+/// button or the close-to-tray handler. Restore the normal target even
+/// when the window comes back without taking focus.
+#[cfg(target_os = "windows")]
+pub(crate) fn track_minimized(window: &WebviewWindow, on_hide: fn(&WebviewWindow)) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let minimized = AtomicBool::new(false);
+    let win = window.clone();
+    window.on_window_event(move |event| {
+        if !matches!(event, tauri::WindowEvent::Resized(_)) {
+            return;
+        }
+        let Ok(now) = win.is_minimized() else {
+            return;
+        };
+        // Dragging a window edge fires many resize events. Only tell
+        // WebView2 about transitions. A hidden window stays on Low.
+        if minimized.swap(now, Ordering::Relaxed) != now
+            && (now || win.is_visible().unwrap_or(true))
+        {
+            if now {
+                on_hide(&win);
+            }
+            set_memory_target(&win, now);
+        }
+    });
+}
+
 fn hide_main_window(window: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     if window.hide().is_ok() {
-        set_tray_memory_target(window, true);
+        set_memory_target(window, true);
     }
     #[cfg(not(target_os = "windows"))]
     let _ = window.hide();
@@ -199,7 +228,7 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
     }
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(target_os = "windows")]
-        set_tray_memory_target(&window, false);
+        set_memory_target(&window, false);
         if window.is_minimized().unwrap_or(false) {
             let _ = window.unminimize();
         }

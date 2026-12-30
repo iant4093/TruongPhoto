@@ -467,16 +467,23 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .traffic_light_position(tauri::LogicalPosition::new(20.0, 22.0));
 
     let window = builder.build()?;
+    // The page may be asleep, still signing in or on another profile.
+    // Queue the same policy-controlled idle check even in those cases.
+    let on_hide = |win: &tauri::WebviewWindow| {
+        if let Some(state) = win
+            .try_state::<ShutdownCoordinator>()
+            .and_then(|coord| coord.server_state())
+        {
+            state.resources.defer_hidden_release();
+        }
+    };
+    #[cfg(target_os = "windows")]
+    main_window::track_minimized(&window, on_hide);
     let main_win = window.clone();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
-            if let Some(state) = main_win
-                .try_state::<ShutdownCoordinator>()
-                .and_then(|coord| coord.server_state())
-            {
-                state.resources.defer_hidden_release();
-            }
+            on_hide(&main_win);
             main_window::hide_to_tray(&main_win);
         }
     });
