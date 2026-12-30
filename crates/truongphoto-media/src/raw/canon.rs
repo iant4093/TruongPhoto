@@ -133,7 +133,7 @@ impl Track {
             return None;
         }
         let dims = size(preview, 6)?;
-        let fields = preview.get(16..16 + be32(preview, 12)? as usize)?;
+        let fields = preview.get(16..)?.get(..be32(preview, 12)? as usize)?;
         let data = child(fields, b"IMGD")?;
         render(fields, data, dims, (1, 1))
     }
@@ -214,18 +214,18 @@ fn write_annex_b(mut out: impl Write, config: &[u8], mut sample: &[u8], tiles: u
     }
     for _ in 0..tiles {
         let n = be32(sample, 0)? as usize;
-        let mut tile = sample.get(4..4 + n)?;
-        sample = sample.get(4 + n..)?;
+        let (mut tile, next) = sample.get(4..)?.split_at_checked(n)?;
+        sample = next;
         let mut first = true;
         while !tile.is_empty() {
             let len = be32(tile, 0)? as usize;
-            let nal = tile.get(4..4 + len)?;
+            let (nal, next) = tile.get(4..)?.split_at_checked(len)?;
             // An IDR picture, with the first-slice bit set only once per tile.
             if len < 3 || !matches!((nal[0] >> 1) & 63, 19 | 20) || (nal[2] & 0x80 != 0) != first {
                 return None;
             }
             emit(nal)?;
-            tile = tile.get(4 + len..)?;
+            tile = next;
             first = false;
         }
         if first {
@@ -237,7 +237,11 @@ fn write_annex_b(mut out: impl Write, config: &[u8], mut sample: &[u8], tiles: u
 
 // Tone-map each tile before assembly. A full 45 MP float RGB intermediate
 // alone would need over half a gigabyte. Use the same peak across tiles.
-const PQ_TO_SRGB:&str="zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=1:peak=10,zscale=t=iec61966-2-1:r=full,format=gbrp,format=rgb24";
+const PQ_TO_SRGB: &str = concat!(
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,",
+    "tonemap=tonemap=mobius:desat=1:peak=10,",
+    "zscale=t=iec61966-2-1:r=full,format=gbrp,format=rgb24",
+);
 
 fn render(fields: &[u8], data: &[u8], (w, h): Size, (cols, rows): Size) -> Option<RgbImage> {
     let colour = child(fields, b"colr")?;
@@ -246,9 +250,11 @@ fn render(fields: &[u8], data: &[u8], (w, h): Size, (cols, rows): Size) -> Optio
     }
     let sz = child(fields, b"CISZ")?;
     let (tw, th) = (be32(sz, 4)?, be32(sz, 8)?);
-    if !(1..=8192).contains(&tw)
-        || !(1..=8192).contains(&th)
-        || !((cols - 1) * tw < w && w <= cols * tw && (rows - 1) * th < h && h <= rows * th)
+    if !(1..=8192).contains(&tw) || !(1..=8192).contains(&th) {
+        return None;
+    }
+    if w.div_ceil(tw) != cols
+        || h.div_ceil(th) != rows
         || u64::from(tw * cols) * u64::from(th * rows) > 80_000_000
     {
         return None;
@@ -309,4 +315,77 @@ fn render(fields: &[u8], data: &[u8], (w, h): Size, (cols, rows): Size) -> Optio
         return None;
     }
     RgbImage::from_raw(w, h, result.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn the_display_sample_wins_over_unrelated_jpegs_and_requires_a_complete_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("display.CR3");
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[20; 48 * 24 * 3], 48, 24, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut entry = vec![0; 82];
+        entry[24..28].copy_from_slice(&[0, 48, 0, 24]);
+        entry.extend(atom(b"JPEG", &[0; 4]));
+        let mut description = vec![0; 8];
+        description[7] = 1;
+        description.extend(atom(b"CRAW", &entry));
+        let mut sizes = vec![0; 12];
+        sizes[11] = 1;
+        sizes.extend((jpeg.len() as u32).to_be_bytes());
+        let mut offsets = vec![0; 8];
+        offsets[7] = 1;
+        offsets.extend(4096u64.to_be_bytes());
+        let mut table = atom(b"stsd", &description);
+        table.extend(atom(b"stsz", &sizes));
+        table.extend(atom(b"co64", &offsets));
+        for name in [b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
+            table = atom(name, &table);
+        }
+        let mut data = atom(b"ftyp", b"crx \0\0\0\x01crx isom");
+        data.extend(table);
+        data.resize(4096, 0);
+        data.extend(&jpeg);
+        let finish = data.len();
+        data.extend([0xff, 0xd8, 0xff]);
+        data.extend([0; 4096]);
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(primary_jpeg(&path), Some(jpeg));
+        std::fs::write(&path, &data[..finish - 1]).unwrap();
+        assert!(primary_jpeg(&path).is_none());
+    }
+
+    #[test]
+    fn one_config_and_one_still_per_grid_cell() {
+        let mut config = vec![0; 23];
+        config[0] = 1;
+        config[21] = 3;
+        config[22] = 3;
+        for kind in 32..=34 {
+            config.extend([128 | kind, 0, 1, 0, 2, kind << 1, 1]);
+        }
+        // Each image has two slices in a single tile.
+        let tile = [0, 0, 0, 14, 0, 0, 0, 3, 38, 1, 128, 0, 0, 0, 3, 38, 1, 0];
+        let data = tile.repeat(2);
+        let mut output = Vec::new();
+        write_annex_b(&mut output, &config, &data, 2).unwrap();
+        assert_eq!(output.len(), 3 * 6 + 2 * 14);
+        assert!(output.ends_with(&[0, 0, 0, 1, 38, 1, 0]));
+        assert!(write_annex_b(Vec::new(), &config, &tile, 2).is_none());
+        assert!(write_annex_b(Vec::new(), &config, &data[..data.len() - 1], 2).is_none());
+        config.pop();
+        assert!(write_annex_b(Vec::new(), &config, &data, 2).is_none());
+    }
 }
