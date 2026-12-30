@@ -1337,6 +1337,9 @@ pub fn load_chat_details(
     // A person count needs neither paths nor places. Avoid building a map
     // of every distinct event folder just to suggest one of them.
     if detail == ChatDetail::People {
+        // Quick facets only have display names for watched roots, which
+        // need not occur in a photo path. Do not suggest those as events.
+        basic.folders.clear();
         return Ok(basic);
     }
     if ready < Some(ChatDetail::Collections) {
