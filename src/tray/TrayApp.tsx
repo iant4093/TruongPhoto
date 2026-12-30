@@ -74,6 +74,7 @@ export const TrayApp: React.FC = () => {
   const [selectedQrUrl, setSelectedQrUrl] = useState<string | null>(null);
   const [togglingAi, setTogglingAi] = useState(false);
   const wsRef = useRef<WsClient | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
   const qrBoxRef = useRef<HTMLDivElement | null>(null);
   const errorRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
@@ -332,7 +333,24 @@ export const TrayApp: React.FC = () => {
     selectedQrUrl && uniqueUrls.includes(selectedQrUrl) ? selectedQrUrl : (uniqueUrls[0] ?? null);
   // Keep the current code in view if a live update removes the selected address.
   useEffect(() => {
-    if (qrOpen) qrBoxRef.current?.scrollIntoView?.({ block: 'nearest' });
+    const body = bodyRef.current;
+    const box = qrBoxRef.current;
+    if (!qrOpen || !body || !box) return;
+    box.scrollIntoView?.({ block: 'nearest' });
+    if (typeof ResizeObserver === 'undefined') return;
+    // AI controls can load or show an error below the box. Keep a visible code
+    // scannable without pulling the user back down after they scroll away.
+    let height = body.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const next = body.clientHeight;
+      const bottom = box.getBoundingClientRect().bottom - body.getBoundingClientRect().top;
+      if (next < height && bottom <= height + 1 && bottom > next) {
+        box.scrollIntoView?.({ block: 'nearest' });
+      }
+      height = next;
+    });
+    observer.observe(body);
+    return () => observer.disconnect();
   }, [qrOpen, activeQrUrl]);
   useEffect(() => {
     if (error) errorRef.current?.scrollIntoView?.({ block: 'nearest' });
@@ -366,7 +384,7 @@ export const TrayApp: React.FC = () => {
       </div>
 
       <div className="card tray-card" style={{ overflow: 'hidden', minHeight: 0 }}>
-        <div className="tray-card-scroll">
+        <div className="tray-card-scroll" ref={bodyRef}>
           {systemInfo ? (
             <div className="property-field" style={{ marginBottom: 0 }}>
               <div className="property-row">
