@@ -536,7 +536,7 @@ async fn backfill_pass(
             }
             // Read once under the same lock as an on-demand request. A competing
             // request or rescan might already have made or replaced the thumbnail.
-            let _guard = state
+            let guard = state
                 .cache_mgr
                 .singleflight_lock(&format!("thumb:{asset_id}"))
                 .await;
@@ -569,6 +569,7 @@ async fn backfill_pass(
             }
             match crate::routes::media::generate_missing_thumb(
                 state,
+                guard,
                 &asset_id,
                 &summary,
                 &files,

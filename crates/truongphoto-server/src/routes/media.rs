@@ -42,6 +42,29 @@ async fn live_clip_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
     LIVE_CLIP_CONVERSIONS.acquire().await.ok()
 }
 
+/// Keep both waits in the caller. A cancelled viewer drops queued work immediately.
+/// Once a blocking decode starts it cannot be cancelled, so the task must own
+/// the slot and the per-file lock until its output has been recorded as well.
+async fn finish_cache_write<P, T>(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    permit: impl std::future::Future<Output = Option<P>> + Send,
+    work: impl std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+) -> Result<T, AppError>
+where
+    P: Send + 'static,
+    T: Send + 'static,
+{
+    let slot = permit
+        .await
+        .ok_or_else(|| AppError::internal("Media workers stopped."))?;
+    tokio::spawn(async move {
+        let _held = (guard, slot);
+        work.await
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("Media cache task stopped: {err}")))?
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 pub struct OriginalQuery {
@@ -360,7 +383,8 @@ pub struct ThumbQuery {
 /// Shared by on-demand `GET /api/media/{id}/thumb` requests and the background thumbnail backfill.
 /// Failures are remembered for a while so unreadable files are not re-decoded on every request.
 pub(crate) async fn generate_missing_thumb(
-    state: &AppState,
+    state: &Arc<AppState>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
     asset_id: &str,
     summary: &AssetSummary,
     files: &[AssetFileView],
@@ -395,52 +419,58 @@ pub(crate) async fn generate_missing_thumb(
     let dest_path = thumbs_dir.join(&rel_path);
     let dest_clone = dest_path.clone();
 
-    let _decode_permit = state.cache_mgr.acquire_image_decode_permit().await;
-    let _activity = state.resources.activity.thumbs.start();
-    let generated =
-        tokio::task::spawn_blocking(move || generate_thumb_and_histogram(&src_path, &dest_clone))
-            .await
-            .map_err(|e| AppError::internal(format!("Thumbnail worker panicked: {e}")))?;
-    let generated = match generated {
-        Ok(g) => g,
-        Err(e) => {
-            state.cache_mgr.record_thumb_failure(asset_id);
-            return Err(AppError::internal(format!(
-                "Failed to generate thumbnail: {e}"
-            )));
-        }
-    };
-
-    let version = repo::assets::thumb_version(&rel_path);
-    let source = src_file.clone();
+    let src_file = src_file.clone();
     let previous_thumb = summary.thumb_rel_path.clone();
-    let stats = repo::assets::ThumbStatsRow {
-        avg_rgb: generated.avg_rgb,
-        thumbhash: generated.thumbhash,
-        sharpness: generated.sharpness,
-    };
-    let result = state
-        .db
-        .write_thumbnails(move |conn| {
-            repo::assets::record_generated_thumb(
-                conn,
-                &source,
-                previous_thumb.as_deref(),
-                &rel_path,
-                &stats,
-                generated.dhash64,
-            )
+    let asset_id = asset_id.to_owned();
+    let permit = state.cache_mgr.acquire_image_decode_permit();
+    let state = Arc::clone(state);
+    finish_cache_write(guard, permit, async move {
+        let _activity = state.resources.activity.thumbs.start();
+        let generated = tokio::task::spawn_blocking(move || {
+            generate_thumb_and_histogram(&src_path, &dest_clone)
         })
-        .await;
-    if matches!(result, Err(truongphoto_db::DbError::NotFound(_))) {
-        let _ = tokio::fs::remove_file(&dest_path).await;
-        return Err(AppError::not_found(
-            "Photo changed during thumbnail generation.",
-        ));
-    }
-    result?;
+        .await
+        .map_err(|e| AppError::internal(format!("Thumbnail worker panicked: {e}")))?;
+        let generated = match generated {
+            Ok(g) => g,
+            Err(e) => {
+                state.cache_mgr.record_thumb_failure(&asset_id);
+                return Err(AppError::internal(format!(
+                    "Failed to generate thumbnail: {e}"
+                )));
+            }
+        };
 
-    Ok((dest_path, version))
+        let version = repo::assets::thumb_version(&rel_path);
+        let stats = repo::assets::ThumbStatsRow {
+            avg_rgb: generated.avg_rgb,
+            thumbhash: generated.thumbhash,
+            sharpness: generated.sharpness,
+        };
+        let result = state
+            .db
+            .write_thumbnails(move |conn| {
+                repo::assets::record_generated_thumb(
+                    conn,
+                    &src_file,
+                    previous_thumb.as_deref(),
+                    &rel_path,
+                    &stats,
+                    generated.dhash64,
+                )
+            })
+            .await;
+        if matches!(result, Err(truongphoto_db::DbError::NotFound(_))) {
+            let _ = tokio::fs::remove_file(&dest_path).await;
+            return Err(AppError::not_found(
+                "Photo changed during thumbnail generation.",
+            ));
+        }
+        result?;
+
+        Ok((dest_path, version))
+    })
+    .await
 }
 
 /// `GET /api/media/{id}/thumb` (Authenticated + RbacContext).
@@ -502,7 +532,7 @@ pub(crate) async fn thumb_response(
     {
         existing
     } else {
-        let _guard = state
+        let guard = state
             .cache_mgr
             .singleflight_lock(&format!("thumb:{asset_id}"))
             .await;
@@ -530,9 +560,10 @@ pub(crate) async fn thumb_response(
         match existing_thumbnail(dir, summary.thumb_rel_path.as_deref()).await {
             Some(ready) => ready,
             None => {
-                let (path, version) =
-                    generate_missing_thumb(&state, &asset_id, &summary, &files, &folder, dir)
-                        .await?;
+                let (path, version) = generate_missing_thumb(
+                    &state, guard, &asset_id, &summary, &files, &folder, dir,
+                )
+                .await?;
                 let meta = tokio::fs::metadata(&path)
                     .await
                     .map_err(|e| AppError::internal(format!("Failed to stat thumb: {e}")))?;
@@ -732,63 +763,67 @@ pub(crate) async fn ensure_preview(
         .ok_or_else(|| AppError::not_found("No physical media file available."))?;
     let original = resolve_asset_file_path_async(&folder, src_file).await?;
 
-    // Made in a task of its own: when the viewer moves on and drops the request, the preview is
-    // still finished and recorded in the cache (never an untracked file), and the next request
-    // waits for it instead of decoding the same photo again.
+    let guard = state.cache_mgr.singleflight_lock(&cache_key).await;
+    if cached_file(&dest_path).await {
+        state.cache_mgr.touch_throttled(&cache_key).await;
+        return Ok((dest_path, revision));
+    }
+    // The first request may have failed while others were waiting.
+    if state.cache_mgr.thumb_failed_recently(&failure_key) {
+        return Err(AppError::not_found(
+            "A preview of this photo couldn't be made. Try again in a few minutes.",
+        ));
+    }
     let st = Arc::clone(state);
-    let dest_clone = dest_path.clone();
-    tokio::spawn(async move {
-        let _guard = st.cache_mgr.singleflight_lock(&cache_key).await;
-        if cached_file(&dest_clone).await {
-            st.cache_mgr.touch_throttled(&cache_key).await;
-            return Ok(());
-        }
-        let from_cache =
-            (edge < PREVIEW_EDGE && cached_file(&full_preview).await).then_some(full_preview);
-        let out = dest_clone.clone();
-        let _decode_permit = st.cache_mgr.acquire_image_decode_permit().await;
-        let _activity = st.resources.activity.thumbs.start();
-        let size_bytes = match tokio::task::spawn_blocking(move || {
-            // If the cached preview was evicted in the meantime, use the original.
-            match from_cache {
-                Some(cached) => generate_preview_webp(&cached, &out, edge)
-                    .or_else(|_| generate_preview_webp(&original, &out, edge)),
-                None => generate_preview_webp(&original, &out, edge),
-            }
-        })
-        .await
-        {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => {
-                st.cache_mgr.record_thumb_failure(&failure_key);
-                return Err(AppError::internal(format!(
-                    "Failed to generate preview: {e}"
-                )));
-            }
-            Err(e) => return Err(AppError::internal(format!("Preview worker panicked: {e}"))),
-        };
-
-        let now_ms = Utc::now().timestamp_millis();
-        st.cache_mgr
-            .record_and_evict(
-                LruCacheEntry {
-                    cache_key,
-                    asset_id: Some(asset_id),
-                    kind: CacheEntryKind::Preview2048,
-                    rel_path,
-                    size_bytes,
-                    last_accessed_ms: now_ms,
-                    created_at_ms: now_ms,
-                },
-                &cache_dir,
-                settings.cache_limit_gb,
-            )
+    let out = dest_path.clone();
+    finish_cache_write(
+        guard,
+        state.cache_mgr.acquire_image_decode_permit(),
+        async move {
+            let from_cache =
+                (edge < PREVIEW_EDGE && cached_file(&full_preview).await).then_some(full_preview);
+            let _activity = st.resources.activity.thumbs.start();
+            let size_bytes = match tokio::task::spawn_blocking(move || {
+                // If the cached preview was evicted in the meantime, use the original.
+                match from_cache {
+                    Some(cached) => generate_preview_webp(&cached, &out, edge)
+                        .or_else(|_| generate_preview_webp(&original, &out, edge)),
+                    None => generate_preview_webp(&original, &out, edge),
+                }
+            })
             .await
-            .map_err(|e| AppError::internal(format!("Failed to record cache entry: {e}")))?;
-        Ok::<(), AppError>(())
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("Preview task stopped: {e}")))??;
+            {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    st.cache_mgr.record_thumb_failure(&failure_key);
+                    return Err(AppError::internal(format!(
+                        "Failed to generate preview: {e}"
+                    )));
+                }
+                Err(e) => return Err(AppError::internal(format!("Preview worker panicked: {e}"))),
+            };
+
+            let now_ms = Utc::now().timestamp_millis();
+            st.cache_mgr
+                .record_and_evict(
+                    LruCacheEntry {
+                        cache_key,
+                        asset_id: Some(asset_id),
+                        kind: CacheEntryKind::Preview2048,
+                        rel_path,
+                        size_bytes,
+                        last_accessed_ms: now_ms,
+                        created_at_ms: now_ms,
+                    },
+                    &cache_dir,
+                    settings.cache_limit_gb,
+                )
+                .await
+                .map_err(|e| AppError::internal(format!("Failed to record cache entry: {e}")))?;
+            Ok::<(), AppError>(())
+        },
+    )
+    .await?;
 
     Ok((dest_path, revision))
 }
@@ -928,7 +963,7 @@ pub(crate) async fn original_response(
                 .await
                 .unwrap_or_else(|_| "embedded_preview".to_string())
         } else {
-            let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
+            let guard = state.cache_mgr.singleflight_lock(&cache_key).await;
             if cached_file(&jpeg_path).await {
                 state.cache_mgr.touch_throttled(&cache_key).await;
                 tokio::fs::read_to_string(&decoder_path)
@@ -940,51 +975,57 @@ pub(crate) async fn original_response(
                     "This photo couldn't be shown at full size. Try again in a few minutes.",
                 ));
             } else {
-                let _raw_permit = state.cache_mgr.acquire_raw_demosaic_permit().await;
                 let jpeg_clone = jpeg_path.clone();
-                let dec_clone = decoder_path.clone();
-                let (bytes_len, decoder_str) = tokio::task::spawn_blocking(move || {
-                    let (jpeg_bytes, backend) = if is_raw {
-                        demosaic_raw_to_jpeg(&src_path)?
-                    } else {
-                        (full_size_jpeg(&src_path)?, "full_decode")
-                    };
-                    // Write metadata sidecar BEFORE the primary artifact so any concurrent reader
-                    // observing `demosaic.jpg` always finds the matching `decoder.txt`.
-                    atomic_write_bytes_sync(&dec_clone, backend.as_bytes())?;
-                    atomic_write_bytes_sync(&jpeg_clone, &jpeg_bytes)?;
-                    Ok::<_, truongphoto_media::MediaError>((
-                        (jpeg_bytes.len() + backend.len()) as u64,
-                        backend.to_string(),
-                    ))
-                })
-                .await
-                .map_err(|e| AppError::internal(format!("RAW demosaic worker panicked: {e}")))?
-                .map_err(|e| {
-                    state.cache_mgr.record_thumb_failure(&cache_key);
-                    AppError::internal(format!("RAW demosaic failed: {e}"))
-                })?;
-
-                let now_ms = Utc::now().timestamp_millis();
-                state
-                    .cache_mgr
-                    .record_and_evict(
-                        LruCacheEntry {
-                            cache_key,
-                            asset_id: Some(asset_id.clone()),
-                            kind: CacheEntryKind::RawFull,
-                            rel_path: rel_dir,
-                            size_bytes: bytes_len,
-                            last_accessed_ms: now_ms,
-                            created_at_ms: now_ms,
-                        },
-                        &cache_dir,
-                        settings.cache_limit_gb,
-                    )
+                let dec_clone = decoder_path;
+                let permit = state.cache_mgr.acquire_raw_demosaic_permit();
+                let state = Arc::clone(&state);
+                finish_cache_write(guard, permit, async move {
+                    let (bytes_len, decoder_str) = tokio::task::spawn_blocking(move || {
+                        let (jpeg_bytes, backend) = if is_raw {
+                            demosaic_raw_to_jpeg(&src_path)?
+                        } else {
+                            (full_size_jpeg(&src_path)?, "full_decode")
+                        };
+                        // Write metadata sidecar BEFORE the primary artifact so any concurrent reader
+                        // observing `demosaic.jpg` always finds the matching `decoder.txt`.
+                        atomic_write_bytes_sync(&dec_clone, backend.as_bytes())?;
+                        atomic_write_bytes_sync(&jpeg_clone, &jpeg_bytes)?;
+                        Ok::<_, truongphoto_media::MediaError>((
+                            (jpeg_bytes.len() + backend.len()) as u64,
+                            backend.to_string(),
+                        ))
+                    })
                     .await
-                    .map_err(|e| AppError::internal(format!("Failed to record RAW cache: {e}")))?;
+                    .map_err(|e| AppError::internal(format!("RAW demosaic worker panicked: {e}")))?
+                    .map_err(|e| {
+                        state.cache_mgr.record_thumb_failure(&cache_key);
+                        AppError::internal(format!("RAW demosaic failed: {e}"))
+                    })?;
 
-                decoder_str
+                    let now_ms = Utc::now().timestamp_millis();
+                    state
+                        .cache_mgr
+                        .record_and_evict(
+                            LruCacheEntry {
+                                cache_key,
+                                asset_id: Some(asset_id.clone()),
+                                kind: CacheEntryKind::RawFull,
+                                rel_path: rel_dir,
+                                size_bytes: bytes_len,
+                                last_accessed_ms: now_ms,
+                                created_at_ms: now_ms,
+                            },
+                            &cache_dir,
+                            settings.cache_limit_gb,
+                        )
+                        .await
+                        .map_err(|e| {
+                            AppError::internal(format!("Failed to record RAW cache: {e}"))
+                        })?;
+
+                    Ok(decoder_str)
+                })
+                .await?
             }
         };
 
@@ -1108,38 +1149,45 @@ pub async fn get_live_video(
             if proxy_ready {
                 state.cache_mgr.touch_throttled(&cache_key).await;
             } else {
-                let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
+                let guard = state.cache_mgr.singleflight_lock(&cache_key).await;
                 if cached_file(&mp4_path).await {
                     state.cache_mgr.touch_throttled(&cache_key).await;
                     proxy_ready = true;
                 } else {
                     let src_clone = src_path.clone();
                     let dst_clone = mp4_path.clone();
-                    let _permit = live_clip_permit().await;
-                    if let Ok(Ok(size_bytes)) = tokio::task::spawn_blocking(move || {
-                        transcode_live_clip_to_mp4(&src_clone, &dst_clone)
+                    let cache_mgr = Arc::clone(&state.cache_mgr);
+                    let aid = asset_id.clone();
+                    let created = finish_cache_write(guard, live_clip_permit(), async move {
+                        if let Ok(Ok(size_bytes)) = tokio::task::spawn_blocking(move || {
+                            transcode_live_clip_to_mp4(&src_clone, &dst_clone)
+                        })
+                        .await
+                        {
+                            let now_ms = Utc::now().timestamp_millis();
+                            let _ = cache_mgr
+                                .record_and_evict(
+                                    LruCacheEntry {
+                                        cache_key,
+                                        asset_id: Some(aid),
+                                        kind: CacheEntryKind::LiveProxy,
+                                        rel_path: rel_dir,
+                                        size_bytes,
+                                        last_accessed_ms: now_ms,
+                                        created_at_ms: now_ms,
+                                    },
+                                    &cache_dir,
+                                    settings.cache_limit_gb,
+                                )
+                                .await;
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
                     })
                     .await
-                    {
-                        let now_ms = Utc::now().timestamp_millis();
-                        let _ = state
-                            .cache_mgr
-                            .record_and_evict(
-                                LruCacheEntry {
-                                    cache_key,
-                                    asset_id: Some(asset_id.clone()),
-                                    kind: CacheEntryKind::LiveProxy,
-                                    rel_path: rel_dir,
-                                    size_bytes,
-                                    last_accessed_ms: now_ms,
-                                    created_at_ms: now_ms,
-                                },
-                                &cache_dir,
-                                settings.cache_limit_gb,
-                            )
-                            .await;
-                        proxy_ready = cached_file(&mp4_path).await;
-                    }
+                    .unwrap_or(false);
+                    proxy_ready = created && cached_file(&mp4_path).await;
                 }
             }
 
@@ -1218,7 +1266,7 @@ pub async fn get_live_video(
                 .await
                 .unwrap_or_else(|_| "video/quicktime".to_string())
         } else {
-            let _guard = state.cache_mgr.singleflight_lock(&cache_key).await;
+            let guard = state.cache_mgr.singleflight_lock(&cache_key).await;
             if cached_file(&video_cache_path).await {
                 state.cache_mgr.touch_throttled(&cache_key).await;
                 tokio::fs::read_to_string(&mime_cache_path)
@@ -1229,55 +1277,60 @@ pub async fn get_live_video(
                 let mp4_out = mp4_cache_path.clone();
                 let mime_out = mime_cache_path.clone();
                 // Limited like the other Live Photo clip conversions.
-                let _transcode_permit = live_clip_permit().await;
-                let (bytes_len, mime) = tokio::task::spawn_blocking(move || {
-                    let entries = inspect_livp(&src_path)?;
-                    let v_entry = entries.video_entry.ok_or_else(|| {
-                        truongphoto_media::MediaError::Archive(
-                            "livp archive has no inner video".to_string(),
-                        )
-                    })?;
-                    let v_bytes = extract_livp_entry_bytes(&src_path, &v_entry)?;
-                    let mime = if v_entry.to_ascii_lowercase().ends_with(".mp4") {
-                        "video/mp4"
-                    } else {
-                        "video/quicktime"
-                    };
-                    // Write MIME sidecar BEFORE `live.mov` so concurrent cache hits never miss it.
-                    atomic_write_bytes_sync(&mime_out, mime.as_bytes())?;
-                    atomic_write_bytes_sync(&vid_out, &v_bytes)?;
-                    let mut total = (v_bytes.len() + mime.len()) as u64;
-                    if mime != "video/mp4" {
-                        if let Ok(mp4_len) = transcode_live_clip_to_mp4(&vid_out, &mp4_out) {
-                            total = total.saturating_add(mp4_len);
+                let cache_mgr = Arc::clone(&state.cache_mgr);
+                let aid = asset_id.clone();
+                finish_cache_write(guard, live_clip_permit(), async move {
+                    let (bytes_len, mime) = tokio::task::spawn_blocking(move || {
+                        let entries = inspect_livp(&src_path)?;
+                        let v_entry = entries.video_entry.ok_or_else(|| {
+                            truongphoto_media::MediaError::Archive(
+                                "livp archive has no inner video".to_string(),
+                            )
+                        })?;
+                        let v_bytes = extract_livp_entry_bytes(&src_path, &v_entry)?;
+                        let mime = if v_entry.to_ascii_lowercase().ends_with(".mp4") {
+                            "video/mp4"
+                        } else {
+                            "video/quicktime"
+                        };
+                        // Write MIME sidecar BEFORE `live.mov` so concurrent cache hits never miss it.
+                        atomic_write_bytes_sync(&mime_out, mime.as_bytes())?;
+                        atomic_write_bytes_sync(&vid_out, &v_bytes)?;
+                        let mut total = (v_bytes.len() + mime.len()) as u64;
+                        if mime != "video/mp4" {
+                            if let Ok(mp4_len) = transcode_live_clip_to_mp4(&vid_out, &mp4_out) {
+                                total = total.saturating_add(mp4_len);
+                            }
                         }
-                    }
-                    Ok::<_, truongphoto_media::MediaError>((total, mime.to_string()))
-                })
-                .await
-                .map_err(|e| AppError::internal(format!("livp unpack panicked: {e}")))?
-                .map_err(|e| AppError::not_found(format!("Live video not available: {e}")))?;
-
-                let now_ms = Utc::now().timestamp_millis();
-                state
-                    .cache_mgr
-                    .record_and_evict(
-                        LruCacheEntry {
-                            cache_key,
-                            asset_id: Some(asset_id.clone()),
-                            kind: CacheEntryKind::LiveProxy,
-                            rel_path: rel_dir,
-                            size_bytes: bytes_len,
-                            last_accessed_ms: now_ms,
-                            created_at_ms: now_ms,
-                        },
-                        &cache_dir,
-                        settings.cache_limit_gb,
-                    )
+                        Ok::<_, truongphoto_media::MediaError>((total, mime.to_string()))
+                    })
                     .await
-                    .map_err(|e| AppError::internal(format!("Failed to record live cache: {e}")))?;
+                    .map_err(|e| AppError::internal(format!("livp unpack panicked: {e}")))?
+                    .map_err(|e| AppError::not_found(format!("Live video not available: {e}")))?;
 
-                mime
+                    let now_ms = Utc::now().timestamp_millis();
+                    cache_mgr
+                        .record_and_evict(
+                            LruCacheEntry {
+                                cache_key,
+                                asset_id: Some(aid),
+                                kind: CacheEntryKind::LiveProxy,
+                                rel_path: rel_dir,
+                                size_bytes: bytes_len,
+                                last_accessed_ms: now_ms,
+                                created_at_ms: now_ms,
+                            },
+                            &cache_dir,
+                            settings.cache_limit_gb,
+                        )
+                        .await
+                        .map_err(|e| {
+                            AppError::internal(format!("Failed to record live cache: {e}"))
+                        })?;
+
+                    Ok(mime)
+                })
+                .await?
             }
         };
 
@@ -1395,20 +1448,11 @@ pub async fn get_hls_playlist(
     if cached_file(&playlist_path).await {
         state.cache_mgr.touch_throttled(&cache_key).await;
     } else {
-        // Converted in a task of its own: if the player gives up waiting (long videos take
-        // minutes), the conversion still finishes and is recorded, and its retry waits for this
-        // one instead of starting a second ffmpeg on the same video.
-        let st = Arc::clone(&state);
-        let playlist = playlist_path.clone();
-        let is_hdr = video_meta.as_ref().is_some_and(|vm| vm.is_hdr);
-        let duration_ms = video_meta.as_ref().map_or(0, |vm| vm.duration_ms);
-        let aid = asset_id.clone();
-        tokio::spawn(async move {
-            let _guard = st.cache_mgr.singleflight_lock(&cache_key).await;
-            if cached_file(&playlist).await {
-                st.cache_mgr.touch_throttled(&cache_key).await;
-                return Ok(());
-            }
+        let guard = state.cache_mgr.singleflight_lock(&cache_key).await;
+        if cached_file(&playlist_path).await {
+            state.cache_mgr.touch_throttled(&cache_key).await;
+        } else {
+            let st = Arc::clone(&state);
             // A video that couldn't be converted isn't run through ffmpeg again on every open
             // (nor by a request that waited for the conversion that just failed).
             if st.cache_mgr.thumb_failed_recently(&cache_key) {
@@ -1416,39 +1460,48 @@ pub async fn get_hls_playlist(
                     "This video couldn't be converted for playback. Try again in a few minutes.",
                 ));
             }
-            let _hls_permit = st.cache_mgr.acquire_hls_transcode_permit().await;
-            let hls_out = hls_dir.clone();
-            let total_bytes = tokio::task::spawn_blocking(move || {
-                transcode_to_hls(&src_path, &hls_out, is_hdr, duration_ms)
-            })
-            .await
-            .map_err(|e| AppError::internal(format!("HLS transcode worker panicked: {e}")))?
-            .map_err(|e| {
-                st.cache_mgr.record_thumb_failure(&cache_key);
-                AppError::internal(format!("HLS transcode failed: {e}"))
-            })?;
+            let is_hdr = video_meta.as_ref().is_some_and(|vm| vm.is_hdr);
+            let duration_ms = video_meta.as_ref().map_or(0, |vm| vm.duration_ms);
+            let aid = asset_id;
+            finish_cache_write(
+                guard,
+                state.cache_mgr.acquire_hls_transcode_permit(),
+                async move {
+                    let hls_out = hls_dir;
+                    let total_bytes = tokio::task::spawn_blocking(move || {
+                        transcode_to_hls(&src_path, &hls_out, is_hdr, duration_ms)
+                    })
+                    .await
+                    .map_err(|e| AppError::internal(format!("HLS transcode worker panicked: {e}")))?
+                    .map_err(|e| {
+                        st.cache_mgr.record_thumb_failure(&cache_key);
+                        AppError::internal(format!("HLS transcode failed: {e}"))
+                    })?;
 
-            let now_ms = Utc::now().timestamp_millis();
-            st.cache_mgr
-                .record_and_evict(
-                    LruCacheEntry {
-                        cache_key,
-                        asset_id: Some(aid),
-                        kind: CacheEntryKind::HlsProxy,
-                        rel_path: rel_dir,
-                        size_bytes: total_bytes,
-                        last_accessed_ms: now_ms,
-                        created_at_ms: now_ms,
-                    },
-                    &cache_dir,
-                    settings.cache_limit_gb,
-                )
-                .await
-                .map_err(|e| AppError::internal(format!("Failed to record HLS cache: {e}")))?;
-            Ok::<(), AppError>(())
-        })
-        .await
-        .map_err(|e| AppError::internal(format!("HLS task stopped: {e}")))??;
+                    let now_ms = Utc::now().timestamp_millis();
+                    st.cache_mgr
+                        .record_and_evict(
+                            LruCacheEntry {
+                                cache_key,
+                                asset_id: Some(aid),
+                                kind: CacheEntryKind::HlsProxy,
+                                rel_path: rel_dir,
+                                size_bytes: total_bytes,
+                                last_accessed_ms: now_ms,
+                                created_at_ms: now_ms,
+                            },
+                            &cache_dir,
+                            settings.cache_limit_gb,
+                        )
+                        .await
+                        .map_err(|e| {
+                            AppError::internal(format!("Failed to record HLS cache: {e}"))
+                        })?;
+                    Ok::<(), AppError>(())
+                },
+            )
+            .await?;
+        }
     }
 
     let playlist = tokio::fs::read_to_string(&playlist_path)
@@ -1585,6 +1638,56 @@ pub async fn get_hls_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_the_viewer_cancels_only_queued_media_work() {
+        use tokio::sync::{oneshot, Mutex, Semaphore};
+        let slots = Arc::new(Semaphore::new(1));
+        let key = Arc::new(Mutex::new(()));
+        let (started, active) = oneshot::channel();
+        let (finish, wait) = oneshot::channel();
+        let (done, recorded) = oneshot::channel();
+        let request = tokio::spawn(finish_cache_write(
+            key.clone().lock_owned().await,
+            {
+                let slots = slots.clone();
+                async move { slots.acquire_owned().await.ok() }
+            },
+            async move {
+                started.send(()).unwrap();
+                wait.await.unwrap();
+                done.send(()).unwrap();
+                Ok(())
+            },
+        ));
+        active.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(key.try_lock().is_err());
+        assert_eq!(slots.available_permits(), 0);
+
+        // Another, still queued image is skipped if its viewer closes too.
+        let queued = Arc::new(Mutex::new(()));
+        let (started, never) = oneshot::channel();
+        tokio::select! {
+            biased;
+            _ = finish_cache_write(
+                queued.clone().lock_owned().await,
+                async { slots.clone().acquire_owned().await.ok() },
+                async move {
+                    started.send(()).unwrap();
+                    Ok(())
+                }
+            ) => panic!("no free slot"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(queued.try_lock().is_ok());
+        finish.send(()).unwrap();
+        recorded.await.unwrap();
+        assert!(never.await.is_err());
+        let _after = key.lock().await;
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[test]
     fn edited_movies_do_not_reuse_previous_segments_or_conversion_paths() {
