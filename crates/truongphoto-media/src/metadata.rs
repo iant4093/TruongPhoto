@@ -1474,8 +1474,10 @@ pub(crate) fn image_exif(path: &Path) -> Option<Exif> {
         bytes.get_mut(..8)?.copy_from_slice(&header);
         file.seek(SeekFrom::Start(8)).ok()?;
         file.read_exact(&mut bytes[8..]).ok()?;
-        if let Ok(info) = nom_exif::read_exif_from_bytes(bytes) {
-            return Some(info);
+        if let Ok(source) = MediaSource::from_memory(bytes) {
+            if let Ok(iter) = MediaParser::new().parse_exif(source) {
+                return Some(iter.into());
+            }
         }
         if len <= limit {
             break;
@@ -1536,7 +1538,7 @@ fn extract_image_metadata(path: &Path, ext: &str, is_raw: bool) -> ExtractedMeta
                         let mut trailer = vec![0u8; length as usize];
                         if f.read_exact(&mut trailer).is_ok() {
                             if let Ok(ms) = MediaSource::from_memory(trailer) {
-                                if let Ok(track) = parser.parse_track(ms) {
+                                if let Ok(track) = MediaParser::new().parse_track(ms) {
                                     if let Some(EntryValue::U64(dur)) =
                                         track.get(TrackInfoTag::DurationMs)
                                     {
