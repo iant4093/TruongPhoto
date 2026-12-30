@@ -82,7 +82,7 @@ Open **Filters** in Search to narrow the results. **Metadata** uses the informat
 
 A photo copied into a watched folder can take a moment to appear. Large batches trigger an incremental scan. You can browse the existing catalog while the desktop checks connected drives. If a drive is unavailable, reconnect it and use **Check & Scan** to refresh the folder.
 
-If a preview or the original photo is unavailable, check its drive or network connection and use **Retry preview** or **Retry full resolution**. Zooming back out keeps the original briefly. After eight seconds at normal zoom, the viewer releases the full-size image when its preview is available. A slideshow skips an unavailable photo while playing and pauses after repeated failures. Use **Retry photo** or move to another photo.
+If a preview or the original photo is unavailable, check its drive or network connection and use **Retry preview** or **Retry full resolution**. If the first retry fails, the button becomes available again after three seconds. Zooming back out keeps the original briefly. After eight seconds at normal zoom, the viewer releases the full-size image when its preview is available. A slideshow skips an unavailable photo while playing and pauses after repeated failures. Use **Retry photo** or move to another photo.
 
 When adding or removing thousands of photos, TruongPhoto updates the album in batches. If a later batch fails, the unconfirmed items stay selected. Refresh the album to see which changes arrived before retrying. Removing a photo from an album leaves it in the library.
 
