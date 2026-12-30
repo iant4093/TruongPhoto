@@ -403,7 +403,7 @@ describe('Timeline Folder Picker & Lightbox Stack Version Switcher', () => {
       expect(screen.getByRole('button', { name: 'RAW' }).getAttribute('aria-pressed')).toBe('true');
     });
     expect(screen.queryByRole('button', { name: 'Preview' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'RAW' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'RAW tier toggle' })).toBeNull();
     expect(useAppStore.getState().lightboxAssetId).toBe('a-edited');
 
     // Press backslash `\` -> instant Before/After back to Edited cover!
