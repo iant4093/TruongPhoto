@@ -271,6 +271,10 @@ describe('TrayApp Phase 4 polish', () => {
     status = 'guest';
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('Assets')).toBeTruthy();
+    expect(screen.getByText('Folders')).toBeTruthy();
+    for (const label of ['Database', 'RAM', 'Power', 'Network Access']) {
+      expect(screen.queryByText(label)).toBeNull();
+    }
     expect(screen.queryByText('95 indexed · 5 pending')).toBeNull();
     expect(requests).toEqual([
       '/api/auth/status',

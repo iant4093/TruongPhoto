@@ -60,6 +60,7 @@ function resolvePowerBadge(
 }
 
 export const TrayApp: React.FC = () => {
+  const [isAdmin, setIsAdmin] = useState(false);
   const [systemInfo, setSystemInfo] = useState<SystemInfoResponse | null>(null);
   const [aiDashboard, setAiDashboard] = useState<AiModelsDashboardResponse | null>(null);
   const [liveStats, setLiveStats] = useState<LiveTrayStats | null>(null);
@@ -97,6 +98,7 @@ export const TrayApp: React.FC = () => {
     activeLoad.current = null;
     disconnectLiveSocket();
     window.clearTimeout(copyTimer.current);
+    setIsAdmin(false);
     setSystemInfo(null);
     setAiDashboard(null);
     setLiveStats(null);
@@ -200,6 +202,7 @@ export const TrayApp: React.FC = () => {
         return;
       }
       const { sys, ai } = result;
+      setIsAdmin(result.status.user?.role === 'admin');
       setSystemInfo(sys);
       setPowerState(sys.power);
       setThrottleState(sys.throttle ?? null);
@@ -324,6 +327,7 @@ export const TrayApp: React.FC = () => {
     }
   };
 
+  const databaseBytes = liveStats?.dbSizeBytes || systemInfo?.stats.db_size_bytes || 0;
   const tailscaleUrl = systemInfo?.tailscale_url;
   const mdnsUrl = systemInfo?.mdns_url ?? null;
   const rawUrls = [
@@ -331,7 +335,7 @@ export const TrayApp: React.FC = () => {
     ...(mdnsUrl ? [mdnsUrl] : []),
     ...(systemInfo?.lan_urls ?? []),
   ];
-  const uniqueUrls = Array.from(new Set(rawUrls));
+  const uniqueUrls = isAdmin ? Array.from(new Set(rawUrls)) : [];
   const activeQrUrl =
     selectedQrUrl && uniqueUrls.includes(selectedQrUrl) ? selectedQrUrl : (uniqueUrls[0] ?? null);
   // Keep the current code in view if a live update removes the selected address.
@@ -406,28 +410,41 @@ export const TrayApp: React.FC = () => {
                   </span>
                 </div>
               )}
-              <div className="property-row">
-                <span>RAM</span>
-                <span className="property-value">
-                  {liveStats ? formatBytes(liveStats.ramBytes) : '—'}
-                </span>
-              </div>
-              <div className="property-row">
-                <span>Database</span>
-                <span className="property-value">
-                  {formatBytes(liveStats?.dbSizeBytes ?? systemInfo?.stats.db_size_bytes ?? 0)}
-                </span>
-              </div>
+              {isAdmin ? (
+                <>
+                  <div className="property-row">
+                    <span>RAM</span>
+                    <span className="property-value">
+                      {liveStats ? formatBytes(liveStats.ramBytes) : '—'}
+                    </span>
+                  </div>
+                  <div className="property-row">
+                    <span>Database</span>
+                    <span className="property-value">
+                      {databaseBytes > 0 ? formatBytes(databaseBytes) : 'Measuring…'}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="property-row">
+                  <span>Folders</span>
+                  <span className="property-value">
+                    {systemInfo.stats.folder_count?.toLocaleString() ?? '—'}
+                  </span>
+                </div>
+              )}
               <div className="property-row">
                 <span>Uptime</span>
                 <span className="property-value">
                   {liveStats ? formatUptime(liveStats.uptimeSecs) : '—'}
                 </span>
               </div>
-              <div className="property-row">
-                <span>Power</span>
-                <Badge tone={powerBadge.tone}>{powerBadge.label}</Badge>
-              </div>
+              {isAdmin && (
+                <div className="property-row">
+                  <span>Power</span>
+                  <Badge tone={powerBadge.tone}>{powerBadge.label}</Badge>
+                </div>
+              )}
             </div>
           ) : (
             !error && <div role="status">Checking library status…</div>

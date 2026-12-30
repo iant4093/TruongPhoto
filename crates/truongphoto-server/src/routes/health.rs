@@ -98,22 +98,27 @@ pub async fn system_info(
         None
     };
 
-    let (mdns_enabled, mdns_active, mdns_url) = if is_admin {
-        let mdns = state.mdns.lock();
-        (mdns.is_enabled(), mdns.is_active(), mdns.mdns_url())
+    // Adapter enumeration and mDNS reconfiguration can both wait on the OS.
+    // Take one consistent snapshot, releasing the mDNS lock before enumeration.
+    let (mdns_enabled, mdns_active, mdns_url, hostname, lan_urls) = if is_admin {
+        let host = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let (enabled, active, url, listener) = {
+                let mdns = host.mdns.lock();
+                (
+                    mdns.is_enabled(),
+                    mdns.is_active(),
+                    mdns.mdns_url(),
+                    mdns.listener(),
+                )
+            };
+            let name = System::host_name().unwrap_or_else(|| "localhost".to_string());
+            (enabled, active, url, name, lan_urls_for_listener(listener))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Failed to read local network status: {e}")))?
     } else {
-        (false, false, None)
-    };
-
-    let hostname = if is_admin {
-        System::host_name().unwrap_or_else(|| "localhost".to_string())
-    } else {
-        String::new()
-    };
-    let lan_urls = if is_admin {
-        collect_lan_urls(&state)
-    } else {
-        Vec::new()
+        Default::default()
     };
     let power = if is_admin {
         *state.power_rx.borrow()
@@ -125,14 +130,19 @@ pub async fn system_info(
     } else {
         ThrottleStatus::default()
     };
-    let tailscale_url = if is_admin {
+    let tailscale_url = if !is_admin {
+        None
+    } else if query.compact {
+        state
+            .tailscale
+            .compact_status(state.bound_port, &state.ws_tx, &state.shutdown_token)
+            .and_then(|status| status.https_url)
+    } else {
         state
             .tailscale
             .cached_or_refresh_status(state.bound_port)
             .await
             .https_url
-    } else {
-        None
     };
     let hardware = if is_admin {
         state.hardware.clone()
@@ -165,7 +175,7 @@ pub async fn system_info(
             asset_count,
             folder_count,
             db_size_bytes: if is_admin {
-                state.db.db_size_bytes()
+                state.database_bytes(query.compact).await
             } else {
                 0
             },

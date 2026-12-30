@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use truongphoto_core::TailscaleStatus;
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio_util::sync::CancellationToken;
+use truongphoto_core::{TailscaleStatus, WsServerEvent};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -133,6 +135,8 @@ pub struct TailscaleManager {
     runner: Arc<dyn TailscaleRunner>,
     last_error: Mutex<Option<String>>,
     cached_status: RwLock<Option<(Instant, TailscaleStatus)>>,
+    checking: AsyncMutex<()>,
+    background: Arc<AsyncMutex<()>>,
 }
 
 impl TailscaleManager {
@@ -141,6 +145,8 @@ impl TailscaleManager {
             runner,
             last_error: Mutex::new(None),
             cached_status: RwLock::new(None),
+            checking: AsyncMutex::default(),
+            background: Arc::default(),
         }
     }
 
@@ -156,22 +162,69 @@ impl TailscaleManager {
         *self.cached_status.write() = Some((Instant::now(), status.clone()));
     }
 
-    /// Returns a recently cached `TailscaleStatus` (within 30s) or refreshes it.
-    pub async fn cached_or_refresh_status(&self, bound_port: u16) -> TailscaleStatus {
-        {
-            let guard = self.cached_status.read();
-            if let Some((captured_at, status)) = guard.as_ref() {
-                if captured_at.elapsed() < STATUS_CACHE_TTL {
-                    return status.clone();
+    fn recent_status(&self) -> Option<TailscaleStatus> {
+        let guard = self.cached_status.read();
+        let (at, status) = guard.as_ref()?;
+        (at.elapsed() < STATUS_CACHE_TTL).then(|| status.clone())
+    }
+
+    /// The desktop, tray and reconnects may all ask together. Do not spend
+    /// their sign-in deadline on PATH lookups or either external command.
+    /// Only admins can request or receive this update.
+    pub(crate) fn compact_status(
+        self: &Arc<Self>,
+        port: u16,
+        updates: &broadcast::Sender<WsServerEvent>,
+        shutdown: &CancellationToken,
+    ) -> Option<TailscaleStatus> {
+        if let Some(status) = self.recent_status() {
+            return Some(status);
+        }
+        let permit = self.background.clone().try_lock_owned().ok()?;
+        let manager = self.clone();
+        let updates = updates.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                _ = shutdown.cancelled() => {}
+                status = manager.cached_or_refresh_status(port) => {
+                    let _ = updates.send(WsServerEvent::TailscaleStatusChanged { status });
                 }
             }
+        });
+        None
+    }
+
+    /// Recheck after acquiring the lock so concurrent status requests share a result.
+    pub async fn cached_or_refresh_status(&self, bound_port: u16) -> TailscaleStatus {
+        if let Some(status) = self.recent_status() {
+            return status;
         }
-        self.get_status(bound_port).await
+        let _checking = self.checking.lock().await;
+        match self.recent_status() {
+            Some(status) => status,
+            None => self.check_status(bound_port).await,
+        }
+    }
+
+    /// Explicit status checks always fetch the current settings.
+    pub async fn get_status(&self, bound_port: u16) -> TailscaleStatus {
+        let _checking = self.checking.lock().await;
+        self.check_status(bound_port).await
+    }
+
+    async fn discover_cli(&self) -> Option<PathBuf> {
+        let runner = self.runner.clone();
+        tokio::task::spawn_blocking(move || runner.discover_cli())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Probes the Tailscale CLI, daemon state, MagicDNS name, HTTPS certs, and `serve` rules.
-    pub async fn get_status(&self, bound_port: u16) -> TailscaleStatus {
-        let Some(cli_path) = self.runner.discover_cli() else {
+    async fn check_status(&self, bound_port: u16) -> TailscaleStatus {
+        let Some(cli_path) = self.discover_cli().await else {
             let status = TailscaleStatus {
                 installed: false,
                 running: false,
@@ -361,7 +414,7 @@ impl TailscaleManager {
     /// Disables Tailscale Serve for this app only (`tailscale serve --https=443 off`). Never
     /// `tailscale serve reset`, which would also remove the user's other Serve and Funnel rules.
     pub async fn disable(&self, bound_port: u16) -> Result<TailscaleStatus, AppError> {
-        let Some(cli_path) = self.runner.discover_cli() else {
+        let Some(cli_path) = self.discover_cli().await else {
             return Err(AppError::conflict(
                 "Install Tailscale before managing remote HTTPS.".to_string(),
             ));

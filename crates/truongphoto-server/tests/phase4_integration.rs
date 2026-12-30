@@ -62,6 +62,7 @@ struct MockTailscaleRunner {
     scenario: Mutex<MockScenario>,
     bound_port: u16,
     invocations: Mutex<Vec<Vec<String>>>,
+    pause_status: Option<tokio::sync::Notify>,
 }
 
 impl MockTailscaleRunner {
@@ -70,6 +71,7 @@ impl MockTailscaleRunner {
             scenario: Mutex::new(scenario),
             bound_port,
             invocations: Mutex::new(Vec::new()),
+            pause_status: None,
         }
     }
 
@@ -103,6 +105,11 @@ impl TailscaleRunner for MockTailscaleRunner {
         self.invocations.lock().push(owned_args.clone());
 
         Box::pin(async move {
+            if owned_args.as_slice() == ["status", "--json"] {
+                if let Some(gate) = &self.pause_status {
+                    gate.notified().await;
+                }
+            }
             let mut scenario = self.scenario.lock();
             if owned_args.as_slice() == ["status", "--json"] {
                 let stdout = match &*scenario {
@@ -413,6 +420,67 @@ fn extract_cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<St
         }
     }
     None
+}
+
+#[tokio::test]
+async fn compact_summary_opens_while_one_remote_link_check_waits() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let mut runner = MockTailscaleRunner::new(MockScenario::Ready { serve_active: true }, 38420);
+    runner.pause_status = Some(tokio::sync::Notify::new());
+    let runner = Arc::new(runner);
+    let app = TestHarness::with_tailscale(runner.clone());
+    let (_, admin) = app.initialize_admin().await;
+    let viewer = app.create_user_and_login(&admin, "guest", "viewer").await;
+    let mut events = app.state.ws_tx.subscribe();
+    let summary = |cookie: &str| {
+        app.send(TestHarness::req_json(
+            Method::GET,
+            "/api/system/info?compact=true",
+            &[cookie],
+            None,
+        ))
+    };
+    let (code, _, hidden) = summary(&viewer).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(hidden["tailscale_url"].is_null());
+    assert_eq!(hidden["stats"]["db_size_bytes"], 0);
+    assert!(runner.recorded_calls().is_empty());
+
+    timeout(Duration::from_secs(3), async {
+        let (first, second) = tokio::join!(summary(&admin), summary(&admin));
+        for (status, _, info) in [first, second] {
+            assert_eq!(status, StatusCode::OK);
+            assert!(info["tailscale_url"].is_null());
+        }
+        while runner.recorded_calls().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let (status, _, info) = summary(&admin).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(info["tailscale_url"].is_null());
+        assert_eq!(runner.recorded_calls().len(), 1);
+    })
+    .await
+    .expect("sign-in waited for the remote link");
+
+    runner.pause_status.as_ref().unwrap().notify_one();
+    let event = timeout(Duration::from_secs(3), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let WsServerEvent::TailscaleStatusChanged { status } = event else {
+        panic!("expected remote-link status")
+    };
+    assert!(status.serve_active);
+    let (_, _, ready) = summary(&admin).await;
+    assert_eq!(ready["tailscale_url"], "https://truong-mac.tail1234.ts.net");
+    let (_, _, hidden) = summary(&viewer).await;
+    assert!(hidden["tailscale_url"].is_null());
+    // One status check and its matching Serve read, even after reopening.
+    assert_eq!(runner.recorded_calls().len(), 2);
+    app.db.shutdown().await.unwrap();
 }
 
 #[tokio::test]

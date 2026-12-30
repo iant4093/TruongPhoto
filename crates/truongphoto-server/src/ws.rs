@@ -268,11 +268,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthSessio
         }
     }
 
-    // Folder exports are not scanner jobs. A completion during a brief
-    // disconnect must still reach the window that started it. Only admins
-    // can receive JobProgress, including this replay. Subscribe first.
     if current_role == Role::Admin {
-        let updates = state.exports.lock().snapshot();
+        // Folder exports are not scanner jobs. Replay them for admins in
+        // case a completion arrived during a brief disconnect.
+        let mut updates = state.exports.lock().snapshot();
+        // A remote link may have been detected between the initial library
+        // summary and this subscription. A pending check will send its own event.
+        if let Some(status) =
+            state
+                .tailscale
+                .compact_status(state.bound_port, &state.ws_tx, &state.shutdown_token)
+        {
+            updates.push(WsServerEvent::TailscaleStatusChanged { status });
+        }
         for event in updates {
             if let Ok(json) = serde_json::to_string(&event) {
                 if sender.send(Message::text(json)).await.is_err() {
@@ -375,11 +383,11 @@ pub fn spawn_background_broadcasters(state: Arc<AppState>) -> Vec<tokio::task::J
                         .await
                         .unwrap_or(0);
                     let host = heartbeat_state.clone();
-                    let Ok((usage, db_size_bytes)) = tokio::task::spawn_blocking(move || {
-                        (host.process_usage(), host.db.db_size_bytes())
-                    }).await else {
-                        continue;
-                    };
+                    let (usage, db_size_bytes) = tokio::join!(
+                        tokio::task::spawn_blocking(move || host.process_usage()),
+                        heartbeat_state.database_bytes(true),
+                    );
+                    let Ok(usage) = usage else { continue };
                     let evt = WsServerEvent::Heartbeat {
                         uptime_secs: heartbeat_state.started_at.elapsed().as_secs(),
                         process_ram_bytes: usage.ram_bytes,

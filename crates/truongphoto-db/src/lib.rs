@@ -150,7 +150,8 @@ impl DbHandle {
         let main_len = std::fs::metadata(self.db_path.as_ref())
             .map(|m| m.len())
             .unwrap_or(0);
-        let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
+        let mut wal_path = self.db_path.as_os_str().to_owned();
+        wal_path.push("-wal");
         let wal_len = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
         main_len.saturating_add(wal_len)
     }

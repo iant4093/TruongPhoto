@@ -27,6 +27,58 @@ pub struct ProcessUsage {
     pub system_cpu_percent: f32,
 }
 
+/// One file-size query at a time, even if several windows refresh at once.
+/// Opening the SQLite files for metadata can stall for seconds on Windows
+/// after a large write. Keep the task across timeouts and cancelled requests.
+#[derive(Default)]
+struct DatabaseSize {
+    last: std::sync::atomic::AtomicU64,
+    sample: tokio::sync::Mutex<SizeSample>,
+}
+
+#[derive(Default)]
+struct SizeSample {
+    measured: Option<Instant>,
+    pending: Option<tokio::task::JoinHandle<u64>>,
+}
+
+impl DatabaseSize {
+    async fn get(&self, quick: bool, measure: impl FnOnce() -> u64 + Send + 'static) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        let refresh = async {
+            let mut sample = self.sample.lock().await;
+            if quick
+                && sample
+                    .measured
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+            {
+                return;
+            }
+            let task = sample
+                .pending
+                .get_or_insert_with(|| tokio::task::spawn_blocking(measure));
+            let result = task.await;
+            sample.pending = None;
+            if let Ok(bytes) = result {
+                if bytes > 0 {
+                    self.last.store(bytes, Relaxed);
+                    sample.measured = Some(Instant::now());
+                }
+            }
+        };
+        if quick {
+            // Include queue time in the budget. The heartbeat will pick up
+            // the completed measurement even when this window disconnects.
+            let _ = tokio::time::timeout(Duration::from_millis(60), refresh).await;
+        } else {
+            refresh.await;
+        }
+        self.last.load(Relaxed)
+    }
+}
+
 /// Shared application state injected into every Axum route and extractor.
 pub struct AppState {
     pub db: DbHandle,
@@ -56,6 +108,7 @@ pub struct AppState {
     pub ai: Arc<AiCoordinator>,
     pub resources: crate::ai::resources::Resources,
     pub tailscale: Arc<TailscaleManager>,
+    database_size: DatabaseSize,
     sys: Mutex<System>,
     pid: Pid,
 }
@@ -169,6 +222,7 @@ impl AppState {
             ai,
             resources: Default::default(),
             tailscale,
+            database_size: DatabaseSize::default(),
             sys: Mutex::new(sys),
             pid,
         })
@@ -200,6 +254,14 @@ impl AppState {
     pub fn with_tailscale_runner(mut self, runner: Arc<dyn TailscaleRunner>) -> Self {
         self.tailscale = Arc::new(TailscaleManager::new(runner));
         self
+    }
+
+    /// A zero means the first measurement is still unavailable.
+    pub(crate) async fn database_bytes(&self, quick: bool) -> u64 {
+        let db = self.db.clone();
+        self.database_size
+            .get(quick, move || db.db_size_bytes())
+            .await
     }
 
     /// This process's resident memory (bytes) and CPU use (percent of the whole computer), and
@@ -252,5 +314,55 @@ impl AppState {
         };
         *cached = Some((Instant::now(), pid, usage));
         usage
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::DatabaseSize;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn slow_file_size_does_not_hold_up_or_duplicate_compact_requests() {
+        let size = DatabaseSize::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        let first = size.get(true, move || {
+            wait.recv_timeout(Duration::from_secs(5))
+                .expect("released before timeout");
+            202
+        });
+        let (a, b) = tokio::time::timeout(Duration::from_secs(2), async {
+            let a = first.await;
+            let b = size.get(true, || 404).await;
+            (a, b)
+        })
+        .await
+        .expect("a blocked drive held up the summary");
+        assert_eq!((a, b), (0, 0));
+        release.send(()).unwrap();
+        // A full report joins the still-live task. A recent sample is reused.
+        assert_eq!(size.get(false, || 505).await, 202);
+        assert_eq!(size.get(true, || 606).await, 202);
+        assert_eq!(size.get(false, || 707).await, 707);
+        // A transient error must not erase the last valid size.
+        assert_eq!(size.get(false, || 0).await, 707);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_full_request_keeps_its_file_size_task() {
+        let size = DatabaseSize::default();
+        let (started, observing) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let full = size.get(false, move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            1001
+        });
+        tokio::select! {
+            _ = full => panic!("file read should still be in progress"),
+            signal = observing => signal.unwrap(),
+        }
+        release.send(()).unwrap();
+        assert_eq!(size.get(false, || 1002).await, 1001);
     }
 }

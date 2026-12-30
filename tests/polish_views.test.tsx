@@ -472,6 +472,83 @@ describe('Polished Native UX Features', () => {
     expect(screen.getByRole('menuitem', { name: /Open Settings/i })).toBeTruthy();
   });
 
+  it('mounts the status dialog only when needed and returns focus after rapid reopen', () => {
+    vi.useFakeTimers();
+    const { refreshSystemInfo } = useAppStore.getState();
+    try {
+      const refresh = vi.fn(async () => {});
+      useAppStore.setState({ refreshSystemInfo: refresh });
+      const close = vi.fn();
+      const panel = (open: boolean) => (
+        <>
+          <button type="button">Show status</button>
+          <InspectorDrawer open={open} onClose={close} />
+        </>
+      );
+      const { container, rerender } = render(panel(false));
+      const opener = screen.getByText('Show status');
+      opener.focus();
+      expect(container.querySelector('aside')).toBeNull();
+      expect(refresh).not.toHaveBeenCalled();
+
+      rerender(panel(true));
+      const closeButton = screen.getByLabelText('Close panel');
+      expect(document.activeElement).toBe(closeButton);
+      fireEvent.keyDown(closeButton, { key: 'Tab' });
+      expect(document.activeElement).toBe(screen.getByLabelText('Refresh server status'));
+      fireEvent.keyDown(document.activeElement!, { key: 'Tab', shiftKey: true });
+      expect(document.activeElement).toBe(closeButton);
+      fireEvent.keyDown(closeButton, { key: 'Escape' });
+      expect(close).toHaveBeenCalledTimes(1);
+      rerender(panel(false));
+      expect(document.activeElement).toBe(opener);
+
+      rerender(panel(true));
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      expect(document.activeElement).toBe(screen.getByLabelText('Close panel'));
+      rerender(panel(false));
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(container.querySelector('aside')).toBeNull();
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      useAppStore.setState({ refreshSystemInfo });
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not fetch host or queue information while viewing photo details', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        requests.push(String(input));
+        return jsonResponse({ error: { code: 'NOT_FOUND', message: 'Unavailable' } }, 404);
+      }),
+    );
+    useAppStore.setState({
+      selectedAssetId: 'missing-139',
+      user: {
+        id: 'u-1',
+        username: 'admin',
+        display_name: 'Admin',
+        role: 'admin',
+        avatar_color: '#222222',
+      },
+    });
+    render(<InspectorDrawer open={true} onClose={() => {}} />);
+    expect(screen.getByRole('dialog', { name: 'Photo details' })).toBeTruthy();
+    await act(async () => {});
+    expect(requests.some((url) => url.includes('missing-139'))).toBe(true);
+    expect(requests).not.toContain('/api/system/info?compact=true');
+    expect(requests).not.toContain('/api/admin/ai/models');
+  });
+
   it('defaults InspectorDrawer to Server Status when not in a photo and clears selection on Lightbox close', async () => {
     vi.stubGlobal(
       'fetch',
@@ -531,11 +608,14 @@ describe('Polished Native UX Features', () => {
       },
     });
 
-    const closeRef = { current: null };
-    render(<InspectorDrawer open={true} closeRef={closeRef} onClose={() => {}} />);
+    render(<InspectorDrawer open={true} onClose={() => {}} />);
 
     expect(await screen.findByText('Server Status')).toBeTruthy();
     expect(await screen.findByText('ian-mac')).toBeTruthy();
+    expect(screen.getByText('Folders')).toBeTruthy();
+    for (const label of ['Database', 'AI & Activity', 'Resources', 'Network Access']) {
+      expect(screen.queryByText(label)).toBeNull();
+    }
     expect(screen.getByText('Online')).toBeTruthy();
   });
 });

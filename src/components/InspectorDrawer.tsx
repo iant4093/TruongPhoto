@@ -22,18 +22,34 @@ import { pauseAiIndexing, resumeAiIndexing, scanAllFolders } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { askAiLabel, searchQualityLabel } from '../lib/aiCatalog';
 import { formatBytes, formatRelativeTime, formatUptime } from '../lib/format';
-import { useLeaving } from '../lib/motion';
+import { MOTION_NORMAL_MS, useLeaving } from '../lib/motion';
+import { cycleDialogTab, focusDialog } from '../lib/dialogFocus';
 import { copyToClipboard, openExternalUrl } from '../lib/tauri';
 import { notifyError, notifyInfo, notifySuccess } from '../store/feedback';
 import { useAppStore, watchAiDashboard } from '../store/useAppStore';
 import { AssetInspector } from './AssetInspector';
 import { Badge } from './ui';
 
-export const InspectorDrawer: React.FC<{
-  open: boolean;
-  closeRef: React.RefObject<HTMLButtonElement | null>;
-  onClose: () => void;
-}> = ({ open, closeRef, onClose }) => {
+type InspectorProps = { open: boolean; onClose: () => void };
+
+export const InspectorDrawer: React.FC<InspectorProps> = (props) => {
+  // Keep the panel through its exit transition. A closed panel should not
+  // render a whole folder list or subscribe to server and indexing updates.
+  const [present, setPresent] = useState(props.open);
+  useEffect(() => {
+    if (props.open) {
+      setPresent(true);
+      return;
+    }
+    if (!present) return;
+    const timer = window.setTimeout(() => setPresent(false), MOTION_NORMAL_MS);
+    return () => window.clearTimeout(timer);
+  }, [present, props.open]);
+  return props.open || present ? <InspectorPanel {...props} /> : null;
+};
+
+const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
+  const dialog = React.useRef<HTMLElement>(null);
   const user = useAppStore((s) => s.user);
   const folders = useAppStore((s) => s.folders);
   const systemInfo = useAppStore((s) => s.systemInfo);
@@ -59,6 +75,7 @@ export const InspectorDrawer: React.FC<{
   const refreshAiDashboard = useAppStore((s) => s.refreshAiDashboard);
 
   const isAdmin = user?.role === 'admin';
+  const statusOpen = open && !selectedAssetId;
   const [refreshing, setRefreshing] = useState(false);
   const [togglingAi, setTogglingAi] = useState(false);
   const [scanningAll, setScanningAll] = useState(false);
@@ -66,16 +83,16 @@ export const InspectorDrawer: React.FC<{
 
   // Keep status & AI telemetry fresh whenever the drawer opens.
   useEffect(() => {
-    if (!open) return;
+    if (!statusOpen) return;
     void refreshSystemInfo().catch(() => {});
     if (isAdmin) {
       void refreshAiDashboard().catch(() => {});
     }
-  }, [isAdmin, open, refreshAiDashboard, refreshSystemInfo]);
+  }, [isAdmin, statusOpen, refreshAiDashboard, refreshSystemInfo]);
 
   // AI progress events refresh the queue numbers only while this drawer shows them.
   useEffect(() => {
-    if (!open || !isAdmin) return;
+    if (!statusOpen || !isAdmin) return;
     const stopWatching = watchAiDashboard();
     // Events that arrived while the window was hidden were skipped: catch up on return.
     const onVisibilityChange = () => {
@@ -86,13 +103,16 @@ export const InspectorDrawer: React.FC<{
       stopWatching();
       stopObserving();
     };
-  }, [isAdmin, open, refreshAiDashboard]);
+  }, [isAdmin, statusOpen, refreshAiDashboard]);
 
   useEffect(() => {
     if (!open) return;
     const layer = pushEscapeLayer();
+    const restoreFocus = focusDialog(dialog.current, '[aria-label="Close panel"]');
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer)) {
+      if (!isTopEscapeLayer(layer)) return;
+      cycleDialogTab(event, dialog.current);
+      if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         onClose();
@@ -102,6 +122,7 @@ export const InspectorDrawer: React.FC<{
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       popEscapeLayer(layer);
+      restoreFocus();
     };
   }, [open, onClose]);
 
@@ -191,6 +212,7 @@ export const InspectorDrawer: React.FC<{
     }
   };
 
+  const databaseBytes = liveMetrics?.db_size_bytes || systemInfo?.stats.db_size_bytes || 0;
   const accessUrls: { label: string; url: string }[] = [];
   if (systemInfo?.tailscale_url) {
     accessUrls.push({ label: 'Tailscale HTTPS', url: systemInfo.tailscale_url });
@@ -204,6 +226,8 @@ export const InspectorDrawer: React.FC<{
 
   return (
     <aside
+      ref={dialog}
+      tabIndex={-1}
       className="inspector-drawer status-drawer"
       role={open ? 'dialog' : undefined}
       aria-modal={open ? true : undefined}
@@ -216,7 +240,12 @@ export const InspectorDrawer: React.FC<{
               type="button"
               className="button button-quiet"
               style={{ minHeight: 26, padding: '2px 8px', fontSize: 12 }}
-              onClick={() => selectAsset(null)}
+              onClick={() => {
+                selectAsset(null);
+                dialog.current
+                  ?.querySelector<HTMLButtonElement>('[aria-label="Close panel"]')
+                  ?.focus();
+              }}
             >
               <ArrowLeft size={13} />
               <span>Server Status</span>
@@ -245,13 +274,7 @@ export const InspectorDrawer: React.FC<{
               <RefreshCw size={14} className={refreshing ? 'spin-icon' : undefined} />
             </button>
           )}
-          <button
-            type="button"
-            ref={closeRef}
-            className="icon-button"
-            aria-label="Close panel"
-            onClick={onClose}
-          >
+          <button type="button" className="icon-button" aria-label="Close panel" onClick={onClose}>
             <X size={16} />
           </button>
         </div>
@@ -289,9 +312,13 @@ export const InspectorDrawer: React.FC<{
                 </strong>
               </div>
               <div className="status-stat-cell">
-                <span className="status-stat-label">Database</span>
+                <span className="status-stat-label">{isAdmin ? 'Database' : 'Folders'}</span>
                 <strong className="status-stat-value">
-                  {formatBytes(liveMetrics?.db_size_bytes ?? systemInfo?.stats.db_size_bytes ?? 0)}
+                  {isAdmin
+                    ? databaseBytes > 0
+                      ? formatBytes(databaseBytes)
+                      : 'Measuring…'
+                    : (systemInfo?.stats.folder_count ?? 0).toLocaleString()}
                 </strong>
               </div>
               <div className="status-stat-cell">
@@ -303,196 +330,201 @@ export const InspectorDrawer: React.FC<{
             </div>
           </div>
 
-          {isAdmin && open && <ResourcePanel variant="status" />}
-          <section className="status-section">
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-              <h4 style={{ margin: 0 }} className="row">
-                <Sparkles size={12} style={{ marginRight: 5 }} />
-                <span>AI &amp; Activity</span>
-              </h4>
-              {aiState && (
-                <Badge
-                  tone={aiState.paused ? 'warn' : queue && queue.pending_assets > 0 ? 'info' : 'ok'}
-                >
-                  {aiState.paused
-                    ? 'Paused'
-                    : queue && queue.pending_assets > 0
-                      ? `${aiBusy ? 'Analyzing · ' : ''}${queue.pending_assets.toLocaleString()} left`
-                      : 'Up to Date'}
-                </Badge>
-              )}
-            </div>
+          {isAdmin && (
+            <>
+              {open && <ResourcePanel variant="status" />}
+              <section className="status-section">
+                <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                  <h4 style={{ margin: 0 }} className="row">
+                    <Sparkles size={12} style={{ marginRight: 5 }} />
+                    <span>AI &amp; Activity</span>
+                  </h4>
+                  {aiState && (
+                    <Badge
+                      tone={
+                        aiState.paused ? 'warn' : queue && queue.pending_assets > 0 ? 'info' : 'ok'
+                      }
+                    >
+                      {aiState.paused
+                        ? 'Paused'
+                        : queue && queue.pending_assets > 0
+                          ? `${aiBusy ? 'Analyzing · ' : ''}${queue.pending_assets.toLocaleString()} left`
+                          : 'Up to Date'}
+                    </Badge>
+                  )}
+                </div>
 
-            {queue && (
-              <div className="property-field" style={{ gap: 8 }}>
-                {aiState?.paused && <div className="status-ai-explainer">Paused</div>}
-                <div className="property-row">
-                  <span>Photos analyzed</span>
-                  <span className="property-value">
-                    {indexedAssets.toLocaleString()} / {totalAssets.toLocaleString()} ({aiPct}%)
-                  </span>
-                </div>
-                <div
-                  className="status-meter-track"
-                  role="progressbar"
-                  aria-valuenow={aiPct}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div className="status-meter-fill" style={{ width: `${aiPct}%` }} />
-                </div>
-                {stagingTier && (
-                  <>
-                    <div className="property-row" style={{ fontSize: 11.5 }}>
-                      <span>Upgrading Smart Search to {searchQualityLabel(stagingTier)}</span>
+                {queue && (
+                  <div className="property-field" style={{ gap: 8 }}>
+                    {aiState?.paused && <div className="status-ai-explainer">Paused</div>}
+                    <div className="property-row">
+                      <span>Photos analyzed</span>
                       <span className="property-value">
-                        {stagingDone.toLocaleString()} / {totalAssets.toLocaleString()} (
-                        {stagingPct}%)
+                        {indexedAssets.toLocaleString()} / {totalAssets.toLocaleString()} ({aiPct}%)
                       </span>
                     </div>
                     <div
                       className="status-meter-track"
                       role="progressbar"
-                      aria-label={`Smart Search upgrade to ${searchQualityLabel(stagingTier)}`}
-                      aria-valuenow={stagingPct}
+                      aria-valuenow={aiPct}
                       aria-valuemin={0}
                       aria-valuemax={100}
                     >
-                      <div
-                        className="status-meter-fill is-accent"
-                        style={{ width: `${stagingPct}%` }}
-                      />
+                      <div className="status-meter-fill" style={{ width: `${aiPct}%` }} />
                     </div>
-                  </>
-                )}
-                <div className="property-row" style={{ fontSize: 11.5 }}>
-                  <span>AI settings</span>
-                  <span className="property-value">
-                    Search {searchQualityLabel(aiState?.active_vision_tier)} · Ask AI{' '}
-                    {askAiLabel(aiState?.active_chat_tier)}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {shownJobs.length > 0 && (
-              <div className="stack" style={{ gap: 6, marginTop: 8 }}>
-                {shownJobs.map(({ item: job, leaving }) => {
-                  const pct =
-                    job.total && job.total > 0
-                      ? Math.min(100, Math.round((job.processed / job.total) * 100))
-                      : null;
-                  return (
-                    <div
-                      key={job.job_id}
-                      className={`status-job-row row-enter${leaving ? ' is-leaving' : ''}`}
-                    >
-                      <div
-                        className="row"
-                        style={{ justifyContent: 'space-between', fontSize: 12 }}
-                      >
-                        <span className="row" style={{ gap: 6 }}>
-                          <Activity size={12} />
-                          <span>{job.kind.replace(/_/g, ' ')}</span>
-                        </span>
-                        <span className="property-value">
-                          {job.total ? `${job.processed}/${job.total}` : `${job.processed}`}
-                        </span>
-                      </div>
-                      {pct !== null && (
-                        <div className="status-meter-track">
+                    {stagingTier && (
+                      <>
+                        <div className="property-row" style={{ fontSize: 11.5 }}>
+                          <span>Upgrading Smart Search to {searchQualityLabel(stagingTier)}</span>
+                          <span className="property-value">
+                            {stagingDone.toLocaleString()} / {totalAssets.toLocaleString()} (
+                            {stagingPct}%)
+                          </span>
+                        </div>
+                        <div
+                          className="status-meter-track"
+                          role="progressbar"
+                          aria-label={`Smart Search upgrade to ${searchQualityLabel(stagingTier)}`}
+                          aria-valuenow={stagingPct}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
                           <div
                             className="status-meter-fill is-accent"
-                            style={{ width: `${pct}%` }}
+                            style={{ width: `${stagingPct}%` }}
                           />
                         </div>
-                      )}
+                      </>
+                    )}
+                    <div className="property-row" style={{ fontSize: 11.5 }}>
+                      <span>AI settings</span>
+                      <span className="property-value">
+                        Search {searchQualityLabel(aiState?.active_vision_tier)} · Ask AI{' '}
+                        {askAiLabel(aiState?.active_chat_tier)}
+                      </span>
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  </div>
+                )}
 
-            {isAdmin && (
-              <div className="row" style={{ gap: 6, marginTop: 10 }}>
-                {aiState && (
+                {shownJobs.length > 0 && (
+                  <div className="stack" style={{ gap: 6, marginTop: 8 }}>
+                    {shownJobs.map(({ item: job, leaving }) => {
+                      const pct =
+                        job.total && job.total > 0
+                          ? Math.min(100, Math.round((job.processed / job.total) * 100))
+                          : null;
+                      return (
+                        <div
+                          key={job.job_id}
+                          className={`status-job-row row-enter${leaving ? ' is-leaving' : ''}`}
+                        >
+                          <div
+                            className="row"
+                            style={{ justifyContent: 'space-between', fontSize: 12 }}
+                          >
+                            <span className="row" style={{ gap: 6 }}>
+                              <Activity size={12} />
+                              <span>{job.kind.replace(/_/g, ' ')}</span>
+                            </span>
+                            <span className="property-value">
+                              {job.total ? `${job.processed}/${job.total}` : `${job.processed}`}
+                            </span>
+                          </div>
+                          {pct !== null && (
+                            <div className="status-meter-track">
+                              <div
+                                className="status-meter-fill is-accent"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="row" style={{ gap: 6, marginTop: 10 }}>
+                  {aiState && (
+                    <button
+                      type="button"
+                      className="button"
+                      style={{ flex: 1, justifyContent: 'center' }}
+                      disabled={togglingAi}
+                      onClick={() => void handleToggleAiPause()}
+                    >
+                      {aiState.paused ? <Play size={13} /> : <Pause size={13} />}
+                      <span>{aiState.paused ? 'Resume AI' : 'Pause indexing'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="button"
                     style={{ flex: 1, justifyContent: 'center' }}
-                    disabled={togglingAi}
-                    onClick={() => void handleToggleAiPause()}
+                    disabled={scanningAll}
+                    onClick={() => void handleScanAll()}
                   >
-                    {aiState.paused ? <Play size={13} /> : <Pause size={13} />}
-                    <span>{aiState.paused ? 'Resume AI' : 'Pause indexing'}</span>
+                    <RefreshCw size={13} className={scanningAll ? 'spin-icon' : undefined} />
+                    <span>Rescan</span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="button"
-                  style={{ flex: 1, justifyContent: 'center' }}
-                  disabled={scanningAll}
-                  onClick={() => void handleScanAll()}
-                >
-                  <RefreshCw size={13} className={scanningAll ? 'spin-icon' : undefined} />
-                  <span>Rescan</span>
-                </button>
-              </div>
-            )}
-          </section>
-
-          {isAdmin && open && <RecentExports />}
-
-          {/* 3. Resources & Power */}
-          <section className="status-section">
-            <h4 className="row">
-              <Cpu size={12} style={{ marginRight: 5 }} />
-              <span>Resources</span>
-            </h4>
-            <div className="property-field" style={{ gap: 8 }}>
-              <div className="property-row">
-                <span>CPU</span>
-                <span className="property-value">
-                  {hasCpu ? `${Math.round(cpuPct)}%` : '—'}
-                  {hasCpu ? ` · computer ${Math.round(systemCpuPct)}%` : ''}
-                </span>
-              </div>
-              <div className="status-meter-track">
-                <div
-                  className="status-meter-fill"
-                  style={{ width: `${hasCpu ? Math.min(100, Math.max(2, cpuPct)) : 0}%` }}
-                />
-              </div>
-              <div className="property-row">
-                <span>Server + chat RAM</span>
-                <span className="property-value">
-                  {procRam > 0 ? formatBytes(procRam) : '—'}
-                  {totalRam > 0 ? ` / ${formatBytes(totalRam)}` : ''}
-                </span>
-              </div>
-              <div className="status-meter-track">
-                <div className="status-meter-fill" style={{ width: `${ramPct}%` }} />
-              </div>
-              <small className="view-subtitle">
-                CPU and RAM cover the server and chat. The desktop window uses additional memory.
-              </small>
-              {effectivePower?.on_battery && (
-                <div className="property-row">
-                  <span>Power</span>
-                  <Badge tone="warn">On battery</Badge>
                 </div>
-              )}
-              {throttleStatus?.active && (
-                <div className="property-row">
-                  <span>Throttling</span>
-                  <Badge tone="warn">{throttleStatus.reason || 'Active'}</Badge>
+              </section>
+
+              {open && <RecentExports />}
+
+              {/* 3. Resources & Power */}
+              <section className="status-section">
+                <h4 className="row">
+                  <Cpu size={12} style={{ marginRight: 5 }} />
+                  <span>Resources</span>
+                </h4>
+                <div className="property-field" style={{ gap: 8 }}>
+                  <div className="property-row">
+                    <span>CPU</span>
+                    <span className="property-value">
+                      {hasCpu ? `${Math.round(cpuPct)}%` : '—'}
+                      {hasCpu ? ` · computer ${Math.round(systemCpuPct)}%` : ''}
+                    </span>
+                  </div>
+                  <div className="status-meter-track">
+                    <div
+                      className="status-meter-fill"
+                      style={{ width: `${hasCpu ? Math.min(100, Math.max(2, cpuPct)) : 0}%` }}
+                    />
+                  </div>
+                  <div className="property-row">
+                    <span>Server + chat RAM</span>
+                    <span className="property-value">
+                      {procRam > 0 ? formatBytes(procRam) : '—'}
+                      {totalRam > 0 ? ` / ${formatBytes(totalRam)}` : ''}
+                    </span>
+                  </div>
+                  <div className="status-meter-track">
+                    <div className="status-meter-fill" style={{ width: `${ramPct}%` }} />
+                  </div>
+                  <small className="view-subtitle">
+                    CPU and RAM cover the server and chat. The desktop window uses additional
+                    memory.
+                  </small>
+                  {effectivePower?.on_battery && (
+                    <div className="property-row">
+                      <span>Power</span>
+                      <Badge tone="warn">On battery</Badge>
+                    </div>
+                  )}
+                  {throttleStatus?.active && (
+                    <div className="property-row">
+                      <span>Throttling</span>
+                      <Badge tone="warn">{throttleStatus.reason || 'Active'}</Badge>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          </section>
+              </section>
+            </>
+          )}
 
           {/* 4. Network & Quick Access */}
-          {accessUrls.length > 0 && (
+          {isAdmin && accessUrls.length > 0 && (
             <section className="status-section">
               <h4 className="row">
                 <Wifi size={12} style={{ marginRight: 5 }} />

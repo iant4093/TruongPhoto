@@ -291,9 +291,6 @@ export const App: React.FC = () => {
   }, []);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const openerRef = useRef<HTMLElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const wasInspectorOpen = useRef(false);
   const prevNavRef = useRef<NavTab>(activeNav);
   const lastNonChatNavRef = useRef<NavTab>('timeline');
 
@@ -419,7 +416,6 @@ export const App: React.FC = () => {
     setWindowDragActive(false);
     dragDepthRef.current = 0;
     lastNonChatNavRef.current = 'timeline';
-    openerRef.current = null;
     useContextMenuStore.getState().close();
   }, [profile]);
 
@@ -509,18 +505,9 @@ export const App: React.FC = () => {
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [authenticated, setActiveNav]);
 
-  useEffect(() => {
-    if (inspectorOpen && !wasInspectorOpen.current) {
-      closeButtonRef.current?.focus({ preventScroll: true });
-    }
-    wasInspectorOpen.current = inspectorOpen;
-  }, [inspectorOpen]);
-
   const closeInspector = useCallback(() => {
     setInspectorOpen(false);
     selectAsset(null);
-    const opener = openerRef.current;
-    if (opener?.isConnected) opener.focus({ preventScroll: true });
   }, [selectAsset, setInspectorOpen]);
 
   const releaseDroppedFiles = useCallback(() => setDroppedFiles([]), []);
@@ -774,8 +761,8 @@ export const App: React.FC = () => {
                 aria-pressed={inspectorOpen}
                 aria-label="Server Status"
                 title="Server Status & Activity"
-                onClick={(event) => {
-                  openerRef.current = event.currentTarget;
+                {...dialogTriggerProps}
+                onClick={() => {
                   if (!inspectorOpen) {
                     selectAsset(null);
                   }
@@ -828,11 +815,7 @@ export const App: React.FC = () => {
             inert={!inspectorOpen}
             aria-hidden={!inspectorOpen}
           >
-            <InspectorDrawer
-              open={inspectorOpen}
-              closeRef={closeButtonRef}
-              onClose={closeInspector}
-            />
+            <InspectorDrawer open={inspectorOpen} onClose={closeInspector} />
           </div>
         </div>
       </div>
