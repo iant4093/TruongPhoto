@@ -1918,8 +1918,8 @@ fn fallback_capture_time(rel_path: &str, mtime_ms: i64) -> (i64, Option<i32>) {
 /// Backfills sub-second EXIF timestamps, editing `Software` / `ModifyDate`, and 64-bit `dhash64`
 /// for pre-migration photos, then reconciles universal EXIF cross-folder stacks.
 ///
-/// When `force == false`, exits immediately in O(1) if all active photos already have `stack_role`
-/// and `dhash64` populated.
+/// On startup, only read files still awaiting backfill. Keep file I/O
+/// outside database transactions and bound the queue even on a large library.
 pub async fn backfill_exif_and_stacks(
     state: Arc<AppState>,
     force: bool,
@@ -1932,58 +1932,61 @@ pub async fn backfill_exif_and_stacks(
         .map_err(|e| e.to_string())?;
     let thumbs_dir = PathBuf::from(settings.thumbnails_dir);
 
-    let candidates = state
+    const PAGE: u32 = 512;
+    let through = state
         .db
-        .read(move |conn| repo::stacks::list_backfill_candidates(conn, force))
+        .read(repo::stacks::backfill_end)
         .await
         .map_err(|e| e.to_string())?;
-
-    // Photos already in stacks that only lack a dHash change nothing unless one is computed now.
-    let needs_stack_roles = force || candidates.iter().any(|c| c.needs_stack_role);
-    let mut updates = Vec::new();
-    if !candidates.is_empty() {
-        tracing::info!(
-            count = candidates.len(),
-            force,
-            "running EXIF & universal stack backfill"
-        );
-        updates = read_backfill_updates(&state, candidates, thumbs_dir).await?;
+    let mut after = i64::MIN;
+    let mut reconcile = force;
+    let mut changed = 0;
+    while after < through && !state.shutdown_token.is_cancelled() {
+        let candidates = state
+            .db
+            .read(move |conn| repo::stacks::backfill_page(conn, force, after, through, PAGE))
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(last) = candidates.last() else { break };
+        after = last.rowid;
+        let done = candidates.len() < PAGE as usize;
+        reconcile |= candidates.iter().any(|c| c.needs_stack_role);
+        let updates = read_backfill_updates(&state, candidates, thumbs_dir.clone(), force).await?;
         if state.shutdown_token.is_cancelled() {
-            return Ok(repo::stacks::StackReconcileReport::default());
+            break;
+        }
+        if !updates.is_empty() {
+            changed += state
+                .db
+                .write(move |conn| repo::stacks::apply_backfill_page(conn, &updates))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if done {
+            break;
         }
     }
-
-    if !needs_stack_roles && updates.iter().all(|u| u.dhash64.is_none()) {
-        // EXIF is already complete; only re-run the (DB-only) reconciliation when stack role
-        // rules changed since this library was last reconciled.
-        let outdated = state
+    if state.shutdown_token.is_cancelled() {
+        return Ok(repo::stacks::StackReconcileReport::default());
+    }
+    if !reconcile
+        && changed == 0
+        && !state
             .db
             .read(repo::stacks::stack_rules_outdated)
             .await
-            .map_err(|e| e.to_string())?;
-        if !outdated {
-            return Ok(repo::stacks::StackReconcileReport::default());
-        }
-        tracing::info!("stack rules changed; re-reconciling automatic stacks");
-        let report = state
-            .db
-            .write(|conn| repo::stacks::reconcile_all_stacks(conn))
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
-            folder_id: "all".to_string(),
-            action: "stacks_reconciled".to_string(),
-        });
-        return Ok(report);
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(repo::stacks::StackReconcileReport::default());
     }
-
     let report = state
         .db
-        .write(move |conn| repo::stacks::apply_backfill_and_reconcile(conn, &updates))
+        .write(|conn| repo::stacks::reconcile_all_stacks(conn))
         .await
         .map_err(|e| e.to_string())?;
 
     tracing::info!(
+        changed,
         scanned = report.scanned_photos,
         stacked = report.stacked_assets,
         groups = report.stack_groups,
@@ -2003,6 +2006,7 @@ async fn read_backfill_updates(
     state: &Arc<AppState>,
     candidates: Vec<repo::stacks::BackfillCandidateRow>,
     thumbs_dir: PathBuf,
+    force: bool,
 ) -> Result<Vec<repo::stacks::BackfillUpdateRow>, String> {
     let shutdown = state.shutdown_token.clone();
     tokio::task::spawn_blocking(move || {
@@ -2012,22 +2016,24 @@ async fn read_backfill_updates(
             if shutdown.is_cancelled() {
                 break;
             }
-            let mut abs_path = PathBuf::from(&cand.root_path);
-            for seg in cand.rel_path.split('/') {
-                if !seg.is_empty() {
-                    abs_path.push(seg);
-                }
-            }
-            let thumb_abs = cand.thumb_rel_path.as_deref().map(|r| thumbs_dir.join(r));
-            let meta = if abs_path.is_file() {
-                extract_metadata(&abs_path).ok()
+            // A missing dHash alone can be repaired from a tiny thumbnail.
+            // Don't spin up a photo drive or read RAW headers a second time.
+            let meta = if force || cand.needs_stack_role {
+                crate::ingest::cache_mgr::safe_join_no_symlinks(
+                    Path::new(&cand.root_path),
+                    &cand.rel_path,
+                )
+                .filter(|p| p.is_file())
+                .and_then(|p| extract_metadata(&p).ok())
             } else {
                 None
             };
             let dhash64 = if cand.needs_dhash {
-                thumb_abs
+                cand.thumb_rel_path
                     .as_deref()
+                    .and_then(|p| crate::ingest::cache_mgr::safe_join_no_symlinks(&thumbs_dir, p))
                     .filter(|p| p.is_file())
+                    .as_deref()
                     .and_then(truongphoto_media::compute_dhash64_from_file)
             } else {
                 None
@@ -2043,8 +2049,18 @@ async fn read_backfill_updates(
                     None => (None, false, None, None),
                 };
             let tz_offset_m = meta.as_ref().and_then(|m| m.capture_tz_offset_m);
+            if dhash64.is_none()
+                && taken_at_ms.is_none()
+                && software.is_none()
+                && exif_modified_at_ms.is_none()
+                && !taken_at_has_subsec
+            {
+                continue;
+            }
             out.push(repo::stacks::BackfillUpdateRow {
                 asset_id: cand.asset_id,
+                file_id: cand.file_id,
+                media_revision: cand.media_revision,
                 taken_at_ms,
                 taken_at_has_subsec,
                 tz_offset_m,

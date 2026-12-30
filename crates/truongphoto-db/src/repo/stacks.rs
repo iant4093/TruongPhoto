@@ -1270,7 +1270,10 @@ pub fn list_folder_subfolders(
 /// Active photo candidate awaiting one-time EXIF/dHash backfill.
 #[derive(Debug, Clone)]
 pub struct BackfillCandidateRow {
+    pub rowid: i64,
     pub asset_id: String,
+    pub file_id: String,
+    pub media_revision: i64,
     pub root_path: String,
     pub rel_path: String,
     pub thumb_rel_path: Option<String>,
@@ -1283,6 +1286,8 @@ pub struct BackfillCandidateRow {
 #[derive(Debug, Clone)]
 pub struct BackfillUpdateRow {
     pub asset_id: String,
+    pub file_id: String,
+    pub media_revision: i64,
     pub taken_at_ms: Option<i64>,
     pub taken_at_has_subsec: bool,
     pub tz_offset_m: Option<i32>,
@@ -1291,99 +1296,132 @@ pub struct BackfillUpdateRow {
     pub dhash64: Option<i64>,
 }
 
-/// Lists active photo assets needing EXIF sub-second/software/dHash backfill.
-pub fn list_backfill_candidates(
+/// Bound a pass to the existing library even if a scan is adding photos.
+/// The rowid is an ephemeral scan cursor. Writes always use the asset UUID,
+/// file UUID and revision, never the rowid.
+pub fn backfill_end(conn: &Connection) -> DbResult<i64> {
+    Ok(
+        conn.query_row("SELECT COALESCE(MAX(rowid),0) FROM assets", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Read the same file as AssetKind::display_file. The primary file of a
+/// pair is the RAW, but its companion owns the recorded EXIF and dHash.
+pub fn backfill_page(
     conn: &Connection,
     force: bool,
+    after: i64,
+    through: i64,
+    limit: u32,
 ) -> DbResult<Vec<BackfillCandidateRow>> {
-    let sql = if force {
-        "SELECT a.id, f.root_path, af.rel_path, a.thumb_rel_path, a.dhash64, a.stack_role IS NULL
+    // Walk assets once in storage order. A failed thumbnail can't supply a
+    // dHash and must not trigger another full reconciliation on startup.
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.rowid, a.id, af.id, a.media_revision, f.root_path,
+                af.rel_path, a.thumb_rel_path, a.dhash64 IS NULL, a.stack_role IS NULL
          FROM assets a
-         JOIN folders f ON f.id = a.folder_id
-         JOIN asset_files af ON af.id = a.primary_file_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND af.is_missing = 0
-           AND a.kind IN ('photo', 'raw_jpg_stack')"
-    } else {
-        // A dHash comes from the thumbnail: photos whose thumbnail failed can't get one, so
-        // they don't count (they made every start re-run the whole stack reconciliation).
-        "SELECT a.id, f.root_path, af.rel_path, a.thumb_rel_path, a.dhash64, a.stack_role IS NULL
-         FROM assets a
-         JOIN folders f ON f.id = a.folder_id
-         JOIN asset_files af ON af.id = a.primary_file_id
-         WHERE a.deleted_at_ms IS NULL
-           AND a.is_hidden = 0
-           AND af.is_missing = 0
+         JOIN folders f ON f.id = a.folder_id AND f.is_offline = 0
+         JOIN asset_files af ON af.asset_id = a.id AND af.folder_id = a.folder_id
+              AND af.file_role = CASE WHEN a.kind = 'raw_jpg_stack' THEN 'jpeg_companion' ELSE 'primary' END
+              AND af.is_missing = 0
+         WHERE a.rowid > ?1 AND a.rowid <= ?2
+           AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
            AND a.kind IN ('photo', 'raw_jpg_stack')
-           AND (
-               a.stack_role IS NULL
-               OR (a.dhash64 IS NULL AND a.thumb_ready = 1 AND a.thumb_rel_path IS NOT NULL)
-           )"
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([], |row| {
-        let dhash: Option<i64> = row.get(4)?;
+           AND (?3 OR a.stack_role IS NULL
+                OR (a.dhash64 IS NULL AND a.thumb_ready = 1 AND a.thumb_rel_path IS NOT NULL))
+         ORDER BY a.rowid LIMIT ?4")?;
+    let rows = stmt.query_map(params![after, through, force, limit], |row| {
         Ok(BackfillCandidateRow {
-            asset_id: row.get(0)?,
-            root_path: row.get(1)?,
-            rel_path: row.get(2)?,
-            thumb_rel_path: row.get(3)?,
-            needs_dhash: force || dhash.is_none(),
-            needs_stack_role: row.get(5)?,
+            rowid: row.get(0)?,
+            asset_id: row.get(1)?,
+            file_id: row.get(2)?,
+            media_revision: row.get(3)?,
+            root_path: row.get(4)?,
+            rel_path: row.get(5)?,
+            thumb_rel_path: row.get(6)?,
+            needs_dhash: force || row.get::<_, bool>(7)?,
+            needs_stack_role: row.get(8)?,
         })
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Persists backfilled EXIF/dHash updates and runs full universal stack reconciliation atomically.
-pub fn apply_backfill_and_reconcile(
-    conn: &Connection,
-    updates: &[BackfillUpdateRow],
-) -> DbResult<StackReconcileReport> {
-    with_savepoint(conn, "apply_backfill_and_reconcile", || {
+/// Persist a bounded set of completed reads. A scan can edit, remove or
+/// re-pair a photo while this task is waiting on disk. Never let an old
+/// read overwrite metadata or a fingerprint from the new image.
+pub fn apply_backfill_page(conn: &Connection, updates: &[BackfillUpdateRow]) -> DbResult<usize> {
+    with_savepoint(conn, "apply_backfill_page", || {
+        let mut current = conn.prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM assets a
+                JOIN folders f ON f.id = a.folder_id AND f.is_offline = 0
+                JOIN asset_files af ON af.id = ?2 AND af.asset_id = a.id AND af.folder_id = a.folder_id
+                  AND af.file_role = CASE WHEN a.kind = 'raw_jpg_stack' THEN 'jpeg_companion' ELSE 'primary' END
+                  AND af.is_missing = 0
+                WHERE a.id = ?1 AND a.media_revision = ?3
+                  AND a.kind IN ('photo','raw_jpg_stack') AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
+            )")?;
+        let mut set_hash = conn
+            .prepare_cached("UPDATE assets SET dhash64 = ?1 WHERE id = ?2 AND dhash64 IS NOT ?1")?;
+        let mut set_metadata = conn.prepare_cached(
+            "UPDATE deterministic_photo_meta
+             SET taken_at_ms = COALESCE(?1, taken_at_ms),
+                 taken_at_has_subsec = CASE WHEN ?2 THEN 1 ELSE taken_at_has_subsec END,
+                 software = COALESCE(?3, software),
+                 exif_modified_at_ms = COALESCE(?4, exif_modified_at_ms)
+             WHERE asset_id = ?5 AND (
+                 (?1 IS NOT NULL AND taken_at_ms IS NOT ?1) OR
+                 (?2 AND taken_at_has_subsec = 0) OR
+                 (?3 IS NOT NULL AND software IS NOT ?3) OR
+                 (?4 IS NOT NULL AND exif_modified_at_ms IS NOT ?4)
+             )",
+        )?;
+        let mut set_capture = conn.prepare_cached(
+            "UPDATE assets
+             SET capture_at_ms = COALESCE(
+                     (SELECT o.capture_at_ms FROM user_overrides o WHERE o.asset_id = assets.id), ?1),
+                 capture_tz_offset_m = COALESCE(?2, capture_tz_offset_m)
+             WHERE id = ?3 AND (capture_at_ms IS NOT ?1 OR
+                     (?2 IS NOT NULL AND capture_tz_offset_m IS NOT ?2))")?;
+        let mut changed = 0;
         for u in updates {
+            if !current.query_row(params![u.asset_id, u.file_id, u.media_revision], |r| {
+                r.get::<_, bool>(0)
+            })? {
+                continue;
+            }
+            let mut writes = 0;
             if let Some(dhash) = u.dhash64 {
-                conn.execute(
-                    "UPDATE assets SET dhash64 = ?1 WHERE id = ?2",
-                    params![dhash, u.asset_id],
-                )?;
+                writes += set_hash.execute(params![dhash, u.asset_id])?;
             }
             if u.taken_at_ms.is_some()
                 || u.software.is_some()
                 || u.exif_modified_at_ms.is_some()
                 || u.taken_at_has_subsec
             {
-                conn.execute(
-                    "UPDATE deterministic_photo_meta
-                     SET taken_at_ms = COALESCE(?1, taken_at_ms),
-                         taken_at_has_subsec = CASE WHEN ?2 = 1 THEN 1 ELSE taken_at_has_subsec END,
-                         software = COALESCE(?3, software),
-                         exif_modified_at_ms = COALESCE(?4, exif_modified_at_ms)
-                     WHERE asset_id = ?5",
-                    params![
-                        u.taken_at_ms,
-                        i64::from(u.taken_at_has_subsec),
-                        u.software,
-                        u.exif_modified_at_ms,
-                        u.asset_id
-                    ],
-                )?;
+                writes += set_metadata.execute(params![
+                    u.taken_at_ms,
+                    u.taken_at_has_subsec,
+                    u.software,
+                    u.exif_modified_at_ms,
+                    u.asset_id
+                ])?;
                 if let Some(ts) = u.taken_at_ms {
-                    conn.execute(
-                        "UPDATE assets
-                         SET capture_at_ms = COALESCE(
-                                 (SELECT o.capture_at_ms FROM user_overrides o WHERE o.asset_id = assets.id),
-                                 ?1
-                             ),
-                             capture_tz_offset_m = COALESCE(?2, capture_tz_offset_m)
-                         WHERE id = ?3",
-                        params![ts, u.tz_offset_m.map(i64::from), u.asset_id],
-                    )?;
+                    writes += set_capture.execute(params![ts, u.tz_offset_m, u.asset_id])?;
                 }
             }
+            if writes > 0 {
+                changed += 1;
+            }
         }
-        reconcile_all_stacks(conn)
+        if changed > 0 {
+            // If the app quits between pages, the next launch will finish
+            // reconciliation, including when all fingerprints are now present.
+            crate::repo::settings::set_setting(conn, KEY_STACK_RULES_VERSION, &0u32)?;
+        }
+        Ok(changed)
     })
 }
 

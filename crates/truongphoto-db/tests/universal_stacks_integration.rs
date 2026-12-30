@@ -1222,7 +1222,8 @@ async fn backfill_skips_photos_whose_thumbnail_failed() {
         conn.execute("UPDATE assets SET dhash64 = NULL WHERE id = ?1", [&ids[2]])?;
 
         // Only the photo that has a thumbnail to compute a dHash from is worth a pass.
-        let candidates = truongphoto_db::repo::stacks::list_backfill_candidates(conn, false)?;
+        let candidates =
+            truongphoto_db::repo::stacks::backfill_page(conn, false, 0, i64::MAX, 100)?;
         let found: Vec<(&str, bool)> = candidates
             .iter()
             .map(|c| (c.asset_id.as_str(), c.needs_stack_role))

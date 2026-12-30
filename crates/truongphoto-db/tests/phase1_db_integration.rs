@@ -1712,3 +1712,84 @@ async fn local_capture_offset_backfill_runs_once() {
 
     db.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn backfill_batches_keep_the_companion_and_ignore_late_or_missing_files() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::{mark_files_missing, reconcile_ingested_file};
+        use repo::stacks::{
+            apply_backfill_page, backfill_end, backfill_page, reconcile_all_stacks,
+            stack_rules_outdated, BackfillUpdateRow,
+        };
+        seed_folder(conn, "f1", "Photos", "/tmp/f1", false);
+        let still = make_still_ingest("f1", "camera.JPG", "jpg", 200, None, false);
+        let raw = make_still_ingest("f1", "camera.CR3", "cr3", 500, None, true);
+        let id = reconcile_ingested_file(conn, &still)?;
+        assert_eq!(reconcile_ingested_file(conn, &raw)?, id);
+        let end = backfill_end(conn)?;
+        let next = |force| backfill_page(conn, force, i64::MIN, end, 1);
+        let original = next(false)?.pop().unwrap();
+        assert_eq!(original.rel_path, "camera.JPG");
+        assert_eq!(next(true)?[0].file_id, original.file_id);
+        let update = BackfillUpdateRow {
+            asset_id: id.clone(),
+            file_id: original.file_id,
+            media_revision: original.media_revision,
+            taken_at_ms: Some(42),
+            taken_at_has_subsec: true,
+            tz_offset_m: Some(-360),
+            software: Some("edited".into()),
+            exif_modified_at_ms: Some(42),
+            dhash64: Some(999),
+        };
+        let apply = |u: &BackfillUpdateRow| apply_backfill_page(conn, std::slice::from_ref(u));
+        reconcile_all_stacks(conn)?;
+        assert!(!stack_rules_outdated(conn)?);
+        assert_eq!(apply(&update)?, 1);
+        assert!(stack_rules_outdated(conn)?);
+        reconcile_all_stacks(conn)?;
+        assert_eq!(apply(&update)?, 0);
+        assert!(!stack_rules_outdated(conn)?);
+        assert!(next(false)?.is_empty());
+        let mut edited = still.clone();
+        edited.capture_at_ms = 2000;
+        edited.photo_meta.as_mut().unwrap().taken_at_ms = Some(2000);
+        edited.partial_blake3 = "changed".into();
+        edited.dhash64 = Some(121);
+        assert_eq!(reconcile_ingested_file(conn, &edited)?, id);
+        let current = next(true)?.pop().unwrap();
+        assert_ne!(current.media_revision, update.media_revision);
+        assert_eq!(apply(&update)?, 0);
+        let fresh = BackfillUpdateRow {
+            media_revision: current.media_revision,
+            file_id: current.file_id.clone(),
+            ..update
+        };
+        conn.execute("UPDATE folders SET is_offline=1 WHERE id='f1'", [])?;
+        assert!(next(true)?.is_empty());
+        assert_eq!(apply(&fresh)?, 0);
+        conn.execute("UPDATE folders SET is_offline=0 WHERE id='f1'", [])?;
+        let extra = make_still_ingest("f1", "another.JPG", "jpg", 9000, None, false);
+        let new_id = reconcile_ingested_file(conn, &extra)?;
+        assert!(backfill_page(conn, true, current.rowid, end, 1)?.is_empty());
+        assert_eq!(
+            backfill_page(conn, true, current.rowid, backfill_end(conn)?, 1)?[0].asset_id,
+            new_id
+        );
+        mark_files_missing(conn, &[current.file_id], 3000)?;
+        assert!(next(true)?.is_empty());
+        assert_eq!(apply(&fresh)?, 0);
+        let saved: (i64, i64, i64) = conn.query_row(
+            "SELECT a.capture_at_ms,a.dhash64,p.taken_at_ms
+            FROM assets a JOIN deterministic_photo_meta p ON p.asset_id=a.id WHERE a.id=?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(saved, (2000, 121, 2000));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
