@@ -112,11 +112,13 @@ Export keeps the source files intact. If a companion is missing, the app skips t
 
 Results disappear when you sign out or reload. If the server restarts before confirming an export, check the destination contents. TruongPhoto never repeats the copy automatically.
 
-## RAW and JPEG pairs
+## Viewing and refreshing RAW photos
 
-When a photo has both a RAW and a JPEG or HEIC, the thumbnail, preview, ordinary zoom and face analysis use the companion image. Select **RAW 100%** to inspect the RAW. Open **Info → Stacked Files** to download a specific file. The main download button still saves the primary original.
+When a photo has both a RAW and a JPEG or HEIC, the thumbnail, preview, ordinary zoom and face analysis use the companion image. Select **RAW** to inspect the best available image from the RAW file. The viewer shows the dimensions of the image it displays. Some cameras provide only a small embedded preview. **Fit** scales the image to the window. Zoom levels are relative to that view. Open **Info → Stacked Files** to download a specific file. The main download button still saves the primary original.
 
 When a companion joins a previously indexed RAW, the app replaces the preview and checks faces again. An edit to the RAW alone preserves the companion’s face assignments while it is available.
+
+If a standalone RAW has a missing preview, a gray mask or incorrect rotation, an administrator can open **Info → Stacked Files → Refresh from disk**. This rebuilds the preview and rereads camera details even if the file is unchanged. It can recover details such as the date and location. Check them before sharing. If the image or rotation changed, review the faces once analysis finishes. Refreshing one file leaves other originals alone.
 
 ## Edits in watched folders
 
@@ -124,7 +126,7 @@ Saving changes to a photo refreshes its preview and queues fresh analysis. Reope
 
 A routine scan skips files whose size and modification time match the library. When your computer reports an individual write, TruongPhoto checks it even if those values stayed the same. It compares all bytes of newly indexed files up to 32 MiB. For larger files it checks the size, time and the first and last 64 KiB. Older entries gain the full comparison as files change. The upgrade does not reread every photo.
 
-If an editor keeps the size and time unchanged and the app missed the write, a scan can miss the edit. As an administrator, open the photo’s details, find the original in **Stacked Files** and choose **Refresh from disk** beside that file. A confirmed match keeps its existing preview and faces. A changed file or one without enough information for a full comparison gets a new preview and metadata. Check face assignments again after indexing. Your original, albums, favorites and saved edits stay intact. Only the selected file is checked. To keep both versions, save the edit under a new name.
+If an editor keeps the size and time unchanged and the app missed the write, a scan can miss the edit. As an administrator, open the photo’s details, find the original in **Stacked Files** and choose **Refresh from disk** beside that file. A confirmed match keeps its existing preview and faces, except when you explicitly refresh a standalone RAW. A changed file or one without enough information for a full comparison gets a new preview and metadata. Check face assignments again after indexing. Your original, albums, favorites and saved edits stay intact. Only the selected file is checked. To keep both versions, save the edit under a new name.
 
 Before emptying Trash, check the original folder for files saved over old names, especially ones edited before this update. Older entries might still have the previous photo’s date or location. Check those details before sharing.
 
