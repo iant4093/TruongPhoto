@@ -12,23 +12,34 @@ const BURST_GAP_MS: u64 = 3_000;
 /// Join by the primary file id before gathering evidence. Checking its
 /// asset id keeps incomplete entries on the per-asset fallback.
 pub const FACE_SOURCE_JOINS: &str = "
-    LEFT JOIN asset_files af ON af.id=a.primary_file_id AND af.asset_id=a.id
+    LEFT JOIN asset_files af ON af.id=a.primary_file_id AND af.asset_id=a.id AND af.folder_id=a.folder_id
     LEFT JOIN deterministic_photo_meta meta ON meta.asset_id=a.id";
 
-/// Always retain both keys. A copy might be loose or in another stack.
+/// Keep the primary file, any paired still and the logical stack as
+/// independent links. A loose copy can match either part of a camera pair.
+/// Only paired photos need the extra indexed lookup. The saved companion
+/// remains the source of its face detections even if temporarily missing.
 /// A partial fingerprint can only discount evidence, never assign a face,
 /// merge photos or remove a file.
 pub const FACE_SOURCE_SQL: &str = "COALESCE(
     CASE WHEN af.file_size>0 AND length(af.partial_blake3)=64
          THEN 'copy:' || af.partial_blake3 END, a.id),
-    a.stack_group_id,a.capture_at_ms,meta.camera_model";
+    a.stack_group_id,a.capture_at_ms,meta.camera_model,
+    CASE WHEN a.kind='raw_jpg_stack' THEN (
+        SELECT 'copy:' || companion.partial_blake3
+        FROM asset_files companion INDEXED BY idx_asset_files_asset
+        WHERE companion.asset_id=a.id AND companion.folder_id=a.folder_id
+          AND companion.file_role='jpeg_companion' AND companion.file_size>0
+          AND length(companion.partial_blake3)=64 LIMIT 1
+    ) END";
 
 #[derive(Debug)]
 pub struct FaceSighting {
-    pub file: String,
-    pub stack: Option<String>,
+    pub file: Box<str>,
+    pub companion: Option<Box<str>>,
+    pub stack: Option<Box<str>>,
     pub captured: i64,
-    pub camera: Option<String>,
+    pub camera: Option<Box<str>>,
 }
 
 impl FaceSighting {
@@ -38,6 +49,7 @@ impl FaceSighting {
             stack: row.get(start + 1)?,
             captured: row.get(start + 2)?,
             camera: row.get(start + 3)?,
+            companion: row.get(start + 4)?,
         })
     }
 }
@@ -65,7 +77,11 @@ pub fn independent_sightings<'a>(ranked: impl Iterator<Item = &'a FaceSighting>)
     let mut files = HashMap::new();
     let mut stacks = HashMap::new();
     for (rank, row) in ranked.enumerate() {
-        let file = *files.entry(row.file.as_str()).or_insert(rank);
+        let file = *files.entry(row.file.as_ref()).or_insert(rank);
+        let companion = row
+            .companion
+            .as_deref()
+            .map(|key| *files.entry(key).or_insert(rank));
         let stack = row
             .stack
             .as_deref()
@@ -81,10 +97,14 @@ pub fn independent_sightings<'a>(ranked: impl Iterator<Item = &'a FaceSighting>)
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
         });
-        let file = root(&mut groups, file);
-        let stack = root(&mut groups, stack);
-        let best = file.min(stack);
-        groups[file.max(stack)].best = best;
+        // Link every prior representative, including when this pair is
+        // ranked below loose copies of both originals in separate stacks.
+        let mut best = rank;
+        for link in [Some(file), companion, Some(stack)].into_iter().flatten() {
+            let other = root(&mut groups, link);
+            groups[best.max(other)].best = best.min(other);
+            best = best.min(other);
+        }
         groups[rank].best = best;
     }
     drop(files);
@@ -151,6 +171,7 @@ impl Aggregate<Vec<FaceSighting>, i64> for Counter {
             stack: ctx.get(1)?,
             captured: ctx.get(2)?,
             camera: ctx.get(3)?,
+            companion: ctx.get(4)?,
         });
         Ok(())
     }
@@ -164,14 +185,14 @@ impl Aggregate<Vec<FaceSighting>, i64> for Counter {
 pub(super) fn ensure_counter(db: &Connection) -> Result<()> {
     // Installing a function a second time can invalidate other live statements.
     let installed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='tp_appearances' AND narg=4)",
+        "SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='tp_appearances' AND narg=5)",
         [],
         |row| row.get(0),
     )?;
     if !installed {
         db.create_aggregate_function(
             "tp_appearances",
-            4,
+            5,
             FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
             Counter,
         )?;
@@ -190,9 +211,10 @@ fn ranking_selects_the_winner_without_changing_the_camera_or_burst() {
     ]
     .map(|(file, stack, captured, camera)| FaceSighting {
         file: file.into(),
-        stack: stack.map(str::to_owned),
+        companion: None,
+        stack: stack.map(Into::into),
         captured,
-        camera: camera.map(str::to_owned),
+        camera: camera.map(Into::into),
     });
     assert_eq!(independent_sightings(rows.iter()), [0, 3, 4]);
     assert_eq!(independent_sightings(rows.iter().rev()), [0, 1, 2]);

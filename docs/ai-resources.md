@@ -116,7 +116,7 @@ Results disappear when you sign out or reload. If the server restarts before con
 
 When a photo has both a RAW and a JPEG or HEIC, the thumbnail, preview, ordinary zoom and face analysis use the companion image. Select **RAW** to inspect the best available image from the RAW file. The viewer shows the dimensions of the image it displays. Some cameras provide only a small embedded preview. **Fit** scales the image to the window. Zoom levels are relative to that view. Open **Info → Stacked Files** to download a specific file. The main download button still saves the primary original.
 
-When a companion joins a previously indexed RAW, the app replaces the preview and checks faces again. An edit to the RAW alone preserves the companion’s face assignments while it is available.
+A copy of either file also counts as the same sighting when People has matching file information. When a companion joins a previously indexed RAW, the app replaces the preview and checks faces again. An edit to the RAW alone preserves the companion’s face assignments while it is available.
 
 If a standalone RAW has a missing preview, a gray mask or incorrect rotation, an administrator can open **Info → Stacked Files → Refresh from disk**. This rebuilds the preview and rereads camera details even if the file is unchanged. It can recover details such as the date and location. Check them before sharing. If the image or rotation changed, review the faces once analysis finishes. Refreshing one file leaves other originals alone.
 

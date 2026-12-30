@@ -55,7 +55,8 @@ fn strongest_independent_sightings_seed_new_profiles() {
         id: format!("f{vid}"),
         asset: format!("a{vid}"),
         sighting: repo::people::FaceSighting {
-            file: format!("file-{vid}"),
+            file: format!("file-{vid}").into(),
+            companion: None,
             stack: Some(stack.into()),
             captured,
             camera: Some(camera.into()),

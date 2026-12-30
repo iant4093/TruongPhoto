@@ -1310,6 +1310,59 @@ fn copies_across_folders_count_once_for_grouping_review_and_discovery() -> DbRes
 }
 
 #[test]
+fn both_files_in_a_camera_pair_connect_loose_copies_for_visible_sightings() -> DbResult<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    crate::migrations::run_migrations(&mut db)?;
+    db.execute_batch("INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+        VALUES ('one','One','/one',1,1),('two','Two','/two',1,1);
+        INSERT INTO people(id,created_at_ms,updated_at_ms) VALUES('p',1,1);
+        INSERT INTO assets(id,folder_id,kind,primary_file_id,capture_at_ms,created_at_ms,updated_at_ms)
+        VALUES('raw','one','photo','r',1000,1,1),('loose','one','photo','j',6000,1,1),('pair','two','raw_jpg_stack','pr',14000,1,1);
+        INSERT INTO asset_files(id,asset_id,folder_id,rel_path,file_role,mime_type,extension,file_size,mtime_ms,partial_blake3,created_at_ms,updated_at_ms)
+        VALUES ('r','raw','one','original.cr3','primary','image/x-canon-cr3','cr3',8500,1,printf('%064x',1),1,1),
+        ('j','loose','one','original.jpg','primary','image/jpeg','jpg',4000,1,printf('%064x',2),1,1),
+        ('pr','pair','two','frame.cr3','raw','image/x-canon-cr3','cr3',8500,1,printf('%064x',1),1,1),
+        ('pj','pair','two','frame.jpg','jpeg_companion','image/jpeg','jpg',4000,1,printf('%064x',2),1,1);
+        INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,quality,vector_id,created_at_ms,updated_at_ms)
+        SELECT 'face-'||id,id,0,0,0.4,0.4,0.95,0.9,rowid,1,1 FROM assets;")?;
+    let pending = ai::list_unassigned_faces_with_quality(&db)?;
+    assert_eq!(pending.len(), 3);
+    assert_eq!(
+        independent_sightings(pending.iter().map(|x| &x.sighting)),
+        [0]
+    );
+    assert_eq!(
+        independent_sightings(pending.iter().rev().map(|x| &x.sighting)),
+        [0]
+    );
+    db.execute("UPDATE faces SET person_id='p',assigned_by='auto'", [])?;
+    db.execute(
+        "UPDATE faces SET assigned_by='manual' WHERE asset_id='raw'",
+        [],
+    )?;
+    // Both copies are linked through the pair, but the user's choice is
+    // the best sample. All three faces remain on the photo list.
+    let page = |section| people_page(&db, &RbacScope::AdminAll, section, "", 50, None);
+    assert_eq!(review_examples(&db, "p")?, ["face-raw"]);
+    assert_eq!(sample_face_vector_ids_by_person(&db, 24)?["p"], [1]);
+    assert_eq!(page("discover")?.items[0].face_count, 3);
+    assert_eq!(page("recurring")?.total_count, 0);
+    let scope = RbacScope::RestrictedFolders(vec!["one".into()]);
+    let restricted = people_page(&db, &scope, "recurring", "", 50, None)?;
+    assert_eq!(restricted.items[0].face_count, 2);
+    db.execute("UPDATE asset_files SET is_missing=1 WHERE id='pj'", [])?;
+    assert_eq!(review_examples(&db, "p")?.len(), 1);
+    db.execute(
+        "UPDATE asset_files SET partial_blake3=printf('%064x',3),is_missing=0 WHERE id='pj'",
+        [],
+    )?;
+    assert_eq!(review_examples(&db, "p")?.len(), 2);
+    assert_eq!(page("recurring")?.items[0].face_count, 3);
+    Ok(())
+}
+
+#[test]
 fn name_lookup_accepts_combining_marks_but_keeps_merge_protection() {
     let input = " ĐU\u{31b}\u{301}C  \t Anh ";
     assert_eq!(person_lookup_key(input), person_lookup_key("Đức Anh"));
@@ -1471,9 +1524,10 @@ fn continuous_camera_bursts_vote_once_even_when_the_middle_shots_rank_last() {
         ("unknown", None, 2000),
     ];
     let ranked = ranked.map(|(file, camera, captured)| FaceSighting {
-        file: file.to_owned(),
+        file: file.into(),
+        companion: None,
         stack: None,
-        camera: camera.map(str::to_owned),
+        camera: camera.map(Into::into),
         captured,
     });
     assert_eq!(independent_sightings(ranked.iter()), [0, 3, 4, 7]);
