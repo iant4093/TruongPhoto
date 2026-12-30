@@ -207,10 +207,14 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
     const target = assetId;
     const epoch = profileGeneration();
     const name = file.rel_path.split(/[\\/]/).pop() || 'this file';
+    const raw = file.file_role === 'primary' && file.mime_type?.startsWith('image/x-');
+    const action = raw
+      ? `Rebuild the preview and read camera details from “${name}” even if the file hasn’t changed.`
+      : `Check “${name}” for changes. If the file changed or we can’t confirm a match, TruongPhoto rebuilds its preview and reads its metadata again.`;
     const ok = await confirmAction(
       'Refresh from disk?',
       'Refresh file',
-      `Check “${name}” for changes. If the file changed or we can’t confirm a match, TruongPhoto rebuilds its preview and reads its metadata again. You may need to review faces and indexed text. Your original, favorites, albums and saved edits stay intact.`,
+      `${action} You may need to review faces and indexed text. Your original, favorites, albums and saved edits stay intact.`,
       'primary',
     );
     if (!ok || profileGeneration() !== epoch || activeAssetIdRef.current !== target) return;

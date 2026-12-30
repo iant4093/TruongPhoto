@@ -1076,6 +1076,51 @@ async fn paired_raw_edits_keep_the_visible_companion_and_its_face_choices() {
 }
 
 #[tokio::test]
+async fn explicitly_rebuilding_a_raw_recovers_metadata_and_discards_only_superseded_pixels() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::{rebuild_raw_preview,media_revision,reconcile_scanned_file};
+        seed_folder(conn,"f1","Camera","/tmp/camera",false);
+        let mut dng=make_still_ingest("f1","IMG1.DNG","dng",100,None,true);
+        dng.thumb_ready=true;
+        dng.dhash64=Some(1);
+        let details=dng.photo_meta.take();
+        let stats=repo::assets::ThumbStatsRow{avg_rgb:10,thumbhash:vec![2],sharpness:3.0};
+        let tx=conn.transaction()?;
+        let id=reconcile_scanned_file(&tx,&dng,Some(&stats))?.asset_id;
+        tx.execute("INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,vector_id,assigned_by,ignored,created_at_ms,updated_at_ms)
+           VALUES(?1,?1,0.1,0.1,0.2,0.2,0.95,1,'manual',1,1,1)",[&id])?;
+        let old=dng.thumb_rel_path.replace("th/refreshed.webp".into()).unwrap();
+        dng.photo_meta=details;
+        let change=rebuild_raw_preview(&tx,&dng,&stats)?;
+        assert_eq!(change.asset_id,id);
+        assert!(change.replaced);
+        assert_eq!(change.obsolete_thumbnails,vec![old]);
+        assert_eq!(media_revision(&tx,&id)?,1);
+        let manual=|| tx.query_row("SELECT count(*) FROM faces WHERE asset_id=?1 AND ignored=1",[&id],|row|row.get::<_,i64>(0));
+        assert_eq!(manual()?,1);
+        let camera:String=tx.query_row("SELECT camera_model FROM deterministic_photo_meta WHERE asset_id=?1",[&id],|r|r.get(0))?;
+        assert_eq!(camera,"iPhone 16 Pro");
+        dng.dhash64=Some(99);
+        dng.thumb_rel_path=Some("th/photo.webp".into());
+        rebuild_raw_preview(&tx,&dng,&stats)?;
+        assert_eq!(media_revision(&tx,&id)?,2);
+        assert_eq!(manual()?,0);
+        let saved:i64=tx.query_row("SELECT count(*) FROM previous_face_choices WHERE asset_id=?1 AND ignored=1",[&id],|r|r.get(0))?;
+        assert_eq!(saved,1);
+        let still=make_still_ingest("f1","IMG1.JPG","jpg",150,None,false);
+        reconcile_scanned_file(&tx,&still,Some(&stats))?;
+        assert!(rebuild_raw_preview(&tx,&dng,&stats).is_err());
+        let (summary,_,_,_)=repo::assets::get_asset_with_files(&tx,&RbacScope::AdminAll,&id)?.unwrap();
+        assert_eq!(summary.thumb_rel_path,still.thumb_rel_path);
+        tx.commit()?;
+        Ok(())
+    }).await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_raw_fallback_cannot_change_the_companions_faces_or_browser_preview() {
     let tmp = TempDir::new();
     let db = DbHandle::open(tmp.path().join("library.db")).unwrap();

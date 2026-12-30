@@ -980,6 +980,25 @@ pub fn reconcile_scanned_file(
     data: &IngestedFileData,
     stats: Option<&crate::repo::assets::ThumbStatsRow>,
 ) -> DbResult<ScannedFile> {
+    record_scan(conn, data, stats, false)
+}
+
+/// Explicit repair of one byte-identical camera original. Routine scans
+/// must leave an unchanged file and its thumbnail alone.
+pub fn rebuild_raw_preview(
+    conn: &rusqlite::Transaction<'_>,
+    data: &IngestedFileData,
+    stats: &crate::repo::assets::ThumbStatsRow,
+) -> DbResult<ScannedFile> {
+    record_scan(conn, data, Some(stats), true)
+}
+
+fn record_scan(
+    conn: &rusqlite::Transaction<'_>,
+    data: &IngestedFileData,
+    stats: Option<&crate::repo::assets::ThumbStatsRow>,
+    rebuild_raw: bool,
+) -> DbResult<ScannedFile> {
     let before = thumbs_ingest_may_replace(
         conn,
         &data.folder_id,
@@ -988,7 +1007,44 @@ pub fn reconcile_scanned_file(
         &data.lower_stem,
         data.content_identifier.as_deref(),
     )?;
+    if rebuild_raw {
+        let old = get_folder_file_by_rel_path(conn, &data.folder_id, &data.rel_path)?
+            .filter(|f| {
+                data.is_raw
+                    && data.thumb_ready
+                    && data.thumb_rel_path.is_some()
+                    && !f.trashed
+                    && !f.purge_claimed
+                    && !f.is_missing
+                    && f.file_role == FileRole::Primary.as_str()
+                    && f.compare(data.file_size, &data.partial_blake3, data.content_blake3)
+                        == ContentMatch::Same
+            })
+            .ok_or_else(|| {
+                crate::DbError::Transaction("Original changed during RAW refresh".into())
+            })?;
+        let (previous_orientation, previous_hash): (Option<u16>, Option<i64>) = conn.query_row(
+            "SELECT p.orientation, a.dhash64 FROM assets a
+             LEFT JOIN deterministic_photo_meta p ON p.asset_id=a.id WHERE a.id=?1",
+            [&old.asset_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let orientation = data.photo_meta.as_ref().and_then(|p| p.orientation);
+        // A metadata-only repair keeps people and text. A different display
+        // orientation or replacement of a DNG mask can invalidate face boxes.
+        let rotated = orientation.is_some_and(|o| o != previous_orientation.unwrap_or(1));
+        let could_have_mask = data.extension.eq_ignore_ascii_case("dng");
+        if (rotated || could_have_mask) && previous_hash != data.dhash64 {
+            forget_vision_results(conn, &old.asset_id, now_ms())?;
+        } else {
+            conn.execute(
+                "UPDATE assets SET media_revision=media_revision+1 WHERE id=?1",
+                [&old.asset_id],
+            )?;
+        }
+    }
     let (id, replaced) = reconcile_with_revision(conn, data)?;
+    let replaced = replaced || rebuild_raw;
     let own = data.thumb_rel_path.as_deref();
     let adopted = match (stats, own) {
         (Some(stats), Some(rel)) => {

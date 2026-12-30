@@ -1529,6 +1529,7 @@ async fn process_candidate_file(
     let partial_blake3 = keys.sample;
     let content_blake3 = keys.full;
 
+    let mut rebuild_raw = false;
     let mut vacant = recorded.is_none();
     if let Some(old) = recorded {
         let comparison = old.compare(size, &partial_blake3, content_blake3);
@@ -1553,6 +1554,14 @@ async fn process_candidate_file(
             // the old file's favourite, albums or people.
             purge_missing_files_matching(state, &folder.id, i64::MAX, Some(old.file_id)).await?;
             vacant = true;
+        } else if comparison == ContentMatch::Same
+            && recheck.is_some()
+            && old.file_role == truongphoto_core::FileRole::Primary.as_str()
+            && classify_path(&cand.abs_path) == Some(MediaCategory::Raw)
+        {
+            // A camera file can be unchanged but now have a better decoder.
+            // Never promote a hidden RAW over the visible companion.
+            rebuild_raw = true;
         } else if comparison == ContentMatch::Same && !old.rescan_required {
             // A remaining RAW or Live Photo movie can be byte-identical
             // while still needing its own thumbnail and metadata.
@@ -1657,9 +1666,16 @@ async fn process_candidate_file(
 
     let abs_for_media = cand.abs_path.clone();
     let thumb_out = thumb_abs.clone();
+    // Administrators may refresh originals from several open folders.
+    let permit = if recheck.is_some() {
+        state.cache_mgr.acquire_image_decode_permit().await
+    } else {
+        None
+    };
     let _thumbnail = state.resources.activity.thumbs.start();
     let check_after_decode = recheck.as_ref().map(|_| partial_blake3.clone());
     let (meta, thumb_res) = tokio::task::spawn_blocking(move || {
+        let _held = permit;
         let _background = truongphoto_core::process::background_priority();
         let meta = extract_metadata(&abs_for_media);
         let thumb = generate_thumb_and_histogram(&abs_for_media, &thumb_out);
@@ -1772,7 +1788,14 @@ async fn process_candidate_file(
                 ));
             }
         }
-        repo::ingest::reconcile_scanned_file(tx, &ingest_data, placeholder.as_ref())
+        if rebuild_raw {
+            let stats = placeholder.as_ref().ok_or_else(|| {
+                truongphoto_db::DbError::Transaction("RAW preview unavailable".into())
+            })?;
+            repo::ingest::rebuild_raw_preview(tx, &ingest_data, stats)
+        } else {
+            repo::ingest::reconcile_scanned_file(tx, &ingest_data, placeholder.as_ref())
+        }
     };
     let written = if origin == IngestOrigin::Scan {
         // Batched writes signal success only once the shared transaction
