@@ -275,6 +275,30 @@ pub fn run_command_cancellable(
     run_command_bounded(cmd, timeout, DEFAULT_MAX_STDOUT_BYTES, cancelled)
 }
 
+fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    // Vec normally doubles on growth. A 45 MP RGB image can be
+                    // just over 128 MiB. Do not reserve 256 MiB for its last row.
+                    let take = n.min(remaining);
+                    if take > buf.capacity() - buf.len() && buf.capacity() > max_bytes / 2 {
+                        buf.reserve_exact(remaining);
+                    }
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    buf
+}
+
 fn run_command_bounded(
     cmd: &mut Command,
     timeout: Duration,
@@ -294,23 +318,6 @@ fn run_command_bounded(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-
-    fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let remaining = max_bytes.saturating_sub(buf.len());
-                    if remaining > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
-                    }
-                }
-            }
-        }
-        buf
-    }
 
     const MAX_STDERR_BYTES: usize = 16 * 1024 * 1024;
 
@@ -566,6 +573,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn captured_output_is_drained_without_doubling_at_the_limit() {
+        use std::io::Cursor;
+        let cap = 128 * 1024 + 1;
+        let mut pipe = Cursor::new(vec![9; cap + 8000]);
+        let bytes = read_capped(&mut pipe, cap);
+        assert_eq!(bytes.len(), cap);
+        assert_eq!(bytes.last(), Some(&9));
+        assert_eq!(pipe.position(), (cap + 8000) as u64);
+        assert!(bytes.capacity() < 2 * (cap - 1));
+        assert!(read_capped(&b"ignored"[..], 0).is_empty());
+        assert_eq!(read_capped(&b"small"[..], cap), b"small");
+    }
 
     #[test]
     fn normalize_folder_path_preserves_roots_and_strips_trailing_slashes() {
