@@ -1318,12 +1318,15 @@ pub fn backfill_page(
 ) -> DbResult<Vec<BackfillCandidateRow>> {
     // Walk assets once in storage order. A failed thumbnail can't supply a
     // dHash and must not trigger another full reconciliation on startup.
+    // Keep assets outermost for the rowid cursor. Without statistics SQLite
+    // may otherwise walk every path in the folder for each candidate.
     let mut stmt = conn.prepare_cached(
         "SELECT a.rowid, a.id, af.id, a.media_revision, f.root_path,
                 af.rel_path, a.thumb_rel_path, a.dhash64 IS NULL, a.stack_role IS NULL
          FROM assets a
-         JOIN folders f ON f.id = a.folder_id AND f.is_offline = 0
-         JOIN asset_files af ON af.asset_id = a.id AND af.folder_id = a.folder_id
+         CROSS JOIN folders f ON f.id = a.folder_id AND f.is_offline = 0
+         CROSS JOIN asset_files af INDEXED BY idx_asset_files_asset_missing
+              ON af.asset_id = a.id AND af.folder_id = a.folder_id
               AND af.file_role = CASE WHEN a.kind = 'raw_jpg_stack' THEN 'jpeg_companion' ELSE 'primary' END
               AND af.is_missing = 0
          WHERE a.rowid > ?1 AND a.rowid <= ?2
