@@ -348,23 +348,9 @@ pub(crate) fn decode_jpeg_bytes_with_exif_and_icc(
 }
 
 pub(crate) fn exif_orientation_from_file(path: &Path) -> Option<image::metadata::Orientation> {
-    let mut parser = nom_exif::MediaParser::new();
-    let ms = nom_exif::MediaSource::open(path).ok()?;
-    let iter = parser.parse_exif(ms).ok()?;
-    let exif: nom_exif::Exif = iter.into();
-    let raw_val = match exif.get(nom_exif::ExifTag::Orientation)? {
-        nom_exif::EntryValue::U16(v) => *v as u8,
-        nom_exif::EntryValue::U8(v) => *v,
-        nom_exif::EntryValue::U32(v) => u8::try_from(*v).ok()?,
-        nom_exif::EntryValue::U16Array(arr) => {
-            arr.first().copied().and_then(|v| u8::try_from(v).ok())?
-        }
-        nom_exif::EntryValue::U32Array(arr) => {
-            arr.first().copied().and_then(|v| u8::try_from(v).ok())?
-        }
-        _ => return None,
-    };
-    image::metadata::Orientation::from_exif(raw_val)
+    let exif = metadata::image_exif(path)?;
+    let value = metadata::entry_as_u32(&exif, nom_exif::ExifTag::Orientation)?;
+    image::metadata::Orientation::from_exif(u8::try_from(value).ok()?)
 }
 
 fn decode_heic_or_avif_to_srgb(path: &Path) -> Result<RgbImage, MediaError> {

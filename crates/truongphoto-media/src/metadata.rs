@@ -1448,38 +1448,69 @@ fn extract_video_metadata(path: &Path) -> ExtractedMetadata {
     meta
 }
 
+/// Some TIFF-based RAWs keep their camera settings in a large MakerNote.
+/// The streaming reader can stop at the initial buffer boundary when an IFD
+/// entry points beyond it. Retry with a bounded in-memory header only.
+pub(crate) fn image_exif(path: &Path) -> Option<Exif> {
+    if let Ok(info) = nom_exif::read_exif(path) {
+        return Some(info);
+    }
+    if classify::classify_path(path) != Some(MediaCategory::Raw) {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    match &header[..4] {
+        b"II*\0" | b"MM\0*" => {}
+        // ORF and RW2 use TIFF offsets with their own identifier.
+        b"IIRO" | b"IIRS" | b"IIU\0" => header[2..4].copy_from_slice(b"*\0"),
+        b"MMOR" => header[2..4].copy_from_slice(b"\0*"),
+        _ => return None,
+    }
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    for limit in [256 << 10, 2 << 20] {
+        let mut bytes = vec![0; len.min(limit)];
+        bytes.get_mut(..8)?.copy_from_slice(&header);
+        file.seek(SeekFrom::Start(8)).ok()?;
+        file.read_exact(&mut bytes[8..]).ok()?;
+        if let Ok(info) = nom_exif::read_exif_from_bytes(bytes) {
+            return Some(info);
+        }
+        if len <= limit {
+            break;
+        }
+    }
+    None
+}
+
 fn extract_image_metadata(path: &Path, ext: &str, is_raw: bool) -> ExtractedMetadata {
     let mut meta = ExtractedMetadata::default();
-    let mut parser = MediaParser::new();
+    if let Some(exif) = image_exif(path) {
+        let (mut photo_meta, exif_w, exif_h, tz_offset, content_id) = populate_from_exif(&exif);
+        meta.capture_at_ms = photo_meta.taken_at_ms;
+        meta.capture_tz_offset_m = tz_offset;
+        meta.content_identifier = content_id;
 
-    if let Ok(ms) = MediaSource::open(path) {
-        if let Ok(iter) = parser.parse_exif(ms) {
-            let exif: Exif = iter.into();
-            let (mut photo_meta, exif_w, exif_h, tz_offset, content_id) = populate_from_exif(&exif);
-            meta.capture_at_ms = photo_meta.taken_at_ms;
-            meta.capture_tz_offset_m = tz_offset;
-            meta.content_identifier = content_id;
-
-            // For TIFF-based camera RAWs (CR2/NEF/ARW/DNG), `image::image_dimensions` reads IFD0
-            // which is frequently a 160×120 thumbnail. Prefer EXIF full-resolution dimensions first.
-            let (mut w, mut h) = if is_raw && exif_w.is_some() && exif_h.is_some() {
-                (exif_w, exif_h)
-            } else {
-                match image::image_dimensions(path) {
-                    Ok((iw, ih)) => (Some(iw), Some(ih)),
-                    Err(_) => (exif_w, exif_h),
-                }
-            };
-            if photo_meta.orientation.is_some_and(|o| (5..=8).contains(&o)) {
-                std::mem::swap(&mut w, &mut h);
+        // For TIFF-based camera RAWs (CR2/NEF/ARW/DNG), `image::image_dimensions` reads IFD0
+        // which is frequently a 160×120 thumbnail. Prefer EXIF full-resolution dimensions first.
+        let (mut w, mut h) = if is_raw && exif_w.is_some() && exif_h.is_some() {
+            (exif_w, exif_h)
+        } else {
+            match image::image_dimensions(path) {
+                Ok((iw, ih)) => (Some(iw), Some(ih)),
+                Err(_) => (exif_w, exif_h),
             }
-            meta.width = w;
-            meta.height = h;
-            if photo_meta.orientation.is_none() {
-                photo_meta.orientation = Some(1);
-            }
-            meta.photo_meta = Some(photo_meta);
+        };
+        if photo_meta.orientation.is_some_and(|o| (5..=8).contains(&o)) {
+            std::mem::swap(&mut w, &mut h);
         }
+        meta.width = w;
+        meta.height = h;
+        if photo_meta.orientation.is_none() {
+            photo_meta.orientation = Some(1);
+        }
+        meta.photo_meta = Some(photo_meta);
     }
 
     if meta.width.is_none() || meta.height.is_none() {
@@ -1489,6 +1520,12 @@ fn extract_image_metadata(path: &Path, ext: &str, is_raw: bool) -> ExtractedMeta
         }
     }
 
+    // IFD0 often describes a 160x120 camera thumbnail. Let the decoded
+    // display preview supply the dimensions in that case.
+    if is_raw && meta.width.max(meta.height).is_some_and(|edge| edge <= 512) {
+        meta.width = None;
+        meta.height = None;
+    }
     if matches!(ext, "jpg" | "jpeg" | "heic" | "heif") {
         if let Some((offset, length)) = detect_android_motion_photo_file(path) {
             meta.embedded_video_offset = Some(offset);

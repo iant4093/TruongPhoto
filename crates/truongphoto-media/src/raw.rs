@@ -340,7 +340,7 @@ fn collect_tiff_ifd_jpegs<'a>(
 /// Canon CR2 (and other TIFF-based RAWs) store the sensor data itself as a lossless JPEG
 /// (`SOF3`) strip, which is usually the largest `FF D8 FF` stream in the file; picking it as the
 /// "preview" makes decoding fail and skips the real full-size preview in IFD0.
-fn dct_jpeg_dims(stream: &[u8]) -> Option<(u32, u32)> {
+fn dct_jpeg_header(stream: &[u8]) -> Option<((u32, u32), u8)> {
     if stream.len() < 4 || stream[0] != 0xFF || stream[1] != 0xD8 {
         return None;
     }
@@ -358,7 +358,8 @@ fn dct_jpeg_dims(stream: &[u8]) -> Option<(u32, u32)> {
             0xC0..=0xC2 => {
                 let h = u16::from_be_bytes([*stream.get(i + 5)?, *stream.get(i + 6)?]);
                 let w = u16::from_be_bytes([*stream.get(i + 7)?, *stream.get(i + 8)?]);
-                return (w > 0 && h > 0).then_some((u32::from(w), u32::from(h)));
+                return (w > 0 && h > 0)
+                    .then_some(((u32::from(w), u32::from(h)), *stream.get(i + 9)?));
             }
             // SOF3 (lossless), SOF5..SOF15 (hierarchical / arithmetic): not supported.
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
@@ -377,6 +378,10 @@ fn dct_jpeg_dims(stream: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+fn dct_jpeg_dims(stream: &[u8]) -> Option<(u32, u32)> {
+    dct_jpeg_header(stream).map(|(dims, _)| dims)
 }
 
 fn is_dct_jpeg(stream: &[u8]) -> bool {
@@ -404,7 +409,10 @@ fn pick_sized_preview(data: &[u8], min_long_edge: u32) -> Option<SizedRawPreview
         };
         let start = pos + rel;
         pos = start + 3;
-        let Some(dims) = dct_jpeg_dims(&data[start..]) else {
+        // Apple ProRAW also embeds smaller one-channel auxiliary images.
+        // Choosing one for the grid or face detector can replace the photo
+        // with a mask. A true monochrome file can still use the full decoder.
+        let Some((dims, 3)) = dct_jpeg_header(&data[start..]) else {
             continue;
         };
         if largest.is_none_or(|(w, h)| dims.0 * dims.1 > w * h) {
@@ -759,6 +767,64 @@ mod tests {
         out.extend_from_slice(&4u16.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn smaller_grayscale_planes_cannot_replace_the_colour_photo() {
+        use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
+        let mut raw = b"camera".to_vec();
+        let mut jpeg = vec![];
+        JpegEncoder::new(&mut jpeg)
+            .encode(&[33; 96 * 64 * 3], 96, 64, ExtendedColorType::Rgb8)
+            .unwrap();
+        raw.extend_from_slice(&jpeg);
+        let mut mask = vec![];
+        JpegEncoder::new(&mut mask)
+            .encode(&[22; 48 * 32], 48, 32, ExtendedColorType::L8)
+            .unwrap();
+        raw.extend_from_slice(&mask);
+        assert_eq!(pick_sized_preview(&raw, 32).unwrap().jpeg, jpeg);
+        assert!(pick_sized_preview(&mask, 32).is_none());
+        assert_eq!(extract_embedded_raw_jpeg_bytes(&mask), Some(mask));
+    }
+
+    #[test]
+    fn raw_tiff_tags_outside_the_first_block_are_available_without_changing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (ext, identifier) in [("CR2", b"II*\0"), ("ORF", b"IIRO"), ("RW2", b"IIU\0")] {
+            let file = dir.path().join(format!("camera.{ext}"));
+            let mut data = identifier.to_vec();
+            data.extend(8u32.to_le_bytes());
+            data.extend(4u16.to_le_bytes());
+            tiff_long_entry(&mut data, 0x0100, 160);
+            tiff_long_entry(&mut data, 0x0101, 120);
+            // Model, stored beyond the first 256 KiB.
+            data.extend(0x0110u16.to_le_bytes());
+            data.extend(2u16.to_le_bytes());
+            data.extend(7u32.to_le_bytes());
+            data.extend(300_000u32.to_le_bytes());
+            data.extend(0x0112u16.to_le_bytes());
+            data.extend(3u16.to_le_bytes());
+            data.extend(1u32.to_le_bytes());
+            data.extend(6u32.to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.resize(300_000, 0);
+            data.extend(b"Sample\0");
+            std::fs::write(&file, &data).unwrap();
+            let info = crate::metadata::extract_metadata(&file).unwrap();
+            let photo = info.photo_meta.unwrap();
+            assert_eq!(photo.camera_model.as_deref(), Some("Sample"));
+            assert_eq!(photo.orientation, Some(6));
+            assert_eq!(
+                info.width, None,
+                "IFD0 thumbnail width must not supersede the photo"
+            );
+            assert_eq!(
+                crate::decode::exif_orientation_from_file(&file),
+                Some(image::metadata::Orientation::Rotate90)
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), data);
+        }
     }
 
     #[test]
