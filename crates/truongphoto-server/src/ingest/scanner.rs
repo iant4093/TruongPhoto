@@ -755,8 +755,8 @@ pub(crate) fn schedule_missing_purge(state: &Arc<AppState>, folder_id: String) {
 }
 
 /// Removes `folder_id`'s files marked missing at or before `missing_before_ms`, and photos left
-/// without any file, with their thumbnails, previews and AI data. Returns whether any photo was
-/// removed. Call only while the folder is verified online.
+/// without any file, with their thumbnails, previews and AI data. Returns whether the library
+/// changed, including a pair becoming a single file. Call only while the folder is online.
 pub(crate) async fn purge_missing_files(
     state: &Arc<AppState>,
     folder_id: &str,
@@ -776,7 +776,7 @@ async fn purge_missing_files_matching(
     let now_ms = Utc::now().timestamp_millis();
     let default_paths_cleanup = state.default_paths.clone();
     let faces_idx = Arc::clone(state.ai.faces_index());
-    let (cleanup_artifacts, cleanup_thumbs_dir, cleanup_cache_dir, removed_assets) = state
+    let (mut cleanup_artifacts, cleanup_thumbs_dir, cleanup_cache_dir, changes) = state
         .db
         .write(move |conn| {
             let tx = conn.transaction()?;
@@ -807,7 +807,7 @@ async fn purge_missing_files_matching(
             };
             let artifacts =
                 crate::ingest::trash_gc::collect_artifacts_for_assets(&tx, &doomed_assets)?;
-            repo::ingest::cleanup_missing_files_matching(
+            let changes = repo::ingest::cleanup_missing_with_changes(
                 &tx,
                 &fid_cleanup,
                 missing_before_ms,
@@ -823,11 +823,23 @@ async fn purge_missing_files_matching(
                 artifacts,
                 PathBuf::from(settings.thumbnails_dir),
                 PathBuf::from(settings.cache_dir),
-                !doomed_assets.is_empty(),
+                changes,
             ))
         })
         .await?;
 
+    cleanup_artifacts
+        .thumb_rel_paths
+        .extend(changes.obsolete_thumbnails);
+    if !changes.obsolete_cache.is_empty() {
+        if let Err(error) = state
+            .cache_mgr
+            .discard_entries(changes.obsolete_cache, &cleanup_cache_dir)
+            .await
+        {
+            tracing::warn!(%error,"could not clean up old paired previews");
+        }
+    }
     crate::ingest::trash_gc::reap_cleanup_artifacts(
         Arc::clone(&state.ai),
         cleanup_thumbs_dir,
@@ -835,7 +847,19 @@ async fn purge_missing_files_matching(
         cleanup_artifacts,
     )
     .await;
-    Ok(removed_assets)
+    for asset_id in changes.new_sources {
+        state.ai.clear_decode_failure(&asset_id);
+    }
+    if !changes.refresh.is_empty() {
+        schedule_pending_refresh(state, changes.refresh);
+    }
+    Ok(changes.removed != 0)
+}
+
+// The caller already holds a folder lock. Let the refresh take its own
+// lock after this scan or watcher pass, then revalidate the pending flag.
+fn schedule_pending_refresh(state: &Arc<AppState>, folders: HashMap<String, Vec<String>>) {
+    tokio::spawn(refresh_restored_files(Arc::clone(state), folders));
 }
 
 /// Hourly: removes photos whose files have been missing longer than the grace period, in online
@@ -1154,7 +1178,7 @@ impl Ingested {
     }
 }
 
-/// Recheck just the originals that could not be identified while in Trash.
+/// Recheck just the originals pending after a restore or a change of display source.
 /// Keep the pending flag on a read failure so a later walk can finish the job.
 pub(crate) async fn refresh_restored_files(
     state: Arc<AppState>,
@@ -1194,6 +1218,7 @@ pub(crate) async fn refresh_restored_files(
             }
         }
         if changed {
+            state.ai.notify_work();
             let _ = state.ws_tx.send(WsServerEvent::FolderChanged {
                 folder_id: folder.id,
                 action: "scanned".into(),
@@ -1434,10 +1459,11 @@ async fn process_candidate_file(
             // the old file's favourite, albums or people.
             purge_missing_files_matching(state, &folder.id, i64::MAX, Some(old.file_id)).await?;
             vacant = true;
-        } else if comparison == ContentMatch::Same {
-            // Only a date change or a reappearing file. Skip the image decoder.
+        } else if comparison == ContentMatch::Same && !old.rescan_required {
+            // A remaining RAW or Live Photo movie can be byte-identical
+            // while still needing its own thumbnail and metadata.
             let reappeared = old.is_missing;
-            if !reappeared && !old.rescan_required && old.mtime_ms == mtime {
+            if !reappeared && old.mtime_ms == mtime {
                 return Ok(Some(Ingested::unchanged(old.asset_id)));
             }
             let touch = move |conn: &mut truongphoto_db::rusqlite::Connection| {

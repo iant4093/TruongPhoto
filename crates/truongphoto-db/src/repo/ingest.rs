@@ -1150,7 +1150,7 @@ pub fn touch_unchanged_file(
         .query_row(
             "UPDATE asset_files SET mtime_ms = ?1, is_missing = 0, rescan_required=0
              WHERE id = ?2 AND asset_id = ?3 AND file_size = ?4 AND mtime_ms = ?5
-               AND partial_blake3 = ?6 AND content_blake3 IS ?7 AND is_missing = ?9 AND rel_path=?10
+               AND partial_blake3 = ?6 AND content_blake3 IS ?7 AND is_missing = ?9 AND rel_path=?10 AND rescan_required=0
                AND (file_size <= ?8 OR content_blake3 IS NOT NULL)
              RETURNING asset_id",
             params![
@@ -1288,11 +1288,13 @@ fn reconcile_ingested_file_inner(
         // Match the preview and AI source. A changed RAW still invalidates
         // full-resolution conversions, but it does not replace the visible
         // companion, reset its face assignments or overwrite its dimensions.
+        // A temporarily missing companion keeps its place until the move
+        // grace period expires. Its return may take the unchanged-file path.
         let raw_behind_companion = existing_role == FileRole::Raw.as_str()
             && conn
                 .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM asset_files
-                  WHERE asset_id=?1 AND file_role='jpeg_companion' AND is_missing=0)",
+                  WHERE asset_id=?1 AND file_role='jpeg_companion')",
                 )?
                 .query_row([&existing_asset_id], |r| r.get::<_, bool>(0))?;
         let replaced = comparison != ContentMatch::Same;
@@ -1810,6 +1812,31 @@ pub fn cleanup_missing_files_matching(
     only_file_id: Option<&str>,
     now_ms: i64,
 ) -> DbResult<usize> {
+    Ok(
+        cleanup_missing_with_changes(conn, folder_id, missing_before_ms, only_file_id, now_ms)?
+            .removed,
+    )
+}
+
+/// Discard only these detached outputs after the write commits. For a
+/// surviving file that has become the display source, its pending scan is
+/// also recorded on disk so the next walk can recover after a shutdown.
+#[derive(Default)]
+pub struct MissingFileCleanup {
+    pub removed: usize,
+    pub obsolete_thumbnails: Vec<String>,
+    pub obsolete_cache: Vec<truongphoto_core::LruCacheEntry>,
+    pub new_sources: Vec<String>,
+    pub refresh: HashMap<String, Vec<String>>,
+}
+
+pub fn cleanup_missing_with_changes(
+    conn: &Connection,
+    folder_id: &str,
+    missing_before_ms: i64,
+    only_file_id: Option<&str>,
+    now_ms: i64,
+) -> DbResult<MissingFileCleanup> {
     with_savepoint(conn, "cleanup_missing_files", || {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT asset_id
@@ -1824,11 +1851,12 @@ pub fn cleanup_missing_files_matching(
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
+        let mut changes = MissingFileCleanup::default();
         if affected_assets.is_empty() {
-            return Ok(0);
+            return Ok(changes);
         }
 
-        let removed = conn.execute(
+        changes.removed = conn.execute(
             "DELETE FROM asset_files WHERE folder_id = ?1 AND is_missing = 1 AND updated_at_ms <= ?2
                AND (?3 IS NULL OR id = ?3)",
             params![folder_id, missing_before_ms, only_file_id],
@@ -1863,75 +1891,82 @@ pub fn cleanup_missing_files_matching(
                     )
                     .optional()?;
 
-                match current_kind.as_deref() {
-                    Some("live_photo") if !rem_ext.eq_ignore_ascii_case("livp") => {
-                        let new_kind = if rem_role == FileRole::LiveVideo.as_str() {
-                            AssetKind::Video.as_str()
-                        } else {
-                            AssetKind::Photo.as_str()
-                        };
-                        conn.execute(
-                            "UPDATE asset_files
-                             SET file_role = 'primary', updated_at_ms = ?1
-                             WHERE id = ?2",
-                            params![now_ms, rem_file_id],
+                let live = current_kind.as_deref() == Some("live_photo")
+                    && !rem_ext.eq_ignore_ascii_case("livp");
+                if live || current_kind.as_deref() == Some("raw_jpg_stack") {
+                    let video = live && rem_role == FileRole::LiveVideo.as_str();
+                    let new_source = video || rem_role == FileRole::Raw.as_str();
+                    let (folder, path, missing) = conn.query_row(
+                        "UPDATE asset_files SET file_role='primary',
+                           rescan_required=CASE WHEN ?3 THEN 1 ELSE rescan_required END,
+                           updated_at_ms=CASE WHEN is_missing=1 THEN updated_at_ms ELSE ?1 END
+                         WHERE id=?2 RETURNING folder_id,rel_path,is_missing",
+                        params![now_ms, rem_file_id, new_source],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, bool>(2)?,
+                            ))
+                        },
+                    )?;
+                    // Even when the cover stays the same, a cached RAW
+                    // conversion or movie is no longer valid for this item.
+                    changes.obsolete_cache.extend(
+                        crate::repo::cache::remove_cache_entries_for_asset(conn, &asset_id)?,
+                    );
+                    if new_source {
+                        let old_thumb: Option<String> = conn.query_row(
+                            "SELECT thumb_rel_path FROM assets WHERE id=?1",
+                            [&asset_id],
+                            |row| row.get(0),
                         )?;
-                        if new_kind == AssetKind::Photo.as_str() {
-                            conn.execute(
-                                "DELETE FROM deterministic_video_meta WHERE asset_id = ?1",
-                                params![asset_id],
-                            )?;
-                            conn.execute(
-                                "UPDATE assets
-                                 SET kind = 'photo',
-                                     primary_file_id = ?1,
-                                     duration_ms = NULL,
-                                     updated_at_ms = ?2
-                                 WHERE id = ?3",
-                                params![rem_file_id, now_ms, asset_id],
-                            )?;
-                            crate::repo::map::sync_asset_geo(conn, &asset_id)?;
-                        } else {
-                            conn.execute(
-                                "UPDATE assets
-                                 SET kind = 'video',
-                                     primary_file_id = ?1,
-                                     updated_at_ms = ?2
-                                 WHERE id = ?3",
-                                params![rem_file_id, now_ms, asset_id],
-                            )?;
+                        changes.obsolete_thumbnails.extend(old_thumb);
+                        forget_vision_results(conn, &asset_id, now_ms)?;
+                        conn.execute(
+                            "DELETE FROM deterministic_photo_meta WHERE asset_id=?1",
+                            [&asset_id],
+                        )?;
+                        conn.execute(
+                            "UPDATE assets SET width=NULL,height=NULL,aspect_ratio=NULL,capture_tz_offset_m=NULL,
+                               capture_at_ms=COALESCE(
+                                 (SELECT capture_at_ms FROM user_overrides WHERE asset_id=?1),
+                                 (SELECT taken_at_ms FROM deterministic_video_meta WHERE asset_id=?1),
+                                 (SELECT mtime_ms FROM asset_files WHERE id=?2))
+                             WHERE id=?1", params![asset_id,rem_file_id])?;
+                        changes.new_sources.push(asset_id.clone());
+                        if !missing {
+                            changes.refresh.entry(folder).or_default().push(path);
                         }
-                    }
-                    Some("raw_jpg_stack") => {
+                    } else {
                         conn.execute(
-                            "UPDATE asset_files
-                             SET file_role = 'primary', updated_at_ms = ?1
-                             WHERE id = ?2",
-                            params![now_ms, rem_file_id],
-                        )?;
-                        conn.execute(
-                            "UPDATE assets
-                             SET kind = 'photo',
-                                 primary_file_id = ?1,
-                                 updated_at_ms = ?2
-                             WHERE id = ?3",
-                            params![rem_file_id, now_ms, asset_id],
+                            "UPDATE assets SET media_revision=media_revision+1 WHERE id=?1",
+                            [&asset_id],
                         )?;
                     }
-                    _ => {
+                    if live && !video {
                         conn.execute(
-                            "UPDATE assets
-                             SET primary_file_id = COALESCE(primary_file_id, ?1),
-                                 updated_at_ms = ?2
-                             WHERE id = ?3",
-                            params![rem_file_id, now_ms, asset_id],
+                            "DELETE FROM deterministic_video_meta WHERE asset_id=?1",
+                            [&asset_id],
                         )?;
                     }
+                    conn.execute(
+                        "UPDATE assets SET kind=CASE WHEN ?4 THEN 'video' ELSE 'photo' END,
+                           primary_file_id=?1, duration_ms=CASE WHEN ?4 THEN duration_ms END, updated_at_ms=?2
+                         WHERE id=?3", params![rem_file_id,now_ms,asset_id,video])?;
+                    crate::repo::map::sync_asset_geo(conn, &asset_id)?;
+                    crate::repo::stacks::reconcile_stacks_for_asset(conn, &asset_id)?;
+                } else {
+                    conn.execute(
+                        "UPDATE assets SET primary_file_id = COALESCE(primary_file_id, ?1),
+                             updated_at_ms = ?2 WHERE id = ?3",
+                        params![rem_file_id, now_ms, asset_id],
+                    )?;
                 }
             }
         }
 
-        Ok(removed)
+        Ok(changes)
     })
 }
 

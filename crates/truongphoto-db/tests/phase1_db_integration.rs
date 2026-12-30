@@ -1075,6 +1075,97 @@ async fn paired_raw_edits_keep_the_visible_companion_and_its_face_choices() {
 }
 
 #[tokio::test]
+async fn expiring_one_half_of_a_pair_refreshes_only_a_new_display_source() {
+    let tmp = TempDir::new();
+    let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
+    db.write(|conn| {
+        use repo::ingest::{
+            cleanup_missing_with_changes, get_folder_file_by_rel_path, mark_files_missing,
+            media_revision, reconcile_ingested_file, touch_unchanged_file,
+        };
+        seed_folder(conn, "f1", "Photos", "/tmp/f1", false);
+        for (idx, live, lose_still) in [(1,false,true), (2,false,false), (3,true,true), (4,true,false)] {
+            let name = format!("pair{idx}");
+            let still = make_still_ingest("f1", &format!("{name}.JPG"), "jpg", 200, None, false);
+            let other = if live {
+                make_video_ingest("f1", &format!("{name}.MOV"), "mov", 220, 2100, None)
+            } else {
+                let mut raw=make_still_ingest("f1", &format!("{name}.CR3"), "cr3", 220, None, true);
+                raw.thumb_rel_path=Some(format!("th/{name}-raw.webp"));
+                raw.thumb_ready=true;
+                raw.width=Some(720);
+                raw.height=Some(480);
+                raw
+            };
+            let id=reconcile_ingested_file(conn,&still)?;
+            assert_eq!(id,reconcile_ingested_file(conn,&other)?);
+            let (gone,left)=if lose_still {(&still,&other)} else {(&other,&still)};
+            let revision = media_revision(conn,&id)?;
+            let cache=LruCacheEntry {
+                cache_key: format!("preview_2048:{id}"), asset_id: Some(id.clone()),
+                kind: CacheEntryKind::Preview2048, rel_path: format!("previews/{id}.webp"),
+                size_bytes: 1024, last_accessed_ms: 2, created_at_ms: 1,
+            };
+            repo::cache::upsert_cache_entry(conn,&cache)?;
+            conn.execute("UPDATE assets SET is_favorite=1 WHERE id=?1",[&id])?;
+            conn.execute("INSERT INTO faces(id,asset_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,vector_id,assigned_by,ignored,created_at_ms,updated_at_ms)
+               VALUES(?1,?1,0.1,0.1,0.2,0.2,0.95,?2,'manual',1,1,1)",params![id,idx])?;
+            let missing=get_folder_file_by_rel_path(conn,"f1",&gone.rel_path)?.unwrap();
+            mark_files_missing(conn,&[missing.file_id],1000)?;
+            assert_eq!(cleanup_missing_with_changes(conn,"f1",999,None,1200)?.removed,0);
+            let load=|cx:&Connection|repo::assets::get_asset_detail(cx,&RbacScope::AdminAll,&id).map(|a|a.unwrap().summary);
+            let file=|cx:&Connection|get_folder_file_by_rel_path(cx,"f1",&left.rel_path).map(|a|a.unwrap());
+            let before=file(conn)?;
+            for commit in [false,true] {
+                assert_eq!(repo::cache::total_cache_bytes(conn)?,1024);
+                assert_eq!(media_revision(conn,&id)?,revision);
+                assert_eq!(file(conn)?,before);
+                let tx=conn.transaction()?;
+                let cleanup=cleanup_missing_with_changes(&tx,"f1",1000,None,1500)?;
+                assert_eq!(cleanup.removed,1);
+                assert_eq!(cleanup.obsolete_cache.len(),1);
+                assert_eq!(cleanup.obsolete_cache[0].cache_key,cache.cache_key);
+                assert_eq!(repo::cache::total_cache_bytes(&tx)?,0);
+                assert_eq!(media_revision(&tx,&id)?,revision+1);
+                let kept=file(&tx)?;
+                assert_eq!(kept.asset_id,id);
+                assert_eq!(kept.file_role,"primary");
+                assert_eq!(kept.rescan_required,lose_still);
+                let summary=load(&tx)?;
+                assert!(summary.is_favorite);
+                assert_eq!(summary.kind,if live && lose_still {AssetKind::Video} else {AssetKind::Photo});
+                assert_eq!(summary.duration_ms,left.duration_ms);
+                let ignored:i64=tx.query_row("SELECT COUNT(*) FROM faces WHERE asset_id=?1 AND ignored=1",[&id],|r|r.get(0))?;
+                assert_eq!(ignored,i64::from(!lose_still));
+                if lose_still {
+                    assert_eq!(cleanup.new_sources,std::slice::from_ref(&id));
+                    assert_eq!(cleanup.obsolete_thumbnails,[still.thumb_rel_path.clone().unwrap()]);
+                    assert_eq!(cleanup.refresh["f1"].as_slice(),std::slice::from_ref(&left.rel_path));
+                    assert!(!summary.thumb_ready);
+                    assert!(summary.thumb_rel_path.is_none());
+                    assert!(summary.width.is_none());
+                    assert_eq!(summary.capture_at_ms,220);
+                    assert!(touch_unchanged_file(&tx,&before,250)?.is_none());
+                    let choices:i64=tx.query_row("SELECT COUNT(*) FROM previous_face_choices WHERE asset_id=?1 AND ignored=1",[&id],|r|r.get(0))?;
+                    assert_eq!(choices,1);
+                    assert_eq!(reconcile_ingested_file(&tx,left)?,id);
+                    assert!(!file(&tx)?.rescan_required);
+                } else {
+                    assert!(cleanup.obsolete_thumbnails.is_empty());
+                    assert!(cleanup.new_sources.is_empty() && cleanup.refresh.is_empty());
+                }
+                assert_eq!(load(&tx)?.thumb_rel_path,left.thumb_rel_path);
+                assert_eq!(load(&tx)?.width,left.width);
+                assert_eq!(load(&tx)?.capture_at_ms,left.capture_at_ms);
+                if commit {tx.commit()?;}
+            }
+        }
+        Ok(())
+    }).await.unwrap();
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn scan_commits_only_adopted_previews_and_detaches_old_cache_with_the_edit() {
     let tmp = TempDir::new();
     let db = DbHandle::open(tmp.path().join("library.db")).unwrap();
