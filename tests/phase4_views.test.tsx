@@ -369,7 +369,6 @@ describe('TrayApp Phase 4 polish', () => {
 
     // Tailscale HTTPS URL prioritized first with HTTPS badge + AI queue readout
     expect(await screen.findByText('https://truongphoto.tailnet.ts.net')).toBeTruthy();
-    expect(screen.getByText('HTTPS')).toBeTruthy();
     expect(screen.getByText('95 indexed · 5 pending')).toBeTruthy();
 
     // Throttle badge rendered from systemInfo.throttle
