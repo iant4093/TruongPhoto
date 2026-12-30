@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { Check, Copy, ExternalLink, Pause, Play, Power, QrCode } from 'lucide-react';
 import { Badge, type BadgeTone } from '../components/ui';
+import { showCutText } from './MiniView';
 import {
   ApiClientError,
   WsClient,
@@ -54,7 +55,7 @@ function resolvePowerBadge(
   if (power?.on_battery || throttle?.on_battery) {
     return { label: 'On Battery', tone: 'warn' };
   }
-  return { label: 'AC Power', tone: 'ok' };
+  return { label: 'Plugged in', tone: 'ok' };
 }
 
 export const TrayApp: React.FC = () => {
@@ -190,9 +191,7 @@ export const TrayApp: React.FC = () => {
         const { initialized, desktop_pin_lock } = result.status;
         setStatusLabel(!initialized ? 'Starting' : desktop_pin_lock ? 'PIN Locked' : 'Signed out');
         setError(
-          !initialized
-            ? 'Complete setup in the main window.'
-            : 'Sign in to TruongPhoto in the main window to see its status here.',
+          !initialized ? 'Complete setup in the main window.' : 'Sign in from the main window.',
         );
         return;
       }
@@ -209,7 +208,7 @@ export const TrayApp: React.FC = () => {
       if (seq !== loadSeqRef.current) return;
       if (err instanceof ApiClientError && err.status === 401) {
         setStatusLabel('Signed out');
-        setError('Sign in to TruongPhoto in the main window to see its status here.');
+        setError('Sign in from the main window.');
       } else {
         setStatusLabel('Offline');
         setError(err instanceof Error ? err.message : String(err));
@@ -338,6 +337,8 @@ export const TrayApp: React.FC = () => {
   const uniqueUrls = Array.from(new Set(rawUrls));
   const activeQrUrl =
     selectedQrUrl && uniqueUrls.includes(selectedQrUrl) ? selectedQrUrl : (uniqueUrls[0] ?? null);
+  // The numbers below stopped updating.
+  const reconnecting = statusLabel === 'Online' && liveStats !== null && !wsConnected;
   const powerBadge = resolvePowerBadge(throttleState, powerState ?? systemInfo?.power ?? null);
 
   return (
@@ -351,9 +352,15 @@ export const TrayApp: React.FC = () => {
           <strong style={{ fontSize: 15, letterSpacing: '-0.01em' }}>TruongPhoto</strong>
         </div>
         <Badge
-          tone={statusLabel === 'Online' ? 'ok' : statusLabel === 'PIN Locked' ? 'warn' : 'muted'}
+          tone={
+            reconnecting || statusLabel === 'PIN Locked'
+              ? 'warn'
+              : statusLabel === 'Online'
+                ? 'ok'
+                : 'muted'
+          }
         >
-          {statusLabel}
+          {reconnecting ? 'Reconnecting' : statusLabel}
         </Badge>
       </div>
 
@@ -371,8 +378,9 @@ export const TrayApp: React.FC = () => {
                 <div className="property-row">
                   <span>AI Index</span>
                   <span className="property-value">
-                    {aiDashboard.queue.indexed_assets.toLocaleString()} indexed ·{' '}
-                    {aiDashboard.queue.pending_assets.toLocaleString()} pending
+                    {aiDashboard.queue.indexed_assets.toLocaleString()} indexed
+                    {aiDashboard.queue.pending_assets > 0 &&
+                      ` · ${aiDashboard.queue.pending_assets.toLocaleString()} pending`}
                   </span>
                 </div>
               )}
@@ -392,16 +400,6 @@ export const TrayApp: React.FC = () => {
                 <span>Uptime</span>
                 <span className="property-value">
                   {liveStats ? formatUptime(liveStats.uptimeSecs) : '—'}
-                </span>
-              </div>
-              <div className="property-row">
-                <span>Telemetry</span>
-                <span className="row" style={{ gap: 5 }}>
-                  <span
-                    className={`ws-dot ${wsConnected ? 'is-connected' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span className="property-value">{wsConnected ? 'Live' : 'Offline'}</span>
                 </span>
               </div>
               <div className="property-row">
@@ -430,22 +428,11 @@ export const TrayApp: React.FC = () => {
               </div>
               <div className="stack" style={{ gap: 4 }}>
                 {uniqueUrls.slice(0, 3).map((url) => {
-                  const isTailscaleHttps = Boolean(
-                    effectiveTailscaleUrl && url === effectiveTailscaleUrl,
-                  );
                   return (
                     <div key={url} className="tray-url-row">
                       <button
                         type="button"
-                        className="button button-quiet"
-                        style={{
-                          padding: '2px 4px',
-                          minHeight: 24,
-                          fontSize: 11,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          minWidth: 0,
-                        }}
+                        className="button button-quiet tray-url"
                         onClick={() =>
                           void openExternalUrl(url).catch((err) =>
                             setError(err instanceof Error ? err.message : String(err)),
@@ -453,10 +440,9 @@ export const TrayApp: React.FC = () => {
                         }
                       >
                         <ExternalLink size={11} />
-                        <span>{url}</span>
+                        <span onMouseEnter={showCutText}>{url}</span>
                       </button>
                       <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-                        {isTailscaleHttps && <Badge tone="ok">HTTPS</Badge>}
                         {uniqueUrls.length > 1 && (
                           <button
                             type="button"
@@ -506,8 +492,11 @@ export const TrayApp: React.FC = () => {
           )}
 
           {error && (
-            <div className="error-banner" role="alert" style={{ marginBottom: 0 }}>
-              {error}
+            <div
+              className={`error-banner tray-message${!systemInfo && statusLabel !== 'Offline' ? ' is-quiet' : ''}`}
+              role="alert"
+            >
+              <span>{error}</span>
               {(!systemInfo || !aiDashboard) && (
                 <button type="button" className="button" onClick={() => void loadTrayState()}>
                   Retry
@@ -536,9 +525,10 @@ export const TrayApp: React.FC = () => {
             <button
               type="button"
               className="button button-primary"
+              aria-label="Open TruongPhoto"
               onClick={() => void handleOpenMain()}
             >
-              Open TruongPhoto
+              Open
             </button>
             <button type="button" className="button" onClick={() => void handleQuit()}>
               <Power size={13} />
