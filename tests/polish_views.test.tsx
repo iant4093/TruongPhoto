@@ -436,13 +436,13 @@ describe('Polished Native UX Features', () => {
     render(<Lightbox />);
 
     const img = await screen.findByAltText('Zoomable Photo');
-    expect(screen.getByText('100%')).toBeTruthy();
+    expect(screen.getByText('Fit')).toBeTruthy();
 
     fireEvent.click(img);
     expect(screen.getByText('2.3×')).toBeTruthy();
 
     fireEvent.click(img);
-    expect(screen.getByText('100%')).toBeTruthy();
+    expect(screen.getByText('Fit')).toBeTruthy();
   });
 
   it('opens custom right-click ContextMenu instead of default browser menu', async () => {

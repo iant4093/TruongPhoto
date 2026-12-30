@@ -287,6 +287,34 @@ describe('Lightbox zoom', () => {
     }
   });
 
+  it('uses the visible RAW for hit testing and restores the preview at fit', async () => {
+    const detail = photoDetail('single-cr3', 'frame.cr3', 'cr3');
+    detail.playback.has_raw = true;
+    const { container, img } = await openViewer(detail);
+    const surface = container.querySelector<HTMLElement>('.lightbox-zoom-surface')!;
+    layOutPortraitPreview(img);
+    fireEvent.load(img);
+    fireEvent.click(screen.getByRole('button', { name: 'RAW' }));
+    const layer = (await screen.findByTestId('lightbox-hires-layer')) as HTMLImageElement;
+    expect(img.style.opacity).toBe('1');
+    expect(screen.getByText(/Loading RAW…/)).toBeTruthy();
+    layOutPortraitPreview(layer);
+    Object.defineProperty(layer, 'naturalWidth', { value: 1000 });
+    fireEvent.load(layer);
+    await screen.findByText(/RAW · 1000 × 500 px/);
+    expect(img.style.opacity).toBe('0');
+    expect(layer.style.opacity).toBe('1');
+    fireEvent.click(img, { clientX: 120, clientY: 250 });
+    expect(surface.style.transform).toContain('scale(2.25)');
+    fireEvent.click(screen.getByRole('button', { name: 'Fit photo to window' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(img.style.opacity).toBe('1');
+    expect(layer.style.opacity).toBe('0');
+    expect(screen.queryByText(/RAW ·/)).toBeNull();
+    fireEvent.click(img, { clientX: 120, clientY: 250 });
+    expect(surface.style.transform).toContain('scale(1)');
+  });
+
   it.each([
     ['jpg', ''],
     ['heic', '&mode=raw_demosaic'],
@@ -309,11 +337,17 @@ describe('Lightbox zoom', () => {
     const current = () => screen.getByTestId('lightbox-hires-layer').getAttribute('src');
     const preview = detail.playback.original_url + '&file_role=jpeg_companion' + mode;
     await waitFor(() => expect(current()).toBe(preview));
-    fireEvent.click(screen.getByRole('button', { name: 'RAW 100%' }));
+    fireEvent.click(screen.getByRole('button', { name: 'RAW' }));
     await waitFor(() =>
       expect(current()).toBe(detail.playback.original_url + '&mode=raw_demosaic'),
     );
+    const layer = screen.getByTestId('lightbox-hires-layer');
+    Object.defineProperty(layer, 'naturalWidth', { value: 640 });
+    Object.defineProperty(layer, 'naturalHeight', { value: 480 });
+    fireEvent.load(layer);
+    await screen.findByText(/RAW · 640 × 480 px/);
     fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(screen.queryByText(/RAW ·/)).toBeNull();
     await waitFor(() => expect(current()).toBe(preview));
     fireEvent.click(screen.getByRole('button', { name: 'Toggle info' }));
     const link = await screen.findByRole('link', { name: 'Download 2026/frame.' + ext });

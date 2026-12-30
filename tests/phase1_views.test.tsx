@@ -269,13 +269,13 @@ describe('Lightbox', () => {
 
     // Wait for asset detail to load and verify 3-tier RAW toggle + Live Photo pill
     const previewBtn = await screen.findByRole('button', { name: 'Preview' });
-    const rawBtn = screen.getByRole('button', { name: 'RAW 100%' });
+    const rawBtn = screen.getByRole('button', { name: 'RAW' });
     const livePill = screen.getByRole('button', { name: /LIVE/i });
     expect(previewBtn).toBeTruthy();
     expect(rawBtn).toBeTruthy();
     expect(livePill).toBeTruthy();
 
-    // Verify switching to RAW 100% keeps base preview mounted (zero flash) while loading mode=raw_demosaic overlay
+    // Verify switching to RAW keeps base preview mounted (zero flash) while loading mode=raw_demosaic overlay
     const img = screen.getByAltText('Tokyo Dusk') as HTMLImageElement;
     expect(img.getAttribute('src')).toContain('/api/media/asset-raw-live/preview');
     fireEvent.click(rawBtn);

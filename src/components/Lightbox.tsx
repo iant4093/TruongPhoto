@@ -160,8 +160,11 @@ export const Lightbox: React.FC = () => {
   const [underlayDismissedUrl, setUnderlayDismissedUrl] = useState<string | null>(null);
   const [readyOverlayUrl, setReadyOverlayUrl] = useState<string | null>(null);
   const [readyOverlayAssetId, setReadyOverlayAssetId] = useState<string | null>(null);
-  const [overlayVisible, setOverlayVisible] = useState(false);
-  const [hiResLoading, setHiResLoading] = useState(false);
+  const [decodedOverlay, setDecodedOverlay] = useState<{
+    url: string;
+    width: number;
+    height: number;
+  } | null>(null);
   const [viewerHidden, setViewerHidden] = useState(pageHidden);
   const [detailAttempt, setDetailAttempt] = useState(0);
   const [previewAttempt, setPreviewAttempt] = useState(0);
@@ -177,6 +180,8 @@ export const Lightbox: React.FC = () => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const visibleOverlayRef = useRef<HTMLImageElement | null>(null);
+  const visiblePhoto = useCallback(() => visibleOverlayRef.current ?? imgRef.current, []);
   const infoDrawerRef = useRef<HTMLElement | null>(null);
   const shareAbortRef = useRef<AbortController | null>(null);
   const activeAssetIdRef = useRef<string | null>(displayedAssetId);
@@ -358,8 +363,7 @@ export const Lightbox: React.FC = () => {
       setLiveVideoReady(false);
       setReadyOverlayUrl(null);
       setReadyOverlayAssetId(null);
-      setOverlayVisible(false);
-      setHiResLoading(false);
+      setDecodedOverlay(null);
       setMediaStateAssetId(targetId);
       setNavDir(dir);
       setLightboxAsset(targetId);
@@ -393,7 +397,7 @@ export const Lightbox: React.FC = () => {
       setMediaStateAssetId(null);
       setReadyOverlayUrl(null);
       setReadyOverlayAssetId(null);
-      setOverlayVisible(false);
+      setDecodedOverlay(null);
       setNavDir('fade');
       setExitingSlide(null);
       prevAssetRef.current = null;
@@ -444,8 +448,7 @@ export const Lightbox: React.FC = () => {
     setPan(ZERO_PAN);
     setReadyOverlayUrl(null);
     setReadyOverlayAssetId(null);
-    setOverlayVisible(false);
-    setHiResLoading(false);
+    setDecodedOverlay(null);
     const alreadyDecoded = decodedUrlSet.has(nextPreview);
     setPreviewLoadedUrl(alreadyDecoded ? nextPreview : null);
     setUnderlayDismissedUrl(alreadyDecoded ? nextPreview : null);
@@ -679,19 +682,22 @@ export const Lightbox: React.FC = () => {
     }
   }, [bumpLibraryRevision, canMutate, currentStackGroupId, displayedAssetId, stackMembers]);
 
-  const clampPan = useCallback((x: number, y: number, targetZoom: number) => {
-    if (targetZoom <= 1.02) return { x: 0, y: 0 };
-    const stage = stageRef.current;
-    const img = imgRef.current;
-    if (!stage || !img) return { x, y };
-    const shown = fittedImageSize(img);
-    const maxX = Math.max(0, (shown.width * targetZoom - stage.clientWidth) / 2 + 48);
-    const maxY = Math.max(0, (shown.height * targetZoom - stage.clientHeight) / 2 + 48);
-    return {
-      x: Math.max(-maxX, Math.min(maxX, x)),
-      y: Math.max(-maxY, Math.min(maxY, y)),
-    };
-  }, []);
+  const clampPan = useCallback(
+    (x: number, y: number, targetZoom: number) => {
+      if (targetZoom <= 1.02) return { x: 0, y: 0 };
+      const stage = stageRef.current;
+      const img = visiblePhoto();
+      if (!stage || !img) return { x, y };
+      const shown = fittedImageSize(img);
+      const maxX = Math.max(0, (shown.width * targetZoom - stage.clientWidth) / 2 + 48);
+      const maxY = Math.max(0, (shown.height * targetZoom - stage.clientHeight) / 2 + 48);
+      return {
+        x: Math.max(-maxX, Math.min(maxX, x)),
+        y: Math.max(-maxY, Math.min(maxY, y)),
+      };
+    },
+    [visiblePhoto],
+  );
 
   const handleToggleFavorite = useCallback(() => {
     if (canMutate && displayedAssetId && activeDetail)
@@ -990,46 +996,26 @@ export const Lightbox: React.FC = () => {
     !viewerHidden && displayedAssetId && !isVideo && fullResUrl && (rawDemosaic || zoom > 1.02),
   );
 
-  useEffect(() => {
-    if (!displayedAssetId || isVideo || !fullResUrl) return;
-    if (!wantsOverlay) {
-      // Only fade out RAW 100% overlay when explicitly toggling a RAW+JPG stack back to Preview at 1x
-      // (keep decoded hi-res overlay mounted for standalone HEIC/TIFF/RAW zoomed back out to 1x).
-      if (
-        !rawDemosaic &&
-        activeDetail?.summary.kind === 'raw_jpg_stack' &&
-        readyOverlayUrl?.includes('mode=raw_demosaic')
-      ) {
-        setOverlayVisible(false);
-      }
-      setHiResLoading(false);
-      return;
-    }
+  const activeOverlayUrl =
+    readyOverlayAssetId === displayedAssetId && readyOverlayUrl === fullResUrl
+      ? readyOverlayUrl
+      : null;
+  // Keep only this element's decoded size. A URL in the navigation cache
+  // does not guarantee that a newly mounted <img> can be shown yet.
+  const overlay = decodedOverlay?.url === activeOverlayUrl ? decodedOverlay : null;
+  const hiResLoading = Boolean(wantsOverlay && !overlay && overlayFailure !== fullResUrl);
 
-    if (overlayFailure === fullResUrl) return;
-    if (readyOverlayUrl !== fullResUrl || readyOverlayAssetId !== displayedAssetId) {
+  useEffect(() => {
+    if (activeOverlayUrl) return;
+    setDecodedOverlay(null);
+    if (wantsOverlay) {
       setReadyOverlayUrl(fullResUrl);
       setReadyOverlayAssetId(displayedAssetId);
-    }
-    if (decodedUrlSet.has(fullResUrl)) {
-      setOverlayVisible(true);
-      setHiResLoading(false);
     } else {
-      setOverlayVisible(false);
-      setHiResLoading(true);
+      setReadyOverlayUrl(null);
+      setReadyOverlayAssetId(null);
     }
-  }, [
-    activeDetail?.summary.kind,
-    displayedAssetId,
-    fullResUrl,
-    isVideo,
-    rawDemosaic,
-    readyOverlayAssetId,
-    readyOverlayUrl,
-    wantsOverlay,
-    overlayFailure,
-    overlayAttempt,
-  ]);
+  }, [activeOverlayUrl, displayedAssetId, fullResUrl, wantsOverlay]);
 
   // Dismiss thumbnail underlay after preview fade completes, even if onTransitionEnd doesn't fire
   // (e.g., prefers-reduced-motion or synchronous HTTP cache hits).
@@ -1040,6 +1026,17 @@ export const Lightbox: React.FC = () => {
     activePreviewUrl &&
     (previewLoadedUrl === activePreviewUrl || decodedUrlSet.has(activePreviewUrl)),
   );
+  // The JPEG and the RAW may have different crops or orientations.
+  // Return to Preview immediately even if we retain the RAW for reuse.
+  const showOverlay = Boolean(overlay && (wantsOverlay || !activePreviewReady || !hasRaw));
+  useEffect(() => {
+    if (zoomRef.current <= 1.02) return;
+    setPan((p) => {
+      const next = clampPan(p.x, p.y, zoomRef.current);
+      return next.x === p.x && next.y === p.y ? p : next;
+    });
+  }, [clampPan, showOverlay]);
+
   useEffect(() => {
     if (!activePreviewUrl || !activePreviewReady || underlayDismissedUrl === activePreviewUrl) {
       return;
@@ -1056,11 +1053,9 @@ export const Lightbox: React.FC = () => {
   useEffect(() => {
     if (!readyOverlayUrl || (!viewerHidden && (wantsOverlay || !activePreviewReady))) return;
     const release = () => {
-      decodedUrlSet.delete(readyOverlayUrl);
       setReadyOverlayUrl(null);
       setReadyOverlayAssetId(null);
-      setOverlayVisible(false);
-      setHiResLoading(false);
+      setDecodedOverlay(null);
       setOverlayFailure(null);
     };
     if (viewerHidden) {
@@ -1078,13 +1073,12 @@ export const Lightbox: React.FC = () => {
   }, [activePreviewReady, activePreviewUrl, error, isVideo, viewerHidden, previewAttempt]);
 
   useEffect(() => {
-    if (!readyOverlayUrl || !hiResLoading || !wantsOverlay) return;
+    if (!activeOverlayUrl || !hiResLoading) return;
     const timer = window.setTimeout(() => {
-      setHiResLoading(false);
-      setOverlayFailure(readyOverlayUrl);
+      setOverlayFailure(activeOverlayUrl);
     }, 45_000);
     return () => window.clearTimeout(timer);
-  }, [hiResLoading, readyOverlayUrl, wantsOverlay, overlayAttempt]);
+  }, [activeOverlayUrl, hiResLoading, overlayAttempt]);
 
   // Native non-passive wheel zoom listener with pointer focal-point anchoring & zero CSS transition jitter.
   useEffect(() => {
@@ -1178,19 +1172,19 @@ export const Lightbox: React.FC = () => {
   const showUnderlay = !previewIsReady || underlayDismissedUrl !== previewUrl;
   const effectiveZoom = mediaStateAssetId === displayedAssetId ? zoom : 1;
   const effectivePan = mediaStateAssetId === displayedAssetId ? pan : ZERO_PAN;
-  const activeOverlayUrl =
-    readyOverlayAssetId === displayedAssetId && readyOverlayUrl === fullResUrl
-      ? readyOverlayUrl
+  const usingHiRes = showOverlay && (rawDemosaic || effectiveZoom > 1.02);
+  const rawSelected = hasRaw && (rawDemosaic || !companion);
+  const rawResolution =
+    rawSelected && usingHiRes && overlay && overlay.width > 0 && overlay.height > 0
+      ? `RAW · ${overlay.width} × ${overlay.height} px`
       : null;
-  const usingHiRes = Boolean(
-    activeOverlayUrl && overlayVisible && (rawDemosaic || effectiveZoom > 1.02),
-  );
+  const rawStatus = rawResolution ?? (rawSelected && hiResLoading ? 'Loading RAW…' : null);
   const liveVideoUrl = activeDetail?.playback.live_video_url ?? mediaLiveVideoUrl(displayedAssetId);
   const currentStackMember = stackMembers.find((m) => m.asset_id === displayedAssetId) ?? null;
 
   const zoomAtPoint = (clientX: number, clientY: number, targetZoom: number) => {
     setAnimateZoom(true);
-    const rect = imgRef.current?.getBoundingClientRect();
+    const rect = visiblePhoto()?.getBoundingClientRect();
     if (rect && rect.width > 0 && rect.height > 0) {
       const cx = rect.left + rect.width / 2;
       const cy = rect.top + rect.height / 2;
@@ -1424,7 +1418,8 @@ export const Lightbox: React.FC = () => {
       return;
     }
     // The image box fills the stage; a click on the empty bars beside the photo doesn't zoom.
-    if (zoom <= 1.02 && !isOverFittedImage(e.currentTarget, e.clientX, e.clientY)) return;
+    if (zoom <= 1.02 && !isOverFittedImage(visiblePhoto() ?? e.currentTarget, e.clientX, e.clientY))
+      return;
     setAnimateZoom(true);
     if (zoom > 1.02) {
       setZoom(1);
@@ -1573,11 +1568,11 @@ export const Lightbox: React.FC = () => {
         ? [
             {
               id: 'lb-zoom',
-              label: zoom > 1.05 ? 'Reset Zoom (100%)' : 'Zoom In (225%)',
+              label: zoom > 1.02 ? 'Fit photo to window' : 'Zoom in to 2.25×',
               icon: <ZoomIn size={14} />,
               onSelect: () => {
                 setAnimateZoom(true);
-                if (zoom > 1.05) {
+                if (zoom > 1.02) {
                   setZoom(1);
                   setPan({ x: 0, y: 0 });
                 } else {
@@ -1633,6 +1628,7 @@ export const Lightbox: React.FC = () => {
 
   const subtitleText = titleDetail
     ? [
+        rawStatus,
         formatDateTime(titleDetail.summary.capture_at_ms),
         titleDetail.photo_meta?.focal_length_mm != null &&
         titleDetail.photo_meta.focal_length_mm > 0
@@ -1706,6 +1702,7 @@ export const Lightbox: React.FC = () => {
             </div>
             <div
               className="view-subtitle"
+              title={subtitleText || undefined}
               style={{
                 marginTop: 0,
                 fontSize: 11,
@@ -1762,9 +1759,13 @@ export const Lightbox: React.FC = () => {
                 type="button"
                 className={`lightbox-pill-btn${rawDemosaic ? ' is-active' : ''}`}
                 aria-pressed={rawDemosaic}
+                title={
+                  rawResolution ??
+                  'View the RAW at its best available resolution. Some cameras use an embedded preview.'
+                }
                 onClick={() => setRawDemosaic(true)}
               >
-                {isMobileViewport ? 'RAW' : 'RAW 100%'}
+                RAW
               </button>
             </div>
           )}
@@ -1791,14 +1792,21 @@ export const Lightbox: React.FC = () => {
               className={`lightbox-pill-btn${hiResLoading ? ' is-loading-hd' : ''}`}
               role="status"
               aria-label={
-                hiResLoading
+                rawStatus ??
+                (hiResLoading
                   ? 'Loading full original resolution'
-                  : usingHiRes
+                  : usingHiRes && !rawSelected
                     ? 'Viewing full original resolution'
-                    : `Zoom ${effectiveZoom.toFixed(1)}×`
+                    : `Zoom ${effectiveZoom.toFixed(1)}×`)
               }
             >
-              {hiResLoading ? 'HD…' : usingHiRes ? 'HD' : `${effectiveZoom.toFixed(1)}×`}
+              {rawSelected
+                ? `${effectiveZoom.toFixed(1)}×`
+                : hiResLoading
+                  ? 'HD…'
+                  : usingHiRes
+                    ? 'HD'
+                    : `${effectiveZoom.toFixed(1)}×`}
             </span>
           )}
 
@@ -1809,17 +1817,21 @@ export const Lightbox: React.FC = () => {
                   type="button"
                   className={`lightbox-pill-btn lightbox-zoom-btn${effectiveZoom > 1.02 ? ' is-active' : ''}${hiResLoading ? ' is-loading-hd' : ''}`}
                   aria-pressed={effectiveZoom > 1.02}
+                  aria-label={effectiveZoom > 1.02 ? 'Fit photo to window' : 'Zoom in to 2.5×'}
                   title={
-                    hiResLoading
+                    rawStatus ??
+                    (hiResLoading
                       ? 'Loading full original resolution…'
-                      : usingHiRes
+                      : usingHiRes && !rawSelected
                         ? 'Viewing full original resolution'
-                        : 'Click photo or button to zoom'
+                        : effectiveZoom > 1.02
+                          ? 'Fit photo to window'
+                          : 'Zoom in to 2.5×')
                   }
                   onClick={togglePixelPeepZoom}
                 >
                   <ZoomIn size={13} />
-                  <span>{effectiveZoom > 1.02 ? `${effectiveZoom.toFixed(1)}×` : '100%'}</span>
+                  <span>{effectiveZoom > 1.02 ? `${effectiveZoom.toFixed(1)}×` : 'Fit'}</span>
                 </button>
               )}
 
@@ -1967,7 +1979,7 @@ export const Lightbox: React.FC = () => {
                 }}
               >
                 {/* Instant cached grid thumbnail underlay stays mounted until preview fade finishes */}
-                {showUnderlay && (
+                {showUnderlay && !showOverlay && (
                   <img
                     className="lightbox-media lightbox-media-underlay"
                     src={thumbUrl}
@@ -2015,15 +2027,16 @@ export const Lightbox: React.FC = () => {
                   }}
                   style={{
                     cursor: effectiveZoom > 1.02 ? (isDragging ? 'grabbing' : 'grab') : 'zoom-in',
-                    opacity: previewIsReady ? 1 : 0,
-                    transition: 'opacity 140ms ease-out',
+                    opacity: previewIsReady && !showOverlay ? 1 : 0,
+                    transition: showUnderlay || showOverlay ? 'opacity 140ms ease-out' : 'none',
                   }}
                 />
 
-                {/* Stacked decoded full-resolution / RAW 100% overlay: fades in seamlessly with zero flash */}
+                {/* Use the decoded layer alone so another crop cannot show through the bars. */}
                 {activeOverlayUrl && (
                   <img
                     key={`original-${activeOverlayUrl}-${overlayAttempt}`}
+                    ref={showOverlay ? visibleOverlayRef : undefined}
                     data-testid="lightbox-hires-layer"
                     className="lightbox-media lightbox-media-overlay"
                     src={activeOverlayUrl}
@@ -2036,10 +2049,12 @@ export const Lightbox: React.FC = () => {
                       const url = activeOverlayUrl;
                       const reveal = () => {
                         if (el.isConnected && readyOverlayUrlRef.current === url) {
-                          decodedUrlSet.add(url);
+                          setDecodedOverlay({
+                            url,
+                            width: el.naturalWidth,
+                            height: el.naturalHeight,
+                          });
                           setOverlayFailure(null);
-                          setOverlayVisible(true);
-                          setHiResLoading(false);
                         }
                       };
                       if (typeof el.decode === 'function') {
@@ -2049,13 +2064,11 @@ export const Lightbox: React.FC = () => {
                       }
                     }}
                     onError={() => {
-                      decodedUrlSet.delete(activeOverlayUrl);
-                      setOverlayVisible(false);
+                      setDecodedOverlay(null);
                       setOverlayFailure(activeOverlayUrl);
-                      setHiResLoading(false);
                     }}
                     style={{
-                      opacity: overlayVisible ? 1 : 0,
+                      opacity: showOverlay ? 1 : 0,
                     }}
                   />
                 )}
