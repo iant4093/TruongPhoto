@@ -48,11 +48,13 @@
 .mini-view.is-entering { animation: motion-rise-in var(--motion-normal) var(--ease-out) backwards; }
 
 /* Theme switch: colors ease over to the new theme (themes.ts sets the class briefly). */
-html.theme-switching,
-html.theme-switching *,
-html.theme-switching *::before,
-html.theme-switching *::after {
-  transition: background-color var(--motion-slow) ease, border-color var(--motion-slow) ease, color var(--motion-slow) ease, fill var(--motion-slow) ease !important;
+@media (prefers-reduced-motion: no-preference) {
+  html.theme-switching,
+  html.theme-switching *,
+  html.theme-switching *::before,
+  html.theme-switching *::after {
+    transition: background-color var(--motion-slow) ease, border-color var(--motion-slow) ease, color var(--motion-slow) ease, fill var(--motion-slow) ease !important;
+  }
 }
 
 /* Pop-up messages slide out instead of vanishing. */
@@ -160,7 +162,10 @@ html.app-hidden *::after { animation-play-state: paused !important; }
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* Even a tiny transition on every property delays height changes by one
+       frame in WebView2. Keep measured chat rows and virtual lists in sync
+       with their scroll positions. Animations above still fire animationend. */
+    transition: none !important;
     scroll-behavior: auto !important;
   }
   img.img-fade { opacity: 1; }

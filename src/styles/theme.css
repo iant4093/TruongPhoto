@@ -379,9 +379,6 @@ input[type='number'].text-input { width: 90px; }
   }
   .mobile-tabbar-item.is-active { color: var(--text-primary); }
 }
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
-}
 
 /* Phase 1: Justified Timeline, Scrubber, Lightbox, Asset Inspector, Upload & Albums */
 /* The virtual grid restores the visible photo after a header or width
@@ -4325,16 +4322,6 @@ input[type="search"]::-webkit-search-decoration {
   .status-pill-btn {
     min-width: 36px;
     padding: 7px 10px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
   }
 }
 
