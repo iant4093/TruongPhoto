@@ -892,7 +892,7 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     .unwrap();
     std::fs::write(
         folder_ro_dir.join("DSC0001.JPG"),
-        make_test_jpeg_bytes(640, 480),
+        make_test_jpeg_bytes(360, 480),
     )
     .unwrap();
 
@@ -1147,6 +1147,45 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
         .unwrap()
         .contains("attachment"));
     assert!(demosaic_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+    // A paired still can require full-size conversion (such as HEIC).
+    // Its dimensions and cache must be independent of the RAW conversion.
+    let (status, headers, converted) = app
+        .send_raw(TestHarness::req_json(
+            Method::GET,
+            &format!(
+                "/api/media/{raw_stack_id}/original?file_role=jpeg_companion&mode=raw_demosaic"
+            ),
+            &[&contrib_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["X-TruongPhoto-Decoder"], "full_decode");
+    let paired = image::load_from_memory(&converted).unwrap();
+    assert_eq!((paired.width(), paired.height()), (360, 480));
+    let (status, _, raw_again) = app
+        .send_raw(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/media/{raw_stack_id}/original?mode=raw_demosaic"),
+            &[&contrib_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(demosaic_bytes, raw_again);
+    let (status, _, _) = app
+        .send_raw(TestHarness::req_json(
+            Method::GET,
+            &format!("/api/media/{png_id}/original?file_role=jpeg_companion&mode=raw_demosaic"),
+            &[&contrib_cookie],
+            &[],
+            None,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // 5d'. A still without a RAW (HEIC/TIFF in real use) zooms into a full-size JPEG, not a 404.
     let (s, hdrs, full_bytes) = app

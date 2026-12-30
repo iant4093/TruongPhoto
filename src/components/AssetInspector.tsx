@@ -1,9 +1,10 @@
 import { FaceReview } from './FaceReview';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, RefreshCw, Star, X } from 'lucide-react';
+import { Download, Plus, RefreshCw, Star, X } from 'lucide-react';
 import {
   addAssetTag,
   getAssetDetail,
+  mediaOriginalUrl,
   refreshOriginalFile,
   removeAssetTag,
   updateAssetOverrides,
@@ -727,6 +728,21 @@ const AssetInspectorView: React.FC<AssetInspectorProps> = ({
             >
               {file.rel_path}
             </div>
+            {files.length > 1 && !file.is_missing && file.file_role !== 'motion_embedded' && (
+              <a
+                className="button file-download"
+                download
+                href={mediaOriginalUrl(summary.id, {
+                  original: shown.playback.original_url,
+                  fileRole: file.file_role,
+                  download: true,
+                })}
+                aria-label={`Download ${file.rel_path}`}
+              >
+                <Download size={14} aria-hidden="true" />
+                Download {file.extension.toUpperCase()}
+              </a>
+            )}
             {user?.role === 'admin' && !file.is_missing && (
               <button
                 type="button"

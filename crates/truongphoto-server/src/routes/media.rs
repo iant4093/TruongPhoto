@@ -880,30 +880,43 @@ pub(crate) async fn original_response(
     );
 
     if query.mode.as_deref() == Some("raw_demosaic") {
-        let raw_file = files
-            .iter()
-            .find(|f| f.file_role == FileRole::Raw && !f.is_missing)
-            .or_else(|| {
-                files
-                    .iter()
-                    .find(|f| is_raw_extension(&f.extension) && !f.is_missing)
-            });
-        // Without a RAW, the viewer asks for this to zoom into a still browsers can't show
-        // (HEIC, TIFF, JPEG XL): it gets a full-resolution JPEG of the primary photo.
-        let is_raw = raw_file.is_some();
-        let raw_file = raw_file
-            .or_else(|| {
-                files.iter().find(|f| {
-                    f.file_role == FileRole::Primary
-                        && !f.is_missing
-                        && matches!(
-                            classify_extension(&f.extension),
-                            Some(MediaCategory::Photo | MediaCategory::Livp)
-                        )
+        // Zoom keeps the selected JPEG/HEIC companion. Only an explicit
+        // RAW selection should switch from the still to its camera negative.
+        let companion = query.file_role.as_deref() == Some(FileRole::JpegCompanion.as_str());
+        let raw_file = if companion {
+            files
+                .iter()
+                .find(|f| f.file_role == FileRole::JpegCompanion && !f.is_missing)
+                .ok_or_else(|| AppError::not_found("Paired still unavailable."))?
+        } else {
+            files
+                .iter()
+                .find(|f| f.file_role == FileRole::Raw && !f.is_missing)
+                .or_else(|| {
+                    files
+                        .iter()
+                        .find(|f| is_raw_extension(&f.extension) && !f.is_missing)
                 })
-            })
-            .ok_or_else(|| AppError::not_found("No RAW file available for asset."))?;
-
+                .or_else(|| {
+                    files.iter().find(|f| {
+                        f.file_role == FileRole::Primary
+                            && !f.is_missing
+                            && matches!(
+                                classify_extension(&f.extension),
+                                Some(MediaCategory::Photo | MediaCategory::Livp)
+                            )
+                    })
+                })
+                .ok_or_else(|| AppError::not_found("No RAW file available for asset."))?
+        };
+        let is_raw = raw_file.file_role == FileRole::Raw || is_raw_extension(&raw_file.extension);
+        // Eviction removes the whole entry directory. A full-size HEIC
+        // and a RAW conversion may both be open on the same photo.
+        let stem = if companion {
+            format!("{stem}-companion")
+        } else {
+            stem
+        };
         let src_path = resolve_asset_file_path_async(&folder, raw_file).await?;
         let cache_dir = PathBuf::from(&settings.cache_dir);
         let p0 = asset_prefix(&asset_id);

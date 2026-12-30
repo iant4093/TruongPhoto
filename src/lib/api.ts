@@ -592,15 +592,15 @@ export const mediaPreviewUrl = (id: string): string =>
 
 export const mediaOriginalUrl = (
   id: string,
-  opts?: { fileRole?: string; mode?: string; download?: boolean },
+  opts?: { fileRole?: string; mode?: string; download?: boolean; original?: string },
 ): string => {
   const query = new URLSearchParams();
   if (opts?.fileRole) query.set('file_role', opts.fileRole);
   if (opts?.mode) query.set('mode', opts.mode);
   if (opts?.download) query.set('download', '1');
   const qs = query.toString();
-  const base = `/api/media/${encodeURIComponent(id)}/original`;
-  return qs ? `${base}?${qs}` : base;
+  const base = opts?.original || `/api/media/${encodeURIComponent(id)}/original`;
+  return qs ? `${base}${base.includes('?') ? '&' : '?'}${qs}` : base;
 };
 
 export function mediaDownloadUrl(id: string, original?: string): string {

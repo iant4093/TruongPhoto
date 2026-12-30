@@ -287,6 +287,44 @@ describe('Lightbox zoom', () => {
     }
   });
 
+  it.each([
+    ['jpg', ''],
+    ['heic', '&mode=raw_demosaic'],
+  ])('keeps the %s companion on zoom until RAW is selected', async (ext, mode) => {
+    const id = 'paired-' + ext;
+    const detail = photoDetail(id, 'frame.cr3', 'cr3');
+    detail.summary.kind = 'raw_jpg_stack';
+    detail.playback.has_raw = true;
+    detail.playback.original_url += '?rev=7';
+    detail.files[0].file_role = 'raw';
+    detail.files.push({
+      ...detail.files[0],
+      id: 'companion',
+      file_role: 'jpeg_companion',
+      rel_path: '2026/frame.' + ext,
+      extension: ext,
+      mime_type: ext === 'jpg' ? 'image/jpeg' : 'image/heic',
+    });
+    await openAndZoom(detail);
+    const current = () => screen.getByTestId('lightbox-hires-layer').getAttribute('src');
+    const preview = detail.playback.original_url + '&file_role=jpeg_companion' + mode;
+    await waitFor(() => expect(current()).toBe(preview));
+    fireEvent.click(screen.getByRole('button', { name: 'RAW 100%' }));
+    await waitFor(() =>
+      expect(current()).toBe(detail.playback.original_url + '&mode=raw_demosaic'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await waitFor(() => expect(current()).toBe(preview));
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle info' }));
+    const link = await screen.findByRole('link', { name: 'Download 2026/frame.' + ext });
+    expect(link.getAttribute('href')).toBe(
+      detail.playback.original_url + '&file_role=jpeg_companion&download=1',
+    );
+    expect(screen.getByRole('link', { name: 'Download 2026/frame.cr3' }).getAttribute('href')).toBe(
+      detail.playback.original_url + '&file_role=raw&download=1',
+    );
+  });
+
   it('zooms an iPhone HEIC into the full-resolution conversion', async () => {
     await openAndZoom(photoDetail('asset-heic', 'IMG_0001.HEIC', 'heic'));
     const hires = await screen.findByTestId('lightbox-hires-layer');

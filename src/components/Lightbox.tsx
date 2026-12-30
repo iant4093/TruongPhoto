@@ -965,20 +965,22 @@ export const Lightbox: React.FC = () => {
   const primaryFile =
     activeDetail?.files.find((f) => f.file_role === 'primary') ?? activeDetail?.files[0];
   const primaryExt = primaryFile?.rel_path.split('.').pop()?.toLowerCase() ?? '';
-  const browserNativeOriginal = ['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'bmp'].includes(
-    primaryExt,
+  // Preview and zoom should show the same version. For a pair, the
+  // original URL by itself points at the RAW even while Preview is selected.
+  const companion = activeDetail?.files.find(
+    (f) => f.file_role === 'jpeg_companion' && !f.is_missing,
   );
-
-  // Zooming shows the original when the browser can draw it; anything else (RAW, HEIC, TIFF,
-  // JPEG XL, Live Photo bundles) comes back from the server as a full-resolution JPEG.
   const fullResUrl = useMemo(() => {
     if (!activeDetail || !displayedAssetId || isVideo) return null;
-    const original = activeDetail.playback.original_url || mediaOriginalUrl(displayedAssetId);
-    if (rawDemosaic || (primaryExt !== '' && !browserNativeOriginal)) {
-      return `${original}${original.includes('?') ? '&' : '?'}mode=raw_demosaic`;
-    }
-    return original;
-  }, [activeDetail, browserNativeOriginal, displayedAssetId, isVideo, primaryExt, rawDemosaic]);
+    const previewFile = rawDemosaic ? undefined : companion;
+    const ext = previewFile?.extension.toLowerCase() || primaryExt;
+    const native = ['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'bmp'].includes(ext);
+    return mediaOriginalUrl(displayedAssetId, {
+      original: activeDetail.playback.original_url,
+      fileRole: previewFile?.file_role,
+      mode: rawDemosaic || (ext !== '' && !native) ? 'raw_demosaic' : undefined,
+    });
+  }, [activeDetail, companion, displayedAssetId, isVideo, primaryExt, rawDemosaic]);
 
   // Zero-flash stacked hi-res / RAW overlay:
   // Keeps the base preview <img> untouched underneath; mounts the overlay <img> at opacity 0
@@ -1176,7 +1178,10 @@ export const Lightbox: React.FC = () => {
   const showUnderlay = !previewIsReady || underlayDismissedUrl !== previewUrl;
   const effectiveZoom = mediaStateAssetId === displayedAssetId ? zoom : 1;
   const effectivePan = mediaStateAssetId === displayedAssetId ? pan : ZERO_PAN;
-  const activeOverlayUrl = readyOverlayAssetId === displayedAssetId ? readyOverlayUrl : null;
+  const activeOverlayUrl =
+    readyOverlayAssetId === displayedAssetId && readyOverlayUrl === fullResUrl
+      ? readyOverlayUrl
+      : null;
   const usingHiRes = Boolean(
     activeOverlayUrl && overlayVisible && (rawDemosaic || effectiveZoom > 1.02),
   );
@@ -1751,7 +1756,7 @@ export const Lightbox: React.FC = () => {
                 aria-pressed={!rawDemosaic}
                 onClick={() => setRawDemosaic(false)}
               >
-                {isMobileViewport ? 'JPG' : 'Preview'}
+                {isMobileViewport && companion ? companion.extension.toUpperCase() : 'Preview'}
               </button>
               <button
                 type="button"

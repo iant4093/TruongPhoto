@@ -855,9 +855,11 @@ input[type='number'].text-input { width: 90px; }
   padding: 16px;
 }
 
-.asset-inspector .refresh-original { margin-top: 8px; min-height: 36px; width: 100%; }
+.asset-inspector .refresh-original,
+.asset-inspector .file-download { margin-top: 8px; min-height: 36px; width: 100%; text-decoration: none; }
 @media (pointer: coarse), (max-width: 600px) {
   .asset-inspector .refresh-original,
+  .asset-inspector .file-download,
   .asset-inspector .button[type='submit'],
   .confirm-dialog[role='alertdialog'] .button { min-height: 44px; }
 }

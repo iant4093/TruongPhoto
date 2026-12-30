@@ -112,6 +112,12 @@ Export keeps the source files intact. If a companion is missing, the app skips t
 
 Results disappear when you sign out or reload. If the server restarts before confirming an export, check the destination contents. TruongPhoto never repeats the copy automatically.
 
+## RAW and JPEG pairs
+
+When a photo has both a RAW and a JPEG or HEIC, the thumbnail, preview, ordinary zoom and face analysis use the companion image. Select **RAW 100%** to inspect the RAW. Open **Info → Stacked Files** to download a specific file. The main download button still saves the primary original.
+
+When a companion joins a previously indexed RAW, the app replaces the preview and checks faces again. An edit to the RAW alone preserves the companion’s face assignments while it is available.
+
 ## Edits in watched folders
 
 Saving changes to a photo refreshes its preview and queues fresh analysis. Reopening the full photo, downloading it or restarting a video checks for an updated version. If a new file has no camera details, GPS coordinates or embedded video, TruongPhoto clears the old file’s details. Your title, rating, favorite and manually set date and location stay with the library entry. An open timeline can pick up individual saves without a reload. If the photo has moved, the app tries to keep its favorites, albums and face assignments.
