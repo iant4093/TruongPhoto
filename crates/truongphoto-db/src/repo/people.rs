@@ -135,7 +135,7 @@ pub fn named_people(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<NamedP
         "SELECT p.id, trim(p.name) FROM people p
          WHERE p.is_hidden = 0 AND trim(p.name) != ''
            AND EXISTS (SELECT 1 FROM faces f JOIN assets a ON a.id = f.asset_id
-                       WHERE f.person_id = p.id AND a.deleted_at_ms IS NULL
+                       WHERE f.person_id = p.id AND f.ignored = 0 AND a.deleted_at_ms IS NULL
                          AND a.is_hidden = 0 AND {allowed})
          ORDER BY p.is_pinned DESC, p.name COLLATE NOCASE, p.id"
     );
@@ -186,7 +186,7 @@ pub fn list_people_filtered(
                SELECT 1
                FROM faces ef
                JOIN assets ea ON ea.id = ef.asset_id
-               WHERE ef.person_id = p.id
+               WHERE ef.person_id = p.id AND ef.ignored = 0
                  AND ea.deleted_at_ms IS NULL
                  AND ea.is_hidden = 0
                  AND {exists_clause}
@@ -530,7 +530,7 @@ pub fn get_person_by_id(
                SELECT 1
                FROM faces ef
                JOIN assets ea ON ea.id = ef.asset_id
-               WHERE ef.person_id = p.id
+               WHERE ef.person_id = p.id AND ef.ignored = 0
                  AND ea.deleted_at_ms IS NULL
                  AND ea.is_hidden = 0
                  AND {exists_clause}
@@ -568,7 +568,7 @@ pub fn list_person_assets(
          AND v.id IN (
              SELECT f.asset_id
              FROM faces f
-             WHERE f.person_id = ?1
+             WHERE f.person_id = ?1 AND f.ignored = 0
          )"
     );
 
@@ -659,7 +659,7 @@ pub fn update_person(
         Some(fid) => {
             let belongs: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM faces WHERE id = ?1 AND person_id = ?2 LIMIT 1",
+                    "SELECT 1 FROM faces WHERE id = ?1 AND person_id = ?2 AND ignored = 0 LIMIT 1",
                     params![fid, person_id],
                     |row| row.get(0),
                 )

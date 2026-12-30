@@ -233,9 +233,9 @@ fn append_deterministic_filters(
         // share a single indexed lookup. An intersection needs one per ID.
         let mut restrict = |predicate: &str| {
             let sql = if is_admin {
-                format!("v.id IN (SELECT f.asset_id FROM faces f WHERE f.person_id {predicate})")
+                format!("v.id IN (SELECT f.asset_id FROM faces f WHERE f.ignored=0 AND f.person_id {predicate})")
             } else {
-                format!("v.id IN (SELECT f.asset_id FROM faces f JOIN people p ON p.id = f.person_id WHERE f.person_id {predicate} AND p.is_hidden = 0)")
+                format!("v.id IN (SELECT f.asset_id FROM faces f JOIN people p ON p.id = f.person_id WHERE f.ignored=0 AND f.person_id {predicate} AND p.is_hidden = 0)")
             };
             where_clauses.push(sql);
         };
@@ -259,11 +259,11 @@ fn append_deterministic_filters(
             params.push(Value::Text(trimmed.to_string()));
             if is_admin {
                 where_clauses.push(format!(
-                    "NOT EXISTS (SELECT 1 FROM faces f_ep WHERE f_ep.asset_id = v.id AND f_ep.person_id = ?{idx})"
+                    "NOT EXISTS (SELECT 1 FROM faces f_ep WHERE f_ep.asset_id = v.id AND f_ep.ignored=0 AND f_ep.person_id = ?{idx})"
                 ));
             } else {
                 where_clauses.push(format!(
-                    "NOT EXISTS (SELECT 1 FROM faces f_ep JOIN people p_ep ON p_ep.id = f_ep.person_id WHERE f_ep.asset_id = v.id AND f_ep.person_id = ?{idx} AND p_ep.is_hidden = 0)"
+                    "NOT EXISTS (SELECT 1 FROM faces f_ep JOIN people p_ep ON p_ep.id = f_ep.person_id WHERE f_ep.asset_id = v.id AND f_ep.ignored=0 AND f_ep.person_id = ?{idx} AND p_ep.is_hidden = 0)"
                 ));
             }
         }
@@ -1003,7 +1003,7 @@ fn append_free_text_metadata_clauses(
             "EXISTS (SELECT 1 FROM media_tags mtq WHERE mtq.asset_id = v.id AND mtq.state = 'active' AND mtq.source != 'ai' AND (' ' || REPLACE(REPLACE(LOWER(mtq.tag), '-', ' '), '_', ' ') || ' ') LIKE ?{tag_word_idx} ESCAPE '\\')"
         ));
         ors.push(format!(
-            "EXISTS (SELECT 1 FROM faces fq JOIN people pq ON pq.id = fq.person_id WHERE fq.asset_id = v.id AND pq.is_hidden = 0 AND {})",
+            "EXISTS (SELECT 1 FROM faces fq JOIN people pq ON pq.id = fq.person_id WHERE fq.asset_id = v.id AND fq.ignored=0 AND pq.is_hidden = 0 AND {})",
             like_expr("pq.name", idx)
         ));
 
@@ -1418,9 +1418,9 @@ fn chat_person_counts(conn: &Connection, scope: &RbacScope) -> DbResult<Vec<(Str
     let mut params_p: Vec<Value> = Vec::new();
     let folder_p = rbac_sql::folder_clause("a", scope, &mut params_p);
     let people_sql = format!(
-        "SELECT TRIM(p.name) AS pname, COUNT(DISTINCT a.id) AS cnt
+        "SELECT TRIM(p.name) AS pname, COUNT(DISTINCT a.rowid) AS cnt
          FROM people p
-         JOIN faces fc ON fc.person_id = p.id
+         JOIN faces fc ON fc.person_id = p.id AND fc.ignored = 0
          JOIN assets a ON a.id = fc.asset_id
          WHERE a.deleted_at_ms IS NULL
            AND a.is_hidden = 0
@@ -2197,6 +2197,56 @@ mod facet_tests {
         ] {
             assert_eq!(chat_collection(path, "Root"), label, "{path}");
         }
+    }
+
+    #[test]
+    fn ignored_assignments_never_count_for_people_or_search() -> DbResult<()> {
+        use crate::repo::people;
+        let mut db = Connection::open_in_memory()?;
+        crate::migrations::run_migrations(&mut db)?;
+        // An older or restored record may retain its assignment after dismissal.
+        db.execute_batch(
+            "INSERT INTO folders(id,name,root_path,created_at_ms,updated_at_ms)
+             VALUES('f','Camera','/f',1,1);
+             INSERT INTO assets(id,folder_id,kind,capture_at_ms,created_at_ms,updated_at_ms)
+             VALUES('a','f','photo',1,1,1),('b','f','photo',2,1,1);
+             INSERT INTO people(id,name,created_at_ms,updated_at_ms)
+             VALUES('x','Alex',1,1),('y','Samira',1,1);
+             INSERT INTO faces(id,asset_id,person_id,bbox_x,bbox_y,bbox_w,bbox_h,det_score,ignored,created_at_ms,updated_at_ms)
+             VALUES('kept','a','x',0,0,0.2,0.2,0.9,0,1,1),
+                   ('wrong','b','x',0,0,0.2,0.2,0.9,1,1,1),
+                   ('dismissed','b','y',0.5,0.5,0.2,0.2,0.9,1,1,1);"
+        )?;
+        for scope in [
+            RbacScope::AdminAll,
+            RbacScope::RestrictedFolders(vec!["f".into()]),
+        ] {
+            assert_eq!(chat_person_counts(&db, &scope)?, vec![("Alex".into(), 1)]);
+            assert_eq!(people::named_people(&db, &scope)?.len(), 1);
+            assert_eq!(people::list_people(&db, &scope)?.len(), 1);
+            assert!(people::get_person_by_id(&db, &scope, "y")?.is_none());
+            assert_eq!(people::list_person_assets(&db, &scope, "x", None, 20)?.2, 1);
+            let include = SearchRequest {
+                person_ids: Some(vec!["x".into()]),
+                ..Default::default()
+            };
+            let exclude = SearchRequest {
+                exclude_person_ids: Some(vec!["x".into()]),
+                ..Default::default()
+            };
+            for (request, id) in [(&include, "a"), (&exclude, "b")] {
+                let page = sql_search_page(&db, &scope, request, None)?;
+                assert_eq!(page.total, 1);
+                assert_eq!(page.items[0].id, id);
+            }
+            let any = SearchRequest::default();
+            assert!(search_metadata_matches(&db, &scope, &any, "Samira", 20)?.is_empty());
+            assert_eq!(
+                search_metadata_matches(&db, &scope, &any, "Alex", 20)?,
+                vec!["a"]
+            );
+        }
+        Ok(())
     }
 
     #[test]
