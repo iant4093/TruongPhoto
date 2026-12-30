@@ -50,6 +50,13 @@ For each library, the new app must accept the same login, keep those records and
 4. Restore a paired snapshot in the disposable account. Check People and image search before resuming analysis. For a database-only restore, review Library health and verify queued repairs after the matching models are available.
 5. Rehearse rollback with the previous executable and its matching pre-upgrade data. Using an older executable by itself does not reverse database changes.
 
+## Check startup and status
+
+- Open a large disposable library while automatic stack ordering is being updated. Compare with a second open after the work completes. Confirm that the timeline and sign-in remain responsive even while the database size is pending. Wait for a fresh size in Server Status.
+- Delay Tailscale status in a test fixture. Check that the library and tray open, the link arrives when available and turning the link off removes the address and QR code. Test both an already connected window and a window that connects after the check finishes.
+- Open Server Status with the keyboard. Tab and Shift+Tab should stay in the panel, and Escape should return focus to its opener. Reopen during the closing animation. Switch to a viewer profile and check the visible folder count without server hardware readings.
+- With browser caching enabled, switch between photo conversations twice. An unchanged thumbnail should use the same versioned address as the timeline. Replace a watched photo with a same-size edit and rescan. Check the image in the open chat, after returning from Timeline, after reopening the saved thread and in the viewer. Compare desktop memory both with and without a tool repeatedly enumerating all accessible controls. Minimize through Windows, wait at least 30 seconds, then restore and navigate. Repeat for close to tray. Check WebView2 working set separately from private commit. Minimize with idle model release disabled and enabled. The model should stay loaded until its usual timeout with release disabled. With release enabled, allow any active reply to finish before checking that the model has unloaded.
+
 ## Check chat and People
 
 - Enter and leave Ask AI several times. A cold app should remain unloaded. On a narrow screen the resource status should be visible above the prompts. Verify that old messages and long result lists load on demand. Switch from People to Ask AI while a confirmation is still visible. Check that you can tap the input and Send, including at phone width with the keyboard open and a multiline draft.
