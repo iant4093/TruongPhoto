@@ -96,6 +96,15 @@ pub(crate) fn row_to_asset_summary(row: &Row<'_>) -> rusqlite::Result<AssetSumma
     let stack_has_edited = stack_role.as_deref() == Some("edited");
     let stack_has_raw = kind == AssetKind::RawJpgStack || stack_role.as_deref() == Some("raw");
 
+    let thumb_rel_path: Option<String> = row.get(10)?;
+    let thumb_ready = row.get::<_, i64>(11)? != 0;
+    // Reuse the timeline URL in chat and search. An absent thumbnail
+    // needs a revalidating URL until the server has created the file.
+    let thumb_v = thumb_rel_path
+        .as_deref()
+        .filter(|path| thumb_ready && !path.is_empty())
+        .map(thumb_version);
+
     Ok(AssetSummary {
         id: row.get(0)?,
         folder_id: row.get(1)?,
@@ -107,8 +116,9 @@ pub(crate) fn row_to_asset_summary(row: &Row<'_>) -> rusqlite::Result<AssetSumma
         aspect_ratio: row.get(7)?,
         is_favorite: row.get::<_, i64>(8)? != 0,
         deleted_at_ms: row.get(9)?,
-        thumb_rel_path: row.get(10)?,
-        thumb_ready: row.get::<_, i64>(11)? != 0,
+        thumb_rel_path,
+        thumb_v,
+        thumb_ready,
         title: row.get(12)?,
         rating: rating.and_then(|v| u8::try_from(v).ok()),
         gps_lat: row.get(14)?,
@@ -1464,11 +1474,9 @@ pub fn get_asset_detail_for_user(
         {
             url.push_str(&suffix);
         }
-        if let Some(rel) = summary.thumb_rel_path.as_deref() {
-            playback
-                .thumb_url
-                .push_str(&format!("?v={}", thumb_version(rel)));
-        }
+    }
+    if let Some(version) = summary.thumb_v {
+        playback.thumb_url.push_str(&format!("?v={version}"));
     }
 
     Ok(Some(AssetDetail {

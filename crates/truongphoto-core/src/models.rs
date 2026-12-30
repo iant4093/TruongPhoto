@@ -298,6 +298,9 @@ pub struct AssetSummary {
     pub is_favorite: bool,
     pub deleted_at_ms: Option<i64>,
     pub thumb_rel_path: Option<String>,
+    /// Identifies the current thumbnail, using the same value as the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_v: Option<i64>,
     pub thumb_ready: bool,
     pub title: Option<String>,
     pub rating: Option<u8>,
@@ -2339,6 +2342,7 @@ mod tests {
                 is_favorite: true,
                 deleted_at_ms: None,
                 thumb_rel_path: Some("as/se/asset-1.webp".to_string()),
+                thumb_v: Some(42),
                 thumb_ready: true,
                 title: Some("Kyoto Trip".to_string()),
                 rating: Some(5),
@@ -2606,6 +2610,7 @@ mod tests {
             is_favorite: true,
             deleted_at_ms: None,
             thumb_rel_path: Some("as/ge/asset-geo-1.webp".to_string()),
+            thumb_v: None,
             thumb_ready: true,
             title: None,
             rating: None,

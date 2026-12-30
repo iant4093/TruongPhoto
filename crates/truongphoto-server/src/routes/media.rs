@@ -374,7 +374,7 @@ pub(crate) async fn serve_file_slice_with_range(
 /// Query string for `GET /api/media/{id}/thumb`.
 #[derive(Debug, Deserialize, Default)]
 pub struct ThumbQuery {
-    /// Asset version from the timeline layout index; enables long-lived browser caching.
+    /// Thumbnail version from the layout or asset summary for long-lived browser caching.
     #[serde(default)]
     pub v: Option<String>,
 }

@@ -901,6 +901,12 @@ async fn same_size_edits_refresh_while_known_copies_and_unverified_trash_stay_sa
         data.file_size = 500_000;
         data.content_blake3 = Some([1; 32]);
         let id = reconcile_ingested_file(conn, &data)?;
+        let initial = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?.unwrap();
+        let original_version = initial.summary.thumb_v.unwrap();
+        assert_eq!(
+            initial.playback.thumb_url,
+            format!("/api/media/{id}/thumb?v={original_version}")
+        );
         let get = || get_folder_file_by_rel_path(conn, "f1", "one.jpg").map(|f| f.unwrap());
         let old = get()?;
         let sample = &data.partial_blake3;
@@ -943,6 +949,13 @@ async fn same_size_edits_refresh_while_known_copies_and_unverified_trash_stay_sa
         assert_eq!(rev()?, before + 1);
         assert!(!get()?.trashed);
         let detail = repo::assets::get_asset_detail(conn, &RbacScope::AdminAll, &id)?.unwrap();
+        let current = repo::assets::thumb_version("th/new.webp");
+        assert_ne!(original_version, current);
+        assert_eq!(detail.summary.thumb_v, Some(current));
+        assert_eq!(
+            detail.playback.thumb_url,
+            format!("/api/media/{id}/thumb?v={current}")
+        );
         assert_eq!(detail.files[0].content_blake3, data.content_blake3);
         assert_eq!(get()?.mtime_ms, 4000);
         conn.execute("UPDATE assets SET deleted_at_ms=456 WHERE id=?1", [&id])?;

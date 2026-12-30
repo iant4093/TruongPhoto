@@ -747,7 +747,7 @@ export const MapView: React.FC = () => {
                     onClick={() => openLightbox(asset.id, stripAssetIds)}
                   >
                     <img
-                      src={mediaThumbUrl(asset.id)}
+                      src={mediaThumbUrl(asset.id, asset.thumb_v)}
                       alt={title}
                       loading="lazy"
                       decoding="async"

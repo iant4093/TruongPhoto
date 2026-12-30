@@ -107,7 +107,12 @@ const TripCard = React.memo(function TripCard({
       data-trip-start={trip.start_ms}
       onClick={() => onOpen(trip)}
     >
-      <img src={mediaThumbUrl(trip.cover.id)} alt="" loading="lazy" decoding="async" />
+      <img
+        src={mediaThumbUrl(trip.cover.id, trip.cover.thumb_v)}
+        alt=""
+        loading="lazy"
+        decoding="async"
+      />
       <span className="trip-card-label">
         <strong>{trip.title}</strong>
         <span>
@@ -382,7 +387,7 @@ const YearReview: React.FC<{ review: YearInReviewResponse }> = ({ review }) => {
                 aria-label={a.title || `Highlight ${i + 1} of ${highlightIds.length}`}
                 onClick={() => openLightbox(a.id, highlightIds)}
               >
-                <img src={mediaThumbUrl(a.id)} alt="" loading="lazy" decoding="async" />
+                <img src={mediaThumbUrl(a.id, a.thumb_v)} alt="" loading="lazy" decoding="async" />
               </button>
             ))}
           </div>

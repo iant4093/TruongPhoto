@@ -177,7 +177,12 @@ export const BlurryPanel: React.FC = () => {
                 aria-label={`Open ${asset.title || 'photo'}`}
                 onClick={() => openLightbox(asset.id, ids)}
               >
-                <img src={mediaThumbUrl(asset.id)} alt="" loading="lazy" decoding="async" />
+                <img
+                  src={mediaThumbUrl(asset.id, asset.thumb_v)}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                />
               </button>
               {canMutate && (
                 <button

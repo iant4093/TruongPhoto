@@ -21,6 +21,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useChatPreviews } from '../../lib/useChatPreviews';
 import { ResourceControls, useRuntime, runtimeLabel } from '../ResourceControls';
 import {
   faceThumbUrl,
@@ -813,6 +814,7 @@ export const ChatView: React.FC = () => {
     [composerDisabled, sendChatPrompt],
   );
 
+  const currentResults = useChatPreviews(chatMessages, expandedHits);
   // Keep the photo grids and formatted replies stable across keystrokes and
   // status polls. The composer has its own, much cheaper render path.
   const messageRows = React.useMemo(
@@ -829,7 +831,7 @@ export const ChatView: React.FC = () => {
 
         const filterChips = buildFilterChips(msg.plan);
         const expanded = expandedHits?.id === msg.id;
-        const hits = expanded ? expandedHits.hits : msg.hits;
+        const hits = currentResults(expanded ? expandedHits.hits : msg.hits);
         const openHit = (hit: SearchHit) => {
           const show = (items: SearchHit[], remaining: string[] = []) => {
             const ids = new Set(items.map((item) => item.asset.id));
@@ -955,7 +957,7 @@ export const ChatView: React.FC = () => {
                           }
                         >
                           <img
-                            src={mediaThumbUrl(hit.asset.id)}
+                            src={mediaThumbUrl(hit.asset.id, hit.asset.thumb_v)}
                             alt={title}
                             loading="lazy"
                             decoding="async"
@@ -1011,6 +1013,7 @@ export const ChatView: React.FC = () => {
       }),
     [
       chatMessages,
+      currentResults,
       activeFilterBarChips,
       cancelHits,
       composerDisabled,

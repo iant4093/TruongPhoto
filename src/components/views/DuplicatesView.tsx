@@ -302,7 +302,7 @@ const DuplicateGroupsPanel: React.FC = () => {
                           onClick={() => openLightbox(asset.id, ids)}
                         >
                           <img
-                            src={mediaThumbUrl(asset.id)}
+                            src={mediaThumbUrl(asset.id, asset.thumb_v)}
                             alt={asset.title ?? 'Photo'}
                             loading="lazy"
                             decoding="async"

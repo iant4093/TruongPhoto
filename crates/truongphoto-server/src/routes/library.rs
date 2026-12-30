@@ -222,6 +222,34 @@ pub async fn list_assets(
     }))
 }
 
+/// Refresh saved results after a folder change without re-running a search,
+/// fetching entire conversations or issuing a request for each thumbnail.
+/// A visible photo with no ready preview has a null version. Omit photos
+/// that are no longer visible to this user, just as when reopening a chat.
+pub async fn thumbnail_versions(
+    rbac: RbacContext,
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<AssetIdsRequest>,
+) -> Result<Json<std::collections::HashMap<String, Option<i64>>>, AppError> {
+    if req.asset_ids.len() > 400 {
+        return Err(AppError::validation(
+            "asset_ids cannot exceed 400 items per request.",
+        ));
+    }
+    let scope = rbac.scope;
+    let versions = state
+        .db
+        .read(move |conn| {
+            let assets = repo::search::load_asset_summaries_by_ids(conn, &scope, &req.asset_ids)?;
+            Ok(assets
+                .into_iter()
+                .map(|(id, asset)| (id, asset.thumb_v))
+                .collect())
+        })
+        .await?;
+    Ok(Json(versions))
+}
+
 /// `GET /api/assets/layout` (Authenticated + RbacContext): compact index of every timeline
 /// tile for the same filters as `GET /api/assets` (cursor and limit are ignored).
 pub async fn list_asset_layout(

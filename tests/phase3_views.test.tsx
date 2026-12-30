@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { AiModelsPanel } from '../src/components/AiModelsPanel';
@@ -12,6 +20,8 @@ import {
   libraryBounds,
 } from '../src/components/views/MapView';
 import { SettingsView } from '../src/components/views/SettingsView';
+import { setDesktopHidden } from '../src/lib/pageVisibility';
+import { useChatPreviews } from '../src/lib/useChatPreviews';
 import { GB, MB } from '../src/lib/format';
 import { useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
@@ -21,6 +31,7 @@ import type {
   AppSettings,
   AssetSummary,
   AuthStatusResponse,
+  ChatMessageView,
   ChatSessionSummary,
   FolderView,
   MapCluster,
@@ -143,7 +154,8 @@ const tokyoVideoAsset: AssetSummary = {
   aspect_ratio: 16 / 9,
   is_favorite: true,
   deleted_at_ms: null,
-  thumb_rel_path: null,
+  thumb_rel_path: 'a/b/video.webp',
+  thumb_v: 7680431122806151,
   thumb_ready: true,
   title: 'Shibuya Rain Clip',
   rating: 5,
@@ -297,6 +309,118 @@ afterEach(() => {
   useAppStore.getState().resetForTest();
   useFeedback.setState({ toasts: [], confirm: null });
   vi.unstubAllGlobals();
+});
+
+describe('Chat photo updates', () => {
+  const hit = (id: string): SearchHit => ({
+    asset: { ...tokyoPhotoAsset, id, thumb_v: 1 },
+    score: 1,
+    match_reasons: [],
+    ocr_snippet: null,
+    timestamp_sec: null,
+  });
+  const replies = (hits: SearchHit[]): ChatMessageView[] => [
+    {
+      role: 'assistant',
+      id: 'a',
+      session_id: 's',
+      content: 'Found photos',
+      plan: null,
+      hits,
+      reranked: false,
+      planner_mode: null,
+      elapsed_ms: 0,
+      created_at_ms: 1,
+    },
+  ];
+  const changed = () =>
+    act(() => {
+      useAppStore.setState((s) => ({ mediaRefresh: s.mediaRefresh + 1 }));
+    });
+
+  it('keeps unchanged thumbnails, updates repeated photos once and omits unavailable results', async () => {
+    const hits = [hit('one'), hit('keep'), hit('one'), hit('gone')];
+    const extra = { hits: [hit('two'), hit('one')] };
+    const messages = replies(hits);
+    const ids: string[][] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      expect(url).toContain('/api/assets/thumbnail-versions');
+      ids.push(JSON.parse(String(init.body)).asset_ids);
+      return jsonResponse({ one: 2, keep: 1, two: null });
+    });
+    const mounted = renderHook(() => useChatPreviews(messages, extra));
+    expect(mounted.result.current(hits)).toBe(hits);
+    expect(ids).toHaveLength(0);
+    changed();
+    await waitFor(() =>
+      expect(mounted.result.current(hits).map((h) => h.asset.thumb_v)).toEqual([2, 1, 2]),
+    );
+    expect(ids).toEqual([['one', 'keep', 'gone', 'two']]);
+    expect(mounted.result.current(extra.hits).map((h) => h.asset.thumb_v)).toEqual([undefined, 2]);
+    expect(mounted.result.current(hits)[1]).toBe(hits[1]);
+    expect(hits[0].asset.thumb_v).toBe(1);
+    mounted.unmount();
+    const again = renderHook(() => useChatPreviews(messages));
+    expect(again.result.current(hits).map((h) => h.asset.thumb_v)).toEqual([2, 1, 2]);
+    expect(ids).toHaveLength(1);
+    again.unmount();
+  });
+
+  it('leaves a pending check when hidden and ignores a late response after switching chats', async () => {
+    const hits = [hit('one')],
+      newer = [hit('one')];
+    const first = replies(hits),
+      second = replies(newer);
+    const requests: { signal: AbortSignal; finish: (value: Response) => void }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((finish) => {
+          requests.push({ signal: init.signal!, finish });
+        }),
+    );
+    const mounted = renderHook((items) => useChatPreviews(items), { initialProps: first });
+    try {
+      act(() => setDesktopHidden(true));
+      changed();
+      expect(requests).toHaveLength(0);
+      act(() => setDesktopHidden(false));
+      await waitFor(() => expect(requests).toHaveLength(1));
+      mounted.rerender(second);
+      expect(requests[0].signal.aborted).toBe(true);
+      await act(async () => requests[0].finish(jsonResponse({ one: 7 })));
+      expect(mounted.result.current(newer)).toBe(newer);
+      expect(requests).toHaveLength(1);
+      mounted.rerender(first);
+      await waitFor(() => expect(requests).toHaveLength(2));
+      await act(async () => requests[1].finish(jsonResponse({ one: 8 })));
+      await waitFor(() => expect(mounted.result.current(hits)[0].asset.thumb_v).toBe(8));
+      expect(mounted.result.current(newer)).toBe(newer);
+    } finally {
+      mounted.unmount();
+      setDesktopHidden(false);
+    }
+  });
+
+  it('bounds each version check and keeps previews on an interrupted request', async () => {
+    const hits = Array.from({ length: 405 }, (_, i) => hit(String(i)));
+    const messages = replies(hits);
+    const sizes: number[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const ids: string[] = JSON.parse(String(init.body)).asset_ids;
+      sizes.push(ids.length);
+      if (sizes.length === 1) throw new Error('offline');
+      return jsonResponse(Object.fromEntries(ids.map((id) => [id, 5])));
+    });
+    const mounted = renderHook(() => useChatPreviews(messages));
+    changed();
+    await waitFor(() => expect(sizes).toEqual([400]));
+    expect(mounted.result.current(hits)).toBe(hits);
+    changed();
+    await waitFor(() => expect(mounted.result.current(hits).at(-1)?.asset.thumb_v).toBe(5));
+    expect(sizes).toEqual([400, 400, 5]);
+    mounted.unmount();
+  });
 });
 
 describe('ChatDrawer & App Ask AI shell integration', () => {
@@ -485,6 +609,9 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
 
     // Inline video hit displays timestamp pill 0:24 and opens Lightbox at timestamp 24
     expect(screen.getByText('0:24')).toBeTruthy();
+    expect(screen.getByAltText('Shibuya Rain Clip').getAttribute('src')).toBe(
+      '/api/media/asset-tokyo-vid/thumb?v=7680431122806151',
+    );
     fireEvent.click(screen.getByRole('button', { name: /Open Shibuya Rain Clip/i }));
     expect(useAppStore.getState().lightboxAssetId).toBe('asset-tokyo-vid');
     expect(useAppStore.getState().lightboxInitialTimestampSec).toBe(24);
@@ -494,6 +621,9 @@ describe('ChatDrawer & App Ask AI shell integration', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Only photos' }));
     });
     expect(await screen.findByText('Narrowed to photos in Tokyo.')).toBeTruthy();
+    expect(screen.getByAltText('Tokyo Ramen Receipt').getAttribute('src')).toBe(
+      '/api/media/asset-tokyo-photo/thumb',
+    );
     expect(sentPrompts).toEqual(['Tokyo videos with Mom', 'Only photos']);
     expect(container.querySelectorAll('.chat-turn.is-user')).toHaveLength(2);
     expect(container.querySelectorAll('.chat-turn.is-assistant')).toHaveLength(2);

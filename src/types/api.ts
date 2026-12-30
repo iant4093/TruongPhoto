@@ -147,7 +147,7 @@ export interface AssetSummary {
   stack_count?: number;
   stack_has_edited?: boolean;
   stack_has_raw?: boolean;
-  /** Thumbnail cache version from the timeline layout index (enables long-lived caching). */
+  /** Thumbnail version shared with the timeline. Absent until a file is ready. */
   thumb_v?: number;
   /** Average thumbnail colour (0xRRGGBB) shown while the thumbnail loads. */
   placeholder_rgb?: number | null;

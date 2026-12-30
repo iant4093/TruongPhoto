@@ -155,7 +155,12 @@ export const OnThisDay: React.FC = () => {
               aria-label={`${plural(y.years_ago, 'year')} ago, ${plural(y.total, 'photo')}`}
               onClick={() => openLightbox(cover.id, ids)}
             >
-              <img src={mediaThumbUrl(cover.id)} alt="" loading="lazy" decoding="async" />
+              <img
+                src={mediaThumbUrl(cover.id, cover.thumb_v)}
+                alt=""
+                loading="lazy"
+                decoding="async"
+              />
               <span className="on-this-day-label">
                 <strong>{y.years_ago === 1 ? '1 year ago' : `${y.years_ago} years ago`}</strong>
                 <span>

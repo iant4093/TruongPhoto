@@ -587,6 +587,13 @@ export const mediaThumbUrl = (id: string, version?: number): string =>
     ? `/api/media/${encodeURIComponent(id)}/thumb?v=${version}`
     : `/api/media/${encodeURIComponent(id)}/thumb`;
 
+export const getThumbnailVersions = (assetIds: string[], signal: AbortSignal) =>
+  request<Record<string, number | null>>('/api/assets/thumbnail-versions', {
+    method: 'POST',
+    body: JSON.stringify({ asset_ids: assetIds }),
+    signal,
+  });
+
 export const mediaPreviewUrl = (id: string): string =>
   `/api/media/${encodeURIComponent(id)}/preview`;
 

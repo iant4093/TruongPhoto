@@ -960,6 +960,7 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     );
 
     let mut tokyo_id = String::new();
+    let mut tokyo_thumb = None;
     let mut png_id = String::new();
     let mut motion_id = String::new();
     let mut live_id = String::new();
@@ -983,6 +984,8 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
         let rel = detail["files"][0]["rel_path"].as_str().unwrap();
         if rel == "tokyo.jpg" {
             tokyo_id = id;
+            tokyo_thumb = item["thumb_v"].as_i64();
+            assert_eq!(item["thumb_v"], detail["summary"]["thumb_v"]);
         } else if rel == "graphic.png" {
             png_id = id;
         } else if rel == "motion.jpg" {
@@ -1054,6 +1057,29 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(hdrs.get(header::CONTENT_TYPE).unwrap(), "image/webp");
     assert!(thumb_bytes.starts_with(b"RIFF") && &thumb_bytes[8..12] == b"WEBP");
+
+    assert_eq!(
+        hdrs.get(header::CACHE_CONTROL).unwrap(),
+        "private, no-cache"
+    );
+    let version = tokyo_thumb.expect("a ready thumbnail provides a version");
+    for (v, expected) in [
+        (version, "private, max-age=31536000, immutable"),
+        (version + 1, "private, no-cache"),
+    ] {
+        let (code, headers, body) = app
+            .send_raw(TestHarness::req_json(
+                Method::GET,
+                &format!("/api/media/{tokyo_id}/thumb?v={v}"),
+                &[&admin_cookie],
+                &[],
+                None,
+            ))
+            .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), expected);
+        assert_eq!(body, thumb_bytes);
+    }
 
     // 5b. /preview -> 200 image/webp + creates lru_cache_entries row
     let (s, hdrs, prev_bytes) = app
@@ -1630,6 +1656,30 @@ async fn phase1_e2e_ingest_media_uploads_rbac_trash_and_albums() {
         ))
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // A chat preview refresh uses the same folder scope as the saved search.
+    let (s, _, visible) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/assets/thumbnail-versions",
+            &[&viewer_cookie],
+            &[],
+            Some(json!({ "asset_ids": [&tokyo_id, &secret_id, &tokyo_id, "missing"] })),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(visible.as_object().unwrap().len(), 1);
+    assert_eq!(visible[&tokyo_id].as_i64(), tokyo_thumb);
+    let (s, _, _) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/assets/thumbnail-versions",
+            &[&viewer_cookie],
+            &[],
+            Some(json!({ "asset_ids": vec![&tokyo_id; 401] })),
+        ))
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 
     // 8. Trash, allow_disk_delete & 30-day auto-purge
     let (s, _, tr_res) = app

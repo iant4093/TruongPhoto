@@ -1,6 +1,7 @@
 import { personFilterChips } from '../lib/chatPeople';
 import React, { useEffect, useRef, useState } from 'react';
 import { MessageSquare, Play, Plus, Send, Sparkles, Trash2, X } from 'lucide-react';
+import { useChatPreviews } from '../lib/useChatPreviews';
 import { mediaThumbUrl } from '../lib/api';
 import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 import { formatLocalDate } from '../lib/format';
@@ -143,6 +144,7 @@ export const ChatDrawer: React.FC = () => {
   const chatSessions = useAppStore((s) => s.chatSessions);
   const activeChatSessionId = useAppStore((s) => s.activeChatSessionId);
   const chatMessages = useAppStore((s) => s.chatMessages);
+  const currentResults = useChatPreviews(chatMessages, null, chatDrawerOpen);
   const chatSending = useAppStore((s) => s.chatSending);
   const aiDashboard = useAppStore((s) => s.aiDashboard);
 
@@ -346,10 +348,11 @@ export const ChatDrawer: React.FC = () => {
                 );
               }
 
+              const hits = currentResults(msg.hits);
               const filterChips = buildFilterChips(msg.plan);
               // A photo can match more than once (a video at several moments): list it once.
               const allHitIds = Array.from(
-                new Set([...msg.hits.map((h) => h.asset.id), ...(msg.remaining_hit_ids ?? [])]),
+                new Set([...hits.map((h) => h.asset.id), ...(msg.remaining_hit_ids ?? [])]),
               );
               const suggestions = msg.plan?.follow_up_suggestions ?? [];
 
@@ -383,9 +386,9 @@ export const ChatDrawer: React.FC = () => {
                       See all results in Ask AI
                     </button>
                   )}
-                  {msg.hits.length > 0 && (
+                  {hits.length > 0 && (
                     <div className="chat-hit-grid">
-                      {msg.hits.map((hit) => {
+                      {hits.map((hit) => {
                         const title = hit.asset.title || hit.asset.camera_model || 'Media item';
                         const hasTs = hit.timestamp_sec != null && hit.timestamp_sec > 0;
                         return (
@@ -398,7 +401,11 @@ export const ChatDrawer: React.FC = () => {
                               openLightbox(hit.asset.id, allHitIds, hit.timestamp_sec ?? null)
                             }
                           >
-                            <img src={mediaThumbUrl(hit.asset.id)} alt={title} loading="lazy" />
+                            <img
+                              src={mediaThumbUrl(hit.asset.id, hit.asset.thumb_v)}
+                              alt={title}
+                              loading="lazy"
+                            />
                             {hasTs && (
                               <span className="search-ts-badge">
                                 <Play size={9} fill="currentColor" />

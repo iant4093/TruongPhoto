@@ -52,7 +52,7 @@ const SearchHitCard: React.FC<{
       <div className="search-hit-thumb">
         {!imgFailed ? (
           <img
-            src={mediaThumbUrl(hit.asset.id)}
+            src={mediaThumbUrl(hit.asset.id, hit.asset.thumb_v)}
             alt={title}
             loading="lazy"
             decoding="async"
