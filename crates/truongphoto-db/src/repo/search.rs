@@ -1333,12 +1333,14 @@ pub fn load_chat_details(
 
     if ready.is_none() {
         basic.person_counts = chat_person_counts(conn, scope)?;
-        basic.folders = chat_collections(conn, scope)?;
     }
+    // A person count needs neither paths nor places. Avoid building a map
+    // of every distinct event folder just to suggest one of them.
     if detail == ChatDetail::People {
         return Ok(basic);
     }
     if ready < Some(ChatDetail::Collections) {
+        basic.folders = chat_collections(conn, scope)?;
         basic.top_places = chat_top_places(conn, scope)?;
     }
     if detail == ChatDetail::Collections {
@@ -2224,10 +2226,7 @@ mod facet_tests {
         let people = load_chat_details(&db, &scope, ChatDetail::People, None)?;
         assert_eq!(people.total_assets, 3);
         assert_eq!(people.person_counts, vec![("Alex".into(), 2)]);
-        assert_eq!(
-            people.folders,
-            vec![("Beach".into(), 2), ("Camera".into(), 2)]
-        );
+        assert!(people.folders.is_empty());
         assert!(people.top_places.is_empty() && people.date_range.is_none());
         let trips = load_chat_details(
             &db,
@@ -2235,6 +2234,10 @@ mod facet_tests {
             ChatDetail::Collections,
             Some((ChatDetail::People, people)),
         )?;
+        assert_eq!(
+            trips.folders,
+            vec![("Beach".into(), 2), ("Camera".into(), 2)]
+        );
         assert_eq!(trips.top_places, vec![("Honolulu".into(), 2)]);
         assert!(trips.date_range.is_none());
         let expected = load_library_chat_summary(&db, &scope)?;

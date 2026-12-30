@@ -1883,6 +1883,9 @@ pub async fn send_message(
             if let Some((first_folder, _)) = library_summary.folders.first() {
                 plan.follow_up_suggestions
                     .push(format!("Show me {first_folder}"));
+            } else if requested == Some(ChatDetail::People) && library_summary.total_assets > 0 {
+                plan.follow_up_suggestions
+                    .push("Which folders are in my library?".into());
             }
             plan.follow_up_suggestions
                 .push("Show me my best photos".to_string());
