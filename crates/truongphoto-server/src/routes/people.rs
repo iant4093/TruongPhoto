@@ -672,7 +672,9 @@ mod face_crop_tests {
             bbox_w: 0.30,
             bbox_h: 0.25,
         };
-        let pixels = |src| face_crop_source(src, dir.path()).unwrap().get_pixel(0, 0).0;
+        let pixels = |src: &truongphoto_db::repo::ai::FaceThumbSource| {
+            face_crop_source(src, dir.path()).unwrap().get_pixel(0, 0).0
+        };
         RgbImage::from_pixel(320, 240, Rgb([0, 255, 0]))
             .save(&legacy)
             .unwrap();
