@@ -120,7 +120,7 @@ jobs:
         include:
           - name: macOS
             os: macos-26
-            bundles: app,dmg
+            bundles: app
           - name: Windows
             os: windows-latest
             bundles: nsis
@@ -211,6 +211,11 @@ jobs:
           ' "$updater")
           npx tauri build --bundles "$BUNDLES" --config "$config" -- --locked
 
+      - name: Mac installer window
+        # Sets MAKE_DMG, used below: a designed window instead of Tauri's plain one.
+        if: runner.os == 'macOS'
+        uses: iant4093/TruongTemplate/.github/actions/mac-dmg@22b3e57903af12bf95220ca626a59cd6793047b1 # 2026-12-31
+
       - name: Collect installers
         shell: bash
         env:
@@ -225,9 +230,7 @@ jobs:
             b="$(dirname "${{ inputs.tauri_conf }}")/target/release/bundle"
           fi
           if [ "$RUNNER_OS" = "macOS" ]; then
-            dmgs=("$b"/dmg/*.dmg)
-            [ "${#dmgs[@]}" -eq 1 ] || { echo "Expected 1 macOS DMG, found ${#dmgs[@]}" >&2; exit 1; }
-            cp "${dmgs[0]}" "release-assets/$APP_NAME-macOS.dmg"
+            "$MAKE_DMG" "$b/macos/$APP_NAME.app" "release-assets/$APP_NAME-macOS.dmg"
             if [ -f "$b/macos/$APP_NAME.app.tar.gz.sig" ]; then
               cp "$b/macos/$APP_NAME.app.tar.gz" "release-assets/$APP_NAME-macOS.app.tar.gz"
               cp "$b/macos/$APP_NAME.app.tar.gz.sig" "release-assets/$APP_NAME-macOS.app.tar.gz.sig"
