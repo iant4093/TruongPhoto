@@ -426,20 +426,26 @@ export const App: React.FC = () => {
     let active = true;
     void import('@tauri-apps/api/event')
       .then(({ listen }) =>
-        listen<{ success: boolean; filename?: string | null; path?: string | null }>(
-          'desktop-download-finished',
-          (event) => {
-            if (!active) return;
-            const { success, filename } = event.payload ?? { success: false };
-            if (success) {
-              notifySuccess(
-                filename ? `Saved ${filename} to Downloads` : 'Download saved to Downloads',
-              );
-            } else {
-              notifyError('Could not complete file download.');
-            }
-          },
-        ),
+        listen<{
+          success: boolean;
+          filename?: string | null;
+          path?: string | null;
+          destinationUnavailable?: boolean;
+        }>('desktop-download-finished', (event) => {
+          if (!active) return;
+          const { success, filename } = event.payload ?? { success: false };
+          if (success) {
+            notifySuccess(
+              filename ? `Saved ${filename} to Downloads` : 'Download saved to Downloads',
+            );
+          } else {
+            notifyError(
+              event.payload?.destinationUnavailable
+                ? 'Could not save the file. Check that your Downloads folder is writable and try again.'
+                : 'Could not complete file download.',
+            );
+          }
+        }),
       )
       .then((fn) => {
         if (active) unlisten = fn;

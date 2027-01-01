@@ -27,6 +27,7 @@ mod tray_popover;
 mod updater;
 
 pub mod commands;
+mod downloads;
 mod local_server;
 pub mod power;
 
@@ -387,9 +388,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .or_else(|| app.path().home_dir().ok().map(|h| h.join("Downloads")));
 
-    let download_names: Arc<Mutex<std::collections::HashMap<String, String>>> =
-        Arc::new(Mutex::new(std::collections::HashMap::new()));
-    let dl_name_cb = Arc::clone(&download_names);
+    let downloads = Mutex::new(downloads::Downloads::default());
 
     let builder = tauri::WebviewWindowBuilder::new(app, "main", main_url)
         .title("TruongPhoto")
@@ -415,31 +414,24 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 if !local_server::is_allowed_navigation_url(&url, bound_port) {
                     return false;
                 }
-                if let Some(ref dl_dir) = downloads_root {
-                    let _ = std::fs::create_dir_all(dl_dir);
-                    let suggested = destination
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("download.bin")
-                        .to_string();
-                    let target = unique_download_path(dl_dir, &suggested);
-                    let final_name = target
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_string)
-                        .unwrap_or(suggested);
-                    dl_name_cb
-                        .lock()
-                        .insert(url.as_str().to_string(), final_name);
-                    *destination = target;
-                }
+                let target = downloads_root
+                    .as_deref()
+                    .and_then(|dir| downloads.lock().reserve(url.as_str(), dir, destination));
+                let Some(target) = target else {
+                    // A rejected download may never reach the Finished callback.
+                    let _ = webview.emit(
+                        "desktop-download-finished",
+                        serde_json::json!({ "success": false, "destinationUnavailable": true }),
+                    );
+                    return false;
+                };
+                *destination = target;
                 true
             }
             tauri::webview::DownloadEvent::Finished {
                 url, path, success, ..
             } => {
-                let mapped_name = dl_name_cb.lock().remove(url.as_str());
+                let mapped_name = downloads.lock().finish(url.as_str());
                 let filename = path
                     .as_ref()
                     .and_then(|p| p.file_name())
@@ -517,31 +509,6 @@ async fn photo_busy_reason(state: &truongphoto_server::state::AppState) -> Optio
         Ok(_) => Some("Photos are being imported, exported or scanned".into()),
         Err(_) => Some("Could not check for active photo jobs".into()),
     }
-}
-
-fn unique_download_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf {
-    let base_path = std::path::Path::new(filename);
-    let stem = base_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download");
-    let ext = base_path.extension().and_then(|s| s.to_str());
-    let first = dir.join(filename);
-    if !first.exists() {
-        return first;
-    }
-    for n in 1..10_000u32 {
-        let candidate_name = match ext {
-            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
-            _ => format!("{stem} ({n})"),
-        };
-        let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    first
 }
 
 /// The tray menu's own item: copies the server's address for the phone or another computer.
