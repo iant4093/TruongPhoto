@@ -118,9 +118,15 @@ Export keeps the source files intact. If a companion is missing, the app skips t
 
 Results disappear when you sign out or reload. If the server restarts before confirming an export, check the destination contents. TruongPhoto never repeats the copy automatically.
 
+## Finding a photo on the offline map
+
+**Fit All** frames your geotagged photos. The bundled map shows roads, coastlines and nearby place names without sending locations to a map provider. It opens at a regional scale for photos taken in one spot. Select a group of photos to browse it. If it covers different locations, the map can zoom in to separate them. You can also pinch, scroll or use the keyboard to zoom further. The built-in world map has limited detail at street level.
+
 ## Viewing and refreshing RAW photos
 
 When a photo has both a RAW and a JPEG or HEIC, the thumbnail, preview, ordinary zoom and face analysis use the companion image. Select **RAW** to inspect the best available image from the RAW file. The viewer shows the dimensions of the image it displays. Some cameras provide only a small embedded preview. For example, a Panasonic RW2 may show 5184 × 3888 in **Info** and 1920 × 1440 in **RAW**. The first size describes the camera image area. The second tells you how much detail you can see when you zoom. **Fit** scales the image to the window. Zoom levels are relative to that view. Open **Info → Stacked Files** to download a specific file. The main download button still saves the primary original.
+
+For supported Canon HDR PQ files, TruongPhoto can display a full-size image stored inside the file. The same color conversion is used when browsing and zooming. An installed LibRaw decoder still takes priority at full resolution. Other RAW formats depend on the available decoders. If decoding fails, the viewer can show an embedded preview. On macOS 15, for example, some Fujifilm RAF files may show a smaller image than on macOS 26. Download the original for editing.
 
 A copy of either file also counts as the same sighting when People has matching file information. When a companion joins a previously indexed RAW, the app replaces the preview and checks faces again. An edit to the RAW alone preserves the companion’s face assignments while it is available.
 

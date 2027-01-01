@@ -4,13 +4,13 @@
 - Before emptying Trash, check any files saved under reused names. Older entries may still show the previous photo, date or location. Review these before sharing.
 - Open photos refresh when a watched file changes. In Recently deleted, use Select protected and Restore to recheck uncertain edits. Cleanup skips them.
 - If an old RAW or Live Photo pair spans two watched folders, the update separates the entries and keeps your edits on the still photo.
-- RAW shows the available resolution. Canon HDR previews on Mac use the camera’s embedded image. In Stacked Files, download either file in a pair or use Refresh from disk to repair a standalone RAW preview.
+- RAW shows the available resolution. Canon HDR zoom uses the camera’s full-size image when available to keep the preview and zoom consistent. In Stacked Files, download either file in a pair or use Refresh from disk to repair a standalone RAW preview.
 - For an edit missed while the app was closed, an administrator can choose Refresh from disk in photo details.
 - Uploads now compare the entire file. After an interruption, check affected filenames and continue with unsent files.
 - Browse Ask AI and run common searches in Balanced mode without loading a chat model. Use Show results now to skip a photo check. Stop restores your draft without sending it again. AI status recovers after a lost connection.
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.
 - People counts stacks, copies and continuous bursts once. Preview repairs before merging. In photo details, expand possible faces to review weak detections.
 - Simultaneous desktop downloads keep separate filenames. Folder exports keep pairs together and delay automatic restarts while copying. Retry skipped items in Server Status.
-- Browse large albums with less memory. Ask AI and search reuse timeline thumbnails. Open chats, map pins and album covers refresh after edits. Favorites sync across windows. Switch years in Memories without reloading every trip.
+- Browse large albums with less memory. Ask AI and search reuse timeline thumbnails. Open chats, map pins and album covers refresh after edits. The offline map shows place names and the surrounding area. Favorites sync across windows. Switch years in Memories without reloading every trip.
 - You can sign in during large photo ranking updates. The library opens while Tailscale and database size checks finish. Mini view updates its links and QR code automatically. Windows can reclaim more memory while the app is minimized.
 - Video conversion starts on Play. Mac playback can retry in software when hardware encoding fails. Idle models release more reliably when you close to the tray. On Mac, the model also stops if the app quits unexpectedly.
