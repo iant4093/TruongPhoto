@@ -1,3 +1,4 @@
+import { withDeadline } from '../lib/connection';
 import { observeVisibility, pageHidden } from '../lib/pageVisibility';
 import { useEffect, useState } from 'react';
 import { askAiLabel } from '../lib/aiCatalog';
@@ -15,34 +16,52 @@ import {
 } from '../lib/api';
 
 const eventName = 'tp-runtime-change';
+
+// Undefined while opening, null if we have no reading yet. Preserve the last
+// policy on a failed refresh so Unload stays available during an outage.
+type RuntimeSnapshot = RuntimeStatus & { reviewId?: string; stale?: boolean };
+
 export function useRuntime(working = false, details = false, activeRequest?: () => string | null) {
-  const [status, setStatus] = useState<RuntimeStatus & { reviewId?: string }>();
+  const [status, setStatus] = useState<RuntimeSnapshot | null>();
   useEffect(() => {
     let timer = 0;
     let pending: AbortController | undefined;
     const refresh = async () => {
       window.clearTimeout(timer);
       pending?.abort();
+      pending = undefined;
       if (pageHidden()) return;
       const controller = new AbortController();
       pending = controller;
       const requestId = working ? activeRequest?.() : null;
-      const data = await getRuntime(details, controller.signal, requestId).catch(() => undefined);
-      if (controller.signal.aborted) return;
+      const data = await withDeadline(
+        (signal) => getRuntime(details, signal, requestId),
+        10_000,
+        'AI status took too long.',
+        controller,
+      ).catch(() => undefined);
+      // A deadline must resume polling. A newer read, hiding the window or
+      // unmounting the view owns the next refresh and cancels this one.
+      if (pending !== controller) return;
       pending = undefined;
       if (data?.phase) {
         const next = requestId && data.reviewing ? { ...data, reviewId: requestId } : data;
         setStatus((prev) =>
           !details && JSON.stringify(prev) === JSON.stringify(next) ? prev : next,
         );
+      } else {
+        setStatus((prev) =>
+          prev && !prev.stale ? { ...prev, stale: true, reviewId: undefined } : (prev ?? null),
+        );
       }
-      timer = window.setTimeout(refresh, working || data?.busy ? 1500 : 10000);
+      timer = window.setTimeout(refresh, working || data?.busy ? 1500 : data?.phase ? 10000 : 5000);
     };
     void refresh();
     const stopObserving = observeVisibility(refresh);
     window.addEventListener(eventName, refresh);
     return () => {
       pending?.abort();
+      pending = undefined;
       window.clearTimeout(timer);
       stopObserving();
       window.removeEventListener(eventName, refresh);
@@ -57,7 +76,8 @@ const size = (v?: number) =>
     : v < 1073741824
       ? `${Math.round(v / 1048576)} MiB`
       : `${(v / 1073741824).toFixed(1)} GiB`;
-export function runtimeLabel(status: RuntimeStatus) {
+export function runtimeLabel(status: RuntimeSnapshot | null) {
+  if (!status || status.stale) return 'AI status unavailable · retrying…';
   if (status.mode === 'gaming')
     return status.automatic ? 'Automatic Gaming · Basic search' : 'Gaming · Basic search';
   if (status.pressure && !status.busy) return 'Low memory · Basic search';
@@ -78,29 +98,35 @@ export function ResourceControls({
   status,
 }: {
   variant?: 'chat' | 'tray' | 'status' | 'settings' | 'hint';
-  status: RuntimeStatus | undefined;
+  status: RuntimeSnapshot | null | undefined;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<'save' | 'release' | null>(null);
+  const busy = pendingAction !== null;
   const [error, setError] = useState('');
   const p = status?.policy;
+  if (status === null && variant !== 'chat' && variant !== 'hint') {
+    return <span role="status">{runtimeLabel(status)}</span>;
+  }
   if (!status || !p) return null;
   const gaming = status.mode === 'gaming';
   const resumeMode = status.automatic && p.mode !== 'gaming' ? p.mode : 'balanced';
   const action = async (patch?: Partial<ResourcePolicy>) => {
-    setBusy(true);
+    setPendingAction(patch ? 'save' : 'release');
     setError('');
     try {
       if (patch) await setResources(patch);
       else await unloadAi();
-      window.dispatchEvent(new Event(eventName));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not change AI resources');
     } finally {
-      setBusy(false);
+      setPendingAction(null);
+      // The server can finish a change after a lost acknowledgement.
+      window.dispatchEvent(new Event(eventName));
     }
   };
   const preset = (mode: ResourcePolicy['mode']) => void action({ mode });
   const lighter =
+    !status.stale &&
     status.memory_limited &&
     !gaming &&
     !status.pressure &&
@@ -144,7 +170,7 @@ export function ResourceControls({
           onClick={() => preset(gaming ? resumeMode : 'gaming')}
         >
           <Gamepad2 size={14} />
-          <span>{gaming ? 'Exit gaming' : 'Gaming'}</span>
+          <span>{pendingAction === 'save' ? 'Saving…' : gaming ? 'Exit gaming' : 'Gaming'}</span>
         </button>
       )}
       <button
@@ -156,13 +182,19 @@ export function ResourceControls({
         onClick={() => void action()}
       >
         <Power size={14} />
-        <span>{busy ? 'Releasing…' : 'Unload AI'}</span>
+        <span>{pendingAction === 'release' ? 'Releasing…' : 'Unload AI'}</span>
       </button>
       {error && <span role="alert">{error}</span>}
     </>
   );
   if (variant === 'chat') return controls;
-  if (variant === 'tray') return <div className="tray-actions-row">{controls}</div>;
+  if (variant === 'tray')
+    return (
+      <div className="tray-actions-row">
+        {controls}
+        {status.stale && <span role="status">{runtimeLabel(status)}</span>}
+      </div>
+    );
   return (
     <section className="resource-controls" aria-label="Performance and AI resources">
       <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
@@ -170,6 +202,7 @@ export function ResourceControls({
         <span className="badge">{runtimeLabel(status)}</span>
         {controls}
       </div>
+      {status.stale && <small role="status">Showing the last known settings and readings.</small>}
       <div className="resource-metrics">
         <span>
           Server + chat <b>{size(status.ram_bytes)}</b>

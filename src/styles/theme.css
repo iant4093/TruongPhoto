@@ -3450,7 +3450,7 @@ input[type='number'].text-input { width: 90px; }
   color: var(--text-primary);
 }
 
-.status-section h4 {
+.status-section h3 {
   margin: 0 0 8px;
   font-size: 11px;
   text-transform: uppercase;

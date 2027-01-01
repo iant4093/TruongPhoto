@@ -9,6 +9,7 @@
 import React from 'react';
 import { Settings as SettingsIcon } from 'lucide-react';
 import { StatusBanner } from './Feedback';
+import { dialogTriggerProps } from '../lib/dialogFocus';
 
 type Icon = React.ComponentType<{ size?: number; strokeWidth?: number }>;
 
@@ -95,6 +96,7 @@ export function Sidebar<K extends string>({
             className={`sidebar-resources sidebar-status-trigger ${(status.isActive ?? active === status.page) ? 'is-active' : ''}`}
             aria-pressed={status.onOpen ? !!status.isActive : undefined}
             title={status.title}
+            {...(status.onOpen ? dialogTriggerProps : {})}
             onClick={() => (status.onOpen ? status.onOpen() : onSelect(status.page))}
           >
             {status.rows.map((row) => (

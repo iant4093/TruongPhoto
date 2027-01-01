@@ -80,6 +80,44 @@ describe('AI resources and browser memory', () => {
     expect(screen.queryByText(/model paused/)).toBeNull();
   });
 
+  it.each([
+    ['Gaming', 'Saving…', '/api/admin/ai/resources'],
+    ['Unload AI now', 'Releasing…', '/api/admin/ai/unload'],
+  ])(
+    'checks status after a lost %s response without repeating the action',
+    async (label, progress, endpoint) => {
+      vi.useFakeTimers();
+      const refresh = vi.fn();
+      window.addEventListener('tp-runtime-change', refresh);
+      try {
+        const fetch = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(() => {}));
+        vi.stubGlobal('fetch', fetch);
+        render(<ResourceControls variant="chat" status={status} />);
+        const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+        fireEvent.click(button);
+        expect(fetch.mock.calls[0][0]).toBe(endpoint);
+        expect(fetch.mock.calls[0][1].method).toBe('POST');
+        expect(screen.getByText(progress)).toBeTruthy();
+        if (label === 'Gaming') expect(screen.getByText('Unload AI')).toBeTruthy();
+        expect(button.disabled).toBe(true);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30_001);
+        });
+        expect(fetch.mock.calls[0][1].signal?.aborted).toBe(true);
+        expect(screen.getByRole('alert').textContent).toMatch(/could not confirm/i);
+        expect(button.disabled).toBe(false);
+        expect(refresh).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60_000);
+        });
+        expect(fetch).toHaveBeenCalledTimes(1);
+      } finally {
+        window.removeEventListener('tp-runtime-change', refresh);
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('offers a smaller chat configuration without changing tiers or reserves', async () => {
     const patches: unknown[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {

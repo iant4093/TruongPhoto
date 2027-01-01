@@ -1922,18 +1922,24 @@ export const getRuntime = (details = false, signal?: AbortSignal, requestId?: st
     headers: requestId ? { 'X-Chat-Request': requestId } : undefined,
     signal,
   });
+// Bound the control request, never the time a model may spend answering.
+// The server may complete a change if the acknowledgement gets lost.
+function chatControl<T = void>(path: string, options: RequestOptions = {}) {
+  return withDeadline(
+    (signal) => request<T>(path, { ...options, method: 'POST', signal }),
+    30_000,
+    'Could not confirm the change. Check AI status before trying again.',
+  );
+}
 export const skipChatReview = (id: string) =>
-  request<void>(`/api/chat/skip-review/${encodeURIComponent(id)}`, { method: 'POST' });
-export const stopChat = (id: string) =>
-  request<void>(`/api/chat/stop/${encodeURIComponent(id)}`, { method: 'POST' });
+  chatControl(`/api/chat/skip-review/${encodeURIComponent(id)}`);
+export const stopChat = (id: string) => chatControl(`/api/chat/stop/${encodeURIComponent(id)}`);
 export const unloadAi = (hidden = false) =>
-  request<void>('/api/admin/ai/unload' + (hidden ? '?hidden=true' : ''), {
-    method: 'POST',
+  chatControl('/api/admin/ai/unload' + (hidden ? '?hidden=true' : ''), {
     keepalive: hidden,
   });
 export const setResources = (policy: Partial<ResourcePolicy>) =>
-  request<ResourcePolicy>('/api/admin/ai/resources', {
-    method: 'POST',
+  chatControl<ResourcePolicy>('/api/admin/ai/resources', {
     body: JSON.stringify(policy),
   });
 export const resolveChatPlan = (plan: import('../types/api').RouterPlan) =>
@@ -1993,7 +1999,12 @@ export interface EngineProgress {
   pending_vectors: number;
   retrying: number;
 }
-export const getEngineProgress = () => request<EngineProgress>('/api/admin/ai/progress');
+export const getEngineProgress = () =>
+  withDeadline(
+    (signal) => request<EngineProgress>('/api/admin/ai/progress', { signal }),
+    30_000,
+    'Analysis counts took too long.',
+  );
 
 export interface LibraryHealth {
   assets: number;

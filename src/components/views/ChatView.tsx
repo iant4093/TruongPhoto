@@ -372,7 +372,7 @@ const ThinkingIndicator: React.FC<{
             <span />
             <span />
           </span>
-          <span className="chat-thinking-label" role="status">
+          <span className="chat-thinking-label" role="status" aria-label="Reply progress">
             {thinkingLabel}
           </span>
           <span
@@ -1336,10 +1336,10 @@ export const ChatView: React.FC = () => {
           }}
         >
           <div className="chat-stream-inner">
-            {runtime && (
-              <div className="runtime-line" role="status">
+            {runtime !== undefined && (
+              <div className="runtime-line" role="status" aria-label="AI resources">
                 {runtimeLabel(runtime)}
-                {runtime.chat_bytes
+                {runtime && !runtime.stale && runtime.chat_bytes
                   ? ` · ${(runtime.chat_bytes / 1073741824).toFixed(1)} GiB chat RAM`
                   : ''}
               </div>

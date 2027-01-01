@@ -38,8 +38,8 @@ describe('Polished Native UX Features', () => {
         const url = String(input);
         const method = init?.method ?? 'GET';
         if (url === '/api/chat/sessions' && method === 'GET') return jsonResponse({ items: [] });
-        if (url === '/api/chat/warmup') {
-          return jsonResponse({ active_chat_tier: 'tier2', loaded: true, warming: false });
+        if (url === '/api/chat/runtime?compact=true') {
+          return jsonResponse({ phase: 'unloaded', active_chat_tier: 'tier2', busy: false });
         }
         if (url === '/api/admin/ai/models')
           return jsonResponse({ error: { code: 'FORBIDDEN', message: 'nope' } }, 403);
@@ -73,7 +73,12 @@ describe('Polished Native UX Features', () => {
     // User's prompt and thinking indicator appear IMMEDIATELY before backend responds
     const userBubble = document.querySelector('.chat-bubble.is-user');
     expect(userBubble?.textContent).toBe('show me sunsets');
-    expect(screen.getByRole('status')).toBeTruthy();
+    expect(screen.getByRole('status', { name: 'Reply progress' }).textContent).toMatch(
+      /processing|searching/i,
+    );
+    expect(screen.getByRole('status', { name: 'AI resources' }).textContent).toContain(
+      'Model loads when needed',
+    );
 
     const userMsg: ChatMessageView = {
       id: 'm-user',
@@ -345,8 +350,8 @@ describe('Polished Native UX Features', () => {
         const method = init?.method ?? 'GET';
         calls.push(`${method} ${url}`);
         if (url === '/api/chat/sessions') return jsonResponse({ items: [] });
-        if (url === '/api/chat/warmup') {
-          return jsonResponse({ active_chat_tier: 'tier2', loaded: true, warming: false });
+        if (url === '/api/chat/runtime?compact=true') {
+          return jsonResponse({ phase: 'unloaded', active_chat_tier: 'tier2', busy: false });
         }
         if (url === '/api/chat/release') return new Response(null, { status: 204 });
         return jsonResponse({ error: { code: 'FORBIDDEN', message: 'nope' } }, 403);
@@ -488,7 +493,7 @@ describe('Polished Native UX Features', () => {
       const { container, rerender } = render(panel(false));
       const opener = screen.getByText('Show status');
       opener.focus();
-      expect(container.querySelector('aside')).toBeNull();
+      expect(container.querySelector('.inspector-drawer')).toBeNull();
       expect(refresh).not.toHaveBeenCalled();
 
       rerender(panel(true));
@@ -513,7 +518,7 @@ describe('Polished Native UX Features', () => {
       act(() => {
         vi.advanceTimersByTime(500);
       });
-      expect(container.querySelector('aside')).toBeNull();
+      expect(container.querySelector('.inspector-drawer')).toBeNull();
       expect(refresh).toHaveBeenCalledTimes(2);
       expect(document.activeElement).toBe(opener);
     } finally {
@@ -610,7 +615,8 @@ describe('Polished Native UX Features', () => {
 
     render(<InspectorDrawer open={true} onClose={() => {}} />);
 
-    expect(await screen.findByText('Server Status')).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'Server Status', level: 2 })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /Watched Folders/, level: 3 })).toBeTruthy();
     expect(await screen.findByText('ian-mac')).toBeTruthy();
     expect(screen.getByText('Folders')).toBeTruthy();
     for (const label of ['Database', 'AI & Activity', 'Resources', 'Network Access']) {

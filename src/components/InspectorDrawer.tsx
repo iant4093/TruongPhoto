@@ -49,7 +49,7 @@ export const InspectorDrawer: React.FC<InspectorProps> = (props) => {
 };
 
 const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
-  const dialog = React.useRef<HTMLElement>(null);
+  const dialog = React.useRef<HTMLDivElement>(null);
   const user = useAppStore((s) => s.user);
   const folders = useAppStore((s) => s.folders);
   const systemInfo = useAppStore((s) => s.systemInfo);
@@ -225,7 +225,7 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
   }
 
   return (
-    <aside
+    <div
       ref={dialog}
       tabIndex={-1}
       className="inspector-drawer status-drawer"
@@ -251,13 +251,13 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
               <span>Server Status</span>
             </button>
           ) : (
-            <span className="row" style={{ gap: 7 }}>
+            <h2 className="row" style={{ gap: 7, margin: 0, font: 'inherit' }}>
               <span
                 className={`status-live-dot${wsConnected ? ' is-online' : ' is-offline'}${jobList.length > 0 ? ' is-busy' : ''}`}
                 aria-hidden="true"
               />
               <span>Server Status</span>
-            </span>
+            </h2>
           )}
         </div>
 
@@ -335,10 +335,10 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
               {open && <ResourcePanel variant="status" />}
               <section className="status-section">
                 <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-                  <h4 style={{ margin: 0 }} className="row">
+                  <h3 style={{ margin: 0 }} className="row">
                     <Sparkles size={12} style={{ marginRight: 5 }} />
                     <span>AI &amp; Activity</span>
-                  </h4>
+                  </h3>
                   {aiState && (
                     <Badge
                       tone={
@@ -366,6 +366,7 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
                     <div
                       className="status-meter-track"
                       role="progressbar"
+                      aria-label="Photos analyzed"
                       aria-valuenow={aiPct}
                       aria-valuemin={0}
                       aria-valuemax={100}
@@ -474,10 +475,10 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
 
               {/* 3. Resources & Power */}
               <section className="status-section">
-                <h4 className="row">
+                <h3 className="row">
                   <Cpu size={12} style={{ marginRight: 5 }} />
                   <span>Resources</span>
-                </h4>
+                </h3>
                 <div className="property-field" style={{ gap: 8 }}>
                   <div className="property-row">
                     <span>CPU</span>
@@ -526,10 +527,10 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
           {/* 4. Network & Quick Access */}
           {isAdmin && accessUrls.length > 0 && (
             <section className="status-section">
-              <h4 className="row">
+              <h3 className="row">
                 <Wifi size={12} style={{ marginRight: 5 }} />
                 <span>Network Access</span>
-              </h4>
+              </h3>
               <div className="stack" style={{ gap: 6 }}>
                 {accessUrls.map((entry) => (
                   <div key={entry.url} className="status-url-row">
@@ -564,10 +565,10 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
 
           {/* 5. Watched Folders */}
           <section className="status-section">
-            <h4 className="row">
+            <h3 className="row">
               <FolderOpen size={12} style={{ marginRight: 5 }} />
               <span>Watched Folders ({folders.length})</span>
-            </h4>
+            </h3>
             {folders.length === 0 ? (
               <div className="view-subtitle">No watched folders configured.</div>
             ) : (
@@ -607,6 +608,6 @@ const InspectorPanel: React.FC<InspectorProps> = ({ open, onClose }) => {
           </section>
         </div>
       )}
-    </aside>
+    </div>
   );
 };

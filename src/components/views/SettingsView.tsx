@@ -89,7 +89,7 @@ function LocalAiSettings() {
   return (
     <>
       <ResourceControls status={runtime} />
-      <AiModelsPanel runtime={runtime} />
+      <AiModelsPanel runtime={runtime && !runtime.stale ? runtime : undefined} />
     </>
   );
 }
