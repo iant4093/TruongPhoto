@@ -38,7 +38,7 @@ pub struct SystemInfoResponse {
     pub stats: LibraryStats,
     pub power: PowerState,
     pub last_backup: Option<BackupSnapshotView>,
-    /// Why the last scheduled backup failed, if it did (administrators only).
+    /// Scheduled backup failure or cleanup warning (administrators only).
     pub backup_error: Option<String>,
     pub throttle: ThrottleStatus,
     pub tailscale_url: Option<String>,

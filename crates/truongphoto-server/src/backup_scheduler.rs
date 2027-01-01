@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::task::JoinHandle;
 
-/// Why the last scheduled backup failed (cleared by the next one that works), shown in Settings
-/// so backups don't stop unnoticed (for example on an unplugged backup drive).
+/// A failed scheduled backup or incomplete cleanup, cleared on the next
+/// scheduled success and visible to admins in Settings.
 pub static LAST_SCHEDULED_BACKUP_ERROR: parking_lot::Mutex<Option<String>> =
     parking_lot::Mutex::new(None);
 use tokio_util::sync::CancellationToken;
@@ -171,6 +171,9 @@ pub async fn run_scheduled_backup_check(
 
     let keep_count = usize::try_from(settings.backup_keep_count.max(1)).unwrap_or(7);
     let result = create_snapshot(state, backup_dir, keep_count, settings.backup_vectors).await?;
+    *LAST_SCHEDULED_BACKUP_ERROR.lock() = result.retention_incomplete.then(|| {
+        "Backup saved. Cleanup of older snapshots could not finish. Check the backup folder and permissions.".to_string()
+    });
 
     let filename = result
         .path
@@ -213,7 +216,6 @@ pub fn spawn_backup_scheduler(
                     }
                     match run_scheduled_backup_check(&state).await {
                         Ok(Some(snapshot)) => {
-                            *LAST_SCHEDULED_BACKUP_ERROR.lock() = None;
                             tracing::info!(
                                 filename = %snapshot.filename,
                                 size_bytes = snapshot.size_bytes,
@@ -257,7 +259,17 @@ pub async fn create_snapshot(
         result
     })
     .await
-    .map_err(|e| AppError::internal(format!("Backup failed: {e}")))??;
+    .map_err(|e| {
+        tracing::error!(error = %e, "backup worker interrupted");
+        AppError::internal("The backup was interrupted.")
+    })?
+    .map_err(|err| match err {
+        truongphoto_db::DbError::Conflict(message) => AppError::conflict(message),
+        other => {
+            tracing::error!(error = %other, "could not write library backup");
+            AppError::internal("Could not save the backup. Check the backup folder, write permissions and free space.")
+        }
+    })?;
     Ok(result)
 }
 
