@@ -811,20 +811,29 @@ pub(crate) fn sips_convert_to_jpeg_max_edge(
     Ok(bytes)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn needs_native_render(camera: Option<&(image::RgbImage, (u32, u32))>) -> bool {
+    camera.is_none_or(|(image, full)| image.dimensions() != *full)
+}
+
 /// Demosaics/converts a camera RAW file to JPEG Q95, reporting the decoder backend used (`libraw` | `imageio` | `embedded_preview`).
 pub fn demosaic_raw_to_jpeg(path: &Path) -> Result<(Vec<u8>, &'static str), MediaError> {
     if let Some(bytes) = try_libraw_demosaic_jpeg(path) {
         return Ok((bytes, "libraw"));
     }
 
+    // A Canon HDR file can carry a full-resolution tiled HEVC still in
+    // addition to its small gallery preview. Use the same PQ conversion for
+    // both views, keeping ImageIO for small previews and other RAW formats.
+    let camera = canon::hdr(path, 0);
     #[cfg(target_os = "macos")]
-    {
+    if needs_native_render(camera.as_ref()) {
         if let Ok(bytes) = sips_convert_to_jpeg(path, 95) {
             return Ok((bytes, "imageio"));
         }
     }
 
-    if let Some((rgb, _)) = canon::hdr(path, 0) {
+    if let Some((rgb, _)) = camera {
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 95)
             .encode(
@@ -870,6 +879,17 @@ pub fn demosaic_raw_to_jpeg(path: &Path) -> Result<(Vec<u8>, &'static str), Medi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_full_size_camera_render_can_skip_the_native_decoder() {
+        assert!(needs_native_render(None));
+        let mut still = (image::RgbImage::new(12, 18), (120, 180));
+        assert!(needs_native_render(Some(&still)));
+        still.1 = (18, 12);
+        assert!(needs_native_render(Some(&still)));
+        still.1 = (12, 18);
+        assert!(!needs_native_render(Some(&still)));
+    }
 
     /// Fake JPEG stream with a JFIF APP0 segment, a start-of-frame marker `sof`, filler data and EOI.
     fn fake_jpeg_with_sof(sof: u8, filler_len: usize) -> Vec<u8> {
