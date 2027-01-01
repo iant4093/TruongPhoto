@@ -18,6 +18,8 @@ import {
   buildMapStyle,
   hasWebGLSupport,
   libraryBounds,
+  mapAutoZoomLimit,
+  clusterZoom,
 } from '../src/components/views/MapView';
 import { SettingsView } from '../src/components/views/SettingsView';
 import { setDesktopHidden } from '../src/lib/pageVisibility';
@@ -715,6 +717,33 @@ describe('MapView offline-first jsdom fallback & cluster strip', () => {
     max_lon: 139.8,
     label: 'Tokyo, Japan',
   };
+
+  it('keeps one location in context, honors manual zoom and can separate nearby pins', () => {
+    const onePlace = {
+      ...tokyoCluster,
+      max_lat: tokyoCluster.min_lat,
+      max_lon: tokyoCluster.min_lon,
+    };
+    expect(clusterZoom(3, onePlace, 6)).toBe(6);
+    expect(clusterZoom(6, onePlace, 6)).toBe(6);
+    expect(clusterZoom(8.5, onePlace, 6)).toBe(8.5);
+    expect(clusterZoom(6, tokyoCluster, 6)).toBe(8);
+    expect(clusterZoom(12, onePlace, null)).toBe(14);
+  });
+
+  it('fits the bundled world map at its native detail and draws place names locally', () => {
+    const bundled = { ...mapConfig, pmtiles_url: '/api/map/tiles/world-z0-z6.pmtiles' };
+    expect(mapAutoZoomLimit(bundled)).toBe(6);
+    expect(mapAutoZoomLimit({ ...bundled, pmtiles_url: null })).toBe(4);
+    expect(mapAutoZoomLimit({ ...bundled, pmtiles_url: '/api/map/tiles/city.pmtiles' })).toBeNull();
+    expect(mapAutoZoomLimit({ ...bundled, tile_mode: 'online_openfreemap' })).toBeNull();
+    const style = buildMapStyle(bundled);
+    if (typeof style === 'string') throw new Error('Expected the offline map style');
+    expect(style.glyphs).toBeUndefined();
+    expect(style.layers).toContainEqual(
+      expect.objectContaining({ type: 'symbol', 'source-layer': 'places' }),
+    );
+  });
 
   it('frames all locations on entry including both sides of the date line', () => {
     expect(libraryBounds([])).toBeNull();

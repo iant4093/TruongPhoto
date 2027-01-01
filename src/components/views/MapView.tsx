@@ -55,6 +55,24 @@ function resolvePmtilesSourceUrl(pmtilesPath: string): string {
   return `pmtiles://${origin}${pmtilesPath}`;
 }
 
+// Fit to the detail we can show offline. Keep pinch, wheel and keyboard
+// zoom available for separating neighboring photos or inspecting exact pins.
+export function mapAutoZoomLimit(
+  config: Pick<MapConfigResponse, 'tile_mode' | 'pmtiles_url'>,
+): number | null {
+  if (config.tile_mode === 'online_openfreemap') return null;
+  if (!config.pmtiles_url) return 4;
+  return /(?:^|\/)world-z0-z6\.pmtiles(?:[?#]|$)/.test(config.pmtiles_url) ? 6 : null;
+}
+
+export function clusterZoom(zoom: number, cluster: MapCluster, limit: number | null): number {
+  // A group spread over several locations can split as the user explores it.
+  // At a single location extra zoom would only enlarge the same map tile.
+  const spread = cluster.min_lat !== cluster.max_lat || cluster.min_lon !== cluster.max_lon;
+  const target = Math.min(spread ? 14 : (limit ?? 14), Math.max(Math.floor(zoom) + 2, 6));
+  return Math.max(zoom, target);
+}
+
 export function buildMapStyle(config: MapConfigResponse): StyleSpecification | string {
   if (config.tile_mode === 'online_openfreemap') {
     return config.online_style_url;
@@ -73,42 +91,81 @@ export function buildMapStyle(config: MapConfigResponse): StyleSpecification | s
         {
           id: 'background',
           type: 'background',
-          paint: { 'background-color': '#171717' },
+          paint: { 'background-color': '#122b3c' },
         },
         {
           id: 'earth',
           type: 'fill',
           source: 'protomaps',
           'source-layer': 'earth',
-          paint: { 'fill-color': '#242424' },
+          paint: { 'fill-color': '#395047' },
         },
         {
           id: 'water',
           type: 'fill',
           source: 'protomaps',
           'source-layer': 'water',
-          paint: { 'fill-color': '#171717' },
+          paint: { 'fill-color': '#122b3c' },
         },
         {
           id: 'boundaries',
           type: 'line',
           source: 'protomaps',
           'source-layer': 'boundaries',
-          paint: { 'line-color': '#343434', 'line-width': 1 },
+          paint: { 'line-color': '#99ada2', 'line-width': 1 },
         },
         {
           id: 'roads',
           type: 'line',
           source: 'protomaps',
           'source-layer': 'roads',
-          paint: { 'line-color': '#343434', 'line-width': 0.8 },
+          paint: { 'line-color': '#697e72', 'line-width': 0.8 },
         },
         {
           id: 'buildings',
           type: 'fill',
           source: 'protomaps',
           'source-layer': 'buildings',
-          paint: { 'fill-color': '#2a2a2a' },
+          paint: { 'fill-color': '#50615a' },
+        },
+        // Use the names in the offline archive and the device's fonts. No
+        // extra font, tile or geocoding server is needed for place labels.
+        {
+          id: 'place-dots',
+          type: 'circle',
+          source: 'protomaps',
+          'source-layer': 'places',
+          minzoom: 4,
+          filter: ['==', ['get', 'kind'], 'locality'],
+          paint: { 'circle-radius': 2, 'circle-color': '#d5ded4' },
+        },
+        {
+          id: 'place-labels',
+          type: 'symbol',
+          source: 'protomaps',
+          'source-layer': 'places',
+          minzoom: 1,
+          layout: {
+            'symbol-sort-key': ['number', ['get', 'min_zoom'], 8],
+            'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
+            'text-font': ['system-ui', 'sans-serif'],
+            'text-size': ['match', ['get', 'kind'], 'country', 15, 'region', 13, 12],
+            'text-anchor': 'top',
+            'text-offset': [
+              'case',
+              ['!=', ['get', 'kind'], 'locality'],
+              ['literal', [0, 0]],
+              ['<=', ['number', ['get', 'min_zoom'], 8], 4],
+              ['literal', [0, 2]],
+              ['literal', [0, 0.5]],
+            ],
+            'text-padding': 6,
+          },
+          paint: {
+            'text-color': '#f1f5ee',
+            'text-halo-color': '#192f31',
+            'text-halo-width': 1.5,
+          },
         },
       ],
     };
@@ -130,25 +187,25 @@ export function buildMapStyle(config: MapConfigResponse): StyleSpecification | s
       {
         id: 'ocean-bg',
         type: 'background',
-        paint: { 'background-color': '#171717' },
+        paint: { 'background-color': '#122b3c' },
       },
       {
         id: 'graticule-lines',
         type: 'line',
         source: 'world-graticule',
-        paint: { 'line-color': '#232323', 'line-width': 0.75 },
+        paint: { 'line-color': '#274457', 'line-width': 0.75 },
       },
       {
         id: 'land-fill',
         type: 'fill',
         source: 'world-land',
-        paint: { 'fill-color': '#242424' },
+        paint: { 'fill-color': '#395047' },
       },
       {
         id: 'land-coastline',
         type: 'line',
         source: 'world-land',
-        paint: { 'line-color': '#343434', 'line-width': 1 },
+        paint: { 'line-color': '#99ada2', 'line-width': 1 },
       },
     ],
   };
@@ -198,7 +255,12 @@ export function libraryBounds(clusters: readonly MapCluster[]): LngLatBounds | n
   return new LngLatBounds([west, extent.getSouth()], [east, extent.getNorth()]);
 }
 
-function fitLibrary(map: MapLibreMap, clusters: MapCluster[], animate: boolean) {
+function fitLibrary(
+  map: MapLibreMap,
+  clusters: MapCluster[],
+  animate: boolean,
+  zoomLimit: number | null,
+) {
   const bounds = libraryBounds(clusters);
   if (!bounds) {
     map.flyTo({ center: [0, 20], zoom: 2, animate });
@@ -206,7 +268,7 @@ function fitLibrary(map: MapLibreMap, clusters: MapCluster[], animate: boolean) 
   }
   const { clientWidth, clientHeight } = map.getContainer();
   const padding = Math.min(64, clientWidth / 5, clientHeight / 5);
-  map.fitBounds(bounds, { padding, maxZoom: 12, animate });
+  map.fitBounds(bounds, { padding, maxZoom: zoomLimit ?? 12, animate });
 }
 
 interface StripAnchor {
@@ -257,6 +319,7 @@ export const MapView: React.FC = () => {
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<MapLibreMap | null>(null);
+  const autoZoomLimit = useRef<number | null>(null);
   const awaitingInitialFit = useRef(true);
   const [mapInstanceVersion, setMapInstanceVersion] = useState(0);
   const markersByIdRef = useRef<
@@ -295,7 +358,7 @@ export const MapView: React.FC = () => {
       setError(null);
       if (fitAll && map && map === mapInstanceRef.current) {
         awaitingInitialFit.current = false;
-        fitLibrary(map, response.clusters, true);
+        fitLibrary(map, response.clusters, true, autoZoomLimit.current);
       }
     } catch (err) {
       if (!signal.aborted) setError(errorMessage(err));
@@ -398,7 +461,7 @@ export const MapView: React.FC = () => {
       if (map && map.getZoom() < 14) {
         map.flyTo({
           center: [cluster.lon, cluster.lat],
-          zoom: Math.min(14, Math.max(Math.floor(map.getZoom()) + 2, 6)),
+          zoom: clusterZoom(map.getZoom(), cluster, autoZoomLimit.current),
         });
       }
     },
@@ -450,6 +513,7 @@ export const MapView: React.FC = () => {
       setWebglAvailable(false);
       return;
     }
+    autoZoomLimit.current = mapAutoZoomLimit(styleConfig);
     mapInstanceRef.current = map;
     setMapInstanceVersion((v) => v + 1);
 
@@ -502,7 +566,7 @@ export const MapView: React.FC = () => {
     // once per map, preserving pans and zooms on later library refreshes.
     if (awaitingInitialFit.current && clusters.length) {
       awaitingInitialFit.current = false;
-      fitLibrary(map, clusters, false);
+      fitLibrary(map, clusters, false, autoZoomLimit.current);
     }
 
     const mapEntries = markersByIdRef.current;
