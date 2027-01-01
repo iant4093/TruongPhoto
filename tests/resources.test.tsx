@@ -1004,6 +1004,129 @@ describe('AI resources and browser memory', () => {
     expect(useChatDrafts.getState().drafts.size).toBe(0);
   });
 
+  describe('lost chat reply recovery', () => {
+    const session = { id: 's', title: 'Snow', active_filters: { semantic_query: 'snow' } };
+    const user = { ...message('u'), content: 'snow' };
+    const answer = { ...message('a'), role: 'assistant' as const, reranked: true };
+    const history = () => json({ session, messages: [user, answer], more_hits: ['a'] });
+    const conflict = () =>
+      new Response(JSON.stringify({ error: { details: { refresh_conversation: true } } }), {
+        status: 409,
+      });
+
+    it('recovers a dropped first answer and uses its id for an intentional repeat', async () => {
+      const anchors: string[] = [];
+      let reads = 0;
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        if (url === '/api/chat/sessions') return json({ session });
+        if (url === '/api/chat/sessions/s') {
+          reads++;
+          return history();
+        }
+        anchors.push(JSON.parse(String(init.body)).after_message_id);
+        if (anchors.length === 1) throw new TypeError('Network error');
+        return json({ user_message: message('u2'), assistant_message: { ...answer, id: 'a2' } });
+      });
+      setChatDraft(null, ' snow ');
+      const saved = await store().sendChatPrompt('snow');
+      expect(saved.assistant_message.has_more_hits).toBe(true);
+      expect(store().chatMessages.map((m) => m.id)).toEqual(['u', 'a']);
+      expect(store().chatLastReranked).toBe(true);
+      expect(store().chatActiveFilters).toEqual(session.active_filters);
+      expect(store().chatError).toBeNull();
+      expect(useChatDrafts.getState().drafts.size).toBe(0);
+      expect(anchors).toEqual(['']);
+      await store().sendChatPrompt('snow');
+      expect(anchors).toEqual(['', 'a']);
+      expect(reads).toBe(1);
+    });
+
+    it('does not confuse the old identical pair with a saved retry after reconnecting', async () => {
+      useAppStore.setState({ activeChatSessionId: 's', chatMessages: [user, answer] });
+      setChatDraft('s', 'snow');
+      const anchors: string[] = [];
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        if (url.endsWith('/messages')) {
+          anchors.push(JSON.parse(String(init.body)).after_message_id);
+          return anchors.length === 1 ? new Response('', { status: 502 }) : conflict();
+        }
+        return anchors.length === 1
+          ? history()
+          : json({
+              session,
+              messages: [answer, { ...user, id: 'u2' }, { ...answer, id: 'a2' }],
+              has_older: true,
+            });
+      });
+      await expect(store().sendChatPrompt('snow')).rejects.toMatchObject({ status: 502 });
+      expect(store().chatFailedPrompt).toBe('snow');
+      expect(store().chatMessages.map((m) => m.id)).toEqual(['u', 'a']);
+      expect(useChatDrafts.getState().drafts.get('s')).toBe('snow');
+      await store().sendChatPrompt('snow');
+      expect(anchors).toEqual(['a', 'a']);
+      expect(store().chatMessages.map((m) => m.id)).toEqual(['u', 'a', 'u2', 'a2']);
+      expect(store().chatFailedPrompt).toBeNull();
+      expect(useChatDrafts.getState().drafts.has('s')).toBe(false);
+    });
+
+    it('shows newer work from another window and keeps even an identical draft for review', async () => {
+      useAppStore.setState({ activeChatSessionId: 's' });
+      setChatDraft('s', ' snow ');
+      vi.stubGlobal('fetch', async (url: string) =>
+        url.endsWith('/messages') ? conflict() : history(),
+      );
+      await expect(store().sendChatPrompt('snow')).rejects.toThrow(/conversation changed/i);
+      expect(store().chatMessages.map((m) => m.id)).toEqual(['u', 'a']);
+      expect(store().chatFailedPrompt).toBeNull();
+      expect(store().chatActiveFilters).toEqual(session.active_filters);
+      expect(useChatDrafts.getState().drafts.get('s')).toBe(' snow ');
+    });
+
+    it('ignores a late history response after Stop', async () => {
+      useAppStore.setState({ activeChatSessionId: 's' });
+      setChatDraft('s', 'snow');
+      let finish!: (res: Response) => void;
+      vi.stubGlobal('fetch', async (url: string) => {
+        if (url.endsWith('/messages')) throw new SyntaxError('incomplete response');
+        if (url.includes('/stop/')) return new Response(null, { status: 204 });
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      });
+      const sent = store().sendChatPrompt('snow');
+      await waitFor(() => expect(finish).toBeDefined());
+      store().abortChatPrompt();
+      finish(history());
+      await expect(sent).rejects.toThrow();
+      expect(store().chatMessages).toEqual([]);
+      expect(store().chatError).toBeNull();
+      expect(useChatDrafts.getState().drafts.get('s')).toBe('snow');
+    });
+
+    it('keeps person choices and busy errors out of recovery', async () => {
+      useAppStore.setState({ activeChatSessionId: 's' });
+      const fetch = vi.fn(
+        async () => new Response(JSON.stringify({ error: { message: 'Busy' } }), { status: 409 }),
+      );
+      vi.stubGlobal('fetch', fetch);
+      await expect(store().sendChatPrompt('snow')).rejects.toThrow('Busy');
+      fetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: {
+              message: 'Which Sam?',
+              details: { choose_person: 'sam', people: [{ id: 'p' }] },
+            },
+          }),
+          { status: 400 },
+        ),
+      );
+      await expect(store().sendChatPrompt('Sam')).rejects.toThrow('Which Sam?');
+      expect(store().chatChoice?.key).toBe('sam');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('keeps a complete Unicode character at the end of a new conversation title', async () => {
     const title = 'a'.repeat(47) + '\u{1F5FB}';
     const prompt = title + ' in winter';

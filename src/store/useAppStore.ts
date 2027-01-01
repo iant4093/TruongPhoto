@@ -32,7 +32,7 @@ import {
 import { exportJobFinished } from '../lib/exportJobs';
 import { applySettingsChange } from '../lib/systemInfo';
 import { clearProfileMemory, profileGeneration } from '../lib/profileCache';
-import { assignNewChatDraft, clearSentChatDraft, setChatDraft } from './chatDrafts';
+import { assignNewChatDraft, clearSentChatDraft, setChatDraft, useChatDrafts } from './chatDrafts';
 import { clearCachedLayouts } from '../lib/layoutCache';
 import { useSlideshow } from '../components/Slideshow';
 import { getDesktopBootstrap, isTauri } from '../lib/tauri';
@@ -44,6 +44,7 @@ import type {
   AppSettings,
   ChatMessageView,
   ChatSessionSummary,
+  ChatSessionWithMessagesResponse,
   FolderView,
   MeResponse,
   NavTab,
@@ -187,7 +188,7 @@ export interface AppState {
     content: string,
     limit?: number,
     choices?: Record<string, string>,
-  ) => Promise<SendChatMessageResponse>;
+  ) => Promise<ChatReply>;
   abortChatPrompt: () => void;
   clearChatError: () => void;
 
@@ -366,6 +367,42 @@ function createThrottledTask(task: () => void, intervalMs: number) {
       if (timer !== null) clearTimeout(timer);
       timer = null;
     },
+  };
+}
+
+// History carries the saved reply and its preview, without live search totals.
+type ChatReply = Pick<
+  SendChatMessageResponse,
+  'user_message' | 'assistant_message' | 'active_filters' | 'hits' | 'reranked'
+>;
+
+function savedReply(
+  page: ChatSessionWithMessagesResponse,
+  after: string,
+  content: string,
+): ChatReply | null {
+  const user = page.messages.at(-2);
+  const answer = page.messages.at(-1);
+  // Match exactly one new pair. The same words earlier in the thread or
+  // a newer follow-up in a second window cannot acknowledge this send.
+  const adjacent = after
+    ? page.messages.at(-3)?.id === after
+    : !page.has_older && page.messages.length === 2;
+  if (
+    !adjacent ||
+    user?.role !== 'user' ||
+    answer?.role !== 'assistant' ||
+    user.session_id !== page.session.id ||
+    answer.session_id !== page.session.id ||
+    user.content !== content.trim()
+  )
+    return null;
+  return {
+    user_message: user,
+    assistant_message: answer,
+    hits: answer.hits,
+    active_filters: page.session.active_filters,
+    reranked: answer.reranked,
   };
 }
 
@@ -1169,6 +1206,10 @@ export const useAppStore = create<AppState>((set, get) => {
       chatAbortController = controller;
       const seq = ++chatSeq;
       const nowMs = Date.now();
+      const confirmed = get().chatMessages.filter((m) => !m.id.startsWith('optimistic-user-'));
+      const after = get().activeChatSessionId ? (confirmed.at(-1)?.id ?? '') : '';
+      const retrying = get().chatFailedPrompt === content && !get().chatChoice;
+      let changed = false;
       const optimisticId = `optimistic-user-${nowMs}`;
       const optimisticUserMsg: ChatMessageView = {
         id: optimisticId,
@@ -1183,17 +1224,14 @@ export const useAppStore = create<AppState>((set, get) => {
         created_at_ms: nowMs,
       };
 
-      set((state) => ({
+      set({
         chatSending: true,
         chatPendingStartedAt: nowMs,
         chatError: null,
         chatFailedPrompt: null,
         chatChoice: null,
-        chatMessages: [
-          ...state.chatMessages.filter((m) => !m.id.startsWith('optimistic-user-')),
-          optimisticUserMsg,
-        ],
-      }));
+        chatMessages: [...confirmed, optimisticUserMsg],
+      });
 
       try {
         let sessionId = get().activeChatSessionId;
@@ -1226,7 +1264,45 @@ export const useAppStore = create<AppState>((set, get) => {
           controller?.signal,
           chatRequestId,
           choices,
-        );
+          after,
+        ).catch(async (error: unknown): Promise<ChatReply> => {
+          // A lost POST response does not mean the server rolled it back.
+          // Check one bounded history page. Never replay a write automatically.
+          const stale =
+            error instanceof ApiClientError &&
+            error.status === 409 &&
+            (error.details as { refresh_conversation?: boolean } | null)?.refresh_conversation;
+          const uncertain =
+            error instanceof TypeError ||
+            error instanceof SyntaxError ||
+            (error instanceof ApiClientError && error.status >= 500);
+          if ((!stale && !uncertain) || controller?.signal.aborted || seq !== chatSeq) throw error;
+          const page = await getChatSession(sessionId, 0, controller?.signal).catch(() => null);
+          if (
+            !page ||
+            page.session.id !== sessionId ||
+            controller?.signal.aborted ||
+            seq !== chatSeq ||
+            get().activeChatSessionId !== sessionId
+          )
+            throw error;
+          const last = page.messages.at(-1);
+          if ((last?.id ?? '') === after) throw error;
+          const saved = (!stale || retrying) && savedReply(page, after, content);
+          if (saved) return saved;
+
+          changed = true;
+          if (!useChatDrafts.getState().drafts.has(sessionId)) setChatDraft(sessionId, content);
+          set({
+            chatMessages: page.messages,
+            chatHasOlder: !!page.has_older,
+            chatActiveFilters: page.session.active_filters,
+            chatLastReranked: !!last?.reranked,
+          });
+          throw new Error(
+            'This conversation changed. Check the latest reply before sending again.',
+          );
+        });
         if (chatAbortController === controller) {
           chatRequestId = null;
           chatAbortController = null;
@@ -1290,7 +1366,7 @@ export const useAppStore = create<AppState>((set, get) => {
             chatSending: false,
             chatPendingStartedAt: null,
             chatError: aborted ? null : errorMessage(err),
-            chatFailedPrompt: aborted ? null : content,
+            chatFailedPrompt: aborted || changed ? null : content,
           }));
         }
         throw err;

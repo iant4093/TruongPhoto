@@ -827,6 +827,55 @@ async fn unmatched_person_sentinel_prevents_leaks_even_if_router_emits_admin_per
 }
 
 #[tokio::test]
+async fn chat_rejects_a_replayed_question_but_allows_an_intentional_repeat() {
+    let app = TestHarness::new_deterministic();
+    let (_, cookie) = app.initialize_admin().await;
+    let (_, _, created) = app
+        .send(TestHarness::req_json(
+            Method::POST,
+            "/api/chat/sessions",
+            &[&cookie],
+            Some(json!({})),
+        ))
+        .await;
+    let id = created["session"]["id"].as_str().unwrap();
+    let session = format!("/api/chat/sessions/{id}");
+    let path = format!("{session}/messages");
+    let ask = |anchor: Option<&str>| {
+        let mut payload = json!({"content": "How many items and favourites are in my library?"});
+        if let Some(anchor) = anchor {
+            payload["after_message_id"] = json!(anchor);
+        }
+        app.send(TestHarness::req_json(
+            Method::POST,
+            &path,
+            &[&cookie],
+            Some(payload),
+        ))
+    };
+    let (status, _, first) = ask(Some("")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let last = first["assistant_message"]["id"].as_str().unwrap();
+    let (status, _, conflict) = ask(Some("")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["details"]["refresh_conversation"], true);
+    assert_eq!(ask(Some(last)).await.0, StatusCode::OK);
+    assert_eq!(ask(Some(last)).await.0, StatusCode::CONFLICT);
+    // Existing API clients can still send without a history anchor.
+    assert_eq!(ask(None).await.0, StatusCode::OK);
+    let (_, _, detail) = app
+        .send(TestHarness::req_json(
+            Method::GET,
+            &session,
+            &[&cookie],
+            None,
+        ))
+        .await;
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 6, "{detail}");
+    assert_eq!(detail["messages"][1]["id"], last);
+}
+
+#[tokio::test]
 async fn balanced_cold_start_resamples_memory_but_filters_and_pressure_do_not_start_chat() {
     use std::sync::atomic::Ordering;
     use truongphoto_core::ChatTier;

@@ -1483,9 +1483,7 @@ export const ChatView: React.FC = () => {
                           className="button"
                           style={{ minHeight: 26, padding: '2px 9px', fontSize: 11 }}
                           onClick={() => {
-                            const retryText = chatFailedPrompt;
-                            clearChatError();
-                            void submitPrompt(retryText);
+                            void submitPrompt(chatFailedPrompt);
                           }}
                         >
                           <RotateCcw size={11} />

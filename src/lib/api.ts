@@ -1519,6 +1519,7 @@ export const sendChatMessage = async (
   signal?: AbortSignal,
   requestId?: string,
   personChoices?: Record<string, string>,
+  afterMessageId?: string,
 ): Promise<SendChatMessageResponse> => {
   const tzOffsetMinutes = -new Date().getTimezoneOffset();
   const body: SendChatMessageRequest =
@@ -1529,7 +1530,11 @@ export const sendChatMessage = async (
     `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
     {
       method: 'POST',
-      body: JSON.stringify({ ...body, person_choices: personChoices }),
+      body: JSON.stringify({
+        ...body,
+        person_choices: personChoices,
+        after_message_id: afterMessageId,
+      }),
       headers: { 'X-Chat-Preview': '1', ...(requestId ? { 'X-Chat-Request': requestId } : {}) },
       signal,
     },

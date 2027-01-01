@@ -271,6 +271,27 @@ pub fn list_chat_messages(conn: &Connection, session_id: &str) -> DbResult<Vec<S
     chat_page(conn, session_id, -1, 0)
 }
 
+/// Compare against the same end of the conversation that chat_page returns.
+/// An empty anchor means the client is sending the first question. Older
+/// clients omit the anchor and keep their original append behavior.
+pub fn chat_at_message(
+    conn: &Connection,
+    session_id: &str,
+    anchor: Option<&str>,
+) -> DbResult<bool> {
+    let Some(expected) = anchor else {
+        return Ok(true);
+    };
+    let last: Option<String> = conn
+        .prepare_cached(
+            "SELECT id FROM chat_messages WHERE session_id = ?1
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+        )?
+        .query_row([session_id], |row| row.get(0))
+        .optional()?;
+    Ok(last.as_deref().unwrap_or_default() == expected)
+}
+
 /// The router only needs the conversation text, never the stored hits or plans.
 pub fn recent_text(
     conn: &Connection,

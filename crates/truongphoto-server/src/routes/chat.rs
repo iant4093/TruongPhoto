@@ -296,6 +296,17 @@ pub struct ChatPayload {
     request: SendChatMessageRequest,
     #[serde(default)]
     person_choices: Choices,
+    #[serde(default)]
+    after_message_id: Option<String>,
+}
+
+fn conversation_changed() -> AppError {
+    AppError {
+        details: Some(json!({"refresh_conversation": true})),
+        ..AppError::conflict(
+            "This conversation changed. Check the latest reply before sending again.",
+        )
+    }
 }
 
 fn build_search_request_from_plan(
@@ -595,6 +606,10 @@ pub async fn get_session(
     let (session, stored_messages, summaries, has_older, more_hits) = state
         .db
         .read(move |conn| {
+            // A concurrent turn updates both filters and messages. Recovery
+            // needs them from the same point in the conversation.
+            let snapshot = conn.unchecked_transaction()?;
+            let conn = &*snapshot;
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &session_id)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
@@ -1336,6 +1351,8 @@ pub async fn send_message(
     let user_id = rbac.auth.user.id.clone();
     let scope = rbac.scope.clone();
     let sid_read = session_id.clone();
+    let anchor = payload.after_message_id;
+    let read_anchor = anchor.clone();
     let lower = content.to_lowercase();
     let question = library_question(&lower);
     let direct_answer = state.resources.policy.read().mode != crate::ai::resources::Mode::Maximum;
@@ -1373,6 +1390,11 @@ pub async fn send_message(
             let Some(session) = repo::chat::get_chat_session(conn, &user_id, &sid_read)? else {
                 return Err(DbError::NotFound("Chat session not found.".to_string()));
             };
+            // A previous request may have committed even if its response
+            // never reached this window. Check before any search or inference.
+            if !repo::chat::chat_at_message(conn, &sid_read, read_anchor.as_deref())? {
+                return Ok(None);
+            }
             let mut control = top_picks.or_else(|| {
                 truongphoto_ai::chat::classic::filter_control(&lower, &session.active_filters)
             });
@@ -1426,7 +1448,7 @@ pub async fn send_message(
             };
             let ai_state = repo::ai::get_ai_index_state(conn)?;
             let settings = repo::settings::load_app_settings(conn, &default_paths)?;
-            Ok((
+            Ok(Some((
                 session,
                 control,
                 answer_override,
@@ -1437,9 +1459,10 @@ pub async fn send_message(
                 library_summary,
                 ai_state,
                 settings,
-            ))
+            )))
         })
-        .await?;
+        .await?
+        .ok_or_else(conversation_changed)?;
 
     let known_person_names: Vec<String> = visible_people
         .iter()
@@ -2038,6 +2061,9 @@ pub async fn send_message(
                 return Err(DbError::InvalidArgument("Request stopped.".into()));
             }
             let tx = conn.transaction()?;
+            if !repo::chat::chat_at_message(&tx, &sid_write, anchor.as_deref())? {
+                return Ok(None);
+            }
             let user_msg = repo::chat::append_chat_message(
                 &tx,
                 &sid_write,
@@ -2074,10 +2100,11 @@ pub async fn send_message(
                 return Err(DbError::InvalidArgument("Request stopped.".into()));
             }
             tx.commit()?;
-            Ok((user_msg, asst_msg))
+            Ok(Some((user_msg, asst_msg)))
         })
         .await
-        .map_err(|err| turn.check().err().unwrap_or_else(|| AppError::from(err)))?;
+        .map_err(|err| turn.check().err().unwrap_or_else(|| AppError::from(err)))?
+        .ok_or_else(conversation_changed)?;
 
     let user_message = ChatMessageView {
         id: stored_user.id,
