@@ -236,9 +236,11 @@ fn write_annex_b(mut out: impl Write, config: &[u8], mut sample: &[u8], tiles: u
 }
 
 // Tone-map each tile before assembly. A full 45 MP float RGB intermediate
-// alone would need over half a gigabyte. Use the same peak across tiles.
+// alone would need over half a gigabyte. Use the same peak across tiles and
+// 203 cd/m² HDR reference white (ITU-R BT.2408). The 100 cd/m²
+// SDR reference lifts midtones and loses separation in bright parts of a CR3.
 const PQ_TO_SRGB: &str = concat!(
-    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,",
+    "zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,",
     "tonemap=tonemap=mobius:desat=1:peak=10,",
     "zscale=t=iec61966-2-1:r=full,format=gbrp,format=rgb24",
 );
@@ -365,6 +367,59 @@ mod tests {
         assert_eq!(primary_jpeg(&path), Some(jpeg));
         std::fs::write(&path, &data[..finish - 1]).unwrap();
         assert!(primary_jpeg(&path).is_none());
+    }
+
+    #[test]
+    fn pq_preview_keeps_neutral_grays_and_highlight_detail() {
+        let caps = video::video_capabilities();
+        if !caps.has_zscale_tonemap {
+            return;
+        }
+        // Full-range 10-bit PQ gray patches at 0, 10, 38, 203, 400 and 1000 nits.
+        let codes = [0u16, 307, 424, 594, 668, 769];
+        let mut row = Vec::new();
+        for code in codes {
+            row.extend(code.to_le_bytes().repeat(32));
+        }
+        let mut pixels = row.repeat(64);
+        // Neutral U and V planes, each half the width of the luma plane.
+        pixels.extend(512u16.to_le_bytes().repeat(192 * 64));
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("ramp.yuv");
+        std::fs::write(&input, pixels).unwrap();
+        let mut cmd = std::process::Command::new(caps.ffmpeg_path.as_ref().unwrap());
+        video::hide_console_window(&mut cmd);
+        cmd.args(["-v", "error", "-filter_threads", "2", "-f", "rawvideo"])
+            .args(["-pixel_format", "yuv422p10le", "-video_size", "192x64"])
+            .args(["-color_range", "pc", "-colorspace", "bt2020nc"])
+            .args([
+                "-color_trc",
+                "smpte2084",
+                "-color_primaries",
+                "bt2020",
+                "-i",
+            ])
+            .arg(input)
+            .args(["-frames:v", "1", "-vf", PQ_TO_SRGB])
+            .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+        let out =
+            truongphoto_core::process::run_command_with_timeout(&mut cmd, Duration::from_secs(15))
+                .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let image = RgbImage::from_raw(192, 64, out.stdout).unwrap();
+        let gray = [16, 48, 80, 112, 144, 176].map(|x| {
+            let [r, g, b] = image.get_pixel(x, 32).0;
+            assert!(r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2);
+            r
+        });
+        assert!(gray.windows(2).all(|p| p[0] < p[1]), "{gray:?}");
+        assert!(gray[0] <= 3 && (35..=75).contains(&gray[1]), "{gray:?}");
+        assert!((70..=135).contains(&gray[2]), "{gray:?}");
+        assert!((150..=245).contains(&gray[3]) && gray[5] >= 245, "{gray:?}");
     }
 
     #[test]
