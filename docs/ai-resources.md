@@ -9,7 +9,7 @@ Open **Settings → Local AI & Models → AI resources** as an admin. These sett
 | Keep AI out of the way during a game | Select **Gaming** in Settings, Ask AI, Server Status, or the desktop tray. | Active chat stops and model memory is released. New messages use Basic search. Background analysis, automatic merges and new semantic inference pause. An operation already in progress may finish. |
 | Release memory once | Choose **Unload AI**. | An active chat, including another user's, stops. A future message or indexing job can load models again. |
 | Keep normal chat but free memory quickly | Choose **Balanced** and set **Release idle chat** to **After each reply** or **30 seconds**. | The next message can take longer while the model starts. The idle check runs every two seconds. |
-| Stop your current question | Use **Stop** while waiting for an answer. | The stop request targets your current turn. A response already committed to history can still appear when you reopen the conversation. |
+| Stop your current question | Use **Stop** while waiting for an answer. | Stop cancels your current turn and restores your draft. You can edit it before sending again. A response already committed to history can still appear when you reopen the conversation. |
 | Resume after playing | Choose **Exit gaming** or **Balanced**. | Regular chat and analysis become available. A separate manual pause on indexing stays in effect. |
 
 Gaming keeps ordinary browsing, metadata filters and searches of previously indexed text available. Visual similarity searches and automatic update restarts wait until Gaming ends. Scanning folders, generating thumbnails, backups and manual cleanup can still use CPU or disk. Quit from the tray to stop the desktop server entirely.

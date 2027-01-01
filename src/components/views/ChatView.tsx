@@ -1577,16 +1577,23 @@ export const ChatView: React.FC = () => {
             />
             {chatSending ? (
               <button
+                key="stop"
                 type="button"
                 className="chat-send-btn chat-stop-btn"
                 aria-label="Stop"
                 title="Stop generating"
-                onClick={abortChatPrompt}
+                onClick={(event) => {
+                  // Stop restores the draft synchronously. Cancel the click before
+                  // the browser can submit it through the replacement Send button.
+                  event.preventDefault();
+                  abortChatPrompt();
+                }}
               >
                 <Square size={13} fill="currentColor" />
               </button>
             ) : (
               <button
+                key="send"
                 type="submit"
                 className="chat-send-btn"
                 aria-label="Send"

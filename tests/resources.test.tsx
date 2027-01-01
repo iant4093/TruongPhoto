@@ -757,6 +757,37 @@ describe('AI resources and browser memory', () => {
     useFeedback.getState().clearAll();
   });
 
+  it('stops from the composer without resubmitting the restored draft', async () => {
+    useAppStore.setState({ activeChatSessionId: 's' });
+    const posts: string[] = [];
+    let requestId: string | null = null;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') posts.push(url);
+      if (url === '/api/chat/sessions/s/messages') {
+        requestId = new Headers(init?.headers).get('X-Chat-Request');
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('', 'AbortError')));
+        });
+      }
+      if (url.startsWith('/api/chat/stop/')) return new Response(null, { status: 204 });
+      return json(url.startsWith('/api/chat/runtime') ? status : { items: [] });
+    });
+    render(<ChatView />);
+    const prompt = screen.getByRole('textbox', { name: 'Ask AI prompt' }) as HTMLTextAreaElement;
+    fireEvent.change(prompt, { target: { value: 'Photos of sailboats' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    const stop = await screen.findByRole('button', { name: 'Stop' });
+    expect(requestId).toBeTruthy();
+    expect(fireEvent.click(stop)).toBe(false);
+    const send = (await screen.findByRole('button', { name: 'Send' })) as HTMLButtonElement;
+    expect(send).not.toBe(stop);
+    expect(send.disabled).toBe(false);
+    expect(prompt.value).toBe('Photos of sailboats');
+    expect(store().chatSending).toBe(false);
+    expect(store().chatMessages).toEqual([]);
+    expect(posts).toEqual(['/api/chat/sessions/s/messages', `/api/chat/stop/${requestId}`]);
+  });
+
   it('targets Stop to the active request and discards a response racing with cancellation', async () => {
     useAppStore.setState({ activeChatSessionId: 's' });
     let finish!: (res: Response) => void;
