@@ -1486,6 +1486,27 @@ pub(crate) fn image_exif(path: &Path) -> Option<Exif> {
     None
 }
 
+/// Panasonic RW2 stores the image area in the main TIFF directory.
+/// Its JPEG preview can be much smaller. Codes 2–7 also occur in the
+/// GPS directory, so only consult IFD0 in the TIFF namespace.
+/// https://github.com/exiftool/exiftool/blob/master/lib/Image/ExifTool/PanasonicRaw.pm
+fn rw2_dimensions(exif: &Exif) -> Option<(u32, u32)> {
+    use nom_exif::{IfdIndex, IfdKind};
+
+    let tag = |code| match exif.get_by_code_in(IfdIndex::MAIN, IfdKind::Tiff, code)? {
+        EntryValue::U16(n) => Some(u32::from(*n)),
+        EntryValue::U32(n) if *n <= u32::from(u16::MAX) => Some(*n),
+        _ => None,
+    };
+    let (sensor_width, sensor_height) = (tag(2)?, tag(3)?);
+    let (top, left, bottom, right) = (tag(4)?, tag(5)?, tag(6)?, tag(7)?);
+    if right > sensor_width || bottom > sensor_height || right <= left || bottom <= top {
+        return None;
+    }
+    let (width, height) = (right - left, bottom - top);
+    (width.max(height) > 512).then_some((width, height))
+}
+
 fn extract_image_metadata(path: &Path, ext: &str, is_raw: bool) -> ExtractedMetadata {
     let mut meta = ExtractedMetadata::default();
     if let Some(exif) = image_exif(path) {
@@ -1496,7 +1517,14 @@ fn extract_image_metadata(path: &Path, ext: &str, is_raw: bool) -> ExtractedMeta
 
         // For TIFF-based camera RAWs (CR2/NEF/ARW/DNG), `image::image_dimensions` reads IFD0
         // which is frequently a 160×120 thumbnail. Prefer EXIF full-resolution dimensions first.
-        let (mut w, mut h) = if is_raw && exif_w.is_some() && exif_h.is_some() {
+        let camera_area = if ext == "rw2" {
+            rw2_dimensions(&exif)
+        } else {
+            None
+        };
+        let (mut w, mut h) = if let Some((iw, ih)) = camera_area {
+            (Some(iw), Some(ih))
+        } else if is_raw && exif_w.is_some() && exif_h.is_some() {
             (exif_w, exif_h)
         } else {
             match image::image_dimensions(path) {

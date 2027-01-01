@@ -955,6 +955,55 @@ mod tests {
     }
 
     #[test]
+    fn rw2_sensor_borders_take_precedence_over_an_embedded_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        for (extension, orientation, top, left, bottom, right, expected) in [
+            ("RW2", 1, 12, 40, 3900, 5224, (5184, 3888)),
+            ("rw2", 6, 12, 40, 3900, 5224, (3888, 5184)),
+            ("rw2", 1, 12, 40, 3900, 6000, (1920, 1440)),
+            ("rw2", 1, 12, 40, 3900, 30, (1920, 1440)),
+            ("rw2", 1, 12, 40, 12, 5224, (1920, 1440)),
+            ("rw2", 1, 12, 40, 4010, 5224, (1920, 1440)),
+            ("ORF", 1, 12, 40, 3900, 5224, (1920, 1440)),
+        ] {
+            let file = dir.path().join(format!("camera.{extension}"));
+            let mut data = if extension == "ORF" {
+                b"IIRO"
+            } else {
+                b"IIU\0"
+            }
+            .to_vec();
+            data.extend(8u32.to_le_bytes());
+            data.extend(9u16.to_le_bytes());
+            for (tag, value) in [
+                (2u16, 5280u16),
+                (3, 4000),
+                (4, top),
+                (5, left),
+                (6, bottom),
+                (7, right),
+                (0x100, 1920),
+                (0x101, 1440),
+                (0x112, orientation),
+            ] {
+                data.extend(tag.to_le_bytes());
+                data.extend(3u16.to_le_bytes());
+                data.extend(1u32.to_le_bytes());
+                data.extend(u32::from(value).to_le_bytes());
+            }
+            data.extend(0u32.to_le_bytes());
+            std::fs::write(&file, &data).unwrap();
+            let meta = crate::metadata::extract_metadata(&file).unwrap();
+            assert_eq!(
+                meta.width.zip(meta.height),
+                Some(expected),
+                "{extension} {orientation} {bottom} {right}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), data);
+        }
+    }
+
+    #[test]
     fn raw_tiff_tags_outside_the_first_block_are_available_without_changing_the_file() {
         let dir = tempfile::tempdir().unwrap();
         for (ext, identifier) in [("CR2", b"II*\0"), ("ORF", b"IIRO"), ("RW2", b"IIU\0")] {
