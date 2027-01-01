@@ -10,6 +10,6 @@
 - Search for either of two people or exclude someone. Pick a portrait when names overlap.
 - People counts stacks, copies and continuous bursts once. Preview repairs before merging. In photo details, expand possible faces to review weak detections.
 - Simultaneous desktop downloads keep separate filenames. Folder exports keep pairs together and delay automatic restarts while copying. Retry skipped items in Server Status.
-- Browse large albums with less memory. Ask AI and search reuse timeline thumbnails. Open chats refresh edited photos. Favorites sync across windows. Switch years in Memories without reloading every trip.
+- Browse large albums with less memory. Ask AI and search reuse timeline thumbnails. Open chats, map pins and album covers refresh after edits. Favorites sync across windows. Switch years in Memories without reloading every trip.
 - You can sign in during large photo ranking updates. The library opens while Tailscale and database size checks finish. Mini view updates its links and QR code automatically. Windows can reclaim more memory while the app is minimized.
 - Video conversion starts on Play. Idle models release more reliably when you close to the tray. On Mac, the model also stops if the app quits unexpectedly.
