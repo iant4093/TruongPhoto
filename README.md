@@ -62,7 +62,7 @@ TruongPhoto indexes the folders you already have, leaves the files where they ar
 
 ## Build and test
 
-Needs Node 22.12+, Rust 1.90+ and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Needs Node 22.12+, Rust 1.90+ and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). On Apple silicon, a fresh release build also needs the Xcode command line tools and `brew install autoconf automake libtool pkgconf` to build the bundled HDR filters.
 
 ```bash
 npm install
@@ -76,4 +76,4 @@ See the [desktop release checklist](docs/desktop-release.md) for a local Windows
 
 CI runs the same checks and builds both installers on every push. Releases are published by running **CI** on `main` with **publish** on; installed apps update from that release.
 
-TruongPhoto is licensed under the [MIT License](LICENSE). Optional AI models are Apache-2.0 or MIT, place names use GeoNames data (CC-BY-4.0), and `ffmpeg` and `LibRaw` are used unmodified under the LGPL (the Windows installer ships the [FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) LGPL shared build, license included).
+TruongPhoto is licensed under the [MIT License](LICENSE). Optional AI models are Apache-2.0 or MIT, place names use GeoNames data (CC-BY-4.0), and `ffmpeg` and `LibRaw` are used unmodified under the LGPL (the Windows installer ships the [FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) LGPL shared build, license included). The macOS package builds FFmpeg with [zimg 3.0.6](https://github.com/sekrit-twc/zimg/releases/tag/release-3.0.6) for HDR previews and video. Its source pins, build options and licenses are included alongside FFmpeg.

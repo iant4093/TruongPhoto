@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import {
+  checkMacBinary,
+  verifyHdrFilters,
   verifyMacChatLauncher,
   verifyRuntime,
   verifyToolVersion,
@@ -162,6 +164,34 @@ describe('Installed application', () => {
       })),
     ).toThrow(/failed to start/);
   });
+  it('checks macOS deployment targets and external links in bundled tools', () => {
+    const valid = '   minos 14.0\n     sdk 26.0\n';
+    const links =
+      'ffmpeg:\n\t/usr/lib/libc++.1.dylib\n\t/System/Library/Frameworks/CoreMedia.framework/CoreMedia\n\t@rpath/libllama.dylib';
+    checkMacBinary('ffmpeg', '14.0', valid, links);
+    checkMacBinary('llama-server', '14.0', ' minos 13.3.0', links);
+    expect(() => checkMacBinary('ffprobe', '14.0', 'sdk 26.0', links)).toThrow(/Missing minimum/);
+    expect(() => checkMacBinary('ffmpeg', '14.0', valid + ' minos 26.0\n', links)).toThrow(
+      /requires macOS 26/,
+    );
+    expect(() => checkMacBinary('ffmpeg', '14.0', ' minos 14.0.1', links)).toThrow(
+      /requires macOS/,
+    );
+    expect(() =>
+      checkMacBinary('ffmpeg', '14.0', valid, links + '\n\t/opt/homebrew/lib/libzimg.dylib'),
+    ).toThrow(/external library/);
+  });
+
+  it('requires the exact installed HDR filters for RAW and video', () => {
+    const scale = ' .S zscale            V->V   Scale\n';
+    const tone = ' .S tonemap           V->V   Tone map\n';
+    verifyHdrFilters('ffmpeg', () => scale + tone);
+    expect(() => verifyHdrFilters('ffmpeg', () => tone)).toThrow(/zscale/);
+    expect(() =>
+      verifyHdrFilters('ffmpeg', () => scale + tone.replace('tonemap ', 'tonemap_opencl ')),
+    ).toThrow(/tonemap/);
+  });
+
   it('checks Balanced runtime arguments without opening a model', () => {
     for (const tool of ['llama-server', 'llama-server.exe']) {
       verifyToolVersion('llama', tool, '--version', (_exe, flags) => {

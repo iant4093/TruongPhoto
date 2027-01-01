@@ -4,11 +4,16 @@ runs:
   using: composite
   steps:
     - name: Cache bundled ffmpeg (macOS source build)
+      id: mac-ffmpeg
       if: runner.os == 'macOS'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: src-tauri/resources/ffmpeg
         key: ffmpeg-9.1-macos-arm64-lgpl-static-v1-${{ hashFiles('scripts/fetch-ffmpeg-runtime.mjs') }}
+    - name: Prepare the static HDR library build
+      if: runner.os == 'macOS' && steps.mac-ffmpeg.outputs.cache-hit != 'true'
+      shell: bash
+      run: brew install autoconf automake libtool pkgconf
     - name: Stage bundled llama, ffmpeg and basemap
       shell: bash
       run: |

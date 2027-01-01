@@ -8,7 +8,7 @@
 import { installWindows, macExecutable, prepareLaunchCheck } from './upgrade-check.mjs';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { verifyResources } from '../../scripts/verify-package.mjs';
+import { verifyMacBundle, verifyResources } from '../../scripts/verify-package.mjs';
 
 const [confPath, bundleDir] = process.argv.slice(2);
 if (!confPath || !bundleDir) {
@@ -29,6 +29,7 @@ if (process.platform === 'darwin') {
   const app = join(bundleDir, 'macos', `${product}.app`);
   if (!existsSync(app)) fail(`Missing app bundle ${app}`);
   exe = macExecutable(app);
+  verifyMacBundle(app, exe, conf.bundle.macOS.minimumSystemVersion);
   resourceRoot = join(app, 'Contents', 'Resources');
   binDir = join(app, 'Contents', 'MacOS');
 } else if (process.platform === 'win32') {

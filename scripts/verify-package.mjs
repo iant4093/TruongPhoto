@@ -1,9 +1,9 @@
 // Run against the installed resources on the desktop build runner. All
-// helper commands stop at version output. No model or photo is needed.
+// helper commands only inspect capabilities. No model or photo is needed.
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { basemap, fileDigest } from './runtime-cache.mjs';
 
@@ -94,6 +94,89 @@ export function verifyToolVersion(installed, tool, flag, run = spawnSync) {
   assert.match(output, /version/i, `${tool} returned no version`);
 }
 
+// A build can launch on the CI runner yet require a newer macOS than the
+// version advertised in the installer. Check the signed files, including
+// libraries loaded on demand for AI. Ignore newer SDK versions.
+function macVersion(value) {
+  assert.match(value, /^\d+\.\d+(?:\.\d+)?$/);
+  const [major, minor, patch = 0] = value.split('.').map(Number);
+  return major * 1000000 + minor * 1000 + patch;
+}
+
+export function checkMacBinary(name, target, build, links) {
+  const versions = [...build.matchAll(/^\s*minos\s+([\d.]+)\s*$/gm)];
+  assert.ok(versions.length, `Missing minimum macOS for ${name}`);
+  for (const [, minimum] of versions) {
+    assert.ok(
+      macVersion(minimum) <= macVersion(target),
+      `${name} requires macOS ${minimum}, expected support for ${target}`,
+    );
+  }
+  for (const line of links.split('\n').slice(1)) {
+    const path = line.trim();
+    if (path.startsWith('/')) {
+      assert.ok(
+        path.startsWith('/usr/lib/') || path.startsWith('/System/'),
+        `${name} links to an external library at ${path}`,
+      );
+    }
+  }
+}
+
+export function verifyMacBundle(app, exe, target) {
+  const read = (tool, args) => execFileSync(tool, args, { encoding: 'utf8', timeout: 15_000 });
+  const contents = join(app, 'Contents');
+  const declared = read('/usr/bin/plutil', [
+    '-extract',
+    'LSMinimumSystemVersion',
+    'raw',
+    join(contents, 'Info.plist'),
+  ]).trim();
+  assert.equal(
+    macVersion(declared),
+    macVersion(target),
+    'Unexpected macOS requirement in Info.plist',
+  );
+  const resources = join(contents, 'Resources');
+  const llama = join(resources, 'llama');
+  const tools = [
+    exe,
+    ...['ffmpeg', 'ffprobe'].map((name) => join(resources, 'ffmpeg', name)),
+    ...[
+      'llama-server',
+      'tp-chat-launcher',
+      ...readdirSync(llama).filter((name) => name.endsWith('.dylib')),
+    ].map((name) => join(llama, name)),
+  ];
+  for (const path of tools) {
+    checkMacBinary(
+      basename(path),
+      target,
+      read('/usr/bin/xcrun', ['vtool', '-show-build', path]),
+      read('/usr/bin/otool', ['-L', path]),
+    );
+  }
+  console.log(
+    `Checked deployment targets and library links for ${tools.length} macOS binaries against ${target}`,
+  );
+}
+
+export function verifyHdrFilters(ffmpeg, run = execFileSync) {
+  const filters = run(ffmpeg, ['-hide_banner', '-filters'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  for (const filter of ['zscale', 'tonemap']) {
+    assert.match(
+      filters,
+      new RegExp(`\\s${filter}\\s+V->V\\s`),
+      `FFmpeg is missing the ${filter} HDR filter`,
+    );
+  }
+  console.log('Verified installed HDR filters');
+}
+
 export async function verifyResources(stagedRoot, resourceRoot) {
   const mac = process.platform === 'darwin';
   for (const name of ['ffmpeg', 'llama']) {
@@ -106,6 +189,7 @@ export async function verifyResources(stagedRoot, resourceRoot) {
         name === 'llama' ? '--version' : '-version',
       );
     }
+    if (name === 'ffmpeg') verifyHdrFilters(resolve(installed, mac ? 'ffmpeg' : 'ffmpeg.exe'));
     if (mac && name === 'llama') await verifyMacChatLauncher(installed);
     console.log(`Validated ${count} installed ${name} files and version output`);
   }

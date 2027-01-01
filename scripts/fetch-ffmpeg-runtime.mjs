@@ -6,8 +6,8 @@
 //   Its daily autobuilds are deleted after a few weeks, so CI caches the staged files; when a
 //   download fails with 404, pin a newer autobuild here (and its SHA-256 from checksums.sha256).
 // - macOS arm64: builds the pinned FFmpeg source release as a static LGPL binary with
-//   VideoToolbox/AudioToolbox (no GPL or third-party libraries). Needs Xcode command line tools;
-//   CI caches the result.
+//   VideoToolbox/AudioToolbox and static zimg for HDR color conversion. A cold build also needs
+//   Xcode command line tools, autoconf, automake, libtool and pkg-config. CI caches the result.
 // Other platforms are skipped (ffmpeg is then used from PATH).
 
 import { spawnSync } from 'node:child_process';
@@ -41,13 +41,22 @@ const SRC_VERSION = '9.1';
 const SRC_ARCHIVE = `ffmpeg-${SRC_VERSION}.tar.xz`;
 const SRC_SHA256 = '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433';
 const SRC_URL = `https://ffmpeg.org/releases/${SRC_ARCHIVE}`;
-// LGPL-only static build: no --enable-gpl/--enable-nonfree and no external libraries.
+// The camera and video HDR filters both require zscale. Link our pinned zimg
+// statically so the installed tools also work on Macs without Homebrew.
+const ZIMG_VERSION = '3.0.6';
+const ZIMG_SHA256 = 'be89390f13a5c9b2388ce0f44a5e89364a20c1c57ce46d382b1fcc3967057577';
+const ZIMG_URL = `https://github.com/sekrit-twc/zimg/archive/refs/tags/release-${ZIMG_VERSION}.tar.gz`;
+const MAC_MIN = '14.0';
+const ZIMG_FLAGS = ['--enable-static', '--disable-shared', '--disable-dependency-tracking'];
 const MAC_CONFIGURE_FLAGS = [
   '--disable-debug',
   '--disable-doc',
   '--disable-ffplay',
   '--disable-shared',
   '--enable-static',
+  '--enable-libzimg',
+  '--pkg-config-flags=--static',
+  '--extra-libs=-lc++',
   '--enable-pthreads',
   '--enable-videotoolbox',
   '--enable-audiotoolbox',
@@ -69,7 +78,9 @@ if (!isWin && !isMac) {
 const runtime = runtimeCache(
   root,
   'ffmpeg',
-  isWin ? WIN_SHA256 : [SRC_SHA256, ...MAC_CONFIGURE_FLAGS].join(' '),
+  isWin
+    ? WIN_SHA256
+    : [MAC_MIN, SRC_SHA256, ZIMG_SHA256, ...ZIMG_FLAGS, ...MAC_CONFIGURE_FLAGS].join(' '),
   isWin
     ? [
         'ffmpeg.exe',
@@ -83,7 +94,7 @@ const runtime = runtimeCache(
         'swscale-10.dll',
         'swresample-7.dll',
       ]
-    : ['ffmpeg', 'ffprobe', 'LICENSE-ffmpeg.txt', 'BUILD-INFO.txt'],
+    : ['ffmpeg', 'ffprobe', 'LICENSE-ffmpeg.txt', 'LICENSE-zimg.txt', 'BUILD-INFO.txt'],
 );
 if (await runtime.ready()) {
   console.log(`[ffmpeg-runtime] Verified staged files at ${runtime.dest}`);
@@ -174,21 +185,44 @@ try {
     run('tar', ['-xJf', archivePath, '-C', workDir]);
     const srcDir = join(workDir, `ffmpeg-${SRC_VERSION}`);
     const prefix = join(workDir, 'prefix');
+    const jobs = `-j${Math.max(2, cpus().length)}`;
+    // Clang otherwise targets the build runner's OS, which may be much newer
+    // than the minimum supported version on a photographer's Mac.
+    const env = { ...process.env, MACOSX_DEPLOYMENT_TARGET: MAC_MIN };
+    const zimgArchive = join(workDir, 'zimg.tar.gz');
+    const zimgDir = join(workDir, `zimg-release-${ZIMG_VERSION}`);
+    download(ZIMG_URL, zimgArchive, ZIMG_SHA256);
+    run('tar', ['-xzf', zimgArchive, '-C', workDir]);
+    const zimg = { cwd: zimgDir, env };
+    run('autoreconf', ['-fi'], zimg);
+    run('./configure', [`--prefix=${prefix}`, ...ZIMG_FLAGS], zimg);
+    run('make', [jobs, 'install'], zimg);
+
     console.log('[ffmpeg-runtime] Building LGPL ffmpeg for macOS arm64 (a few minutes)...');
-    run('./configure', [`--prefix=${prefix}`, ...MAC_CONFIGURE_FLAGS], { cwd: srcDir });
-    run('make', [`-j${Math.max(2, cpus().length)}`], { cwd: srcDir });
+    const pkgDir = join(prefix, 'lib', 'pkgconfig');
+    const build = {
+      cwd: srcDir,
+      env: { ...env, PKG_CONFIG_PATH: pkgDir, PKG_CONFIG_LIBDIR: pkgDir },
+    };
+    run('./configure', [`--prefix=${prefix}`, ...MAC_CONFIGURE_FLAGS], build);
+    run('make', [jobs], build);
     await runtime.stage(SRC_ARCHIVE, (destDir) => {
       for (const bin of ['ffmpeg', 'ffprobe']) {
         copyFileSync(join(srcDir, bin), join(destDir, bin));
         chmodSync(join(destDir, bin), 0o755);
       }
       copyFileSync(join(srcDir, 'COPYING.LGPLv2.1'), join(destDir, 'LICENSE-ffmpeg.txt'));
+      copyFileSync(join(zimgDir, 'COPYING'), join(destDir, 'LICENSE-zimg.txt'));
       writeFileSync(
         join(destDir, 'BUILD-INFO.txt'),
         [
           `FFmpeg ${SRC_VERSION}, built unmodified from ${SRC_URL}`,
           `(SHA-256 ${SRC_SHA256}) under the GNU LGPL 2.1 or later.`,
+          `MACOSX_DEPLOYMENT_TARGET=${MAC_MIN}`,
           `configure ${MAC_CONFIGURE_FLAGS.join(' ')}`,
+          `zimg ${ZIMG_VERSION}, built unmodified from ${ZIMG_URL}`,
+          `(SHA-256 ${ZIMG_SHA256}) under the WTFPL v2.`,
+          `configure ${ZIMG_FLAGS.join(' ')}`,
           '',
         ].join('\n'),
       );
