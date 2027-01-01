@@ -1979,6 +1979,28 @@ pub async fn backfill_exif_and_stacks(
     {
         return Ok(repo::stacks::StackReconcileReport::default());
     }
+    // Release the writer between pages so sign-in and other interactive
+    // writes can run. All group membership and cover changes stay atomic.
+    let mut cursor = i64::MIN;
+    while cursor < through {
+        if state.shutdown_token.is_cancelled() {
+            return Ok(repo::stacks::StackReconcileReport::default());
+        }
+        let Some(next) = state
+            .db
+            .write(move |conn| {
+                repo::stacks::initialize_stack_ranks_page(conn, cursor, through, PAGE)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            break;
+        };
+        cursor = next;
+    }
+    if state.shutdown_token.is_cancelled() {
+        return Ok(repo::stacks::StackReconcileReport::default());
+    }
     let report = state
         .db
         .write(|conn| repo::stacks::reconcile_all_stacks(conn))

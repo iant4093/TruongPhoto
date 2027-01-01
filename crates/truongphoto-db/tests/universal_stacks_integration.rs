@@ -1236,6 +1236,102 @@ async fn backfill_skips_photos_whose_thumbnail_failed() {
 }
 
 #[tokio::test]
+async fn rank_pages_preserve_concurrent_changes_and_resume_before_regrouping() {
+    use truongphoto_db::repo::stacks::{
+        backfill_end, initialize_stack_ranks_page, stack_rules_outdated,
+    };
+
+    let (_dir, db) = setup_db();
+    let make = |conn: &rusqlite::Connection, i: i64| {
+        let ts = 1_793_577_596_090 + i * 10_000;
+        let ext = if i == 0 { "cr3" } else { "jpg" };
+        ingest_photo(
+            conn,
+            "f",
+            &format!("frame-{i}.{ext}"),
+            ext,
+            ts,
+            true,
+            Some(0),
+            Some("R8"),
+            Some(50.),
+            Some(2.8),
+            Some(0.01),
+            Some(200),
+            (i == 1).then_some("Lightroom"),
+            (i == 2).then_some(ts + 100_000),
+            6000,
+            4000,
+            ts,
+            Some(i),
+        )
+    };
+    let (ids, through, cursor) = db
+        .write(move |conn| {
+            add_folder(conn, "f", "Photos", "/photos");
+            let ids: Vec<_> = (0..8).map(|i| make(conn, i)).collect();
+            conn.execute(
+                "DELETE FROM deterministic_photo_meta WHERE asset_id = ?1",
+                [&ids[4]],
+            )?;
+            reconcile_all_stacks(conn)?;
+            assert!(!stack_rules_outdated(conn)?);
+            conn.execute("UPDATE assets SET stack_rank = 0, stack_role = 'jpeg'", [])?;
+            conn.execute(
+                "UPDATE assets SET stack_role = NULL WHERE id = ?1",
+                [&ids[4]],
+            )?;
+            let through = backfill_end(conn)?;
+            let cursor = initialize_stack_ranks_page(conn, i64::MIN, through, 2)?.unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT COUNT(*) FROM assets WHERE stack_rank > 0",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                2
+            );
+            assert!(stack_rules_outdated(conn)?);
+            Ok((ids, through, cursor))
+        })
+        .await
+        .unwrap();
+
+    // Between pages a user marks a photo, two others join a stack and a
+    // scan appends an asset. The next page must use the current records.
+    db.write(move |conn| {
+        conn.execute(
+            "UPDATE assets SET stack_manual = 1 WHERE id = ?1",
+            [&ids[5]],
+        )?;
+        conn.execute(
+            "UPDATE assets SET stack_group_id = 'other' WHERE id IN (?1, ?2)",
+            [&ids[6], &ids[7]],
+        )?;
+        let added = make(conn, 8);
+        conn.execute("UPDATE assets SET stack_rank = 0 WHERE id = ?1", [&added])?;
+        let last = initialize_stack_ranks_page(conn, cursor, through, 20)?.unwrap();
+        assert!(initialize_stack_ranks_page(conn, last, through, 20)?.is_none());
+        // Repeating the scan after a crash should only need the group pass.
+        assert!(initialize_stack_ranks_page(conn, i64::MIN, through, 20)?.is_none());
+        assert!(stack_rules_outdated(conn)?);
+        let ranks = || -> rusqlite::Result<Vec<i64>> {
+            let mut stmt = conn.prepare("SELECT stack_rank FROM assets ORDER BY rowid")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect()
+        };
+        assert_eq!(ranks()?, [100, 300, 290, 200, 200, 0, 0, 0, 0]);
+        reconcile_all_stacks(conn)?;
+        assert!(!stack_rules_outdated(conn)?);
+        assert_eq!(ranks()?, [100, 300, 290, 200, 200, 0, 200, 200, 200]);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_stack_covers_consistent(&db).await;
+}
+
+#[tokio::test]
 async fn separating_two_capture_times_does_not_rejoin_them_through_an_old_group_id() {
     let (_dir, db) = setup_db();
     db.write(|conn| {

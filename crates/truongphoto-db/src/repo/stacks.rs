@@ -96,27 +96,45 @@ struct StackCandidate {
     existing_rank: i64,
 }
 
+fn base_role_and_rank(
+    kind: AssetKind,
+    extension: &str,
+    taken_at_ms: Option<i64>,
+    software: Option<&str>,
+    exif_modified_at_ms: Option<i64>,
+) -> (&'static str, i64) {
+    if kind == AssetKind::RawJpgStack {
+        return ("jpeg", 200);
+    }
+    if is_raw_ext(extension) {
+        return ("raw", 100);
+    }
+    // Without a camera timestamp the fallback in reconcile_all_stacks
+    // uses just the file type.
+    if let Some(taken) = taken_at_ms {
+        if software.is_some_and(is_editing_software) {
+            return ("edited", 300);
+        }
+        if exif_modified_at_ms.is_some_and(|m| m > taken.saturating_add(60_000)) {
+            return ("edited", 290);
+        }
+    }
+    ("jpeg", 200)
+}
+
 impl StackCandidate {
     fn is_raw_asset(&self) -> bool {
         self.kind != AssetKind::RawJpgStack && is_raw_ext(&self.extension)
     }
 
     fn base_role_and_rank(&self) -> (&'static str, i64) {
-        if self.is_raw_asset() {
-            return ("raw", 100);
-        }
-        if self.kind == AssetKind::RawJpgStack {
-            return ("jpeg", 200);
-        }
-        if self.software.as_deref().is_some_and(is_editing_software) {
-            return ("edited", 300);
-        }
-        if let Some(mod_ms) = self.exif_modified_at_ms {
-            if mod_ms > self.taken_at_ms.saturating_add(60_000) {
-                return ("edited", 290);
-            }
-        }
-        ("jpeg", 200)
+        base_role_and_rank(
+            self.kind,
+            &self.extension,
+            Some(self.taken_at_ms),
+            self.software.as_deref(),
+            self.exif_modified_at_ms,
+        )
     }
 
     fn lower_stem(&self) -> String {
@@ -590,6 +608,63 @@ const KEY_STACK_RULES_VERSION: &str = "stack_rules_version";
 pub fn stack_rules_outdated(conn: &Connection) -> DbResult<bool> {
     let stored = crate::repo::settings::get_setting::<u32>(conn, KEY_STACK_RULES_VERSION)?;
     Ok(stored.unwrap_or(0) < STACK_RULES_VERSION)
+}
+
+/// Fill missing baseline ranks before the atomic regroup. Assigning tens
+/// of thousands of singletons in the same transaction as their groups can
+/// block desktop sign-in and chat saves behind the SQLite writer.
+/// A baseline rank on an ungrouped photo has no effect on a stack cover.
+/// Keep selection and update in one transaction so concurrent edits, manual
+/// covers or moves are always reflected when the next page is selected.
+pub fn initialize_stack_ranks_page(
+    conn: &Connection,
+    after: i64,
+    through: i64,
+    limit: u32,
+) -> DbResult<Option<i64>> {
+    with_savepoint(conn, "initialize_stack_ranks", || {
+        let mut read = conn.prepare_cached(
+            "SELECT a.rowid, a.kind, af.extension,
+                    CASE WHEN af.is_missing = 0 THEN p.taken_at_ms END,
+                    p.software, p.exif_modified_at_ms
+             FROM assets a
+             LEFT JOIN asset_files af ON af.id = a.primary_file_id
+             LEFT JOIN deterministic_photo_meta p ON p.asset_id = a.id
+             WHERE a.rowid > ?1 AND a.rowid <= ?2
+               AND a.stack_group_id IS NULL AND a.stack_manual = 0
+               AND (a.stack_role IS NULL OR a.stack_rank = 0)
+               AND a.deleted_at_ms IS NULL AND a.is_hidden = 0
+               AND a.kind IN ('photo', 'raw_jpg_stack')
+             ORDER BY a.rowid LIMIT ?3",
+        )?;
+        let rows = read.query_map(params![after, through, limit], |row| {
+            let kind = row.get::<_, String>(1)?.parse().unwrap_or(AssetKind::Photo);
+            let ext = row.get::<_, Option<String>>(2)?;
+            let software = row.get::<_, Option<String>>(4)?;
+            let (role, rank) = base_role_and_rank(
+                kind,
+                ext.as_deref().unwrap_or_default(),
+                row.get(3)?,
+                software.as_deref(),
+                row.get(5)?,
+            );
+            Ok((row.get::<_, i64>(0)?, role, rank))
+        })?;
+        let page = rows.collect::<Result<Vec<_>, _>>()?;
+        let Some(&(last, _, _)) = page.last() else {
+            return Ok(None);
+        };
+        let mut write = conn.prepare_cached(
+            "UPDATE assets SET stack_role = ?1, stack_rank = ?2 WHERE rowid = ?3",
+        )?;
+        for (id, role, rank) in page {
+            write.execute(params![role, rank, id])?;
+        }
+        // A restart after the last page must still run the actual grouping
+        // pass, even when there are no more missing roles to trigger it.
+        crate::repo::settings::set_setting(conn, KEY_STACK_RULES_VERSION, &0u32)?;
+        Ok(Some(last))
+    })
 }
 
 /// Summary report returned by `reconcile_all_stacks`.
@@ -1297,8 +1372,9 @@ pub struct BackfillUpdateRow {
 }
 
 /// Bound a pass to the existing library even if a scan is adding photos.
-/// The rowid is an ephemeral scan cursor. Writes always use the asset UUID,
-/// file UUID and revision, never the rowid.
+/// A rowid is only a cursor between transactions. Apply delayed metadata
+/// by asset UUID, file UUID and revision. Rank pages select and update by
+/// rowid within a single transaction.
 pub fn backfill_end(conn: &Connection) -> DbResult<i64> {
     Ok(
         conn.query_row("SELECT COALESCE(MAX(rowid),0) FROM assets", [], |r| {
