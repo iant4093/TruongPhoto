@@ -22,6 +22,8 @@ In Server Status, **Server + chat RAM** includes the local server and the chat m
 
 On Windows, minimizing the main window or closing it to the tray asks WebView2 to reduce the memory it keeps in RAM. Restoring the window returns it to normal. Transfers can continue. The model has its own release settings. Use **Gaming** to release model memory before a game.
 
+If **AI status unavailable** appears, TruongPhoto retries while the window is visible. The last known settings stay on screen. After a slow **Gaming** or **Unload AI** request, check the new status before you try again. The app checks the result without sending the change a second time.
+
 Closing to the tray stops AI status polling, preview preloading and slideshow playback until the window returns. Opening Ask AI checks model status. The conversation list loads the newest 50 titles when visible. On a phone, tap **Show conversations** to load it. Use **Earlier conversations** for more. If history is unavailable, choose **Retry conversations**. A slow history request times out after 15 seconds. This limit does not apply to generating a reply. Selecting a past conversation fetches the newest 20 messages and up to eight preview results per reply. Use **Earlier messages** or **Show all results** to see more. Saved replies reuse timeline thumbnails. When a watched photo changes, the open conversation checks which previews need updating. This does not rerun the question or load a model. A new question uses a six-message history window and saved filters. There is one active chat slot for the server.
 
 Ask AI keeps up to eight unsent drafts in the current window. Each stays with its conversation when you switch pages. A failed or stopped question stays editable. Desktop updates wait for unsent drafts. Send them, erase the text or use **Discard drafts** in Conversations. Signing out or closing the app completely clears them.
@@ -118,7 +120,7 @@ Results disappear when you sign out or reload. If the server restarts before con
 
 ## Viewing and refreshing RAW photos
 
-When a photo has both a RAW and a JPEG or HEIC, the thumbnail, preview, ordinary zoom and face analysis use the companion image. Select **RAW** to inspect the best available image from the RAW file. The viewer shows the dimensions of the image it displays. Some cameras provide only a small embedded preview. **Fit** scales the image to the window. Zoom levels are relative to that view. Open **Info → Stacked Files** to download a specific file. The main download button still saves the primary original.
+When a photo has both a RAW and a JPEG or HEIC, the thumbnail, preview, ordinary zoom and face analysis use the companion image. Select **RAW** to inspect the best available image from the RAW file. The viewer shows the dimensions of the image it displays. Some cameras provide only a small embedded preview. For example, a Panasonic RW2 may show 5184 × 3888 in **Info** and 1920 × 1440 in **RAW**. The first size describes the camera image area. The second tells you how much detail you can see when you zoom. **Fit** scales the image to the window. Zoom levels are relative to that view. Open **Info → Stacked Files** to download a specific file. The main download button still saves the primary original.
 
 A copy of either file also counts as the same sighting when People has matching file information. When a companion joins a previously indexed RAW, the app replaces the preview and checks faces again. An edit to the RAW alone preserves the companion’s face assignments while it is available.
 
