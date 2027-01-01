@@ -1,4 +1,5 @@
 - Before upgrading, back up your data folder and originals separately. Rollback needs the matching pre-upgrade data.
+- Backup history shows which snapshots include analysis. Restore the database with its matching analysis folder or set the old vectors folder aside and run Library health. Refresh history after a lost backup reply.
 - Check earlier uploads and exports against your originals. Older versions could skip a same-size edit or leave a folder export incomplete.
 - Before emptying Trash, check any files saved under reused names. Older entries may still show the previous photo, date or location. Review these before sharing.
 - Open photos refresh when a watched file changes. In Recently deleted, use Select protected and Restore to recheck uncertain edits. Cleanup skips them.

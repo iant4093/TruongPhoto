@@ -47,8 +47,9 @@ For each library, the new app must accept the same login, keep those records and
 1. Quit from the tray. Keep a matching copy of the old database, WAL files if present, vectors and configuration. Keep originals backed up separately. See [Backups and updates](ai-resources.md#backups-and-updates).
 2. Install the previous version in a disposable account or VM. Use sample media and record counts for assets, faces, people and searchable images. Include one disconnected folder, a hidden profile, a manual assignment and a rejected merge.
 3. Upgrade that installation and check the version in About. Reopen the app twice. Verify the totals, saved decisions, stack covers and folder access. A failed schema upgrade should leave the old schema intact.
-4. Restore a paired snapshot in the disposable account. Check People and image search before resuming analysis. For a database-only restore, review Library health and verify queued repairs after the matching models are available.
-5. Rehearse rollback with the previous executable and its matching pre-upgrade data. Using an older executable by itself does not reverse database changes.
+4. Restore a paired snapshot in the disposable account. Check People and image search before resuming analysis. Restore a second, database-only snapshot with the vectors folder set aside. In Library health, queue repairs while paused, restart and check that the pause held. Resume with matching models and verify the face IDs, manual assignments, rejected merge and image search results.
+5. Disconnect the backup folder after a successful copy. Confirm a failed attempt replaces the earlier success message with a single visible warning. Interrupt the response after a save and verify that history lists the new copy without an automatic retry. With one old test snapshot locked on Windows, check that the new receipt shows a cleanup warning. Release the lock and check rotation on the following backup.
+6. Rehearse rollback with the previous executable and its matching pre-upgrade data. Using an older executable by itself does not reverse database changes.
 
 ## Check startup and status
 
