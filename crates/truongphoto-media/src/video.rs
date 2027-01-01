@@ -13,9 +13,8 @@ pub struct VideoCapabilities {
     pub ffmpeg_path: Option<PathBuf>,
     pub ffprobe_path: Option<PathBuf>,
     pub h264_encoder: String,
-    /// CPU encoder used when `h264_encoder` fails at runtime: `libx264` when the ffmpeg build has
-    /// it (GPL builds, e.g. Homebrew), otherwise `libopenh264` (LGPL builds such as the one
-    /// bundled with the Windows installer).
+    /// CPU encoder for a retry. Apple VideoToolbox has its own software mode
+    /// when the bundled FFmpeg has neither libx264 nor libopenh264.
     pub software_h264_encoder: String,
     pub has_zscale_tonemap: bool,
 }
@@ -175,6 +174,31 @@ fn smoke_test_encoder(ffmpeg: &Path, encoder: &str) -> bool {
     .is_ok_and(|out| out.status.success())
 }
 
+// The second column is the exact encoder or filter name. Names can share
+// prefixes (libx264rgb, tonemap_opencl) without supporting the same inputs.
+fn has_component(listing: &str, name: &str) -> bool {
+    listing
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(name))
+}
+
+fn software_encoder(available: &str) -> &'static str {
+    ["libx264", "libopenh264", "h264_videotoolbox"]
+        .into_iter()
+        .find(|name| has_component(available, name))
+        .unwrap_or("libx264")
+}
+
+// Reusing the same codec name on Mac must still switch the encoder to CPU.
+// Both the live clip and HLS fallback also omit hardware decoding.
+fn encoder_options(encoder: &str, hardware: bool) -> &'static [&'static str] {
+    if encoder == "h264_videotoolbox" && !hardware {
+        &["-require_sw", "1"]
+    } else {
+        &[]
+    }
+}
+
 /// Returns `(preferred_encoder, software_fallback_encoder)` for H.264.
 fn probe_h264_encoder(ffmpeg: &Path) -> (String, String) {
     let preferred: &[&str] = if cfg!(target_os = "macos") {
@@ -202,13 +226,9 @@ fn probe_h264_encoder(ffmpeg: &Path) -> (String, String) {
     };
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let software = ["libx264", "libopenh264"]
-        .into_iter()
-        .find(|enc| stdout.contains(enc))
-        .unwrap_or("libx264")
-        .to_string();
+    let software = software_encoder(&stdout).to_string();
     for enc in preferred {
-        if stdout.contains(enc) {
+        if has_component(&stdout, enc) {
             if is_hardware_encoder(enc) && !smoke_test_encoder(ffmpeg, enc) {
                 continue;
             }
@@ -229,7 +249,7 @@ fn probe_zscale_tonemap(ffmpeg: &Path) -> bool {
         return false;
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.contains("zscale") && stdout.contains("tonemap")
+    has_component(&stdout, "zscale") && has_component(&stdout, "tonemap")
 }
 
 /// Discovers and caches FFmpeg/FFprobe binaries and encoding capabilities once per process.
@@ -430,16 +450,10 @@ pub fn transcode_to_hls(
         cmd.arg("-i")
             .arg(src)
             .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0?",
-                "-sn",
-                "-dn",
-                "-vf",
-                filter,
-                "-c:v",
-                encoder,
+                "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-vf", filter, "-c:v", encoder,
+            ])
+            .args(encoder_options(encoder, hw_decode))
+            .args([
                 "-profile:v",
                 "high",
                 "-level:v",
@@ -612,6 +626,9 @@ pub fn transcode_live_clip_to_mp4(src: &Path, output_path: &Path) -> Result<u64,
                 "scale='trunc(iw/2)*2':'trunc(ih/2)*2',format=yuv420p",
                 "-c:v",
                 encoder,
+            ])
+            .args(encoder_options(encoder, hw_decode))
+            .args([
                 "-profile:v",
                 "high",
                 "-level:v",
@@ -685,6 +702,20 @@ mod tests {
             is_hdr,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn software_retry_uses_an_available_encoder_and_disables_apple_hardware() {
+        let apple = " V....D h264_videotoolbox VideoToolbox H.264 Encoder\n";
+        let windows = " V....D h264_amf AMD AMF\n V....D libopenh264 OpenH264\n";
+        let homebrew = format!("{apple} V....D libx264 x264\n");
+        assert_eq!(software_encoder(&homebrew), "libx264");
+        assert_eq!(software_encoder(windows), "libopenh264");
+        let selected = software_encoder(&format!("{apple} V..... libx264rgb RGB only\n"));
+        assert_eq!(selected, "h264_videotoolbox");
+        assert_eq!(encoder_options(selected, false), ["-require_sw", "1"]);
+        assert!(encoder_options(selected, true).is_empty());
+        assert!(encoder_options("libopenh264", false).is_empty());
     }
 
     #[test]
