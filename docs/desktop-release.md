@@ -36,7 +36,7 @@ For a release build, keep updater artifacts enabled. The local release wrapper e
 
 ## Hosted installer checks
 
-Desktop CI checks the installed runtime manifests and files, FFmpeg, FFprobe, llama-server version output and the pinned map. The Windows check also verifies the hashes of installed helper files. Signing can change the bytes of bundled macOS binaries. Both jobs start the packaged desktop app, check its setup response and fetch the embedded page and JavaScript from the local server.
+Desktop CI checks the installed runtime manifests and files, FFmpeg, FFprobe, llama-server version output and the pinned map. The Windows check also verifies the hashes of installed helper files. Both installations must have the zscale and tonemap filters. On macOS the build also checks Info.plist, each helper’s deployment target and the installed library paths. Signing can change the bytes of bundled macOS binaries. Both jobs start the packaged desktop app, check its setup response and fetch the embedded page and JavaScript from the local server.
 
 On pushes and manual runs, disposable GitHub-hosted desktops verify the digest and updater signature of two releases. Version 1.0.234 creates a schema 18 library and 1.0.309 creates a separate schema 21 library. Each has its own test account, favorite photo, saved Basic conversation and pinned person with one synthetic face embedding.
 
@@ -70,6 +70,7 @@ For each library, the new app must accept the same login, keep those records and
 - On Windows, record the desktop process and child WebView2 processes separately after repeated visits to Ask AI, two seconds after closing to the tray and another 30 seconds later. Open the app again while it is still running. Check the same window and draft return, enter Ask AI and switch back to Timeline. Repeat from a hidden login start. Keep a transfer running for one of these tests and verify the resulting file.
 - With spare GPU and memory capacity, send a local text query followed by an image query. Record process memory, committed memory and dedicated GPU usage before, during and after each turn. Check Stop during startup, Unload AI, the configured idle timer and closing to the tray.
 - Try **Stop** by click, keyboard and touch while the chat model is starting. The prompt should come back for editing. Confirm a single send and one matching cancellation, with no second send, and check that the runner stays stopped.
+- With an older library that still needs thumbnail sharpness scores, switch to Gaming after the score count starts rising. Verify it stops rising after the current batch, Basic still works and the count resumes on a later pass after leaving Gaming.
 - Switch to Gaming during a turn and during background indexing. Check that Basic search still responds, the chat process exits and active analysis stops. Exit Gaming and verify that a separate indexing pause stays in effect.
 - With Fast or Smart installed in Balanced mode, use a test library containing two people with the same first name and a third person. Ask for the third person without one of the other two. Check the portrait picker, then the actual photos and applied filters. Check the same search with the full name. Both direct searches should keep a cold model unloaded.
 - Try “Show photos of Alex, but not Chris” using two saved names. Confirm no model starts. With a new conversation, ask for a favorite beach trip last summer. Check the date and favorite filters, the beach subject and the absence of a camera sort. Repeat with 4,096 and 8,192 tokens.
@@ -103,11 +104,17 @@ For each library, the new app must accept the same login, keep those records and
 - In a library upgraded from a previous release, change a large file that is in Trash. For an uncertain edit, check the Protected badge. Select protected items and restore them. Check that just those originals are rechecked and that the preview updates. Avoid testing deletion on personal files.
 - After changing or evicting previews, compare the value in `cache_usage.total_bytes` with the sum of `lru_cache_entries.size_bytes`. Repeat after a failed edit or a rollback.
 
-## Check exporting to a folder
+## Check RAW photos and video
+
+- On a clean Mac, import a Canon CR3 in HDR PQ mode with the packaged helpers. Confirm the thumbnail appears before opening the photo, the preview uses the embedded image and a zoom request still reaches full resolution. Check both RAW and C-RAW.
+- On Apple silicon, simulate a failed hardware encode in a disposable library. Open an HDR movie and a Live Photo with a MOV companion. Check that the retry uses software encoding, the HLS segment and MP4 proxy both contain H.264 video, and reopening uses the cached files. Also check normal playback, seeking and retry after an interrupted playlist.
 
 - Use a JPEG and a RAW with distinct visible contents. Replace the RAW, rotate the JPEG, and check the cover, preview and zoom after each change. Use different aspect ratios. Check the dimensions beside the title, zoom near each edge and confirm that no part of the other photo is visible. Compare both Stacked Files downloads byte for byte. Move the JPEG out briefly, open the RAW, then return the JPEG. Its preview and face choices should return too.
 - Upgrade a copy of a test library with standalone RAW files. Include a Canon HDR PQ capture, an Apple ProRAW with auxiliary images, a portrait shot and a Panasonic RW2 with a smaller embedded image. For the RW2 compare **Info** with the camera image area and the **RAW** size with the actual zoom image. Use **Refresh from disk** on each original. Check that the grid, People crops and viewer show the right photo and orientation. Verify the date, camera model, favorite, saved edits and original bytes after a second refresh and a restart.
 - With two online watched folders, move a whole pair, then just one member of another pair. Check that each original opens and that moving a whole pair preserves the favorite. Upgrade a copy of a library where the two files were already in different watched folders. Both entries should open after the upgrade. Repeat with one drive offline, then reconnect it.
+
+## Check exporting to a folder
+
 - From the desktop app, export a Live Photo and a RAW pair to a test folder with a previous copy of just the still. Confirm the original remains intact and the new files in each pair share a suffix. Repeat two exports at once and check the file contents.
 - Disconnect one source drive after selecting items. Verify the result reports how many files were copied and warns about incomplete items. A missing companion should leave no new file for that pair. An entirely unavailable selection must never report success.
 - After the toast disappears, open **Server Status → Recent exports**. Check the count. Cancel the picker once, then retry to a separate destination. Only fully skipped items should be copied. Confirm that retry does not duplicate a successful or partially copied pair.

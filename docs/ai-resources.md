@@ -12,7 +12,7 @@ Open **Settings → Local AI & Models → AI resources** as an admin. These sett
 | Stop your current question | Use **Stop** while waiting for an answer. | Stop cancels your current turn and restores your draft. You can edit it before sending again. A response already committed to history can still appear when you reopen the conversation. |
 | Resume after playing | Choose **Exit gaming** or **Balanced**. | Regular chat and analysis become available. A separate manual pause on indexing stays in effect. |
 
-Gaming keeps ordinary browsing, metadata filters and searches of previously indexed text available. Visual similarity searches and automatic update restarts wait until Gaming ends. Scanning folders, generating thumbnails, backups and manual cleanup can still use CPU or disk. Quit from the tray to stop the desktop server entirely.
+Gaming keeps ordinary browsing, metadata filters and searches of previously indexed text available. Visual similarity searches and automatic update restarts wait until Gaming ends. Gaming also pauses background work to fill in missing thumbnail colors and sharpness scores on older libraries. A batch already in progress may finish. Scanning folders, generating thumbnails for new imports, backups and manual cleanup can still use CPU or disk. Quit from the tray to stop the desktop server entirely.
 
 In Server Status, **Server + chat RAM** includes the local server and the chat model process. **Chat RAM** is the chat process alone. The browser or desktop window uses additional memory for the interface and previews. **Available RAM** is measured across your computer. GPU 0 usage includes other apps.
 
