@@ -17,6 +17,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import {
+  ApiClientError,
   checkForUpdates,
   createAdminUser,
   createFolder,
@@ -82,6 +83,15 @@ function basename(path: string): string {
   const normalized = path.replace(/[\\/]+$/, '');
   const parts = normalized.split(/[\\/]/);
   return parts[parts.length - 1] || 'Folder';
+}
+
+// If the user moved away while the copy ran, leave a notification without
+// pulling them back down the Settings page. Otherwise use the inline receipt.
+function backupButtonVisible(button: HTMLButtonElement | null) {
+  if (!button || button.closest('[inert]')) return false;
+  const rect = button.getBoundingClientRect();
+  const view = button.closest('.content-viewport')?.getBoundingClientRect();
+  return rect.bottom > (view?.top ?? 0) && rect.top < (view?.bottom ?? window.innerHeight);
 }
 
 function LocalAiSettings() {
@@ -201,6 +211,14 @@ export const SettingsView: React.FC = () => {
   const [savingStorage, setSavingStorage] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [lastBackup, setLastBackup] = useState<BackupResult | null>(null);
+  const [backupProblem, setBackupProblem] = useState('');
+  const backupButton = React.useRef<HTMLButtonElement>(null);
+  const backupNotice = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    if (!backingUp && backupNotice.current && backupButtonVisible(backupButton.current)) {
+      backupNotice.current.scrollIntoView({ block: 'nearest' });
+    }
+  }, [backingUp, backupProblem, lastBackup]);
   const backupBusy = savingStorage || savingBackupPolicy || backingUp;
   const unsavedBackup =
     adminSettings != null &&
@@ -242,6 +260,7 @@ export const SettingsView: React.FC = () => {
   useEffect(() => {
     if (srvBackupDir !== undefined) setBackupDir(srvBackupDir);
     setLastBackup(null);
+    setBackupProblem('');
   }, [srvBackupDir]);
   useEffect(() => {
     if (srvBackupKeepCount !== undefined) setBackupKeepCount(String(srvBackupKeepCount));
@@ -695,13 +714,29 @@ export const SettingsView: React.FC = () => {
     if (backupBusy || unsavedBackup || !adminSettings) return;
     const generation = profileGeneration();
     setBackingUp(true);
+    setBackupProblem('');
     try {
       const result = await triggerBackup();
       if (generation !== profileGeneration()) return;
       setLastBackup(result);
-      notifySuccess(`Library backup created (${formatBytes(result.size_bytes)})`);
+      if (backupButtonVisible(backupButton.current)) return;
+      if (result.retention_incomplete) {
+        notifyInfo('Backup saved. Check older snapshots in Storage & Backups.');
+      } else {
+        notifySuccess(`Library backup created (${formatBytes(result.size_bytes)})`);
+      }
     } catch (err) {
-      if (generation === profileGeneration()) notifyError(err, 'Backup failed');
+      if (generation !== profileGeneration()) return;
+      // A lost response can follow a committed backup and retention cleanup.
+      // Never show the previous receipt as the result of this attempt.
+      const message =
+        err instanceof ApiClientError && err.status > 0 && err.status < 500
+          ? err.message
+          : err instanceof ApiClientError
+            ? `${err.message} Refresh backup history before trying again.`
+            : 'Backup not confirmed. The copy may still finish. Reconnect and refresh backup history before trying again.';
+      setBackupProblem(message);
+      if (!backupButtonVisible(backupButton.current)) notifyError(new Error(message));
     } finally {
       setBackingUp(false);
     }
@@ -1583,6 +1618,7 @@ export const SettingsView: React.FC = () => {
                     type="button"
                     className="button"
                     disabled={!adminSettings || backupBusy || unsavedBackup}
+                    ref={backupButton}
                     aria-describedby={unsavedBackup ? 'save-backup-settings' : undefined}
                     onClick={() => void handleBackupNow()}
                   >
@@ -1604,11 +1640,21 @@ export const SettingsView: React.FC = () => {
                     count.
                   </div>
                 )}
-                {lastBackup && (
-                  <div className="backup-summary" role="status">
+                {!backingUp && (backupProblem || lastBackup?.retention_incomplete) && (
+                  <div ref={backupNotice} className="error-banner backup-problem" role="alert">
+                    {backupProblem ||
+                      'Backup saved. Cleanup of older snapshots could not finish. Check for locked files and folder permissions.'}
+                  </div>
+                )}
+                {!backingUp && !backupProblem && lastBackup && (
+                  <div
+                    ref={lastBackup.retention_incomplete ? undefined : backupNotice}
+                    className="backup-summary"
+                    role="status"
+                  >
                     Backup saved to <strong>{lastBackup.path}</strong> (
                     {formatBytes(lastBackup.size_bytes)}
-                    {lastBackup.includes_vectors ? ' including analysis' : ''}) at{' '}
+                    {lastBackup.includes_vectors ? ' including analysis' : ' database only'}) at{' '}
                     {formatDateTime(lastBackup.created_at_ms)}. Pruned {lastBackup.pruned_files}{' '}
                     older {lastBackup.pruned_files === 1 ? 'file' : 'files'}.
                   </div>
@@ -1616,17 +1662,20 @@ export const SettingsView: React.FC = () => {
 
                 {systemInfo?.backup_error && (
                   <div className="error-banner" role="alert">
-                    The last scheduled backup failed: {systemInfo.backup_error}
+                    <strong>Scheduled backup</strong> · {systemInfo.backup_error}
                   </div>
                 )}
                 <div className="view-subtitle" style={{ marginTop: 0 }}>
-                  To restore a backup, quit TruongPhoto and keep a copy of the current data folder.
-                  Move <code>library.db</code> and any <code>library.db-wal</code> or{' '}
-                  <code>library.db-shm</code> files aside, then copy the snapshot into the data
-                  folder as <code>library.db</code>. For a backup with analysis, also set aside the
-                  old <code>vectors</code> folder and copy the matching <code>.vectors</code> folder
-                  into the data folder as <code>vectors</code>. Original photos need their own
-                  backup.
+                  <strong>To restore a backup</strong>, quit TruongPhoto and keep a copy of the
+                  current data folder. Move <code>library.db</code>, any <code>library.db-wal</code>{' '}
+                  and <code>library.db-shm</code> files, and the <code>vectors</code> folder aside.
+                  Copy the snapshot into the data folder as <code>library.db</code>.
+                  <p>
+                    Only use the <code>.vectors</code> folder from the same snapshot. Copy it as{' '}
+                    <code>vectors</code>. For a database-only restore, leave that folder out and
+                    check <strong>AI resources → Library health</strong> after restarting. Back up
+                    original photos separately.
+                  </p>
                 </div>
 
                 {showAdvancedSettings && (

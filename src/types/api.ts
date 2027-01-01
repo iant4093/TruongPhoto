@@ -256,6 +256,7 @@ export interface BackupResult {
   size_bytes: number;
   created_at_ms: number;
   pruned_files: number;
+  retention_incomplete?: boolean;
 }
 
 export interface HealthResponse {

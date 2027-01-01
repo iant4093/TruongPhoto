@@ -71,11 +71,13 @@ export function BackupHistory() {
             <tbody>
               {history.items.map((snap) => (
                 <tr key={snap.filename}>
-                  <td>{snap.filename}</td>
                   <td>
-                    {formatBytes(snap.size_bytes)}
-                    {snap.includes_vectors ? ' · Includes analysis' : ''}
+                    {snap.filename}
+                    <span className="backup-contents">
+                      {snap.includes_vectors ? 'Includes analysis' : 'Database only'}
+                    </span>
                   </td>
+                  <td>{formatBytes(snap.size_bytes)}</td>
                   <td>{formatDateTime(snap.created_at_ms)}</td>
                 </tr>
               ))}

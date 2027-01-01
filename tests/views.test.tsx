@@ -458,6 +458,88 @@ describe('SettingsView RBAC', () => {
     }
   });
 
+  it('keeps the current backup outcome visible after a failed copy, a lost reply or incomplete cleanup', async () => {
+    const saved = (index: number, conflict = false) =>
+      jsonResponse({
+        path: `/backups/snapshot-${index}.db`,
+        size_bytes: 204800,
+        created_at_ms: index,
+        pruned_files: 0,
+        retention_incomplete: conflict,
+      });
+    let attempt = 0;
+    const rejected = (message: string, status: number) =>
+      jsonResponse(
+        { error: { message, code: status === 409 ? 'CONFLICT' : 'INTERNAL_ERROR' } },
+        status,
+      );
+    let send: (() => void) | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/api/admin/backup' && init?.method === 'POST') {
+          switch (++attempt) {
+            case 1:
+              return saved(1);
+            case 2:
+              return new Promise<Response>((resolve) => {
+                send = () => resolve(rejected('Check backup drive permissions.', 500));
+              });
+            case 3:
+              throw new TypeError('Failed to fetch');
+            case 4:
+              return rejected('Check analysis in Library health.', 409);
+            case 5:
+              return saved(5, true);
+            default:
+              return saved(attempt);
+          }
+        }
+        throw new Error(`Unexpected fetch: ${String(input)}`);
+      }),
+    );
+    useAppStore.setState({
+      initialized: true,
+      authenticated: true,
+      user: sampleAdmin,
+      allowedFolderIds: null,
+      folders: sampleFolders,
+      systemInfo: sampleSystemInfo,
+      adminUsers: sampleAdminUsers,
+      adminSettings: sampleSettings,
+    });
+    const { container } = render(<SettingsView />);
+    const button = screen.getByRole('button', { name: 'Back Up Library Now' }) as HTMLButtonElement;
+    const click = () =>
+      act(async () => {
+        fireEvent.click(button);
+      });
+    const notice = () => container.querySelector('.backup-problem')?.textContent;
+    await click();
+    expect(screen.getByText('/backups/snapshot-1.db')).toBeTruthy();
+    await click();
+    expect(button.disabled).toBe(true);
+    expect(container.querySelector('.backup-summary')).toBeNull();
+    await act(async () => {
+      send?.();
+    });
+    expect(notice()).toMatch(/drive permissions.*Refresh backup history/);
+    expect(screen.queryByText('/backups/snapshot-1.db')).toBeNull();
+    expect(button.disabled).toBe(false);
+    await click();
+    expect(notice()).toMatch(/Backup not confirmed.*still finish/);
+    expect(attempt).toBe(3);
+    await click();
+    expect(notice()).toBe('Check analysis in Library health.');
+    await click();
+    expect(notice()).toMatch(/older snapshots/);
+    expect(screen.getByText('/backups/snapshot-5.db')).toBeTruthy();
+    await click();
+    expect(screen.getByText('/backups/snapshot-6.db')).toBeTruthy();
+    expect(notice()).toBeUndefined();
+    expect(attempt).toBe(6);
+  });
+
   it('renders Watched Folders, Users & Permissions, Network & Desktop, and Storage & Backups for admin', async () => {
     const backupResult: BackupResult = {
       path: '/data/backups/library-20261120.db',

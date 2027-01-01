@@ -273,7 +273,9 @@ input.button { cursor: text; }
 .text-input { width: 100%; min-height: 34px; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--n-1c, #1c1c1c); color: var(--text-primary); font: inherit; font-size: 13px; }
 .text-input:focus, .text-input:focus-visible { outline: none; border-color: var(--accent, #bbb); box-shadow: 0 0 0 2px var(--accent-ring, #bbb4); }
 input[type='number'].text-input { width: 90px; }
-.backup-summary { margin-top: 14px; padding: 10px 12px; border: 1px solid #3d5c47; background: var(--ok-bg); border-radius: 6px; font-size: 12px; }
+.backup-problem, .backup-summary { scroll-margin-block: 12px; }
+.backup-problem { margin-bottom: 0; }
+.backup-summary { overflow-wrap: anywhere; margin-top: 14px; padding: 10px 12px; border: 1px solid #3d5c47; background: var(--ok-bg); border-radius: 6px; font-size: 12px; }
 
 /* Sidebar resource readout */
 .sidebar-resources, .resource-readout { padding: 10px; margin-bottom: 6px; border-bottom: 1px solid var(--n-2d, #2d2d2d); }
@@ -352,6 +354,7 @@ input[type='number'].text-input { width: 90px; }
   .content-viewport { padding: 18px calc(14px + env(safe-area-inset-right)) calc(76px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left)); }
   .toast-stack { bottom: calc(72px + env(safe-area-inset-bottom)); }
   .status-banner-slot { position: fixed; left: 14px; right: 14px; bottom: calc(64px + env(safe-area-inset-bottom)); z-index: 2000; }
+  .backup-problem, .backup-summary { scroll-margin-block-end: calc(76px + env(safe-area-inset-bottom)); }
   .mobile-tabbar {
     position: fixed;
     left: 0;
@@ -1994,6 +1997,9 @@ input[type='number'].text-input { width: 90px; }
   font-weight: 500;
   font-size: 11px;
 }
+
+.backup-table td:first-child { overflow-wrap: anywhere; }
+.backup-contents { display: block; margin-top: 3px; color: var(--text-secondary); }
 
 .backup-table tr:last-child td {
   border-bottom: 0;

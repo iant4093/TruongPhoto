@@ -191,6 +191,7 @@ const sampleBackups: BackupListResponse = {
   items: [
     {
       filename: 'library-20261120T100000Z.db',
+      includes_vectors: true,
       path: '/data/backups/library-20261120T100000Z.db',
       size_bytes: 2 * MB,
       created_at_ms: 1700000000000,
@@ -771,6 +772,8 @@ describe('SettingsView Phase 4 Tailscale, Backups & Throttling RBAC', () => {
     const table = container.querySelector('.backup-table') as HTMLElement;
     expect(table).not.toBeNull();
     expect(within(table).getByText('library-20261120T100000Z.db')).toBeTruthy();
+    expect(within(table).getByText('Includes analysis')).toBeTruthy();
+    expect(within(table).getByText('Database only')).toBeTruthy();
     expect(within(table).getByText(formatBytes(2 * MB))).toBeTruthy();
     expect(within(table).getByText('library-20261119T100000Z.db')).toBeTruthy();
 
