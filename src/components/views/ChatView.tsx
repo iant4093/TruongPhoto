@@ -512,6 +512,8 @@ export const ChatView: React.FC = () => {
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 960 : false,
   );
+  const [resourceError, setResourceError] = useState('');
+  const actionBar = useRef<HTMLDivElement>(null);
   const runtime = useRuntime(chatSending, false, currentChatRequest);
 
   const reviewId =
@@ -1302,8 +1304,14 @@ export const ChatView: React.FC = () => {
             )}
           </div>
 
-          <div className="row chat-topbar-actions" style={{ gap: 6, marginLeft: 'auto' }}>
-            {user?.role === 'admin' && <ResourceControls variant="chat" status={runtime} />}
+          <div
+            ref={actionBar}
+            className="row chat-topbar-actions"
+            style={{ gap: 6, marginLeft: 'auto' }}
+          >
+            {user?.role === 'admin' && (
+              <ResourceControls variant="chat" status={runtime} onError={setResourceError} />
+            )}
             {(!threadsOpen || isNarrowViewport) && (
               <button
                 type="button"
@@ -1322,6 +1330,23 @@ export const ChatView: React.FC = () => {
           </div>
           {isTauri() && windowsCaption && <WindowsCaptionButtons />}
         </div>
+
+        {resourceError && user?.role === 'admin' && (
+          <div className="chat-resource-error">
+            <span role="alert">{resourceError}</span>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Dismiss AI warning"
+              onClick={() => {
+                setResourceError('');
+                actionBar.current?.querySelector('button')?.focus({ preventScroll: true });
+              }}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
 
         <div
           ref={scrollContainerRef}

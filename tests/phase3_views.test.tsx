@@ -884,6 +884,36 @@ describe('MapView offline-first jsdom fallback & cluster strip', () => {
     }
   });
 
+  it('refreshes a place cover in place and returns focus to the selected place', async () => {
+    let version = 120;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://test.invalid');
+      if (url.pathname === '/api/map/config') return jsonResponse(mapConfig);
+      if (url.pathname === '/api/map/clusters')
+        return jsonResponse({
+          clusters: [{ ...tokyoCluster, cover_thumb_v: version }],
+          total_in_view: 14,
+        });
+      return jsonResponse({ items: [tokyoPhotoAsset], total_count: 1 });
+    });
+    render(<MapView />);
+    const trigger = await screen.findByRole('button', { name: /Tokyo, Japan/i });
+    const source = () => trigger.querySelector('img')?.getAttribute('src');
+    expect(source()).toBe('/api/media/asset-tokyo-photo/thumb?v=120');
+    expect(screen.getByRole('heading', { name: 'Offline Map', level: 1 })).toBeTruthy();
+    trigger.focus();
+    fireEvent.click(trigger);
+    const close = await screen.findByRole('button', { name: 'Close cluster photos' });
+    expect(document.activeElement).toBe(close);
+    version = 240;
+    await act(async () => useAppStore.getState().bumpLibraryRevision());
+    await waitFor(() => expect(source()).toBe('/api/media/asset-tokyo-photo/thumb?v=240'));
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: 'Escape' });
+    expect(close.isConnected).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it('renders cleanly in jsdom without WebGL, shows Offline Map pill + geotagged count, loads cluster points, and opens Lightbox', async () => {
     expect(hasWebGLSupport()).toBe(false);
 

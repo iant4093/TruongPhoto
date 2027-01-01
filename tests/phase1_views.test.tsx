@@ -1006,6 +1006,35 @@ describe('TrashView RBAC', () => {
 });
 
 describe('AlbumsView CRUD & Share', () => {
+  it('retries a failed album cover only when its thumbnail changes', async () => {
+    let version = 177;
+    vi.stubGlobal('fetch', async () =>
+      jsonResponse({
+        items: [
+          {
+            id: 'a',
+            title: 'Park',
+            asset_count: 1,
+            cover_asset_id: 'pic',
+            cover_thumb_v: version,
+            updated_at_ms: 1700000000000,
+          },
+        ],
+      }),
+    );
+    useAppStore.setState({ initialized: true, authenticated: true, user: sampleAdmin });
+    const { container } = render(<AlbumsView />);
+    const cover = () => container.querySelector('.album-cover img');
+    await waitFor(() => expect(cover()?.getAttribute('src')).toBe('/api/media/pic/thumb?v=177'));
+    fireEvent.error(cover()!);
+    expect(cover()).toBeNull();
+    await act(async () => useAppStore.getState().bumpLibraryRevision());
+    expect(cover()).toBeNull();
+    version = 321;
+    await act(async () => useAppStore.getState().bumpLibraryRevision());
+    await waitFor(() => expect(cover()?.getAttribute('src')).toBe('/api/media/pic/thumb?v=321'));
+  });
+
   it('creates an album, opens album detail, and opens Share modal cleanly', async () => {
     const albums: AlbumSummary[] = [];
     const shareableUsers: ShareableUser[] = [

@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import { askAiLabel } from '../lib/aiCatalog';
 import { Gamepad2, Power } from 'lucide-react';
 import {
+  aiChangeUnconfirmed,
+  ApiClientError,
   checkLibraryHealth,
   type LibraryHealth,
   getEngineProgress,
@@ -96,14 +98,32 @@ export function runtimeLabel(status: RuntimeSnapshot | null) {
 export function ResourceControls({
   variant = 'settings',
   status,
+  onError,
 }: {
+  onError?: (message: string) => void;
   variant?: 'chat' | 'tray' | 'status' | 'settings' | 'hint';
   status: RuntimeSnapshot | null | undefined;
 }) {
   const [pendingAction, setPendingAction] = useState<'save' | 'release' | null>(null);
   const busy = pendingAction !== null;
-  const [error, setError] = useState('');
+  const [error, setInlineError] = useState('');
+  const setError = onError ?? setInlineError;
+  const [uncertain, setUncertain] = useState<{
+    previous: RuntimeSnapshot;
+    change: Partial<ResourcePolicy>;
+  }>();
   const p = status?.policy;
+  useEffect(() => {
+    // A later reading can confirm saved settings even if the POST response
+    // was lost. Never infer that a one-time unload succeeded from a policy.
+    if (!uncertain || !status || status === uncertain.previous || status.stale || !p) return;
+    const { change } = uncertain;
+    if (change.mode && (status.mode !== change.mode || status.automatic)) return;
+    const keys = Object.keys(change) as (keyof ResourcePolicy)[];
+    if (!keys.every((key) => JSON.stringify(p[key]) === JSON.stringify(change[key]))) return;
+    setError('');
+    setUncertain(undefined);
+  }, [p, setError, status, uncertain]);
   if (status === null && variant !== 'chat' && variant !== 'hint') {
     return <span role="status">{runtimeLabel(status)}</span>;
   }
@@ -113,11 +133,17 @@ export function ResourceControls({
   const action = async (patch?: Partial<ResourcePolicy>) => {
     setPendingAction(patch ? 'save' : 'release');
     setError('');
+    setUncertain(undefined);
     try {
       if (patch) await setResources(patch);
       else await unloadAi();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not change AI resources');
+      if (err instanceof ApiClientError) {
+        setError(err.message);
+      } else {
+        setError(aiChangeUnconfirmed);
+        if (patch) setUncertain({ previous: status, change: patch });
+      }
     } finally {
       setPendingAction(null);
       // The server can finish a change after a lost acknowledgement.

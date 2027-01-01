@@ -92,7 +92,7 @@ describe('AI resources and browser memory', () => {
       try {
         const fetch = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(() => {}));
         vi.stubGlobal('fetch', fetch);
-        render(<ResourceControls variant="chat" status={status} />);
+        const view = render(<ResourceControls variant="chat" status={status} />);
         const button = screen.getByRole('button', { name: label }) as HTMLButtonElement;
         fireEvent.click(button);
         expect(fetch.mock.calls[0][0]).toBe(endpoint);
@@ -107,6 +107,19 @@ describe('AI resources and browser memory', () => {
         expect(screen.getByRole('alert').textContent).toMatch(/could not confirm/i);
         expect(button.disabled).toBe(false);
         expect(refresh).toHaveBeenCalledTimes(1);
+        const saved = {
+          ...status,
+          mode: 'gaming' as const,
+          policy: { ...policy, mode: 'gaming' as const },
+        };
+        view.rerender(<ResourceControls variant="chat" status={{ ...saved, stale: true }} />);
+        expect(screen.getByRole('alert')).toBeTruthy();
+        view.rerender(<ResourceControls variant="chat" status={{ ...saved, automatic: true }} />);
+        expect(screen.getByRole('alert')).toBeTruthy();
+        view.rerender(<ResourceControls variant="chat" status={saved} />);
+        view.rerender(<ResourceControls variant="chat" status={status} />);
+        if (label === 'Gaming') expect(screen.queryByRole('alert')).toBeNull();
+        else expect(screen.getByRole('alert')).toBeTruthy();
         await act(async () => {
           await vi.advanceTimersByTimeAsync(60_000);
         });
@@ -117,6 +130,29 @@ describe('AI resources and browser memory', () => {
       }
     },
   );
+
+  it('keeps explicit resource errors below the chat toolbar until dismissed', async () => {
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/chat/runtime?compact=true') return json(status);
+      if (url === '/api/admin/ai/resources') {
+        return Response.json(
+          { error: { message: 'Please finish the active task first.' } },
+          { status: 409 },
+        );
+      }
+      return json({ items: [] });
+    });
+    useAppStore.setState({ user: { ...store().user!, role: 'admin' } });
+    const { container } = render(<ChatView />);
+    const gaming = await screen.findByRole('button', { name: 'Gaming' });
+    fireEvent.click(gaming);
+    const alert = await screen.findByText('Please finish the active task first.');
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(container.querySelector('.chat-main-topbar')?.contains(alert)).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss AI warning' }));
+    expect(alert.isConnected).toBe(false);
+    expect(document.activeElement).toBe(gaming);
+  });
 
   it('offers a smaller chat configuration without changing tiers or reserves', async () => {
     const patches: unknown[] = [];

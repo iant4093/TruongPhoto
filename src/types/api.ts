@@ -207,6 +207,7 @@ export interface AlbumSummary {
   owner_user_id: string;
   title: string;
   description: string | null;
+  cover_thumb_v?: number;
   cover_asset_id: string | null;
   sort_order: string;
   asset_count: number;
@@ -1183,6 +1184,7 @@ export interface MapCluster {
   lat: number;
   lon: number;
   count: number;
+  cover_thumb_v?: number;
   cover_asset_id: string;
   min_lat: number;
   max_lat: number;

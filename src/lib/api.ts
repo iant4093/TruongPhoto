@@ -1922,13 +1922,16 @@ export const getRuntime = (details = false, signal?: AbortSignal, requestId?: st
     headers: requestId ? { 'X-Chat-Request': requestId } : undefined,
     signal,
   });
+export const aiChangeUnconfirmed =
+  'Could not confirm the change. Check AI status before trying again.';
+
 // Bound the control request, never the time a model may spend answering.
 // The server may complete a change if the acknowledgement gets lost.
 function chatControl<T = void>(path: string, options: RequestOptions = {}) {
   return withDeadline(
     (signal) => request<T>(path, { ...options, method: 'POST', signal }),
     30_000,
-    'Could not confirm the change. Check AI status before trying again.',
+    aiChangeUnconfirmed,
   );
 }
 export const skipChatReview = (id: string) =>

@@ -161,17 +161,6 @@ function clusterDisplayLabel(cluster: MapCluster): string {
   return `${cluster.lat.toFixed(2)}, ${cluster.lon.toFixed(2)}`;
 }
 
-function formatModePillLabel(config: MapConfigResponse | null): string {
-  if (!config) return 'Offline Map';
-  if (config.tile_mode === 'online_openfreemap') {
-    return 'Online (OpenFreeMap)';
-  }
-  if (config.pmtiles_url) {
-    return 'Offline (PMTiles)';
-  }
-  return 'Offline Map';
-}
-
 /**
  * The longitude range in view, wrapped into -180..180. A view across the dateline (west > east
  * after wrapping) is sent as such, so photos on both sides show; a view of the whole world or
@@ -282,7 +271,10 @@ export const MapView: React.FC = () => {
       }
     >
   >(new Map());
-  const selectClusterRef = useRef<(c: MapCluster) => void>(() => {});
+  const fitButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const originButton = useRef<{ button: HTMLButtonElement; cover: string } | null>(null);
+  const selectClusterRef = useRef<(c: MapCluster, button: HTMLButtonElement) => void>(() => {});
   const loadClusters = useCallback(async (fitAll = false) => {
     const map = mapInstanceRef.current;
     const signal = replaceRequest(clustersRequest);
@@ -335,7 +327,19 @@ export const MapView: React.FC = () => {
     };
   }, [loadInitialMap, libraryRevision]);
 
-  const closeStrip = useCallback(() => {
+  const closeStrip = useCallback((restoreFocus = true) => {
+    const origin = originButton.current;
+    originButton.current = null;
+    if (restoreFocus && origin) {
+      // Zooming can replace the original button with a new marker for
+      // the same photo. Fit All is a stable fallback after a pan.
+      const replacement = origin.button.isConnected
+        ? origin.button
+        : Array.from(markersByIdRef.current.values()).find(
+            (m) => m.cluster.cover_asset_id === origin.cover,
+          )?.el;
+      (replacement ?? fitButton.current)?.focus({ preventScroll: true });
+    }
     cancelRequest(pointsRequest);
     setSelectedCluster(null);
     setStrip(null);
@@ -385,7 +389,8 @@ export const MapView: React.FC = () => {
   }, [libraryRevision, selectedCluster, strip, loadStrip]);
 
   const handleSelectCluster = useCallback(
-    (cluster: MapCluster) => {
+    (cluster: MapCluster, button: HTMLButtonElement) => {
+      originButton.current = { button, cover: cluster.cover_asset_id };
       setSelectedCluster(cluster);
       setStrip(null);
       void loadStrip(cluster, []);
@@ -401,7 +406,7 @@ export const MapView: React.FC = () => {
   );
 
   const handleFitAll = useCallback(() => {
-    closeStrip();
+    closeStrip(false);
     if (listRef.current) listRef.current.scrollTop = 0;
     if (mapInstanceRef.current) void loadClusters(true);
   }, [closeStrip, loadClusters]);
@@ -482,9 +487,11 @@ export const MapView: React.FC = () => {
     };
   }, [webglAvailable, mapTileMode, mapPmtilesUrl, mapOnlineStyleUrl, loadClusters]);
 
-  selectClusterRef.current = (c) => {
-    void handleSelectCluster(c);
-  };
+  selectClusterRef.current = handleSelectCluster;
+
+  useEffect(() => {
+    if (selectedCluster) closeButton.current?.focus({ preventScroll: true });
+  }, [selectedCluster]);
 
   // Reconcile DOM cluster markers in-place by cluster.id so panning/zooming never blinks stationary markers.
   useEffect(() => {
@@ -510,7 +517,7 @@ export const MapView: React.FC = () => {
         const nextLabel = `${clusterDisplayLabel(cluster)} (${plural(cluster.count, 'photo')})`;
         existing.el.setAttribute('aria-label', nextLabel);
         existing.img.alt = clusterDisplayLabel(cluster);
-        const nextSrc = mediaThumbUrl(cluster.cover_asset_id);
+        const nextSrc = mediaThumbUrl(cluster.cover_asset_id, cluster.cover_thumb_v);
         if (existing.img.getAttribute('src') !== nextSrc) {
           existing.img.src = nextSrc;
         }
@@ -527,7 +534,7 @@ export const MapView: React.FC = () => {
       );
 
       const img = document.createElement('img');
-      img.src = mediaThumbUrl(cluster.cover_asset_id);
+      img.src = mediaThumbUrl(cluster.cover_asset_id, cluster.cover_thumb_v);
       img.alt = clusterDisplayLabel(cluster);
       img.loading = 'lazy';
       img.decoding = 'async';
@@ -541,7 +548,7 @@ export const MapView: React.FC = () => {
       const marker = new Marker({ element: el }).setLngLat([cluster.lon, cluster.lat]).addTo(map);
       const entry = { marker, el, img, badge, cluster };
       el.addEventListener('click', () => {
-        selectClusterRef.current(entry.cluster);
+        selectClusterRef.current(entry.cluster, el);
       });
       mapEntries.set(cluster.id, entry);
     }
@@ -555,7 +562,8 @@ export const MapView: React.FC = () => {
   }, [webglAvailable, clusters, mapInstanceVersion]);
 
   const stripAssetIds = useMemo(() => strip?.items.map((a) => a.id) ?? [], [strip]);
-  const modeLabel = formatModePillLabel(config);
+  const online = config?.tile_mode === 'online_openfreemap';
+  const provider = online ? 'OpenFreeMap' : config?.pmtiles_url ? 'PMTiles' : 'Natural Earth';
   const totalGeotagged = config?.total_geotagged ?? 0;
 
   const hasSelectedCluster = Boolean(selectedCluster);
@@ -579,21 +587,16 @@ export const MapView: React.FC = () => {
   return (
     <div className="map-view-shell">
       <div className="map-status-pill" data-testid="map-status-pill">
-        <span className="row" style={{ gap: 5 }}>
-          {config?.tile_mode === 'online_openfreemap' ? (
+        <h1 className="row" style={{ gap: 5, margin: 0, fontSize: 'inherit' }} title={provider}>
+          {online ? (
             <Globe size={13} aria-hidden="true" />
           ) : (
             <MapPin size={13} aria-hidden="true" />
           )}
-          <strong>{modeLabel}</strong>
-        </span>
+          {online ? 'Online Map' : 'Offline Map'}
+        </h1>
         <Badge tone={totalGeotagged > 0 ? 'ok' : 'muted'}>{totalGeotagged} geotagged</Badge>
-        <button
-          type="button"
-          className="button"
-          style={{ minHeight: 24, padding: '2px 8px', fontSize: 11 }}
-          onClick={handleFitAll}
-        >
+        <button type="button" className="button" ref={fitButton} onClick={handleFitAll}>
           <Maximize2 size={11} />
           <span>Fit All</span>
         </button>
@@ -619,12 +622,7 @@ export const MapView: React.FC = () => {
       ) : webglAvailable ? (
         <div ref={mapContainerRef} className="map-canvas" data-testid="map-canvas" />
       ) : (
-        <div
-          ref={listRef}
-          className="map-fallback-list"
-          data-testid="map-fallback-list"
-          style={selectedCluster ? { paddingBottom: 224 } : undefined}
-        >
+        <div ref={listRef} className="map-fallback-list" data-testid="map-fallback-list">
           {!clusters.length && loading ? (
             <div className="view-loading" role="status">
               Loading places…
@@ -650,11 +648,11 @@ export const MapView: React.FC = () => {
                     textAlign: 'left',
                     borderColor: isSelected ? '#e5e5e5' : undefined,
                   }}
-                  onClick={() => handleSelectCluster(cluster)}
+                  onClick={(event) => handleSelectCluster(cluster, event.currentTarget)}
                 >
                   <div className="row" style={{ gap: 12, minWidth: 0 }}>
                     <img
-                      src={mediaThumbUrl(cluster.cover_asset_id)}
+                      src={mediaThumbUrl(cluster.cover_asset_id, cluster.cover_thumb_v)}
                       alt=""
                       width={44}
                       height={44}
@@ -694,7 +692,8 @@ export const MapView: React.FC = () => {
               type="button"
               className="icon-button"
               aria-label="Close cluster photos"
-              onClick={closeStrip}
+              ref={closeButton}
+              onClick={() => closeStrip()}
             >
               <X size={15} />
             </button>

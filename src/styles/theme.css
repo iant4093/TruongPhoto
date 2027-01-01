@@ -1782,6 +1782,8 @@ input[type='number'].text-input { width: 90px; }
 }
 
 .map-photo-strip {
+  max-height: calc(100% - 52px);
+  overflow-y: auto;
   position: absolute;
   left: 12px;
   right: 12px;
@@ -1821,19 +1823,62 @@ input[type='number'].text-input { width: 90px; }
   min-height: 36px;
 }
 .map-photo-strip-grid {
+  flex-shrink: 0;
   display: flex;
   gap: 8px;
   overflow-x: auto;
   padding-bottom: 2px;
 }
 
+/* Leave the map attribution usable when the strip is open. */
+.map-canvas ~ .map-photo-strip {
+  bottom: 40px;
+}
+.map-status-pill .button {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+@media (pointer: coarse), (max-width: 767px) {
+  .map-status-pill .button,
+  .map-photo-strip .icon-button {
+    min-height: 36px;
+    min-width: 36px;
+  }
+}
+.map-view-shell:has(.map-fallback-list) .map-status-pill {
+  position: static;
+  align-self: flex-start;
+  margin: 12px 12px 0;
+}
 .map-fallback-list {
   flex: 1;
   overflow-y: auto;
-  padding: 58px 16px 16px;
+  padding: 12px 16px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.map-fallback-list > button {
+  flex: none;
+}
+.map-fallback-list:has(+ .map-photo-strip) {
+  padding-bottom: 224px;
+}
+
+@media (max-height: 500px) and (min-width: 560px) {
+  .map-view-shell:has(.map-photo-strip) .map-status-pill {
+    max-width: calc(60% - 24px);
+  }
+  .map-photo-strip {
+    left: auto;
+    width: calc(40% - 12px);
+  }
+  .map-view-shell:has(.map-photo-strip) .map-fallback-list {
+    padding-right: calc(40% + 8px);
+    padding-bottom: 16px;
+  }
 }
 
 /* AI Models Chat Tier Section */
@@ -5755,6 +5800,28 @@ input[type="search"]::-webkit-search-decoration {
 }
 .chat-main-pane {
   container-type: inline-size;
+}
+.chat-resource-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 6px 12px 0;
+  padding: 4px 6px 4px 12px;
+  border-radius: 8px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+.chat-resource-error > span {
+  overflow-wrap: anywhere;
+  max-height: min(8lh, 25dvh);
+  overflow-y: auto;
+}
+.chat-resource-error .icon-button {
+  flex: none;
+  color: inherit;
 }
 .chat-topbar-actions .button[aria-pressed='true'] {
   color: var(--accent);

@@ -140,6 +140,17 @@ function albumIds(grid: GridSource, photosOnly = false): string[] {
   );
 }
 
+// Keep a failed request local to this cover. A new version retries once
+// without retaining failures for every album the user has visited.
+function AlbumCover({ src }: { src: string }) {
+  const [failed, setFailed] = useState(false);
+  return failed || !src ? (
+    <FolderHeart size={32} strokeWidth={1.2} />
+  ) : (
+    <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />
+  );
+}
+
 export const AlbumsView: React.FC = () => {
   const user = useAppStore((s) => s.user);
   const searchQuery = useAppStore((s) => s.searchQuery);
@@ -158,8 +169,6 @@ export const AlbumsView: React.FC = () => {
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [creating, setCreating] = useState(false);
-
-  const [failedCovers, setFailedCovers] = useState<Set<string>>(() => new Set());
 
   const listRequest = useRef<AbortController | null>(null);
   const mounted = useRef(false);
@@ -371,25 +380,14 @@ export const AlbumsView: React.FC = () => {
               }}
             >
               <div className="album-cover">
-                {album.cover_asset_id && !failedCovers.has(album.cover_asset_id) ? (
-                  <img
-                    src={mediaThumbUrl(album.cover_asset_id)}
-                    alt={album.title}
-                    loading="lazy"
-                    decoding="async"
-                    onError={() => {
-                      const cid = album.cover_asset_id!;
-                      setFailedCovers((prev) => {
-                        if (prev.has(cid)) return prev;
-                        const next = new Set(prev);
-                        next.add(cid);
-                        return next;
-                      });
-                    }}
-                  />
-                ) : (
-                  <FolderHeart size={32} strokeWidth={1.2} />
-                )}
+                <AlbumCover
+                  key={`${album.cover_asset_id}:${album.cover_thumb_v}`}
+                  src={
+                    album.cover_asset_id
+                      ? mediaThumbUrl(album.cover_asset_id, album.cover_thumb_v)
+                      : ''
+                  }
+                />
               </div>
               <div className="card-body stack" style={{ width: '100%', gap: 6 }}>
                 <div className="row" style={{ justifyContent: 'space-between' }}>
