@@ -319,7 +319,7 @@ pub fn list_map_clusters(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let clusters = accs
+    let mut clusters: Vec<_> = accs
         .into_iter()
         .map(|acc| {
             let count_f = acc.count as f64;
@@ -329,6 +329,7 @@ pub fn list_map_clusters(
                 lon: acc.sum_lon / count_f,
                 count: acc.count,
                 cover_asset_id: acc.cover_asset_id,
+                cover_thumb_v: None,
                 min_lat: acc.min_lat,
                 max_lat: acc.max_lat,
                 min_lon: acc.min_lon,
@@ -337,6 +338,14 @@ pub fn list_map_clusters(
             }
         })
         .collect();
+
+    crate::repo::assets::fill_cover_versions(
+        conn,
+        scope,
+        clusters
+            .iter_mut()
+            .map(|c| (c.cover_asset_id.as_str(), &mut c.cover_thumb_v)),
+    )?;
 
     Ok(MapClustersResponse {
         clusters,

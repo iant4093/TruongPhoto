@@ -736,8 +736,37 @@ async fn map_clustering_and_points_enforce_rbac_and_antimeridian_wraparound() {
         assert_eq!(viewer_tokyo.clusters[0].cover_asset_id, a_tokyo_new);
         assert_eq!(viewer_tokyo.clusters[0].label.as_deref(), Some("Tokyo"));
 
+        assert_eq!(
+            viewer_tokyo.clusters[0].cover_thumb_v,
+            Some(repo::assets::thumb_version("th/tokyo2.webp"))
+        );
+        conn.execute(
+            "UPDATE assets SET thumb_ready = 0 WHERE id = ?1",
+            [&a_tokyo_new],
+        )?;
+        let pending =
+            repo::map::list_map_clusters(conn, &viewer_scope, 35.0, 36.0, 139.0, 140.0, 6)?;
+        assert_eq!(pending.clusters[0].cover_thumb_v, None);
+        for path in ["tokyo-first.webp", "tokyo-edited.webp"] {
+            conn.execute(
+                "UPDATE assets SET thumb_ready = 1, thumb_rel_path = ?1 WHERE id = ?2",
+                rusqlite::params![path, a_tokyo_new],
+            )?;
+            let newer =
+                repo::map::list_map_clusters(conn, &viewer_scope, 35.0, 36.0, 139.0, 140.0, 6)?;
+            assert_eq!(newer.clusters[0].cover_asset_id, a_tokyo_new);
+            assert_eq!(
+                newer.clusters[0].cover_thumb_v,
+                Some(repo::assets::thumb_version(path))
+            );
+        }
+
         let admin_tokyo =
             repo::map::list_map_clusters(conn, &RbacScope::AdminAll, 35.0, 36.0, 139.0, 140.0, 6)?;
+        assert_eq!(
+            admin_tokyo.clusters[0].cover_thumb_v,
+            Some(repo::assets::thumb_version("th/b_tokyo.webp"))
+        );
         assert_eq!(admin_tokyo.total_in_view, 3);
         assert_eq!(admin_tokyo.clusters[0].count, 3);
 

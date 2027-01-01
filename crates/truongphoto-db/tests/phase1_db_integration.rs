@@ -648,6 +648,10 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
         assert_eq!(total_before, 1);
         assert_eq!(jumped[0].id, a1);
 
+        conn.execute(
+            "UPDATE assets SET thumb_ready = 1, thumb_rel_path = CASE id WHEN ?1 THEN 'first.webp' ELSE 'second.webp' END WHERE id IN (?1,?2)",
+            rusqlite::params![a1, a2],
+        )?;
         // Album CRUD + RBAC filtering
         let album = repo::albums::create_album(
             conn,
@@ -658,6 +662,7 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
             &RbacScope::AdminAll,
         )?;
         assert_eq!(album.asset_count, 2);
+        assert_eq!(album.cover_thumb_v, Some(repo::assets::thumb_version("second.webp")));
         assert_eq!(album.cover_asset_id.as_deref(), Some(a2.as_str()));
 
         let shares = repo::albums::replace_album_shares(
@@ -678,6 +683,8 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
         let targets = repo::albums::list_albums_filtered(conn, "u-contrib", &viewer_scope, true)?;
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].id, album.id);
+        assert_eq!(targets[0].cover_asset_id.as_deref(), Some(a1.as_str()));
+        assert_eq!(targets[0].cover_thumb_v, Some(repo::assets::thumb_version("first.webp")));
         assert_eq!(targets[0].asset_count, 1);
         assert_eq!(repo::albums::list_albums_filtered(conn, "u-admin", &RbacScope::AdminAll, true)?.len(), 1);
         let viewer_detail = repo::albums::get_album_detail(
@@ -692,6 +699,7 @@ async fn albums_crud_share_rbac_and_tags_and_trash_purge() {
         assert_eq!(viewer_detail.assets.len(), 1);
         assert_eq!(viewer_detail.assets[0].id, a1);
         // a2 (the chosen cover) is in f2, hidden from the viewer: they get the photo they can see.
+        assert_eq!(viewer_detail.album.cover_thumb_v, targets[0].cover_thumb_v);
         assert_eq!(viewer_detail.album.cover_asset_id.as_deref(), Some(a1.as_str()));
 
         let viewer_grid = repo::albums::get_album_grid(

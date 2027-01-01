@@ -10,6 +10,18 @@ use truongphoto_core::models::{
 };
 use truongphoto_core::rbac::{RbacScope, Role};
 
+fn cover_version(
+    conn: &Connection,
+    scope: &RbacScope,
+    cover: Option<&str>,
+) -> DbResult<Option<i64>> {
+    let mut version = None;
+    if let Some(id) = cover {
+        crate::repo::assets::fill_cover_versions(conn, scope, std::iter::once((id, &mut version)))?;
+    }
+    Ok(version)
+}
+
 /// Lists albums owned by `user_id` or shared with `user_id`, with counts and cover assets
 /// strictly scoped to `scope`.
 pub fn list_albums(
@@ -100,6 +112,7 @@ pub fn list_albums_filtered(
             title: row.get(2)?,
             description: row.get(3)?,
             cover_asset_id: row.get(4)?,
+            cover_thumb_v: None,
             sort_order: row.get(5)?,
             asset_count: u64::try_from(count).unwrap_or(0),
             created_at_ms: row.get(7)?,
@@ -107,7 +120,15 @@ pub fn list_albums_filtered(
         })
     })?;
 
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut albums = rows.collect::<Result<Vec<_>, _>>()?;
+    crate::repo::assets::fill_cover_versions(
+        conn,
+        scope,
+        albums
+            .iter_mut()
+            .filter_map(|album| Some((album.cover_asset_id.as_deref()?, &mut album.cover_thumb_v))),
+    )?;
+    Ok(albums)
 }
 
 /// Resolves the caller's effective permission on `album_id`, or `None` if no access / missing.
@@ -224,6 +245,7 @@ pub fn create_album(
     let allowed_ids = filter_allowed_asset_ids(conn, asset_ids, scope)?;
     let album_id = uuid::Uuid::new_v4().to_string();
     let cover_asset_id = allowed_ids.first().cloned();
+    let cover_thumb_v = cover_version(conn, scope, cover_asset_id.as_deref())?;
     let ts = now_ms();
     let desc_owned = description.map(str::trim).filter(|s| !s.is_empty());
 
@@ -259,6 +281,7 @@ pub fn create_album(
         title: trimmed_title.to_string(),
         description: desc_owned.map(ToString::to_string),
         cover_asset_id,
+        cover_thumb_v,
         sort_order: AlbumSortOrder::CaptureDesc.as_str().to_string(),
         asset_count: allowed_ids.len() as u64,
         created_at_ms: ts,
@@ -346,7 +369,7 @@ fn album_header(
          WHERE al.id = ?1"
     );
 
-    let Some(album) = conn
+    let Some(mut album) = conn
         .query_row(&summary_sql, params_from_iter(summary_params), |row| {
             Ok(AlbumSummary {
                 id: row.get(0)?,
@@ -354,6 +377,7 @@ fn album_header(
                 title: row.get(2)?,
                 description: row.get(3)?,
                 cover_asset_id: row.get(4)?,
+                cover_thumb_v: None,
                 sort_order: row.get(5)?,
                 asset_count: 0,
                 created_at_ms: row.get(6)?,
@@ -365,6 +389,7 @@ fn album_header(
         return Ok(None);
     };
 
+    album.cover_thumb_v = cover_version(conn, scope, album.cover_asset_id.as_deref())?;
     let shares = if permission == AlbumPermission::View {
         Vec::new()
     } else {
@@ -611,6 +636,7 @@ pub fn update_album(
         owner_user_id,
         title: new_title,
         description: new_desc,
+        cover_thumb_v: cover_version(conn, scope, visible_cover.as_deref())?,
         cover_asset_id: visible_cover,
         sort_order: new_sort_order,
         asset_count: u64::try_from(asset_count).unwrap_or(0),

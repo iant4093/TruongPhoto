@@ -990,6 +990,41 @@ pub fn thumb_version(rel_path: &str) -> i64 {
     (hash & ((1u64 << 53) - 1)) as i64
 }
 
+/// Resolve the thumbnails of the chosen covers, without joining an entire
+/// geotagged collection or loading full asset details for the album grid.
+pub(super) fn fill_cover_versions<'a>(
+    conn: &Connection,
+    scope: &RbacScope,
+    mut covers: impl Iterator<Item = (&'a str, &'a mut Option<i64>)>,
+) -> DbResult<()> {
+    let mut params = vec![Value::Null];
+    let visible = rbac_sql::folder_clause("a", scope, &mut params);
+    let sql = format!(
+        "SELECT picked.key, a.thumb_rel_path
+         FROM json_each(?1) AS picked
+         CROSS JOIN assets a ON a.id = picked.value
+         WHERE a.deleted_at_ms IS NULL AND a.is_hidden = 0 AND {visible}
+           AND a.thumb_ready = 1 AND a.thumb_rel_path <> ''"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut batch = Vec::new();
+    loop {
+        batch.clear();
+        batch.extend(covers.by_ref().take(512));
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = batch.iter().map(|&(id, _)| id).collect();
+        params[0] = Value::Text(serde_json::to_string(&ids)?);
+        let mut rows = stmt.query(params_from_iter(&params))?;
+        while let Some(row) = rows.next()? {
+            let index = usize::from(row.get::<_, u16>(0)?);
+            let path = row.get::<_, String>(1)?;
+            *batch[index].1 = Some(thumb_version(&path));
+        }
+    }
+}
+
 const LAYOUT_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// A replaced photo can keep its id while changing its thumbnail.
@@ -2280,6 +2315,34 @@ mod tests {
                 VALUES ('c','Example','Lens',30.0,10.0);",
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn cover_versions_preserve_order_across_pages_and_skip_unavailable_photos() -> DbResult<()> {
+        let db = sample_library()?;
+        db.execute_batch(
+            "UPDATE assets SET thumb_ready=1, thumb_rel_path=id || '.webp';
+             UPDATE assets SET thumb_ready=0 WHERE id='b';
+             UPDATE assets SET thumb_rel_path='' WHERE id='d';",
+        )?;
+        let ids = ["a", "b", "c", "missing", "t", "d", "a"];
+        let mut versions = vec![None; 1027];
+        fill_cover_versions(
+            &db,
+            &RbacScope::RestrictedFolders(vec!["f".into()]),
+            ids.into_iter().cycle().zip(&mut versions),
+        )?;
+        for (id, version) in ids.into_iter().cycle().zip(versions) {
+            assert_eq!(version, (id == "a").then(|| thumb_version("a.webp")));
+        }
+        let mut all = [None; 2];
+        fill_cover_versions(
+            &db,
+            &RbacScope::AdminAll,
+            ["h", "c"].into_iter().zip(&mut all),
+        )?;
+        assert_eq!(all, [None, Some(thumb_version("c.webp"))]);
+        Ok(())
     }
 
     #[test]

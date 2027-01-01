@@ -646,6 +646,9 @@ pub struct AlbumSummary {
     pub owner_user_id: String,
     pub title: String,
     pub description: Option<String>,
+    /// Same version as the timeline tile. Missing until the cover thumbnail is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_thumb_v: Option<i64>,
     pub cover_asset_id: Option<String>,
     pub sort_order: String,
     pub asset_count: u64,
@@ -2136,6 +2139,9 @@ pub struct MapCluster {
     pub lat: f64,
     pub lon: f64,
     pub count: u64,
+    /// Same version as the timeline tile. Missing until the cover thumbnail is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_thumb_v: Option<i64>,
     pub cover_asset_id: String,
     pub min_lat: f64,
     pub max_lat: f64,
@@ -2701,6 +2707,7 @@ mod tests {
                 lat: 35.6762,
                 lon: 139.6503,
                 count: 14,
+                cover_thumb_v: Some(179),
                 cover_asset_id: "asset-geo-1".to_string(),
                 min_lat: 35.6,
                 max_lat: 35.7,
