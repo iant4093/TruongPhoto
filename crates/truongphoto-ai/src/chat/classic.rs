@@ -2617,6 +2617,25 @@ fn clean_location_candidate(raw: &str) -> String {
     parts.join(" ")
 }
 
+/// "In a green shirt" describes the subject. Check the whole phrase
+/// so a place such as "Medicine Hat" can still pass through.
+pub(super) fn describes_clothing(lower: &str) -> bool {
+    const CLOTHES: &[&str] = &[
+        "shirt", "t-shirt", "sweater", "hoodie", "jacket", "coat", "dress", "suit", "uniform",
+        "costume", "hat", "helmet", "boots", "jeans", "glasses", "scarf", "outfit",
+    ];
+    const MODIFIERS: &[&str] = &[
+        "a", "an", "the", "my", "his", "her", "their", "black", "white", "red", "orange", "yellow",
+        "green", "blue", "purple", "pink", "brown", "gray", "grey", "dark", "light", "flight",
+        "space", "wedding", "school", "military", "striped",
+    ];
+    let mut words = lower.split_whitespace();
+    words
+        .next_back()
+        .is_some_and(|word| CLOTHES.contains(&word))
+        && words.all(|word| MODIFIERS.contains(&word))
+}
+
 fn is_plausible_location(place: &str, known_folders: &[String]) -> bool {
     let low = place.trim().to_ascii_lowercase();
     // Connectors left between adjacent metadata filters are never places.
@@ -2631,9 +2650,13 @@ fn is_plausible_location(place: &str, known_folders: &[String]) -> bool {
     // Always allow if it matches a known folder name.
     if known_folders.iter().any(|f| {
         let clean = strip_folder_count(f).to_ascii_lowercase();
-        clean == low || clean.contains(&low)
+        has_word(&clean, &low)
     }) {
         return true;
+    }
+
+    if describes_clothing(&low) {
+        return false;
     }
 
     const NON_LOC_WORDS: &[&str] = &[
@@ -2824,8 +2847,13 @@ fn extract_location(text: &str, known_folders: &[String]) -> (Option<String>, St
 
     // 2. Preposition-triggered locations ("in Kyoto", "from Tokyo", "at Multnomah Falls"),
     // guarded against visual/scene phrases like "cat in the sun" or "monkey in a cage".
+    // An earlier "in" may describe the subject ("in uniform in Portland").
+    let tokens = tokenize_with_spans(text);
     for trigger in ["in", "from", "at"] {
-        if let Some((start, end)) = find_word_phrase_ci(text, trigger) {
+        for &(word, start, end) in &tokens {
+            if !word.eq_ignore_ascii_case(trigger) {
+                continue;
+            }
             let after = text[end..].trim_start();
             let after_offset = text.len() - after.len();
             let (raw_place, consumed) = take_clause_tokens(after, 3, CLAUSE_STOP_BOUNDARIES);
@@ -3729,6 +3757,57 @@ mod tests {
         let scoped = parse("Show me cats in the past two days");
         assert_eq!(scoped.semantic_query.as_deref(), Some("cats"));
         assert!(scoped.date_from_ms.is_some());
+    }
+
+    #[test]
+    fn clothing_stays_with_the_subject_even_before_a_real_location() {
+        let parse = |query: &str| {
+            ClassicChatRouter::new().parse_turn(&test_input(query, RouterPlan::default()))
+        };
+        for (subject, word) in [
+            ("a smiling pilot in uniform", "uniform"),
+            ("a runner in a green shirt", "shirt"),
+            ("a dog in a blue coat", "coat"),
+            ("an astronaut in a helmet", "helmet"),
+            ("an astronaut in a flight suit", "suit"),
+        ] {
+            for suffix in ["", " in Portland"] {
+                let prompt = format!("Find photos of {subject}{suffix}");
+                let plan = parse(&prompt);
+                assert_eq!(
+                    plan.location_query.as_deref(),
+                    (!suffix.is_empty()).then_some("Portland"),
+                    "{prompt}"
+                );
+                assert!(
+                    plan.semantic_query
+                        .as_deref()
+                        .is_some_and(|s| s.contains(word) && !s.contains("Portland")),
+                    "{prompt}: {plan:?}"
+                );
+            }
+        }
+        assert_eq!(
+            parse("Find photos in Jersey City")
+                .location_query
+                .as_deref(),
+            Some("Jersey City")
+        );
+        assert_eq!(
+            parse("Find photos in Medicine Hat")
+                .location_query
+                .as_deref(),
+            Some("Medicine Hat")
+        );
+        let mut input = test_input("Find photos in the Blue Coat folder", RouterPlan::default());
+        input.library.known_folders.push("Blue Coat (32)".into());
+        assert_eq!(
+            ClassicChatRouter::new()
+                .parse_turn(&input)
+                .location_query
+                .as_deref(),
+            Some("Blue Coat")
+        );
     }
 
     #[test]

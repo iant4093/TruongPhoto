@@ -34,6 +34,8 @@ On Windows, **Switch to Gaming automatically** is optional. It checks for full-s
 
 Balanced is the default. Short requests for dates, favorites, media types, named people, face counts, orientation, exact camera settings, named places and newest or oldest photos can use library filters without loading the chat model. Try “Show my photos from the last two weeks” followed by “Only show favorites”. A request with a visual subject can still use the image search model. Choose Maximum to send simple requests through your selected chat model as well.
 
+For visual searches, try “a runner in a green shirt” or “a runner in a green shirt in Portland”. Check the filters above the prompt. If a folder or place narrows the search unexpectedly, remove that filter. For few or no matches, try a shorter description like “runner” and check that image indexing has finished.
+
 To find a word on a sign, try `Find photos with the text "OPEN"`. This searches text already recognized in your photos. Quotation marks keep names and dates inside the text you want to find. Adding a subject such as “beach signs” can also start a visual search.
 
 In Balanced mode, “Show me my best photos” starts with favorites and ratings, so it can skip the text model. “Which camera do I use the most?”, “Who is in my photos?” and “Which folders are in my library?” also use saved data. A person’s count is the number of distinct visible items featuring them. Adding a specific scene or restriction can require the chat model.

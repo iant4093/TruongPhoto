@@ -3556,6 +3556,8 @@ fn sanitize_sidecar_plan_with_tz(
         "island",
         "trail",
         "trails",
+        "tree",
+        "trees",
         "forests",
         "lakes",
         "rivers",
@@ -3774,18 +3776,31 @@ fn sanitize_sidecar_plan_with_tz(
         let loc_low = loc_trimmed
             .strip_prefix("the ")
             .or_else(|| loc_trimmed.strip_prefix("a "))
+            .or_else(|| loc_trimmed.strip_prefix("an "))
             .or_else(|| loc_trimmed.strip_prefix("my "))
             .unwrap_or(&loc_trimmed);
-        let matches_known_folder = known_folders.iter().any(|f| {
-            let base = f
-                .rsplit_once(" (")
-                .map(|(head, _)| head)
-                .unwrap_or(f)
-                .trim()
-                .to_ascii_lowercase();
-            !base.is_empty() && (base == loc_low || base.contains(loc_low))
-        });
-        if GENERIC_SCENE_LOCATIONS.contains(&loc_low) && !matches_known_folder {
+        let inherited = inherit_prior
+            && prior
+                .location_query
+                .as_deref()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case(loc.trim()));
+        let placeholder = matches!(
+            loc_low,
+            "library" | "photo library" | "all photos" | "all images" | "folder"
+        );
+        let scene = GENERIC_SCENE_LOCATIONS.contains(&loc_low)
+            || super::classic::describes_clothing(loc_low);
+        // Small routers can copy "Library" from the overview into the
+        // location field. An invented folder rules out every image before
+        // visual search. Preserve an actual folder request and follow-ups.
+        if !inherited && placeholder && !has_word(&lower, loc_low) {
+            plan.location_query = None;
+        } else if !inherited
+            && scene
+            && !known_folders
+                .iter()
+                .any(|f| has_word(&strip_folder_count(f).to_ascii_lowercase(), loc_low))
+        {
             let moved = plan.location_query.take();
             if let Some(subject) = &mut plan.semantic_query {
                 if has_word(&lower, loc_low)
@@ -4637,6 +4652,62 @@ mod tests {
         assert!(has_word("東京駅 東京", "東京"));
         assert!(!has_word("波東京湾", "東京"));
         assert!(!has_word("hello", ""));
+    }
+
+    #[test]
+    fn scene_queries_ignore_invented_library_filters_and_keep_explicit_places() {
+        let run = |message: &str, subject: &str, place: &str, prior: &RouterPlan| {
+            let mut plan = RouterPlan {
+                semantic_query: Some(subject.to_owned()),
+                location_query: Some(place.to_owned()),
+                ..Default::default()
+            };
+            let folders = [
+                "Library (13)".into(),
+                "Main Street (100)".into(),
+                "Blue Coat (10)".into(),
+            ];
+            sanitize_sidecar_plan(message, prior, &folders, &[], fixed_now(), &mut plan);
+            plan
+        };
+        for (message, subject, place, expected) in [
+            (
+                "Find photos of an astronaut in a flight suit",
+                "astronaut in a flight suit",
+                "Library",
+                "astronaut in a flight suit",
+            ),
+            (
+                "Find photos of a car in the rain",
+                "car in the rain",
+                "my photo library",
+                "car in the rain",
+            ),
+            ("Find photos of an owl in a tree", "owl", "tree", "owl tree"),
+            (
+                "Find a runner in a green shirt",
+                "runner",
+                "a green shirt",
+                "runner green shirt",
+            ),
+            (
+                "Find a runner in a green shirt",
+                "runner in a green shirt",
+                "green shirt",
+                "runner in a green shirt",
+            ),
+        ] {
+            let plan = run(message, subject, place, &RouterPlan::default());
+            assert_eq!(plan.location_query, None, "{message}");
+            assert_eq!(plan.semantic_query.as_deref(), Some(expected), "{message}");
+        }
+        for place in ["Portland", "Library", "Blue Coat", "Joshua Tree"] {
+            let prompt = format!("Find a runner in {place}");
+            let found = run(&prompt, "runner", place, &RouterPlan::default());
+            assert_eq!(found.location_query.as_deref(), Some(place));
+            let followup = run("Show runners instead", "runners", place, &found);
+            assert_eq!(followup.location_query.as_deref(), Some(place));
+        }
     }
 
     #[test]

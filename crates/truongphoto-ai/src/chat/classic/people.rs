@@ -8,6 +8,7 @@ use truongphoto_core::{person_lookup_key, RouterPlan};
 #[derive(Default)]
 pub(super) struct People {
     pub(super) included: Vec<String>,
+    descriptions: Vec<String>,
     pub(super) any: bool,
     pub(super) excluded: Vec<String>,
     pub(super) rest: String,
@@ -58,6 +59,7 @@ struct Hit<'a> {
     last: usize,
     label: &'a str,
     exact: bool,
+    from_library: bool,
 }
 
 fn find_names<'a>(
@@ -107,6 +109,7 @@ fn find_names<'a>(
                         last,
                         label: name,
                         exact: true,
+                        from_library,
                     });
                 }
             } else if from_library && (first.len() > 1 || !first.is_ascii()) {
@@ -116,6 +119,7 @@ fn find_names<'a>(
                             last: i,
                             label: name,
                             exact: false,
+                            from_library,
                         })
                     }
                     Some(hit)
@@ -156,6 +160,38 @@ const POSITIVE: &[&str] = &[
     "of",
     "by",
 ];
+
+/// A small router can label the noun in "a smiling pilot" as a name.
+/// Only reinterpret a lowercase description after an indefinite article.
+/// In particular, "a photo of alex" and "a picture with sam" name people.
+fn indefinite_subject(prefix: &str, typed: &str) -> bool {
+    if !typed
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b' ')
+    {
+        return false;
+    }
+    let mut words = prefix.split_whitespace().rev();
+    let article = words.by_ref().take(3).find(|word| {
+        !matches!(
+            *word,
+            "smiling"
+                | "laughing"
+                | "young"
+                | "old"
+                | "happy"
+                | "little"
+                | "small"
+                | "tall"
+                | "running"
+        )
+    });
+    matches!(article, Some("a" | "an"))
+        && !matches!(
+            words.next(),
+            Some("without" | "except" | "excluding" | "not")
+        )
+}
 
 pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) -> People {
     let mut result = People {
@@ -224,6 +260,14 @@ pub(super) fn extract(text: &str, known: &[String], model: Option<&RouterPlan>) 
             };
             let negative = plan.exclude_person_names.iter().any(requested);
             if !excluded && !negative && !plan.person_names.iter().any(requested) {
+                continue;
+            }
+            if !hit.from_library
+                && !excluded
+                && !negative
+                && indefinite_subject(&connector, &text[word.start..end])
+            {
+                result.descriptions.push(text[word.start..end].to_owned());
                 continue;
             }
             if !explicit && negative {
@@ -299,7 +343,17 @@ pub(in crate::chat) fn ground_people(text: &str, known: &[String], plan: &mut Ro
     if applied.is_empty() || plan.ocr_terms.is_some() {
         return;
     }
-    if let Some(subject) = &plan.semantic_query {
+    // The model can supply the correct subject as well as the mistaken name.
+    // Keep its wording and order when no correction is needed.
+    if !people.descriptions.is_empty() {
+        applied.retain(|name| {
+            !people
+                .descriptions
+                .iter()
+                .any(|term| term.eq_ignore_ascii_case(name))
+        });
+    }
+    if let Some(subject) = plan.semantic_query.as_ref().filter(|_| !applied.is_empty()) {
         if let Some(place) = &plan.location_query {
             applied.push(place.clone());
         }
@@ -307,5 +361,69 @@ pub(in crate::chat) fn ground_people(text: &str, known: &[String], plan: &mut Ro
         if !leftover.included.is_empty() || !leftover.excluded.is_empty() {
             plan.semantic_query = extract_semantic_query(&leftover.rest);
         }
+    }
+    for noun in people.descriptions {
+        let subject = plan.semantic_query.get_or_insert_with(String::new);
+        if super::find_word_phrase_ci(subject, &noun).is_some() {
+            continue;
+        }
+        if let Some((start, end)) = super::find_word_phrase_ci(subject, "person") {
+            subject.replace_range(start..end, &noun);
+        } else {
+            if !subject.is_empty() {
+                subject.push(' ');
+            }
+            subject.push_str(&noun);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unknown_indefinite_descriptions_return_to_visual_search() {
+        let route = |message: &str, known: &[String], name: &str, subject: Option<&str>| {
+            let mut plan = RouterPlan {
+                person_names: vec![name.into()],
+                semantic_query: subject.map(str::to_owned),
+                ..Default::default()
+            };
+            ground_people(message, known, &mut plan);
+            plan
+        };
+        let prompt = "Find photos of a smiling pilot in uniform";
+        let plan = route(prompt, &[], "pilot", Some("smiling person in uniform"));
+        assert!(plan.person_names.is_empty());
+        assert_eq!(
+            plan.semantic_query.as_deref(),
+            Some("smiling pilot in uniform")
+        );
+        let unchanged = route(prompt, &[], "Pilot", Some("smiling pilot in uniform"));
+        assert_eq!(unchanged.semantic_query, plan.semantic_query);
+        let plan = route("Find an astronaut", &[], "Astronaut", None);
+        assert!(plan.person_names.is_empty());
+        assert_eq!(plan.semantic_query.as_deref(), Some("astronaut"));
+        let named = route(prompt, &["Pilot Lin".into()], "pilot", None);
+        assert_eq!(named.person_names, ["Pilot Lin"]);
+        for message in [
+            "Find a photo of alex",
+            "Find a picture with alex",
+            "Find a smiling Alex",
+        ] {
+            assert_eq!(
+                route(message, &[], "Alex", None).person_names,
+                ["Alex"],
+                "{message}"
+            );
+        }
+        let mut excluded = RouterPlan {
+            exclude_person_names: vec!["pilot".into()],
+            ..Default::default()
+        };
+        ground_people("photos without a pilot", &[], &mut excluded);
+        assert_eq!(excluded.exclude_person_names, ["pilot"]);
+        assert_eq!(excluded.semantic_query, None);
     }
 }
